@@ -10,6 +10,8 @@ mod badges;
 pub mod blur;
 mod brand;
 mod picker;
+#[cfg(windows)]
+mod call_check;
 mod builtins;
 mod cache;
 mod call_buttons;
@@ -1614,12 +1616,40 @@ impl Platform for Desktop {
       version: &str,
       update: &phoenix_runtime::update::Update,
    ) {
-      let msg = install_update(&slot, version, update).unwrap_or_else(|msg| {
+      let installed = install_update(&slot, version, update);
+      let restart = installed.as_ref().is_ok_and(|_| update_is_staged(update));
+      let msg = installed.unwrap_or_else(|msg| {
          log::error!("loader update: {msg}");
          "Couldn't update Velacord. Try again later.".to_owned()
       });
-      slot.finish(Some(msg.clone()));
-      phoenix_ui_desktop::toast(&msg);
+      if !restart {
+         slot.finish(Some(msg.clone()));
+         phoenix_ui_desktop::toast(&msg);
+         return;
+      }
+      #[cfg(windows)]
+      {
+         let waits = call_check::in_call();
+         let msg = if waits {
+            format!("Updated to Velacord {version}. Discord restarts when your call ends.")
+         } else {
+            format!("Updated to Velacord {version}. Restarting Discord...")
+         };
+         slot.finish(Some(msg.clone()));
+         phoenix_ui_desktop::toast(&msg);
+         std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            while call_check::in_call() {
+               std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            restart_after_update();
+         });
+      }
+      #[cfg(not(windows))]
+      {
+         slot.finish(Some(msg.clone()));
+         phoenix_ui_desktop::toast(&msg);
+      }
    }
 
    fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
