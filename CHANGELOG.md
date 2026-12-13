@@ -2,6 +2,14 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 3
+
+### New
+- **Velacord badge:** on start, Velacord asks once whether others may see that you use Velacord. You can change it any time in Global Badges.
+
+### Improved
+- **Privacy:** velacord.dev no longer publishes a list of all Velacord users. Global Badges only asks about the person whose profile you open.
+
 ## Beta, Update 2 (2026.12.13.1639)
 
 ### Improved
