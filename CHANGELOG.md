@@ -2,7 +2,7 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
-## Beta, Update 4
+## Beta, Update 4 (2026.12.13.1928)
 
 ### New
 - **GifPaste:** picking a GIF puts its link into the message box instead of sending it right away.
