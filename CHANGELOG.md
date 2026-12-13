@@ -2,6 +2,16 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 4
+
+### New
+- **GifPaste:** picking a GIF puts its link into the message box instead of sending it right away.
+- **KeepCurrentChannel:** Discord opens the channel you were in when you closed it, instead of the friends list.
+
+### Fixed
+- Messages a plugin holds back (like GifPaste or Forward Guard) no longer show a "could not be delivered" message.
+- Shield no longer flags Discord's own system messages as a scam.
+
 ## Beta, Update 3 (2026.12.13.1853)
 
 ### New
