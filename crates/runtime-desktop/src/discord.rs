@@ -644,7 +644,7 @@ unsafe fn finish(
          match action {
             RequestAction::Pass => {},
             RequestAction::Drop => {
-               if !fail_message(&mut req_ref) {
+               if !quiet_drop(&mut req_ref) && !fail_message(&mut req_ref) {
                   req_ref.url.len = 0;
                }
                return;
@@ -1151,6 +1151,84 @@ unsafe fn replace_host_vec(
    vec.cap = new_len;
    vec.ptr = new_ptr;
    vec.len = new_len;
+}
+
+fn quiet_drop(req: &mut HostRequest<'_>) -> bool {
+   let (Some(url), method) = (unsafe { read_str(req.url) }, unsafe { read_method(req.method) }) else {
+      return false;
+   };
+   if !method.eq_ignore_ascii_case("POST") {
+      return false;
+   }
+   let Some(channel) = api_path(url).and_then(send_channel_id).map(str::to_owned) else {
+      return false;
+   };
+   if req.body.tag != req.bytes_tag {
+      return false;
+   }
+   let Ok(sent) = serde_json::from_slice::<serde_json::Value>(unsafe { read_bytes(&req.body.bytes) }) else {
+      return false;
+   };
+   let Some(nonce) = sent
+      .get("nonce")
+      .and_then(|nonce| nonce.as_str().map(str::to_owned).or_else(|| nonce.as_u64().map(|n| n.to_string())))
+      .filter(|nonce| !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_digit()))
+   else {
+      return false;
+   };
+   let Some(me) = phoenix_runtime::account::current_user() else {
+      return false;
+   };
+   let Some(deleted) = phoenix_runtime::gateway::event("MESSAGE_DELETE") else {
+      return false;
+   };
+   let fake = serde_json::json!({
+      "id": nonce,
+      "channel_id": channel,
+      "author": { "id": me.to_string(), "username": "", "discriminator": "0", "avatar": null, "global_name": null },
+      "content": sent.get("content").and_then(|content| content.as_str()).unwrap_or(""),
+      "timestamp": now_iso(),
+      "edited_timestamp": null,
+      "tts": false,
+      "mention_everyone": false,
+      "mentions": [],
+      "mention_roles": [],
+      "attachments": [],
+      "embeds": [],
+      "pinned": false,
+      "type": 0,
+      "flags": 0,
+      "nonce": nonce,
+      "components": [],
+   });
+   if !redirect_to_synthetic(req, 200, fake.to_string().into_bytes()) {
+      return false;
+   }
+   let gone = serde_json::json!({ "id": nonce, "channel_id": channel }).to_string();
+   std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_millis(400));
+      phoenix_runtime::gateway::enqueue(deleted, gone);
+   });
+   true
+}
+
+fn now_iso() -> String {
+   let secs = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |since| since.as_secs());
+   let days = secs / 86_400;
+   let rest = secs % 86_400;
+   let (hour, minute, second) = (rest / 3600, rest % 3600 / 60, rest % 60);
+   let z = days as i64 + 719_468;
+   let era = z.div_euclid(146_097);
+   let doe = z - era * 146_097;
+   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+   let mp = (5 * doy + 2) / 153;
+   let day = doy - (153 * mp + 2) / 5 + 1;
+   let month = if mp < 10 { mp + 3 } else { mp - 9 };
+   let year = yoe + era * 400 + i64::from(month <= 2);
+   format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000000+00:00")
 }
 
 fn fail_message(req: &mut HostRequest<'_>) -> bool {

@@ -182,6 +182,7 @@ use velacord_sdk::{
    Event as GatewayEvent,
 };
 
+const CLYDE: u64 = 1_081_004_946_872_352_958;
 const RED: u32 = 0xED4245;
 const AMBER: u32 = 0xF0B232;
 const GREEN: u32 = 0x23A55A;
@@ -377,8 +378,9 @@ fn seen_from(message: &Message) -> Option<Seen> {
       display_name: author.global_name.unwrap_or_default(),
       bot: author.bot.unwrap_or(false),
       system: author.system.unwrap_or(false),
-      verified_bot: author.bot.unwrap_or(false)
-         && author.public_flags.unwrap_or(0) & VERIFIED_BOT_FLAG != 0,
+      verified_bot: author.system.unwrap_or(false)
+         || author.id == Some(CLYDE)
+         || author.bot.unwrap_or(false) && author.public_flags.unwrap_or(0) & VERIFIED_BOT_FLAG != 0,
       webhook: raw.webhook_id.is_some(),
       crosspost: raw.flags.unwrap_or(0) & CROSSPOST_FLAG != 0,
       content: raw.content.unwrap_or_default(),

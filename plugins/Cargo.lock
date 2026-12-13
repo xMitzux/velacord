@@ -956,6 +956,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif-paste"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "gif-provider-switcher"
 version = "0.4.0"
 dependencies = [
@@ -1171,6 +1178,13 @@ dependencies = [
 
 [[package]]
 name = "kaomoji"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
+name = "keep-current-channel"
 version = "1.0.0"
 dependencies = [
  "velacord-sdk",
