@@ -2,7 +2,7 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
-## Beta, Update 2
+## Beta, Update 2 (2026.12.13.1639)
 
 ### Improved
 - **Updates:** after a Velacord update, Discord restarts by itself so the new version runs right away. If you are in a call, it waits until the call ends.
