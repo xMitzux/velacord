@@ -1491,6 +1491,7 @@ impl Platform for Desktop {
          if phoenix_runtime::first_time("ready-notice", &ready_body) {
             phoenix_ui_desktop::notify("Velacord ready", Some(&ready_body));
          }
+         std::thread::spawn(ask_badge);
       }
       std::thread::spawn(discord_version::check);
       match phoenix_ui_desktop::claim_links() {
@@ -2137,6 +2138,47 @@ fn update_is_staged(update: &phoenix_runtime::update::Update) -> bool {
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .is_some_and(|installed| installed.ready_for(update))
+}
+
+const BADGES: &str = "global-badges";
+
+fn ask_badge() {
+   std::thread::sleep(std::time::Duration::from_secs(20));
+   let Some(state) = phoenix_runtime::state() else {
+      return;
+   };
+   let asked = state.home.join("badge-question.asked");
+   if asked.exists() {
+      return;
+   }
+   let on = phoenix_runtime::plugins()
+      .iter()
+      .any(|plugin| plugin.name == BADGES && matches!(plugin.state, phoenix_runtime::PluginState::On));
+   if on {
+      let _ = std::fs::write(&asked, "on");
+      return;
+   }
+   let Some(platform) = phoenix_runtime::platform() else {
+      return;
+   };
+   let picked = platform.choose(
+      Some("Show that you use Velacord?"),
+      Some(
+         "Turns on Global Badges: other Velacord users see a Velacord badge next to your name, and \
+          you see theirs. For that, velacord.dev stores your Discord ID, nothing else. You can turn \
+          it off any time in the plugin list.",
+      ),
+      &[ChoiceSpec::new("Show my badge", true), ChoiceSpec::new("No thanks", false)],
+   );
+   let Ok(answer) = picked else {
+      return;
+   };
+   if answer == Some(0) {
+      phoenix_runtime::set_enabled(BADGES, true);
+      let _ = std::fs::write(&asked, "yes");
+   } else {
+      let _ = std::fs::write(&asked, "no");
+   }
 }
 
 fn restart_after_update() {

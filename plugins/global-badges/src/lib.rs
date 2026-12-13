@@ -2,7 +2,6 @@ use std::{
    cell::RefCell,
    collections::{
       BTreeMap,
-      BTreeSet,
       HashSet,
    },
 };
@@ -428,7 +427,7 @@ struct State {
    team:            TeamFile,
    team_refresh_at: u64,
    hooks:           Option<(Interceptor, Interceptor)>,
-   members:         BTreeSet<String>,
+   members:         BTreeMap<String, (bool, u64)>,
 }
 
 type Interceptor = velacord::plugin::discord::Interceptor;
@@ -440,7 +439,7 @@ thread_local! {
       team:            TeamFile::empty(),
       team_refresh_at: 0,
       hooks:           None,
-      members:         BTreeSet::new(),
+      members:         BTreeMap::new(),
    }) };
 }
 
@@ -561,43 +560,38 @@ async fn refresh_team() {
    });
 }
 
-fn is_member(user_id: &str) -> bool {
-   let me = current_user().is_some_and(|me| me.to_string() == user_id);
-   (me && Options::load().velacord_user)
-      || STATE.with_borrow(|state| state.members.contains(user_id))
-}
-
-fn read_members_cache() {
-   let Some(cached) = storage::get(MEMBERS_CACHE_KEY).and_then(|json| Members::parse(&json)) else {
-      return;
-   };
-   STATE.with_borrow_mut(|state| state.members = cached.users.into_iter().collect());
-}
-
-async fn refresh_members() -> bool {
+async fn is_member(user_id: &str) -> bool {
+   if current_user().is_some_and(|me| me.to_string() == user_id) {
+      return Options::load().velacord_user;
+   }
+   let cached = STATE.with_borrow(|state| state.members.get(user_id).copied());
+   if let Some((member, until)) = cached
+      && now() < until
+   {
+      return member;
+   }
    let Ok(response) = velacord::plugin::http::fetch(HttpRequest {
       method:  HttpMethod::Get,
-      url:     MEMBERS_API.to_owned(),
+      url:     format!("{MEMBERS_API}?ids={user_id}"),
       headers: vec![],
       body:    None,
    })
    .await
    else {
-      return false;
+      return cached.is_some_and(|(member, _)| member);
    };
    if response.status != 200 {
-      return false;
+      return cached.is_some_and(|(member, _)| member);
    }
-   let Some(list) = Members::parse(&String::from_utf8_lossy(&response.body)) else {
-      return false;
-   };
-   let saved = Members {
-      at:    now(),
-      users: list.users,
-   };
-   let _ = storage::set(MEMBERS_CACHE_KEY, &saved.to_json());
-   STATE.with_borrow_mut(|state| state.members = saved.users.into_iter().collect());
-   true
+   let member = Members::parse(&String::from_utf8_lossy(&response.body))
+      .is_some_and(|list| list.users.iter().any(|id| id == user_id));
+   STATE.with_borrow_mut(|state| {
+      if state.members.len() > 5_000 {
+         state.members.clear();
+      }
+      state.members.insert(user_id.to_owned(), (member, now() + MEMBERS_TTL));
+   });
+   member
 }
 
 async fn say_hello(id: String) {
@@ -621,7 +615,6 @@ async fn say_hello(id: String) {
 }
 
 async fn keep_members_fresh() {
-   let mut next = 0;
    loop {
       if Options::load().velacord_user {
          if let Some(me) = current_user() {
@@ -631,16 +624,12 @@ async fn keep_members_fresh() {
             continue;
          }
       }
-      if now() >= next {
-         next = now() + if refresh_members().await { MEMBERS_TTL } else { RETRY_DELAY };
-      }
       sleep(NAP).await;
    }
 }
 
-fn badges_for(user_id: &str) -> Vec<Badge> {
+fn badges_for(user_id: &str, member: bool) -> Vec<Badge> {
    let badge_vault = Options::load().badge_vault;
-   let member = is_member(user_id);
    STATE.with_borrow(|state| {
       let mut badges = state.team.badges_of(user_id, member);
       if let Some(entries) = state.users.get(user_id) {
@@ -695,12 +684,12 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows Velacord badges for everyone who uses Velacord, plus community badges", version: "0.7.0", author: "Velacord", warning: "Tells velacord.dev your Discord ID so other Velacord users see your badge (you can turn that off), and fetches community badges from an external badge service")]
+#[velacord_sdk::plugin(settings: Options, grants: [discord_write, http], description: "Shows Velacord badges for everyone who uses Velacord, plus community badges", version: "0.8.0", author: "Velacord", warning: "Tells velacord.dev your Discord ID so other Velacord users see your badge (you can turn that off), and fetches community badges from an external badge service")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();
       read_team_cache();
-      read_members_cache();
+      storage::delete(MEMBERS_CACHE_KEY);
       if now() >= STATE.with_borrow(|state| state.team_refresh_at) {
          refresh_team().await;
       }
@@ -742,7 +731,8 @@ impl Plugin for GlobalBadges {
             if data.kind() != velacord::plugin::json::Kind::Object {
                return None;
             }
-            let extra = badges_for(&id);
+            let member = is_member(&id).await;
+            let extra = badges_for(&id, member);
             if extra.is_empty() {
                return None;
             }
@@ -768,7 +758,8 @@ impl Plugin for GlobalBadges {
             if !no_badges && !(200..300).contains(&status) {
                return None;
             }
-            let extra = badges_for(&id);
+            let member = is_member(&id).await;
+            let extra = badges_for(&id, member);
             if extra.is_empty() {
                return None;
             }
