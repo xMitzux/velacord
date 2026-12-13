@@ -2,6 +2,15 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 2
+
+### Improved
+- **Updates:** after a Velacord update, Discord restarts by itself so the new version runs right away. If you are in a call, it waits until the call ends.
+- **Update notice** in Settings shows how many plugins have updates instead of a long list of names.
+
+### Fixed
+- Dragging the account buttons no longer drags channels along.
+
 ## Beta, Update 1 (2026.12.13.1447)
 
 ### New
