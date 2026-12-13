@@ -349,6 +349,7 @@ fn account_strip() -> Option<RawDiv> {
       s.hsla(s.at.border_color, mana_theme::color_to_hsla(palette.border, Some(0.6)));
       s.solid_background(mana_theme::color_to_hsla(palette.bg_surface, Some(PANEL_ALPHA)));
    });
+   modal::block_mouse(&mut strip);
    modal::listen_mouse_down(&mut strip, ptr::dangling_mut::<u8>(), &drag::PRESS_VTBL);
    Some(push_div(line, push_div(strip, row)))
 }
@@ -657,12 +658,13 @@ mod drag {
       phase: u8,
       hitbox: *const c_void,
       window: *const c_void,
-      _app: *mut u8,
+      app: *mut u8,
    ) {
       let _ = std::panic::catch_unwind(|| {
          if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
             return;
          }
+         unsafe { modal::stop_propagation(app) };
          if unsafe { event.add(BUTTON).read() } != LEFT || DRAGGING.swap(true, Ordering::AcqRel) {
             return;
          }

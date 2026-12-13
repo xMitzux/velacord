@@ -684,7 +684,7 @@ fn query_logged() -> Result<Option<Update>, String> {
    answer
 }
 
-fn test_build() -> bool {
+pub fn test_build() -> bool {
    std::env::var_os("VELACORD_DEVTOOLS").is_some()
 }
 

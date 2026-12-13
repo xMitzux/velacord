@@ -658,6 +658,14 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
          Action::CheckUpdates,
       );
    }
+   if update::test_build() && update::found().is_some() {
+      return (
+         "This is a test build, so updates are off. Local plugins stay as they are.".to_owned(),
+         "Check for Updates",
+         BtnVariant::Secondary,
+         Action::CheckUpdates,
+      );
+   }
    if let Some(found) = update::found() {
       if let Some(version) = &found.loader
          && crate::update_is_staged(&found)
@@ -686,12 +694,12 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
          );
       }
       if !found.plugins.is_empty() {
-         let plugins = found.plugins.join(", ");
+         let plugins = crate::plugin_count(&found.plugins);
          let desc = found.loader.as_ref().map_or_else(
             || {
                development_note().map_or_else(
-                  || format!("Plugin updates ready: {plugins}"),
-                  |note| format!("Plugin updates ready: {plugins} · {note}"),
+                  || format!("Updates ready for {plugins}"),
+                  |note| format!("Updates ready for {plugins} · {note}"),
                )
             },
             |version| {
@@ -702,7 +710,7 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
                } else {
                   " (restart to update)"
                };
-               format!("Plugin updates ready: {plugins} · Velacord {version} available{hint}")
+               format!("Updates ready for {plugins} · Velacord {version} available{hint}")
             },
          );
          return (

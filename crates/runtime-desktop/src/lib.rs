@@ -2299,7 +2299,7 @@ fn guild_of(database: &std::path::Path, channel: u64) -> Option<String> {
    guild
 }
 
-fn plugin_count<S: AsRef<str>>(names: &[S]) -> String {
+pub(crate) fn plugin_count<S: AsRef<str>>(names: &[S]) -> String {
    match names {
       [one] => format!("1 plugin: {}", one.as_ref()),
       [first, second] => format!("2 plugins: {}, {}", first.as_ref(), second.as_ref()),

@@ -1945,7 +1945,7 @@ fn install_hitbox_block(ix: &LazyIndex<'_>, interactivity_size: usize) {
    }
 }
 
-fn block_mouse(div: &mut RawDiv) -> bool {
+pub(crate) fn block_mouse(div: &mut RawDiv) -> bool {
    let offset = HITBOX_BEHAVIOR.load(Ordering::Acquire);
    if offset == 0 {
       return false;

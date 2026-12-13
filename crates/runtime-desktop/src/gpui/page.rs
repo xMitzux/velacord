@@ -203,6 +203,7 @@ fn hero(b: &Builder, all: &[PluginInfo], ctx: &plugins::Context) -> RawDiv {
       shown = true;
    }
    if let Some(found) = update::found()
+      && !update::test_build()
       && let Some(chip) = b.chip(
          if crate::update_is_staged(&found) {
             "Restart to apply"
