@@ -704,6 +704,9 @@ fn announce(update: &Update) {
 }
 
 pub fn check_and_notify() {
+   if test_build() {
+      return;
+   }
    let Ok(Some(update)) = query_logged() else {
       return;
    };
@@ -721,6 +724,10 @@ pub fn check_and_notify() {
 }
 
 pub fn check_now() {
+   if test_build() {
+      crate::toast("This is a test build, so updates are off");
+      return;
+   }
    let Some(slot) = begin("Checking for updates...") else {
       log::info!("update check: already running");
       crate::toast("Update check already in progress...");
