@@ -2,7 +2,7 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
-## Beta, Update 3
+## Beta, Update 3 (2026.12.13.1853)
 
 ### New
 - **Velacord badge:** on start, Velacord asks once whether others may see that you use Velacord. You can change it any time in Global Badges.
