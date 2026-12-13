@@ -1,0 +1,11 @@
+[package]
+name              = "collapse-channels"
+version           = "0.2.2"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

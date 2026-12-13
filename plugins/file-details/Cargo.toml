@@ -1,0 +1,11 @@
+[package]
+name              = "file-details"
+version           = "1.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

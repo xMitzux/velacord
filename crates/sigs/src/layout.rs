@@ -1,0 +1,9 @@
+pub const DIV_CAP: usize = 0x100;
+pub const SCALE_FADE_CAP: usize = 0x200;
+pub const EFFECTED_CAP: usize = 0x100;
+pub const SCRATCH_CAP: usize = 0x800;
+pub const SVG_CAP: usize = 0x800;
+pub const IMG_CAP: usize = 0x800;
+pub const ANY_ELEMENT: usize = 0x20;
+pub const ENTITY: usize = 0x20;
+pub const MENU_ITEM_SEPARATOR_TAG: u64 = 4;

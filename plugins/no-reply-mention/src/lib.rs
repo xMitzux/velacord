@@ -1,0 +1,49 @@
+use std::cell::RefCell;
+
+use exports::velacord::plugin::discord_write_handler;
+use velacord::plugin::{
+   discord::{
+      Interceptor,
+      Method,
+      Request,
+      Route,
+   },
+   discord_write::intercept_requests,
+   entities::Body,
+};
+use velacord_sdk::Api;
+
+thread_local! {
+   static HOOK: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
+}
+
+struct NoReplyMention;
+
+#[velacord_sdk::plugin(grants: [discord_write], description: "Makes your replies not ping by default, so you don't have to switch off the @ every time", version: "0.2.0", author: "Velacord", enabled: false)]
+impl Plugin for NoReplyMention {
+   async fn init() -> Result<(), String> {
+      let hook = intercept_requests(0, &Route {
+         method:   Some(Method::Post),
+         endpoint: Api::Messages.into(),
+      });
+      HOOK.set(Some(hook));
+      Ok(())
+   }
+
+   fn discord_request(
+      _tag: u32,
+      _request: Request,
+      body: &Body,
+   ) -> discord_write_handler::RequestVerdict {
+      for message in body.messages() {
+         if message.reply_to().is_none() {
+            continue;
+         }
+         if !message.reply_ping() {
+            continue;
+         }
+         let _ = message.set_reply_ping(false);
+      }
+      discord_write_handler::RequestVerdict::Keep
+   }
+}

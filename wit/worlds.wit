@@ -1,0 +1,104 @@
+package velacord:plugin@0.1.0;
+
+interface lifecycle {
+   use types.{snowflake};
+
+   init: async func() -> result<_, string>;
+   deferred: async func(tag: u32, id: snowflake);
+}
+
+world base {
+   import host;
+   import log;
+   import storage;
+   import settings;
+   import ui;
+   import tweaks;
+   import appearance;
+   import commands;
+   import regex;
+   import json;
+   import lists;
+   import system;
+   export lifecycle;
+}
+
+world with-gateway {
+   import gateway;
+   import stores;
+}
+
+world with-rewrite {
+   include with-gateway;
+   import rewrite;
+}
+
+world with-discord-read {
+   import discord;
+   import entities;
+}
+
+world with-discord-write {
+   include with-discord-read;
+   import discord-write;
+}
+
+world with-http {
+   import http;
+}
+
+world with-messages {
+   import messages;
+   import composer;
+}
+
+world with-native {
+   import native;
+}
+
+world with-gateway-send {
+   import gateway-send;
+}
+
+world with-audio {
+   import audio;
+}
+
+world with-navigation {
+   import navigation;
+}
+
+world with-presence {
+   import presence;
+}
+
+world plugin {
+   include base;
+   include with-rewrite;
+   include with-discord-write;
+   include with-http;
+   include with-messages;
+   include with-native;
+   include with-gateway-send;
+   include with-audio;
+   include with-navigation;
+   include with-presence;
+   export settings-handler;
+   export ui-handler;
+   export menu-handler;
+   export commands-handler;
+   export arguments-handler;
+   export suggestions-handler;
+   export invocations-handler;
+   export option-suggestions-handler;
+   export gateway-handler;
+   export rewrite-handler;
+   export discord-handler;
+   export discord-write-handler;
+   export messages-handler;
+   export gif-handler;
+   export voice-join-handler;
+   export account-handler;
+   export gateway-send-handler;
+   export composer-handler;
+}

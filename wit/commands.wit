@@ -1,0 +1,169 @@
+package velacord:plugin@0.1.0;
+
+interface commands {
+   use types.{icon, snowflake};
+
+   enum command-error { not-on-this-platform, taken }
+
+   variant declare-error {
+      not-on-this-platform,
+      taken,
+      invalid-parameter(string),
+   }
+
+   enum parameter-kind { text, integer, number, boolean, user, channel, role }
+
+   record parameter {
+      name: string,
+      description: string,
+      kind: parameter-kind,
+      required: bool,
+   }
+
+   variant value {
+      text(string),
+      integer(s64),
+      number(f64),
+      boolean(bool),
+      user(snowflake),
+      channel(snowflake),
+      role(snowflake),
+   }
+
+   record argument {
+      name: string,
+      value: value,
+   }
+
+   variant outcome {
+      none,
+      reply(string),
+      send(string),
+   }
+
+   record suggestion {
+      label: string,
+      value: string,
+   }
+
+   resource command {
+      suggest: func(parameter: string) -> result<_, string>;
+   }
+
+   register: func(tag: u32, name: string, description: string, icon: option<icon>) -> result<command, command-error>;
+   declare: func(tag: u32, name: string, description: string, icon: option<icon>, parameters: list<parameter>) -> result<command, declare-error>;
+
+   enum option-kind { text, integer, number, boolean, user, channel, role, mentionable, attachment }
+
+   variant choice-value {
+      text(string),
+      integer(s64),
+      number(f64),
+   }
+
+   record choice {
+      name: string,
+      value: choice-value,
+   }
+
+   record command-option {
+      name: string,
+      description: string,
+      kind: option-kind,
+      required: bool,
+      choices: list<choice>,
+      min-value: option<f64>,
+      max-value: option<f64>,
+      min-length: option<u32>,
+      max-length: option<u32>,
+      channel-types: list<u16>,
+      autocomplete: bool,
+   }
+
+   record subcommand {
+      name: string,
+      description: string,
+      options: list<command-option>,
+   }
+
+   record subcommand-group {
+      name: string,
+      description: string,
+      subcommands: list<subcommand>,
+   }
+
+   variant branch {
+      subcommand(subcommand),
+      group(subcommand-group),
+   }
+
+   variant command-shape {
+      options(list<command-option>),
+      subcommands(list<branch>),
+   }
+
+   record file {
+      filename: string,
+      content-type: string,
+      bytes: list<u8>,
+   }
+
+   variant option-value {
+      text(string),
+      integer(s64),
+      number(f64),
+      boolean(bool),
+      user(snowflake),
+      channel(snowflake),
+      role(snowflake),
+      mentionable(snowflake),
+      attachment(file),
+   }
+
+   record option-argument {
+      name: string,
+      value: option-value,
+   }
+
+   record invocation {
+      path: list<string>,
+      arguments: list<option-argument>,
+   }
+
+   declare-command: func(tag: u32, name: string, description: string, icon: option<icon>, shape: command-shape) -> result<command, declare-error>;
+}
+
+interface commands-handler {
+   use types.{place};
+   use commands.{outcome};
+
+   run: async func(tag: u32, args: string, place: place) -> outcome;
+}
+
+interface arguments-handler {
+   use types.{place};
+   use commands.{argument, outcome};
+
+   run: async func(tag: u32, arguments: list<argument>, place: place) -> outcome;
+}
+
+interface suggestions-handler {
+   use types.{place};
+   use commands.{argument, suggestion};
+
+   suggest: async func(tag: u32, parameter: string, typed: string, arguments: list<argument>, place: place) -> list<suggestion>;
+}
+
+interface invocations-handler {
+   use types.{place};
+   use commands.{invocation, outcome};
+
+   run: async func(tag: u32, invocation: invocation, place: place) -> outcome;
+}
+
+interface option-suggestions-handler {
+   use types.{place};
+   use commands.{invocation, suggestion};
+
+   suggest: async func(tag: u32, invocation: invocation, option-name: string, typed: string, place: place) -> list<suggestion>;
+}

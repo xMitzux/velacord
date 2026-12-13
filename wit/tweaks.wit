@@ -1,0 +1,10 @@
+package velacord:plugin@0.1.0;
+
+interface tweaks {
+   use ui.{ui-error};
+
+   resource held;
+
+   take: func(tweak: string) -> result<held, ui-error>;
+   hide: func(id: string) -> result<held, ui-error>;
+}

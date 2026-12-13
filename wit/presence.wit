@@ -1,0 +1,36 @@
+package velacord:plugin@0.1.0;
+
+interface presence {
+   use types.{snowflake};
+
+   enum presence-error {
+      not-on-this-platform,
+      no-rich-presence,
+      bad-application,
+      refused,
+      failed,
+   }
+
+   enum activity-kind { playing, listening, watching, competing }
+
+   record activity-button {
+      label: string,
+      url: string,
+   }
+
+   record activity {
+      kind: activity-kind,
+      details: option<string>,
+      state: option<string>,
+      started-at: option<u64>,
+      ends-at: option<u64>,
+      large-image: option<string>,
+      large-text: option<string>,
+      small-image: option<string>,
+      small-text: option<string>,
+      buttons: list<activity-button>,
+   }
+
+   show-activity: async func(application: snowflake, activity: activity) -> result<_, presence-error>;
+   clear-activity: async func();
+}

@@ -1,0 +1,106 @@
+use std::collections::BTreeSet;
+
+use crate::{
+   Found,
+   index::{
+      Func,
+      Index,
+      Isa,
+      Op,
+   },
+};
+
+const PICKED: &[u8] = b"go live: the system picker's pick didn't start";
+const LEFT: &[u8] = b"go live: we left a stream's channel; stopping it";
+const RECONNECT: &[u8] = b"go live: reconnect window ended";
+const ACTIVITY: &[u8] = b"activity-frame:activity:";
+const MOST_WRAPPER: usize = 0x40;
+const LEAST_STOP: usize = 0x80;
+const MOST_STOP: usize = 0x400;
+const MOST_STOP_CALLERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoLive {
+   pub start: usize,
+   pub stop:  usize,
+}
+
+pub fn go_live(ix: &Index<'_>) -> Found<GoLive> {
+   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      return Err("Go Live is only located in Windows x64 builds".to_owned());
+   }
+   Ok(GoLive {
+      start: start(ix)?,
+      stop:  stop(ix)?,
+   })
+}
+
+fn start(ix: &Index<'_>) -> Found<usize> {
+   let activity = ix
+      .literal(ACTIVITY)
+      .iter()
+      .map(|func| func.start)
+      .collect::<BTreeSet<_>>();
+   if activity.len() < 2 {
+      return Err(format!("{} functions read activity sources", activity.len()));
+   }
+   let picked = ix.literal(PICKED).one("Go Live picker")?;
+   let starts = picked
+      .calls()
+      .into_iter()
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .filter(|&at| ix.func(at).is_ok_and(|wrapper| starts_with_source(ix, &wrapper, &activity)))
+      .collect::<Vec<_>>();
+   crate::one("Go Live start", &starts)
+}
+
+fn starts_with_source(ix: &Index<'_>, wrapper: &Func<'_>, activity: &BTreeSet<usize>) -> bool {
+   if wrapper.size() > MOST_WRAPPER {
+      return false;
+   }
+   let Some(channel) = ix.isa.arg(2) else {
+      return false;
+   };
+   let mut cleared = false;
+   let mut inner = None;
+   for step in wrapper.steps() {
+      match step.op {
+         Op::Imm { reg, value: 0 } if reg == channel => cleared = true,
+         Op::Call(target) if inner.is_none() => inner = Some(target),
+         Op::Call(_) => return false,
+         _ => {},
+      }
+   }
+   let Some(inner) = inner.filter(|_| cleared) else {
+      return false;
+   };
+   ix.func(inner).is_ok_and(|inner| {
+      inner
+         .calls()
+         .into_iter()
+         .filter(|call| activity.contains(call))
+         .collect::<BTreeSet<_>>()
+         .len()
+         >= 2
+   })
+}
+
+fn stop(ix: &Index<'_>) -> Found<usize> {
+   let left = ix.literal(LEFT).one("Go Live channel leave")?;
+   let reconnect = ix.literal(RECONNECT).one("Go Live reconnect end")?;
+   let ended = reconnect.calls().into_iter().collect::<BTreeSet<_>>();
+   let stops = left
+      .calls()
+      .into_iter()
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .filter(|at| ended.contains(at))
+      .filter(|&at| {
+         ix.func(at).is_ok_and(|func| {
+            (LEAST_STOP..=MOST_STOP).contains(&func.size()) && func.callers().len() <= MOST_STOP_CALLERS
+         })
+      })
+      .collect::<Vec<_>>();
+   crate::one("Go Live stop", &stops)
+}

@@ -1,0 +1,27 @@
+package velacord:plugin@0.1.0;
+
+interface regex {
+   flags pattern-flags {
+      global,
+      ignore-case,
+      multiline,
+      dot-all,
+      unicode,
+   }
+
+   record span {
+      start: u32,
+      end: u32,
+   }
+
+   record found {
+      whole: span,
+      groups: list<option<span>>,
+   }
+
+   resource pattern {
+      parse: static func(source: string, %flags: pattern-flags) -> result<pattern, string>;
+      replace: func(text: string, replacement: string) -> string;
+      find: func(text: string) -> list<found>;
+   }
+}

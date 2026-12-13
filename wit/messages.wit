@@ -1,0 +1,25 @@
+package velacord:plugin@0.1.0;
+
+interface messages {
+   resource send-hook;
+
+   resource pick-hook;
+
+   hook-send: func(tag: u32) -> send-hook;
+   hook-emoji-picks: func(tag: u32) -> pick-hook;
+   hook-sticker-picks: func(tag: u32) -> pick-hook;
+}
+
+interface messages-handler {
+   use types.{place, snowflake};
+
+   variant verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   on-send: func(tag: u32, text: string, place: place) -> verdict;
+   on-emoji-pick: func(tag: u32, emoji: snowflake, place: place) -> option<string>;
+   on-sticker-pick: func(tag: u32, sticker: snowflake, place: place) -> bool;
+}

@@ -1,0 +1,130 @@
+package velacord:plugin@0.1.0;
+
+interface entities {
+   use types.{snowflake};
+   use json.{value};
+
+   enum edit-error {
+      read-only,
+      too-late,
+   }
+
+   flags message-flags {
+      crossposted,
+      is-crosspost,
+      suppress-embeds,
+      source-message-deleted,
+      urgent,
+      has-thread,
+      ephemeral,
+      loading,
+      failed-to-mention-some-roles-in-thread,
+      guild-feed-hidden,
+      should-show-link-not-discord-warning,
+      suppress-notifications,
+      is-voice-message,
+      has-snapshot,
+      is-components-v2,
+      sent-by-social-layer-integration,
+      hidden-suspended-user,
+      is-first-booster,
+      is-guild-official,
+   }
+
+   flags attachment-flags {
+      is-clip,
+      is-thumbnail,
+      is-remix,
+      is-spoiler,
+      contains-explicit-media,
+      is-animated,
+      contains-gore-content,
+      contains-self-harm-content,
+   }
+
+   resource user {
+      id: func() -> option<snowflake>;
+      username: func() -> option<string>;
+      bot: func() -> bool;
+   }
+
+   resource channel {
+      id: func() -> option<snowflake>;
+      nsfw: func() -> bool;
+   }
+
+   resource media {
+      url: func() -> option<string>;
+      proxy-url: func() -> option<string>;
+   }
+
+   resource embed {
+      kind: func() -> option<string>;
+      url: func() -> option<string>;
+      title: func() -> option<string>;
+      set-title: func(title: string) -> result<_, edit-error>;
+      image: func() -> option<media>;
+      video: func() -> option<media>;
+      thumbnail: func() -> option<media>;
+      set-thumbnail: func(url: string) -> result<bool, edit-error>;
+   }
+
+   resource attachment {
+      id: func() -> option<snowflake>;
+      filename: func() -> option<string>;
+      set-filename: func(name: string) -> result<_, edit-error>;
+      uploaded-filename: func() -> option<string>;
+      title: func() -> option<string>;
+      clear-title: func() -> result<_, edit-error>;
+      content-type: func() -> option<string>;
+      url: func() -> option<string>;
+      proxy-url: func() -> option<string>;
+      %flags: func() -> attachment-flags;
+      set-flags: func(value: attachment-flags) -> result<_, edit-error>;
+   }
+
+   enum sticker-format {
+      png,
+      apng,
+      lottie,
+      gif,
+   }
+
+   record sticker-item {
+      id: snowflake,
+      name: string,
+      format: sticker-format,
+   }
+
+   resource message {
+      id: func() -> option<snowflake>;
+      channel: func() -> option<snowflake>;
+      guild: func() -> option<snowflake>;
+      author: func() -> option<user>;
+      content: func() -> option<string>;
+      set-content: func(text: string) -> result<_, edit-error>;
+      %flags: func() -> message-flags;
+      set-flags: func(value: message-flags) -> result<_, edit-error>;
+      encode-flags: func(value: message-flags) -> u64;
+      nonce: func() -> option<string>;
+      embeds: func() -> list<embed>;
+      remove-embeds: func(indices: list<u32>) -> result<_, edit-error>;
+      sticker-items: func() -> list<sticker-item>;
+      set-sticker-items: func(items: list<sticker-item>) -> result<_, edit-error>;
+      attachments: func() -> list<attachment>;
+      referenced: func() -> option<message>;
+      snapshots: func() -> list<message>;
+      reply-to: func() -> option<snowflake>;
+      reply-ping: func() -> bool;
+      set-reply-ping: func(ping: bool) -> result<_, edit-error>;
+      detach: func() -> result<message, edit-error>;
+      json: func() -> value;
+   }
+
+   resource body {
+      messages: func() -> list<message>;
+      uploads: func() -> list<attachment>;
+      text: func() -> option<string>;
+      json: func() -> option<value>;
+   }
+}

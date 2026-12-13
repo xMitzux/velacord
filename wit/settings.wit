@@ -1,0 +1,74 @@
+package velacord:plugin@0.1.0;
+
+interface settings {
+   use types.{icon};
+
+   record choice {
+      value: string,
+      label: string,
+   }
+
+   record select {
+      options: list<choice>,
+      default: string,
+   }
+
+   variant hold {
+      tweak(string),
+      hide(string),
+   }
+
+   record switch-spec {
+      default: bool,
+      holds: option<hold>,
+   }
+
+   variant kind {
+      switch(switch-spec),
+      text(string),
+      multiline(string),
+      secret(string),
+      select(select),
+      number(f64),
+      button(option<icon>),
+   }
+
+   record spec {
+      key: string,
+      title: string,
+      description: option<string>,
+      kind: kind,
+   }
+
+   enum id-kind {
+      users,
+      channels,
+      servers,
+      any,
+   }
+
+   record id-list {
+      key: string,
+      kind: id-kind,
+   }
+
+   variant value {
+      switch(bool),
+      text(string),
+      number(f64),
+      none,
+   }
+
+   define: func(specs: list<spec>);
+   define-id-lists: func(lists: list<id-list>);
+   get: func(key: string) -> value;
+   request-restart: func();
+   cancel-restart: func();
+}
+
+interface settings-handler {
+   use settings.{value};
+
+   on-change: async func(key: string, value: value);
+   on-press: async func(key: string);
+}

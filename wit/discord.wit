@@ -1,0 +1,110 @@
+package velacord:plugin@0.1.0;
+
+interface discord {
+   use types.{snowflake};
+
+   enum method { get, post, put, patch, delete }
+
+   record pattern {
+      prefix: string,
+      suffix: option<string>,
+   }
+
+   variant endpoint {
+      named(string),
+      path(pattern),
+   }
+
+   record request {
+      method: method,
+      path: string,
+      endpoint: option<string>,
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      message: option<snowflake>,
+      user: option<snowflake>,
+      query: list<tuple<string, string>>,
+   }
+
+   record response {
+      status: u16,
+      body: string,
+   }
+
+   enum request-error {
+      no-session-yet,
+      bad-path,
+      network,
+   }
+
+   record route {
+      method: option<method>,
+      endpoint: endpoint,
+   }
+
+   resource interceptor;
+
+   get: async func(path: string) -> result<response, request-error>;
+
+   record favorite-gif {
+      url: string,
+      src: string,
+      width: u32,
+      height: u32,
+   }
+
+   enum favorites-error {
+      no-session-yet,
+      network,
+      unreadable,
+   }
+
+   favorite-gifs: async func() -> result<list<favorite-gif>, favorites-error>;
+
+   observe: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-handler {
+   use discord.{request};
+   use entities.{body};
+
+   on-response: async func(tag: u32, request: request, status: u16, body: borrow<body>);
+}
+
+interface discord-write {
+   use types.{snowflake};
+   use discord.{interceptor, request-error, response, route};
+
+   enum write-method { post, put, patch, delete }
+
+   record write {
+      method: write-method,
+      path: string,
+      body: option<string>,
+   }
+
+   send: async func(request: write) -> result<response, request-error>;
+   command: async func(name: string, args: string) -> result<string, string>;
+   authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
+   intercept-requests: func(tag: u32, route: route) -> interceptor;
+   intercept-responses: func(tag: u32, route: route) -> interceptor;
+}
+
+interface discord-write-handler {
+   use discord.{request, response};
+   use entities.{body};
+
+   variant request-verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   on-request: func(tag: u32, request: request, body: borrow<body>) -> request-verdict;
+   on-response: async func(
+      tag: u32,
+      request: request,
+      status: u16,
+      body: borrow<body>,
+   ) -> option<response>;
+}

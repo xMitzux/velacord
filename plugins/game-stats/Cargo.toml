@@ -1,0 +1,11 @@
+[package]
+name              = "game-stats"
+version           = "1.0.1"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

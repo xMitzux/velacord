@@ -1,0 +1,27 @@
+package velacord:plugin@0.1.0;
+
+interface audio {
+   enum audio-error {
+      not-on-this-platform,
+      refused,
+      unreadable,
+      too-large,
+      busy,
+      failed,
+   }
+
+   variant sound {
+      bytes(list<u8>),
+      file(string),
+      url(string),
+   }
+
+   record voice {
+      volume: u8,
+      rate: s8,
+   }
+
+   play: async func(sound: sound, volume: u8) -> result<_, audio-error>;
+   speak: async func(text: string, voice: voice) -> result<_, audio-error>;
+   stop: func();
+}

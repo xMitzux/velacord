@@ -1,0 +1,26 @@
+package velacord:plugin@0.1.0;
+
+interface json {
+   use types.{snowflake};
+
+   enum kind { null, boolean, number, text, array, object }
+
+   resource value {
+      parse: static func(text: string) -> option<value>;
+      kind: func() -> kind;
+      get: func(key: string) -> option<value>;
+      fields: func(keys: list<string>) -> list<option<value>>;
+      items: func() -> list<value>;
+      entries: func() -> list<tuple<string, value>>;
+      boolean: func() -> option<bool>;
+      number: func() -> option<f64>;
+      integer: func() -> option<s64>;
+      unsigned: func() -> option<u64>;
+      text: func() -> option<string>;
+      to-text: func() -> string;
+      to-pretty-text: func() -> string;
+      set: func(key: string, json: string) -> bool;
+      remove: func(key: string) -> bool;
+      remove-deep: func(keys: list<string>, keep: option<snowflake>) -> bool;
+   }
+}

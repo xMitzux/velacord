@@ -1,0 +1,12 @@
+[package]
+name              = "more-user-tags"
+version           = "1.2.5"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+base64       = { version = "0.23", default-features = false, features = [ "alloc" ] }
+velacord-sdk = { workspace = true }

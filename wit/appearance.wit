@@ -1,0 +1,33 @@
+package velacord:plugin@0.1.0;
+
+interface appearance {
+   variant look-error {
+      not-on-this-platform,
+      failed(string),
+   }
+
+   record theme {
+      file: string,
+      name: string,
+      description: option<string>,
+      author: option<string>,
+   }
+
+   enum face {
+      discord,
+      system,
+      imported,
+   }
+
+   resource look;
+
+   themes: func() -> result<list<theme>, look-error>;
+   apply-theme: func(file: string) -> result<look, look-error>;
+   theme-css: func(css: string) -> result<look, look-error>;
+   open-themes-folder: func() -> result<_, look-error>;
+   fonts: func() -> result<list<string>, look-error>;
+   set-fonts: func(main: string, mono: string) -> result<look, look-error>;
+   import-font: async func() -> result<bool, look-error>;
+   set-face: async func(face: face) -> result<_, look-error>;
+   restart: func() -> result<_, look-error>;
+}

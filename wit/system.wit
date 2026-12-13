@@ -1,0 +1,60 @@
+package velacord:plugin@0.1.0;
+
+interface system {
+   use ui.{shortcut};
+
+   enum system-error {
+      not-on-this-platform,
+      failed,
+   }
+
+   record memory-usage {
+      window-mb: u32,
+      total-mb: u32,
+   }
+
+   resource capture-shield {
+      renew: func();
+   }
+
+   resource global-shortcut;
+
+   record loading-cover {
+      title: string,
+      detail: string,
+   }
+
+   variant cover-look {
+      loading(loading-cover),
+      text(string),
+   }
+
+   resource cover;
+
+   enum stream-error {
+      unavailable,
+      no-window,
+      refused,
+   }
+
+   resource text-stream {
+      set-key: func(key: string);
+   }
+
+   hide-from-capture: func() -> result<capture-shield, system-error>;
+   window-focused: func() -> option<bool>;
+   memory-use: func() -> option<memory-usage>;
+   trim-memory: func() -> result<_, system-error>;
+   restart-in-background: func() -> result<_, system-error>;
+
+   add-global-shortcut: func(tag: u32, shortcut: shortcut) -> result<global-shortcut, system-error>;
+   show-cover: func(tag: u32, look: cover-look) -> result<cover, system-error>;
+   stream-text: func(text: string) -> result<text-stream, stream-error>;
+   bring-to-front: func();
+   window-minimized: func() -> option<bool>;
+   idle-ms: func() -> option<u32>;
+   running-programs: func(names: list<string>) -> list<string>;
+   random-bytes: func(count: u32) -> list<u8>;
+   scrub-logs: async func(ids: list<string>) -> u32;
+   clear-image-cache: async func() -> result<_, system-error>;
+}

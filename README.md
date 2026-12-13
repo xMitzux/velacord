@@ -1,0 +1,75 @@
+<div align="center">
+
+<img src=".github/assets/banner.png" alt="Velacord: plugins for the new Discord" width="100%">
+
+**Plugins for Discord Phoenix, the new native Discord app.**
+
+[![Release](https://img.shields.io/github/v/release/xMitzux/velacord-releases?label=release&color=5865F2)](https://github.com/xMitzux/velacord-releases/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-5865F2)](https://velacord.dev/#download)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/rpdjNWG8Wj)
+[![License](https://img.shields.io/badge/license-EUPL--1.2-5865F2)](LICENSE)
+
+[Download](https://velacord.dev/#download) · [velacord.dev](https://velacord.dev) · [Plugins](https://velacord.dev/plugins/) · [Write a plugin](https://velacord.dev/write-a-plugin/) · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/rpdjNWG8Wj)
+
+</div>
+
+---
+
+Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web page left to inject into. Velacord brings plugins back: it loads next to Phoenix, hooks into it and gives plugins a safe way to change what you see and what gets sent.
+
+> Velacord is currently in beta. Expect bugs, and please report them on our [Discord server](https://discord.gg/rpdjNWG8Wj).
+
+## Features
+
+- **398 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
+- **Privacy tools:** QuickBlur (blur anything on screen with one key), StreamProof, Hidden Chats, FakeLive and more.
+- **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for.
+- **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
+- **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins.
+- **Automatic updates:** every downloaded file is checked against a published checksum before it is used.
+
+## Download
+
+| Platform | How |
+|---|---|
+| Windows | Download the installer from [velacord.dev](https://velacord.dev/#download) |
+| macOS | `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh \| sh` |
+
+All release files are on [velacord-releases](https://github.com/xMitzux/velacord-releases/releases/latest), together with what Velacord installs, where, and how to remove it.
+
+## FAQ
+
+**Is Velacord safe?**
+The code is right here. Plugins run in a sandbox with the permissions listed on their page, and Velacord does not send your messages, your token or your files anywhere.
+
+**Can I get banned for using it?**
+Using any client mod is against Discord's Terms of Service. We have not heard of bans for using Velacord, but use it at your own risk.
+
+**Why does my antivirus warn me?**
+The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.
+
+**How do I uninstall it?**
+On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. Discord itself is not changed.
+
+## Building
+
+On Windows you need:
+
+- Rust 1.97 or newer with the `stable-x86_64-pc-windows-gnu` toolchain
+- [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (the `ucrt-x86_64` zip) with its `bin` folder on your `PATH`
+
+llvm-mingw has no `libgcc`, so make a folder with two copies in it: `lib/clang/<version>/lib/windows/libclang_rt.builtins-x86_64.a` as `libgcc.a` and `x86_64-w64-mingw32/lib/libunwind.a` as `libgcc_eh.a`. Then point Rust at it and build:
+
+```sh
+export RUSTFLAGS="-L path/to/that/folder"
+cargo +stable-x86_64-pc-windows-gnu build --release -p phoenix-loader -p phoenix-inject
+```
+
+That gives you `phoenix.dll` and the launcher `phoenix-inject.exe` in `target/release/`. The first build takes around ten minutes.
+
+Plugins live in [`plugins/`](plugins) and are bundled with `node web/tools/bundle-plugins.ts`.
+
+## License
+
+EUPL-1.2. Based on [Sunbird](https://github.com/sunbird-tools/sunbird), see [NOTICE](NOTICE) and [LICENSE](LICENSE).

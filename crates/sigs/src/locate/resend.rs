@@ -1,0 +1,135 @@
+use std::collections::BTreeSet;
+
+use crate::{
+   Found,
+   index::{
+      Func,
+      Index,
+      Isa,
+      Op,
+   },
+};
+
+const GATEWAY_SEND: &[u8] = b"op 3 presence update";
+const JOIN_SKIPPED: &[u8] = b"voice: another account took the voice slot during the join; not sending it";
+const PRESENCE_FAILED: &[u8] = b"presence failed";
+const MOST_VOICE: usize = 0x200;
+const MOST_PRESENCE: usize = 0x400;
+const LEAST_STATE: isize = 0x100;
+const MOST_STATE: isize = 0x10_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Resend {
+   pub voice:         usize,
+   pub voice_state:   usize,
+   pub presence:      usize,
+   pub presence_drop: usize,
+}
+
+pub fn resend(ix: &Index<'_>) -> Found<Resend> {
+   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      return Err("state resends are only located in Windows x64 builds".to_owned());
+   }
+   let send = ix.literal(GATEWAY_SEND).one("gateway command send")?;
+   let (voice, voice_state) = voice(ix, &send)?;
+   let (presence, presence_drop) = presence(ix, &send)?;
+   Ok(Resend {
+      voice,
+      voice_state,
+      presence,
+      presence_drop,
+   })
+}
+
+fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
+   let join = ix.literal(JOIN_SKIPPED).one("voice join send")?;
+   if !join.calls().contains(&send.start) {
+      return Err("the voice join does not send a gateway command".to_owned());
+   }
+   let joined = join.calls().into_iter().collect::<BTreeSet<_>>();
+   let found = send
+      .callers()
+      .iter()
+      .filter(|func| func.start != join.start && func.size() <= MOST_VOICE)
+      .filter(|func| {
+         func
+            .calls()
+            .into_iter()
+            .filter(|&callee| callee != send.start && joined.contains(&callee))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .any(|callee| only_called_by(ix, callee, &[func.start, join.start]))
+      })
+      .map(|func| func.start)
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+   let start = crate::one("voice state resend", &found)?;
+   let func = ix.func(start)?;
+   Ok((start, state_offset(&func)?))
+}
+
+fn only_called_by(ix: &Index<'_>, callee: usize, wanted: &[usize]) -> bool {
+   let Ok(func) = ix.func(callee) else {
+      return false;
+   };
+   let callers = func
+      .callers()
+      .iter()
+      .map(|caller| caller.start)
+      .collect::<BTreeSet<_>>();
+   callers.len() == wanted.len() && wanted.iter().all(|start| callers.contains(start))
+}
+
+fn state_offset(func: &Func<'_>) -> Found<usize> {
+   let steps = func.steps();
+   let locks = steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Offset { reg, base, offset } if reg != base => Some(offset),
+         _ => None,
+      })
+      .collect::<BTreeSet<_>>();
+   let states = steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Offset { reg, base, offset }
+            if reg == base && (LEAST_STATE..MOST_STATE).contains(&offset) && locks.contains(&(offset - 8)) =>
+         {
+            usize::try_from(offset).ok()
+         },
+         _ => None,
+      })
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+   crate::one("voice state field", &states)
+}
+
+fn presence(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
+   let wrapper = ix.literal(PRESENCE_FAILED).one("presence sync wrapper")?;
+   if wrapper.size() > MOST_PRESENCE {
+      return Err(format!(
+         "presence sync wrapper at {:#x} is {} bytes",
+         wrapper.start,
+         wrapper.size()
+      ));
+   }
+   let syncs = wrapper
+      .calls()
+      .into_iter()
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .filter(|&callee| ix.func(callee).is_ok_and(|func| func.calls().contains(&send.start)))
+      .collect::<Vec<_>>();
+   let sync = crate::one("presence sync", &syncs)?;
+   let logging = send.calls().into_iter().collect::<BTreeSet<_>>();
+   let drops = wrapper
+      .calls()
+      .into_iter()
+      .filter(|&callee| callee != sync && callee != send.start && !logging.contains(&callee))
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+   Ok((sync, crate::one("presence result drop", &drops)?))
+}

@@ -1,0 +1,104 @@
+package velacord:plugin@0.1.0;
+
+interface gateway {
+   use types.{snowflake};
+   use entities.{channel, message};
+   use json.{value};
+
+   record filter {
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+      author: option<snowflake>,
+   }
+
+   enum gateway-error {
+      not-in-this-build,
+      bad-json,
+      too-late,
+      refused,
+   }
+
+   resource payload {
+      event: func() -> string;
+      id: func() -> option<snowflake>;
+      channel: func() -> option<snowflake>;
+      guild: func() -> option<snowflake>;
+      author: func() -> option<snowflake>;
+      content: func() -> option<string>;
+      message: func() -> option<message>;
+      channels: func() -> list<channel>;
+      json: func() -> value;
+   }
+
+   resource subscription;
+
+   subscribe: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
+}
+
+interface stores {
+   use types.{snowflake};
+   use entities.{message};
+
+   variant cell {
+      null,
+      integer(s64),
+      real(f64),
+      text(string),
+      blob(list<u8>),
+   }
+
+   record rows {
+      columns: list<string>,
+      rows: list<list<cell>>,
+   }
+
+   sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   find-message: async func(id: snowflake) -> option<message>;
+}
+
+interface gateway-handler {
+   use gateway.{payload};
+
+   on-event: async func(tag: u32, payload: borrow<payload>);
+}
+
+interface rewrite {
+   use gateway.{filter, gateway-error, payload, subscription};
+   use entities.{message};
+
+   intercept: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
+   set-content: func(payload: borrow<payload>, text: string) -> result<_, gateway-error>;
+   set-raw-json: func(payload: borrow<payload>, json: string) -> result<_, gateway-error>;
+   enqueue: func(event: string, json: string) -> result<_, gateway-error>;
+   enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
+}
+
+interface rewrite-handler {
+   use gateway.{payload};
+
+   enum verdict { keep, drop }
+
+   on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
+}
+
+interface gateway-send {
+   enum send-error {
+      refused,
+   }
+
+   resource send-hook;
+
+   intercept: func(tag: u32, op: u32) -> result<send-hook, send-error>;
+   resend-voice-state: func() -> result<_, send-error>;
+   resend-presence: func() -> result<_, send-error>;
+}
+
+interface gateway-send-handler {
+   variant verdict {
+      keep,
+      replace(string),
+      drop,
+   }
+
+   on-send: func(tag: u32, op: u32, d: string) -> verdict;
+}

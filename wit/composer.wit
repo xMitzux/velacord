@@ -1,0 +1,44 @@
+package velacord:plugin@0.1.0;
+
+interface composer {
+   enum composer-error {
+      not-on-this-platform,
+      not-in-this-build,
+      failed,
+   }
+
+   record keystroke {
+      key: string,
+      text: option<string>,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   resource key-hook;
+
+   resource paste-hook;
+
+   hook-keys: func(tag: u32) -> result<key-hook, composer-error>;
+   hook-paste: func(tag: u32) -> result<paste-hook, composer-error>;
+   insert: func(text: string) -> result<_, composer-error>;
+}
+
+interface composer-handler {
+   use types.{place};
+   use composer.{keystroke};
+
+   enum key-verdict {
+      keep,
+      drop,
+   }
+
+   variant paste-verdict {
+      keep,
+      drop,
+      replace(string),
+   }
+
+   on-key: func(tag: u32, key: keystroke, place: place) -> key-verdict;
+   on-paste: func(tag: u32, text: string, place: place) -> paste-verdict;
+}

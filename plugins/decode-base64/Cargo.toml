@@ -1,0 +1,11 @@
+[package]
+name              = "decode-base64"
+version           = "1.2.1"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

@@ -1,0 +1,386 @@
+mod cache;
+mod clock;
+mod kit;
+mod opts;
+mod page;
+mod voice;
+
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
+
+use exports::velacord::plugin::{
+   commands_handler::Outcome,
+   ui_handler::Event,
+};
+use velacord::plugin::{
+   commands::{
+      Command,
+      register,
+   },
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      current_user,
+      now,
+   },
+   log::{
+      Level,
+      write,
+   },
+   settings::{
+      Value as SettingValue,
+      define,
+   },
+   storage,
+   types::Place,
+   ui::{
+      ButtonStyle,
+      Node,
+      Space,
+      TextStyle,
+      notify,
+      toast,
+   },
+};
+
+const HOOK_VOICE: u32 = 1;
+const COMMAND: u32 = 2;
+const PAGE_ROOT: u32 = 10;
+const CLEAR: u32 = 11;
+const KEY: &str = "recaps";
+const KEEP: usize = 30;
+const VIOLET: u32 = 0x7C_5CF6;
+
+#[derive(Clone, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
+struct Recap {
+   at:    u64,
+   title: String,
+   body:  String,
+}
+
+struct Session {
+   channel:    u64,
+   guild:      Option<u64>,
+   started:    u64,
+   muted_at:   Option<u64>,
+   muted_ms:   u64,
+   present:    HashMap<u64, u64>,
+   together:   HashMap<u64, u64>,
+   streamers:  HashSet<u64>,
+   peak:       usize,
+   suspended:  bool,
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+   minimum_ms: u64,
+   system:     bool,
+}
+
+#[derive(Default)]
+struct State {
+   hooks:   Vec<Subscription>,
+   command: Option<Command>,
+   session: Option<Session>,
+   options: Option<Options>,
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+}
+
+fn load_options() -> Options {
+   Options {
+      minimum_ms: opts::count("minimum", 5) * 60_000,
+      system:     opts::flag("system", true),
+   }
+}
+
+fn options() -> Options {
+   STATE.with_borrow_mut(|state| *state.options.get_or_insert_with(load_options))
+}
+
+fn start(voice: voice::Voice, me: u64) -> Session {
+   let at = now();
+   let present = voice::in_channel(voice.channel)
+      .into_iter()
+      .filter(|(user, _)| *user != me)
+      .map(|(user, _)| (user, at))
+      .collect::<HashMap<_, _>>();
+   let streamers = voice::in_channel(voice.channel)
+      .into_iter()
+      .filter(|(user, state)| *user != me && state.stream)
+      .map(|(user, _)| user)
+      .collect();
+   Session {
+      channel: voice.channel,
+      guild: voice.guild,
+      started: at,
+      muted_at: (voice.mute || voice.deaf).then_some(at),
+      muted_ms: 0,
+      peak: present.len() + 1,
+      present,
+      together: HashMap::new(),
+      streamers,
+      suspended: false,
+   }
+}
+
+fn close_person(session: &mut Session, user: u64, at: u64) {
+   if let Some(since) = session.present.remove(&user) {
+      *session.together.entry(user).or_default() += at.saturating_sub(since);
+   }
+}
+
+async fn finish(mut session: Session) {
+   let at = now();
+   let people = session.present.keys().copied().collect::<Vec<_>>();
+   for user in people {
+      close_person(&mut session, user, at);
+   }
+   if let Some(since) = session.muted_at.take() {
+      session.muted_ms += at.saturating_sub(since);
+   }
+   let length = at.saturating_sub(session.started);
+   let options = options();
+   if length < options.minimum_ms {
+      return;
+   }
+   let place = cache::place_label(session.channel, session.guild).await;
+   let mut ranked = session.together.into_iter().filter(|(_, ms)| *ms >= 60_000).collect::<Vec<_>>();
+   ranked.sort_by_key(|(_, ms)| std::cmp::Reverse(*ms));
+   let mut with = Vec::new();
+   for (user, ms) in ranked.iter().take(3) {
+      with.push(format!("{} ({})", cache::user_name(*user).await, clock::span(*ms)));
+   }
+   let mut lines = Vec::new();
+   if with.is_empty() {
+      lines.push("You were on your own most of the time.".to_owned());
+   } else {
+      let others = ranked.len().saturating_sub(3);
+      let mut line = format!("With {}", with.join(", "));
+      if others > 0 {
+         line.push_str(&format!(" and {}", cache::plural(others as u64, "other", "others")));
+      }
+      line.push('.');
+      lines.push(line);
+   }
+   let muted_share = session.muted_ms * 100 / length.max(1);
+   if muted_share > 0 {
+      lines.push(format!("You were muted {muted_share}% of the time."));
+   }
+   if session.peak > 1 {
+      lines.push(format!("Up to {} people at once.", session.peak));
+   }
+   if !session.streamers.is_empty() {
+      lines.push(format!(
+         "{} went live.",
+         cache::plural(session.streamers.len() as u64, "person", "people")
+      ));
+   }
+   let recap = Recap {
+      at,
+      title: format!("{} in {place}", clock::span(length)),
+      body: lines.join(" "),
+   };
+   if options.system {
+      notify(&format!("Call recap: {}", recap.title), Some(&recap.body), false);
+   } else {
+      toast(&format!("Call recap: {}. {}", recap.title, recap.body));
+   }
+   let mut saved = load_recaps();
+   saved.insert(0, recap);
+   saved.truncate(KEEP);
+   if let Err(err) = storage::set(KEY, &saved.to_json()) {
+      write(Level::Warn, &format!("saving call recaps: {}", err.name()));
+   }
+   if page::is_open() {
+      page::fill(build());
+   }
+}
+
+fn load_recaps() -> Vec<Recap> {
+   storage::get(KEY)
+      .and_then(|text| Vec::<Recap>::parse(&text))
+      .unwrap_or_default()
+}
+
+async fn on_change(change: voice::Change, me: u64) {
+   let at = now();
+   if change.user == me {
+      let ended = STATE.with_borrow_mut(|state| {
+         let session = state.session.as_mut()?;
+         match change.after {
+            Some(after) if after.channel == session.channel => {
+               session.suspended = false;
+               let muted = after.mute || after.deaf;
+               match (session.muted_at, muted) {
+                  (None, true) => session.muted_at = Some(at),
+                  (Some(since), false) => {
+                     session.muted_ms += at.saturating_sub(since);
+                     session.muted_at = None;
+                  },
+                  _ => {},
+               }
+               None
+            },
+            None if change.seeding => {
+               session.suspended = true;
+               None
+            },
+            _ => state.session.take(),
+         }
+      });
+      if let Some(ended) = ended {
+         finish(ended).await;
+      }
+      if let Some(after) = change.after {
+         STATE.with_borrow_mut(|state| {
+            if state.session.is_none() {
+               state.session = Some(start(after, me));
+            }
+         });
+      }
+      return;
+   }
+   STATE.with_borrow_mut(|state| {
+      let Some(session) = state.session.as_mut() else {
+         return;
+      };
+      if change.left() == Some(session.channel) {
+         close_person(session, change.user, at);
+      }
+      if change.joined() == Some(session.channel) {
+         session.present.insert(change.user, at);
+      }
+      if change.after.is_some_and(|after| after.stream && after.channel == session.channel) {
+         session.streamers.insert(change.user);
+      }
+      session.peak = session.peak.max(voice::count_in(session.channel));
+   });
+}
+
+fn build() -> Option<Node> {
+   let column = kit::column(0, Space::Md)?;
+   let recaps = load_recaps();
+   if recaps.is_empty() {
+      kit::add(
+         &column,
+         kit::text("No recaps yet. Leave a call that lasted a few minutes and it shows up here.", TextStyle::Muted),
+      );
+      return Some(column);
+   }
+   for recap in &recaps {
+      let card = kit::card(Some(&recap.title), Some(VIOLET))?;
+      kit::add(&card, kit::text(&recap.body, TextStyle::Body));
+      kit::add(&card, kit::text(&clock::stamp(recap.at), TextStyle::Muted));
+      column.insert(&card, None);
+   }
+   kit::add(&column, kit::button(CLEAR, "Delete all recaps", ButtonStyle::Danger));
+   Some(column)
+}
+
+fn open() {
+   if page::open("Call recaps", PAGE_ROOT) {
+      page::fill(build());
+   }
+}
+
+struct CallRecap;
+
+#[velacord_sdk::plugin(
+   grants: [gateway],
+   description: "After you leave a voice channel or call, tells you how long it lasted, who you spent the most time with and how long you were muted, with past recaps on /callrecaps",
+   version: "1.0.0",
+   author: "Velacord",
+   enabled: false,
+)]
+impl Plugin for CallRecap {
+   async fn init() -> Result<(), String> {
+      define(&[
+         opts::picker(
+            "minimum",
+            "Only for calls longer than",
+            "Short visits don't get a recap",
+            &[("1", "1 minute"), ("5", "5 minutes"), ("15", "15 minutes"), ("30", "30 minutes")],
+            "5",
+         ),
+         opts::switch(
+            "system",
+            "System notification",
+            "Show the recap as a system notification. When off, it shows as a short message inside Discord",
+            true,
+         ),
+         opts::button("open", "Show past recaps", "Lists your last 30 call recaps"),
+      ]);
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut hooks = Vec::new();
+      for event in voice::EVENTS {
+         match subscribe(HOOK_VOICE, event, all) {
+            Ok(hook) => hooks.push(hook),
+            Err(err) => write(Level::Info, &format!("{event} is not followed: {err:?}")),
+         }
+      }
+      if hooks.is_empty() {
+         return Err("This Discord version doesn't share voice updates with plugins".to_owned());
+      }
+      let command = register(COMMAND, "callrecaps", "See recaps of your last calls", None)
+         .inspect_err(|err| write(Level::Info, &format!("no /callrecaps: {err:?}")))
+         .ok();
+      STATE.with_borrow_mut(|state| {
+         state.hooks = hooks;
+         state.command = command;
+         state.options = Some(load_options());
+      });
+      Ok(())
+   }
+
+   async fn gateway_event(_tag: u32, payload: &Payload) {
+      let Some(me) = current_user() else {
+         return;
+      };
+      for change in voice::handle(&payload.event(), &payload.json()) {
+         on_change(change, me).await;
+      }
+   }
+
+   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+      open();
+      Outcome::None
+   }
+
+   async fn setting_changed(_key: String, _value: SettingValue) {
+      STATE.with_borrow_mut(|state| state.options = Some(load_options()));
+   }
+
+   async fn setting_pressed(key: String) {
+      if key == "open" {
+         open();
+      }
+   }
+
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      match (tag, event) {
+         (PAGE_ROOT, Event::Dismissed) => page::close(),
+         (CLEAR, Event::Press) => {
+            storage::delete(KEY);
+            toast("All call recaps deleted");
+            page::fill(build());
+         },
+         _ => {},
+      }
+   }
+}

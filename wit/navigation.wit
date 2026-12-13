@@ -1,0 +1,16 @@
+package velacord:plugin@0.1.0;
+
+interface navigation {
+   use types.{snowflake};
+
+   enum navigation-error {
+      not-on-this-platform,
+      bad-link,
+      too-fast,
+      failed,
+   }
+
+   open-channel: func(guild: option<snowflake>, channel: snowflake) -> result<_, navigation-error>;
+   open-message: func(guild: option<snowflake>, channel: snowflake, message: snowflake) -> result<_, navigation-error>;
+   open-link: func(link: string) -> result<_, navigation-error>;
+}

@@ -1,0 +1,356 @@
+package velacord:plugin@0.1.0;
+
+interface ui {
+   use types.{icon, rgb, snowflake, place};
+
+   enum space { none, xs, sm, md, lg, xl }
+   enum align { start, center, end, stretch }
+   enum text-style { body, muted, heading, label, code }
+   enum button-style { primary, secondary, ghost, pill, icon, danger }
+   enum input-style { plain, search }
+
+   record stack {
+      gap: space,
+      align: align,
+      wrap: bool,
+   }
+
+   record text {
+      value: string,
+      style: text-style,
+      color: option<rgb>,
+   }
+
+   record button {
+      label: string,
+      icon: option<icon>,
+      style: button-style,
+      active: bool,
+      disabled: bool,
+   }
+
+   record input {
+      initial: string,
+      placeholder: string,
+      style: input-style,
+      multiline: bool,
+   }
+
+   record scroll {
+      max-height: option<u32>,
+      columns: u8,
+   }
+
+   record image {
+      url: string,
+      width: u32,
+      height: u32,
+   }
+
+   record toggle {
+      label: string,
+      on: bool,
+   }
+
+   variant component {
+      row(stack),
+      column(stack),
+      text(text),
+      button(button),
+      input(input),
+      scroll(scroll),
+      image(image),
+      icon(icon),
+      toggle(toggle),
+      divider,
+   }
+
+   record select-entry {
+      value: string,
+      label: string,
+   }
+
+   record select {
+      entries: list<select-entry>,
+      selected: option<string>,
+   }
+
+   record progress {
+      value: f32,
+      label: string,
+   }
+
+   record slider-mark {
+      value: f32,
+      label: option<string>,
+   }
+
+   record slider {
+      min: f32,
+      max: f32,
+      step: f32,
+      value: f32,
+      marks: list<slider-mark>,
+   }
+
+   record checkbox {
+      label: string,
+      checked: bool,
+   }
+
+   record badge {
+      text: string,
+      color: option<rgb>,
+   }
+
+   record card {
+      title: option<string>,
+      accent: option<rgb>,
+   }
+
+   record stat {
+      label: string,
+      value: string,
+      hint: option<string>,
+      accent: option<rgb>,
+   }
+
+   enum dialog-size { small, medium, large, side }
+
+   record dialog {
+      title: string,
+      subtitle: option<string>,
+      size: dialog-size,
+   }
+
+   enum ui-error {
+      not-on-this-platform,
+      not-found-in-this-build,
+      refused,
+      wrong-kind,
+      failed,
+      invalid,
+   }
+
+   record shortcut {
+      key: string,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   enum gesture {
+      reply,
+      edit,
+   }
+
+   resource node {
+      create: static func(tag: u32, component: component) -> result<node, ui-error>;
+      update: func(component: component) -> result<_, ui-error>;
+      insert: func(child: borrow<node>, before: option<borrow<node>>);
+      remove: func(child: borrow<node>);
+      set-input: func(text: string);
+      set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
+      create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
+      update-select: func(select: select) -> result<_, ui-error>;
+      create-segmented: static func(tag: u32, select: select) -> result<node, ui-error>;
+      update-segmented: func(select: select) -> result<_, ui-error>;
+      create-progress: static func(tag: u32, progress: progress) -> result<node, ui-error>;
+      update-progress: func(progress: progress) -> result<_, ui-error>;
+      create-slider: static func(tag: u32, slider: slider) -> result<node, ui-error>;
+      update-slider: func(slider: slider) -> result<_, ui-error>;
+      create-radio: static func(tag: u32, select: select) -> result<node, ui-error>;
+      update-radio: func(select: select) -> result<_, ui-error>;
+      create-checkbox: static func(tag: u32, checkbox: checkbox) -> result<node, ui-error>;
+      update-checkbox: func(checkbox: checkbox) -> result<_, ui-error>;
+      create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
+      update-badge: func(badge: badge) -> result<_, ui-error>;
+      create-card: static func(tag: u32, card: card) -> result<node, ui-error>;
+      update-card: func(card: card) -> result<_, ui-error>;
+      create-stat: static func(tag: u32, stat: stat) -> result<node, ui-error>;
+      update-stat: func(stat: stat) -> result<_, ui-error>;
+   }
+
+   type argb = u32;
+
+   record frames {
+      svgs: list<string>,
+      frame-ms: u32,
+   }
+
+   variant glyph-art {
+      svg(string),
+      frames(frames),
+   }
+
+   record glyph {
+      art: glyph-art,
+      color: option<argb>,
+      uri: option<string>,
+   }
+
+   record piece {
+      text: string,
+      color: option<argb>,
+      icons: list<glyph>,
+   }
+
+   record rendered {
+      pieces: list<piece>,
+      tint: option<argb>,
+   }
+
+   resource mounted;
+
+   resource decorator {
+      invalidate: func(id: option<snowflake>);
+   }
+
+   record choice {
+      label: string,
+      icon: option<icon>,
+      danger: bool,
+   }
+
+   record message-action {
+      row: choice,
+      priority: s32,
+      conditional: bool,
+      children: list<choice>,
+   }
+
+   enum menu-target {
+      user,
+      channel,
+      guild,
+   }
+
+   type menu-action = message-action;
+
+   resource action;
+
+   record picked-gif {
+      url: string,
+      src: option<string>,
+      width: u32,
+      height: u32,
+   }
+
+   resource gif-action;
+
+   record completion {
+      name: string,
+      insert: string,
+   }
+
+   resource completions;
+
+   record panel-progress {
+      value: f32,
+      start: string,
+      end: string,
+   }
+
+   record panel-button {
+      tag: u32,
+      label: string,
+      icon: option<icon>,
+      active: bool,
+   }
+
+   record panel {
+      image: option<string>,
+      title: string,
+      subtitle: string,
+      progress: option<panel-progress>,
+      buttons: list<panel-button>,
+   }
+
+   resource user-panel {
+      update: func(panel: option<panel>);
+   }
+
+   resource profile-tab {
+      show: func(user: snowflake, root: borrow<node>) -> result<mounted, ui-error>;
+   }
+
+   mount: func(slot: string, root: borrow<node>) -> result<mounted, ui-error>;
+   open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
+   open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
+   decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
+   add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
+   add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
+   add-profile-section: func(tag: u32, title: string, priority: s32) -> result<decorator, ui-error>;
+   choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
+
+   current-place: func() -> place;
+   insert-composer: func(text: string) -> result<_, ui-error>;
+   add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
+   enum tap-modifier { ctrl, shift }
+   add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
+   add-single-tap: func(tag: u32) -> result<mounted, ui-error>;
+   set-blurred: func(message: snowflake, blurred: bool);
+   set-picker: func(active: bool) -> bool;
+   show-picked-areas: func(shown: bool);
+   clear-picked-areas: func();
+   hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
+   add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
+   set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
+   toast: func(text: string);
+   notify: func(title: string, body: option<string>, sticky: bool);
+   enum picture-shape { circle, square }
+   notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
+   copy: func(text: string);
+   open-url: func(url: string) -> result<_, ui-error>;
+}
+
+interface gif-handler {
+   use ui.{picked-gif};
+
+   on-gif-action: async func(tag: u32, gif: picked-gif);
+}
+
+interface ui-handler {
+   use types.{snowflake, place};
+   use ui.{rendered, gesture};
+   use entities.{message};
+
+   variant event {
+      press,
+      input(string),
+      submit(string),
+      toggled(bool),
+      dismissed,
+      opened(snowflake),
+   }
+
+   on-event: async func(tag: u32, event: event, place: place);
+   render: func(tag: u32, id: snowflake) -> option<rendered>;
+   action-visible: func(tag: u32, message: borrow<message>) -> bool;
+   on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
+   double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+interface menu-handler {
+   use types.{snowflake};
+   use ui.{choice, menu-target};
+
+   menu-action-visible: func(tag: u32, target: menu-target, id: snowflake) -> bool;
+   menu-children: func(tag: u32, target: menu-target, id: snowflake) -> list<choice>;
+   on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
+}
+
+interface voice-join-handler {
+   use types.{snowflake};
+
+   enum verdict {
+      keep,
+      drop,
+   }
+
+   on-voice-join-request: func(tag: u32, channel: snowflake) -> verdict;
+}

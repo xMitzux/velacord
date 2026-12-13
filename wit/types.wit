@@ -1,0 +1,59 @@
+package velacord:plugin@0.1.0;
+
+interface types {
+   type snowflake = u64;
+   type rgb = u32;
+
+   variant icon {
+      mana(string),
+      svg(string),
+      url(string),
+   }
+
+   record place {
+      channel: option<snowflake>,
+      guild: option<snowflake>,
+   }
+
+   enum platform { android, ios, windows, linux, macos }
+}
+
+interface host {
+   use types.{platform, snowflake};
+
+   running-on: func() -> platform;
+   velacord-version: func() -> string;
+   current-user: func() -> option<snowflake>;
+   now: func() -> u64;
+   local-offset: func(at: u64) -> option<s32>;
+   sleep: async func(ms: u32);
+   defer: func(tag: u32, id: snowflake);
+}
+
+interface account-handler {
+   use types.{snowflake};
+
+   switched: async func(user: snowflake);
+}
+
+interface log {
+   enum level { debug, info, warn, error }
+
+   write: func(level: level, text: string);
+}
+
+interface storage {
+   enum storage-error { bad-json, disk }
+
+   get: func(key: string) -> option<string>;
+   set: func(key: string, json: string) -> result<_, storage-error>;
+   delete: func(key: string);
+   keys: func() -> list<string>;
+
+   enum file-error { bad-name, too-large, full, disk }
+
+   put-file: func(name: string, bytes: list<u8>) -> result<_, file-error>;
+   get-file: func(name: string) -> option<list<u8>>;
+   remove-file: func(name: string);
+   list-files: func() -> list<string>;
+}

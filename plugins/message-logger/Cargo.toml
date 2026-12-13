@@ -1,0 +1,11 @@
+[package]
+name              = "message-logger"
+version           = "0.6.1"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

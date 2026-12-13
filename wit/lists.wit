@@ -1,0 +1,45 @@
+package velacord:plugin@0.1.0;
+
+interface lists {
+   use types.{snowflake};
+   use ui.{argb};
+
+   enum side-list {
+      servers,
+      direct-messages,
+      channels,
+      members,
+   }
+
+   enum list-error {
+      not-on-this-platform,
+      not-in-this-build,
+      too-many,
+   }
+
+   record list-abilities {
+      hide: bool,
+      pin: bool,
+      mark: bool,
+   }
+
+   record mark {
+      text: string,
+      color: option<argb>,
+   }
+
+   record marked {
+      id: snowflake,
+      mark: mark,
+   }
+
+   resource rules {
+      hide: func(ids: list<snowflake>) -> result<_, list-error>;
+      pin: func(ids: list<snowflake>) -> result<_, list-error>;
+      mark: func(marks: list<marked>) -> result<_, list-error>;
+      clear: func();
+   }
+
+   abilities: func(which: side-list) -> list-abilities;
+   rules-for: func(which: side-list) -> result<rules, list-error>;
+}

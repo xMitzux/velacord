@@ -1,0 +1,378 @@
+#[cfg(not(windows))]
+use phoenix_runtime::MemoryUse;
+use phoenix_runtime::UiRefusal;
+
+#[cfg(windows)]
+mod windows {
+   use std::ffi::c_void;
+
+   use phoenix_runtime::{
+      MemoryUse,
+      UiRefusal,
+   };
+
+   const WDA_NONE: u32 = 0;
+   const WDA_MONITOR: u32 = 1;
+   const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+   const SNAPSHOT_PROCESSES: u32 = 2;
+   const QUERY_LIMITED: u32 = 0x1000;
+   const INVALID_HANDLE: isize = -1;
+   const MB: u64 = 1024 * 1024;
+
+   #[repr(C)]
+   #[derive(Default)]
+   struct Counters {
+      size:                 u32,
+      page_faults:          u32,
+      peak_working_set:     usize,
+      working_set:          usize,
+      peak_paged_pool:      usize,
+      paged_pool:           usize,
+      peak_non_paged_pool:  usize,
+      non_paged_pool:       usize,
+      pagefile:             usize,
+      peak_pagefile:        usize,
+      private_usage:        usize,
+      private_working_set:  usize,
+      shared_commit:        u64,
+   }
+
+   #[repr(C)]
+   struct ProcessEntry {
+      size:          u32,
+      usage:         u32,
+      pid:           u32,
+      heap:          usize,
+      module:        u32,
+      threads:       u32,
+      parent:        u32,
+      priority:      i32,
+      flags:         u32,
+      exe:           [u16; 260],
+   }
+
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+      fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+      fn GetClassNameW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
+      fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
+      fn GetForegroundWindow() -> isize;
+      fn IsWindowVisible(hwnd: isize) -> i32;
+      fn IsIconic(hwnd: isize) -> i32;
+      fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+      fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+      fn SetForegroundWindow(hwnd: isize) -> i32;
+      fn GetLastInputInfo(info: *mut LastInput) -> i32;
+   }
+
+   #[repr(C)]
+   struct LastInput {
+      size: u32,
+      time: u32,
+   }
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetCurrentProcess() -> isize;
+      fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+      fn CloseHandle(handle: isize) -> i32;
+      fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, size: u32) -> i32;
+      fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+      fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+      fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
+      fn GetProcessHeap() -> *mut c_void;
+      fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
+      fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
+      fn GetTickCount() -> u32;
+   }
+
+   unsafe extern "system" fn collect_window(hwnd: isize, lparam: isize) -> i32 {
+      let found = unsafe { &mut *(lparam as *mut Vec<isize>) };
+      let mut pid = 0u32;
+      let mut class = [0u16; 32];
+      let length = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         GetClassNameW(hwnd, class.as_mut_ptr(), 32)
+      };
+      let length = usize::try_from(length).unwrap_or(0);
+      if pid == std::process::id()
+         && class
+            .get(..length)
+            .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+      {
+         found.push(hwnd);
+      }
+      1
+   }
+
+   fn windows() -> Vec<isize> {
+      let mut found = Vec::new();
+      unsafe { EnumWindows(collect_window, (&raw mut found).addr().cast_signed()) };
+      found
+   }
+
+   pub fn hide_from_capture(on: bool) -> Result<(), UiRefusal> {
+      let windows = windows();
+      if windows.is_empty() {
+         return Err(UiRefusal::Failed);
+      }
+      let mut applied = false;
+      for hwnd in windows {
+         let done = unsafe {
+            if on {
+               SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+                  || SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != 0
+            } else {
+               SetWindowDisplayAffinity(hwnd, WDA_NONE) != 0
+            }
+         };
+         applied |= done;
+      }
+      if applied { Ok(()) } else { Err(UiRefusal::Failed) }
+   }
+
+   fn area(hwnd: isize) -> i64 {
+      let mut rect = [0i32; 4];
+      if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+         return 0;
+      }
+      i64::from(rect[2] - rect[0]) * i64::from(rect[3] - rect[1])
+   }
+
+   pub fn main_window() -> Option<isize> {
+      let all = windows();
+      let front = unsafe { GetForegroundWindow() };
+      if all.contains(&front) {
+         return Some(front);
+      }
+      all.iter()
+         .copied()
+         .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
+         .max_by_key(|&hwnd| area(hwnd))
+         .or_else(|| all.first().copied())
+   }
+
+   pub fn bring_to_front() {
+      const SW_SHOW: i32 = 5;
+      const SW_RESTORE: i32 = 9;
+      let Some(hwnd) = main_window() else {
+         return;
+      };
+      unsafe {
+         if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+         } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+         }
+         SetForegroundWindow(hwnd);
+      }
+   }
+
+   pub fn window_minimized() -> Option<bool> {
+      let all = windows();
+      if all.is_empty() {
+         return None;
+      }
+      Some(
+         !all
+            .iter()
+            .any(|&hwnd| unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }),
+      )
+   }
+
+   pub fn idle_ms() -> Option<u32> {
+      let mut info = LastInput {
+         size: u32::try_from(size_of::<LastInput>()).ok()?,
+         time: 0,
+      };
+      (unsafe { GetLastInputInfo(&raw mut info) } != 0)
+         .then(|| unsafe { GetTickCount() }.wrapping_sub(info.time))
+   }
+
+   pub fn running_programs(names: &[String]) -> Vec<String> {
+      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
+      if snapshot == INVALID_HANDLE || snapshot == 0 {
+         return Vec::new();
+      }
+      let mut entry = ProcessEntry {
+         size:     u32::try_from(size_of::<ProcessEntry>()).unwrap_or(0),
+         usage:    0,
+         pid:      0,
+         heap:     0,
+         module:   0,
+         threads:  0,
+         parent:   0,
+         priority: 0,
+         flags:    0,
+         exe:      [0; 260],
+      };
+      let mut found: Vec<String> = Vec::new();
+      let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
+      while more {
+         let length = entry.exe.iter().position(|&unit| unit == 0).unwrap_or(entry.exe.len());
+         let exe = String::from_utf16_lossy(&entry.exe[..length]).to_lowercase();
+         if names.contains(&exe) && !found.contains(&exe) {
+            found.push(exe);
+         }
+         more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
+      }
+      unsafe { CloseHandle(snapshot) };
+      found
+   }
+
+   pub fn window_focused() -> Option<bool> {
+      let front = unsafe { GetForegroundWindow() };
+      if front == 0 {
+         return Some(false);
+      }
+      let mut pid = 0u32;
+      unsafe { GetWindowThreadProcessId(front, &raw mut pid) };
+      Some(pid == std::process::id())
+   }
+
+   fn used_by(process: isize) -> Option<u64> {
+      let mut counters = Counters::default();
+      let full = u32::try_from(size_of::<Counters>()).ok()?;
+      counters.size = full;
+      if unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, full) } != 0
+         && counters.private_working_set > 0
+      {
+         return Some(counters.private_working_set as u64);
+      }
+      let short = u32::try_from(size_of::<Counters>() - size_of::<usize>() - size_of::<u64>()).ok()?;
+      counters.size = short;
+      (unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, short) } != 0)
+         .then_some(counters.working_set as u64)
+   }
+
+   fn descendants() -> Vec<u32> {
+      let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
+      if snapshot == INVALID_HANDLE || snapshot == 0 {
+         return Vec::new();
+      }
+      let mut links = Vec::new();
+      let mut entry = ProcessEntry {
+         size:     u32::try_from(size_of::<ProcessEntry>()).unwrap_or(0),
+         usage:    0,
+         pid:      0,
+         heap:     0,
+         module:   0,
+         threads:  0,
+         parent:   0,
+         priority: 0,
+         flags:    0,
+         exe:      [0; 260],
+      };
+      let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
+      while more {
+         links.push((entry.pid, entry.parent));
+         more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
+      }
+      unsafe { CloseHandle(snapshot) };
+      let mut family = vec![std::process::id()];
+      let mut at = 0;
+      while at < family.len() {
+         let parent = family[at];
+         for &(pid, of) in &links {
+            if of == parent && pid != 0 && !family.contains(&pid) {
+               family.push(pid);
+            }
+         }
+         at += 1;
+      }
+      family.remove(0);
+      family
+   }
+
+   pub fn memory_use() -> Option<MemoryUse> {
+      let window = used_by(unsafe { GetCurrentProcess() })?;
+      let mut total = window;
+      for pid in descendants() {
+         let process = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
+         if process == 0 {
+            continue;
+         }
+         total += used_by(process).unwrap_or(0);
+         unsafe { CloseHandle(process) };
+      }
+      let mb = |bytes: u64| u32::try_from(bytes.div_ceil(MB)).unwrap_or(u32::MAX);
+      Some(MemoryUse {
+         window_mb: mb(window),
+         total_mb:  mb(total),
+      })
+   }
+
+   pub fn trim_memory() -> Result<(), UiRefusal> {
+      let heap = unsafe { GetProcessHeap() };
+      if !heap.is_null() {
+         unsafe { HeapCompact(heap, 0) };
+      }
+      let trimmed = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+      if heap.is_null() && trimmed == 0 { Err(UiRefusal::Failed) } else { Ok(()) }
+   }
+}
+
+#[cfg(windows)]
+pub use windows::{
+   bring_to_front,
+   hide_from_capture,
+   idle_ms,
+   main_window,
+   memory_use,
+   running_programs,
+   trim_memory,
+   window_focused,
+   window_minimized,
+};
+
+#[cfg(not(windows))]
+pub const fn bring_to_front() {}
+
+#[cfg(not(windows))]
+pub const fn window_minimized() -> Option<bool> {
+   None
+}
+
+#[cfg(not(windows))]
+pub const fn idle_ms() -> Option<u32> {
+   None
+}
+
+#[cfg(not(windows))]
+pub fn running_programs(_names: &[String]) -> Vec<String> {
+   Vec::new()
+}
+
+#[cfg(not(windows))]
+pub const fn hide_from_capture(_on: bool) -> Result<(), UiRefusal> {
+   Err(UiRefusal::NotOnThisPlatform)
+}
+
+#[cfg(not(windows))]
+pub const fn window_focused() -> Option<bool> {
+   None
+}
+
+#[cfg(not(windows))]
+pub const fn memory_use() -> Option<MemoryUse> {
+   None
+}
+
+#[cfg(not(windows))]
+pub const fn trim_memory() -> Result<(), UiRefusal> {
+   Err(UiRefusal::NotOnThisPlatform)
+}
+
+#[cfg(windows)]
+pub fn restart_in_background() -> Result<(), UiRefusal> {
+   crate::recovery::restart_in_background().map_err(|err| {
+      log::warn!("restart in the background: {err}");
+      UiRefusal::Failed
+   })
+}
+
+#[cfg(not(windows))]
+pub const fn restart_in_background() -> Result<(), UiRefusal> {
+   Err(UiRefusal::NotOnThisPlatform)
+}
