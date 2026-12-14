@@ -183,7 +183,7 @@ pub fn mark_item(mark: &phoenix_runtime::lists::ListMark) -> RenderedAccessory {
    }
 }
 
-const ROUND: u8 = u8::MAX;
+const AVATAR_CORNER: u8 = 4;
 
 fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
    const MAX_FRAMES: usize = 60;
@@ -199,7 +199,7 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       frame_ms: glyph.frame_ms.clamp(16, 10_000),
       color: glyph.color,
       uri: glyph.uri.as_deref().map(std::sync::Arc::from),
-      radius: if glyph.uri.as_deref().is_some_and(|uri| uri.contains("/avatars/")) { ROUND } else { 0 },
+      radius: if glyph.uri.as_deref().is_some_and(|uri| uri.contains("/avatars/")) { AVATAR_CORNER } else { 0 },
       tip: glyph.tip.as_deref().map(std::sync::Arc::from),
    })
 }

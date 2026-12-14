@@ -541,7 +541,7 @@ unsafe fn avatar_item(layout: &MentionAvatar, url: &str, font: f32, at: usize, r
       put(136, &after.to_le_bytes(), &mut item);
       put(140, &before.to_le_bytes(), &mut item);
       put(144, &3.2f32.to_le_bytes(), &mut item);
-      put(148, &(if round { font * 0.5 } else { 0.0 }).to_le_bytes(), &mut item);
+      put(148, &(if round { font * 0.25 } else { 0.0 }).to_le_bytes(), &mut item);
    }
    Some(item)
 }
