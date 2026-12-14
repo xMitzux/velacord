@@ -1415,7 +1415,7 @@ pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    }
 }
 
-#[cfg(all(windows, x86_desktop))]
+#[cfg(x86_desktop)]
 pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
    hover_style(div, id, |s| s.solid_background(color));
 }
