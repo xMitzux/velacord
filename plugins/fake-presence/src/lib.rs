@@ -1,12 +1,17 @@
 use std::cell::{Cell, RefCell};
 
-use exports::velacord::plugin::{gateway_send_handler::Verdict, ui_handler::Event as UiEvent};
+use exports::velacord::plugin::{gateway_send_handler::Verdict, rewrite_handler, ui_handler::Event as UiEvent};
 use velacord::plugin::{
+   discord::get as discord_get,
+   discord_write::{Write, WriteMethod, send as discord_send},
+   gateway::{Filter, Payload, Subscription},
    gateway_send::{SendHook, intercept, resend_presence},
-   host::now,
+   rewrite::intercept as intercept_event,
+   host::{defer, now},
    json::Value as Json,
    log::{Level, write},
    settings::{Choice as SettingChoice, Kind, Select, Spec, SwitchSpec, Value, define, get},
+   storage,
    types::{Icon, Place},
    ui::{
       Align, Badge, Button, ButtonStyle, Checkbox, Component, Dialog, DialogSize, Mounted, Node,
@@ -24,6 +29,9 @@ const SHOW_TOAST: &str = "showToastOnToggle";
 const OPEN_MENU: &str = "openMenu";
 const TOGGLE_NOW: &str = "toggleNow";
 const DEFAULT_SHORTCUT: &str = "Ctrl+F10";
+const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
+const STATUS_FIELD: u64 = 11;
+const PREVIOUS_KEY: &str = "realStatus";
 const GREEN: u32 = 0x23_A55A;
 const GREY: u32 = 0x80_848E;
 const STATUSES: [(&str, &str); 4] = [
@@ -43,6 +51,8 @@ enum Hook {
    MenuClear,
    MenuClose,
    MenuConfirm,
+   Sync,
+   SettingsUpdate,
 }
 
 struct PanelButton {
@@ -59,11 +69,204 @@ struct Menu {
 thread_local! {
    static ACTIVE: Cell<bool> = const { Cell::new(false) };
    static HOOK: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static SETTINGS_HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static BUTTON: RefCell<Option<PanelButton>> = const { RefCell::new(None) };
    static KEYS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
    static PICKED: RefCell<Option<String>> = const { RefCell::new(None) };
    static CLEAR: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+   let mut out = Vec::with_capacity(text.len() * 3 / 4);
+   let mut buffer = 0u32;
+   let mut bits = 0;
+   for byte in text.bytes() {
+      if byte == b'=' {
+         break;
+      }
+      let value = match byte {
+         b'A'..=b'Z' => byte - b'A',
+         b'a'..=b'z' => byte - b'a' + 26,
+         b'0'..=b'9' => byte - b'0' + 52,
+         b'+' | b'-' => 62,
+         b'/' | b'_' => 63,
+         b'\n' | b'\r' | b' ' => continue,
+         _ => return None,
+      };
+      buffer = (buffer << 6) | u32::from(value);
+      bits += 6;
+      if bits >= 8 {
+         bits -= 8;
+         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
+      }
+   }
+   Some(out)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+   for chunk in bytes.chunks(3) {
+      let joined = chunk
+         .iter()
+         .enumerate()
+         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
+      for at in 0..4 {
+         if at <= chunk.len() {
+            let index = (joined >> (18 - 6 * at)) & 0x3F;
+            out.push(char::from(ALPHABET[index as usize]));
+         } else {
+            out.push('=');
+         }
+      }
+   }
+   out
+}
+
+fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+   let mut value = 0u64;
+   for shift in (0..64).step_by(7) {
+      let byte = *bytes.get(*at)?;
+      *at += 1;
+      value |= u64::from(byte & 0x7F) << shift;
+      if byte & 0x80 == 0 {
+         return Some(value);
+      }
+   }
+   None
+}
+
+fn field(bytes: &[u8], wanted: u64) -> Option<Option<&[u8]>> {
+   let mut at = 0;
+   let mut found = None;
+   while at < bytes.len() {
+      let key = varint(bytes, &mut at)?;
+      let (number, wire) = (key >> 3, key & 7);
+      match wire {
+         0 => {
+            varint(bytes, &mut at)?;
+         },
+         1 => at += 8,
+         2 => {
+            let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
+            let end = at.checked_add(length)?;
+            let body = bytes.get(at..end)?;
+            if number == wanted {
+               found = Some(body);
+            }
+            at = end;
+         },
+         5 => at += 4,
+         _ => return None,
+      }
+   }
+   Some(found)
+}
+
+fn status_in(proto: &str) -> Option<Option<String>> {
+   let bytes = decode_base64(proto)?;
+   let Some(settings) = field(&bytes, STATUS_FIELD)? else {
+      return Some(None);
+   };
+   let Some(wrapper) = field(settings, 1)? else {
+      return Some(None);
+   };
+   let Some(text) = field(wrapper, 1)? else {
+      return Some(None);
+   };
+   Some(Some(String::from_utf8_lossy(text).into_owned()))
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+   loop {
+      let byte = u8::try_from(value & 0x7F).unwrap_or(0);
+      value >>= 7;
+      if value == 0 {
+         out.push(byte);
+         return;
+      }
+      out.push(byte | 0x80);
+   }
+}
+
+fn length_delimited(number: u64, body: &[u8]) -> Vec<u8> {
+   let mut out = Vec::with_capacity(body.len() + 4);
+   push_varint(&mut out, (number << 3) | 2);
+   push_varint(&mut out, body.len() as u64);
+   out.extend_from_slice(body);
+   out
+}
+
+fn status_proto(status: &str) -> String {
+   let wrapper = length_delimited(1, status.as_bytes());
+   let settings = length_delimited(1, &wrapper);
+   encode_base64(&length_delimited(STATUS_FIELD, &settings))
+}
+
+async fn current_status() -> Option<String> {
+   let response = discord_get(SETTINGS_PATH.to_owned()).await.ok()?;
+   if !(200..300).contains(&response.status) {
+      write(Level::Warn, &format!("reading status HTTP {}", response.status));
+      return None;
+   }
+   let found = Json::parse(&response.body)
+      .and_then(|body| body.get("settings"))
+      .and_then(|proto| proto.text())
+      .and_then(|proto| status_in(&proto))?;
+   Some(found.unwrap_or_else(|| "online".to_owned()))
+}
+
+async fn set_status(status: &str) -> bool {
+   let body = format!("{{\"settings\":\"{}\"}}", status_proto(status));
+   let result = discord_send(Write {
+      method: WriteMethod::Patch,
+      path:   SETTINGS_PATH.to_owned(),
+      body:   Some(body),
+   })
+   .await;
+   match result {
+      Ok(response) if (200..300).contains(&response.status) => true,
+      Ok(response) => {
+         write(Level::Warn, &format!("setting status HTTP {}", response.status));
+         false
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("setting status {err:?}"));
+         false
+      },
+   }
+}
+
+fn previous() -> Option<String> {
+   storage::get(PREVIOUS_KEY)
+      .and_then(|text| Json::parse(&text))
+      .and_then(|value| value.text())
+      .filter(|value| STATUSES.iter().any(|(known, _)| known == value))
+}
+
+async fn sync_status() {
+   if ACTIVE.get() {
+      if previous().is_none() {
+         let Some(real) = current_status().await else {
+            toast("FakePresence: could not read your status, try again");
+            return;
+         };
+         if let Err(err) = storage::set(PREVIOUS_KEY, &format!("\"{real}\"")) {
+            write(Level::Warn, &format!("saving status failed: {}", err.name()));
+         }
+      }
+      if !set_status(&status()).await {
+         toast("FakePresence: Discord did not accept the status, try again");
+      }
+   } else if let Some(real) = previous() {
+      if set_status(&real).await {
+         storage::delete(PREVIOUS_KEY);
+      } else {
+         toast("FakePresence: could not set your real status back, try again");
+      }
+   }
 }
 
 fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
@@ -276,6 +479,7 @@ fn show_button(on: bool) {
 fn toggle() {
    let on = !ACTIVE.get();
    ACTIVE.set(on);
+   defer(Hook::Sync.into(), 0);
    redraw();
    refresh_menu();
    let sent = resend();
@@ -465,9 +669,9 @@ struct FakePresence;
 #[velacord_sdk::plugin(
    tags: Hook,
    platform: "desktop",
-   grants: [gateway_send],
+   grants: [gateway_send, discord_write, rewrite],
    description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also auto-clear activities (games / Spotify / custom status) so nothing leaks.",
-   version: "1.0.1",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -476,9 +680,45 @@ impl Plugin for FakePresence {
       define_settings();
       let hook = intercept(Hook::PresenceSend.into(), SendOp::PresenceUpdate.op())?;
       HOOK.set(Some(hook));
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      match intercept_event(Hook::SettingsUpdate.into(), "USER_SETTINGS_PROTO_UPDATE", all) {
+         Ok(subscription) => SETTINGS_HOOK.set(Some(subscription)),
+         Err(err) => write(Level::Info, &format!("settings updates not tracked: {err:?}")),
+      }
       show_button(flag(SHOW_BUTTON, true));
       bind_shortcut(false);
+      if previous().is_some() {
+         defer(Hook::Sync.into(), 0);
+      }
       Ok(())
+   }
+
+   fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
+      if !matches!(tag, Hook::SettingsUpdate) || !ACTIVE.get() {
+         return rewrite_handler::Verdict::Keep;
+      }
+      let incoming = payload
+         .json()
+         .get("settings")
+         .and_then(|settings| settings.get("proto"))
+         .and_then(|proto| proto.text())
+         .and_then(|proto| status_in(&proto))
+         .flatten();
+      if incoming.as_deref() == Some(status().as_str()) {
+         rewrite_handler::Verdict::Drop
+      } else {
+         rewrite_handler::Verdict::Keep
+      }
+   }
+
+   async fn deferred(tag: Hook, _id: u64) {
+      if matches!(tag, Hook::Sync) {
+         sync_status().await;
+      }
    }
 
    fn gateway_send(tag: Hook, op: u32, d: String) -> Verdict {
@@ -503,6 +743,7 @@ impl Plugin for FakePresence {
                PICKED.set(Some(value));
                redraw();
                if ACTIVE.get() {
+                  defer(Hook::Sync.into(), 0);
                   resend();
                }
             }
@@ -533,6 +774,7 @@ impl Plugin for FakePresence {
             PICKED.set(None);
             redraw();
             if ACTIVE.get() {
+               defer(Hook::Sync.into(), 0);
                if resend() {
                   toast("Saved. Others now see the new status");
                } else {
