@@ -1420,6 +1420,14 @@ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
    hover_style(div, id, |s| s.solid_background(color));
 }
 
+#[cfg(not(x86_desktop))]
+pub const fn hover_background(_div: &mut RawDiv, _id: &str, _color: [f32; 4]) {}
+
+#[cfg(not(x86_desktop))]
+pub const fn supports_hover_style() -> bool {
+   false
+}
+
 #[cfg(x86_desktop)]
 fn unset_refinement() -> Option<&'static [u8]> {
    static UNSET: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
