@@ -99,23 +99,24 @@ const ALIGN_CENTER: u8 = 4;
 const OVERFLOW_HIDDEN: u8 = 2;
 const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
-const FRAME_PX: f32 = 12.0;
+const FRAME_PX: f32 = 16.0;
 const COMPACT_FRAME_PX: f32 = 10.0;
 const PANEL_RADIUS_PX: f32 = 8.0;
 const PANEL_GAP_PX: f32 = 2.0;
 const CARD_INSET_PX: f32 = 8.0;
-const CARD_ALPHA: f32 = 0.35;
+const CARD_ALPHA: f32 = 0.45;
+const CARD_SIDE_PX: f32 = 10.0;
 const TEXT_PX: f32 = 38.0;
 const TITLE_LINE_PX: f32 = 20.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
 const GAP_PX: f32 = 4.0;
 const PROGRESS_PX: f32 = 14.0;
-const STRIP_PAD_PX: f32 = 0.0;
-const BAR_PX: f32 = 3.0;
+const STRIP_PAD_PX: f32 = 6.0;
+const BAR_PX: f32 = 4.0;
 const TIME_GAP_PX: f32 = 6.0;
 const BUTTONS_PX: f32 = 22.0;
 const IMAGE_GAP_PX: f32 = 8.0;
-const IMAGE_RADIUS_PX: f32 = 4.0;
+const IMAGE_RADIUS_PX: f32 = 6.0;
 
 fn height(panel: &Panel) -> f32 {
    let extra =
@@ -424,7 +425,8 @@ fn account_strip() -> Option<RawDiv> {
    style_div(&mut strip, |s| {
       s.float(s.at.flex_shrink, 0.0);
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.lengths(&s.at.padding, gpui_px(STRIP_PAD_PX));
+      s.length(s.at.padding[1], gpui_px(STRIP_PAD_PX));
+      s.length(s.at.padding[3], gpui_px(STRIP_PAD_PX));
    });
    modal::block_mouse(&mut strip);
    Some(push_div(line, push_div(strip, row)))
@@ -443,7 +445,11 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
       s.length(s.at.size[1], gpui_px(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, gpui_px(if panel.subtitle.is_empty() { 5.0 } else { 6.0 }));
+      let tall = if panel.subtitle.is_empty() { 5.0 } else { 8.0 };
+      s.length(s.at.padding[0], gpui_px(tall));
+      s.length(s.at.padding[2], gpui_px(tall));
+      s.length(s.at.padding[1], gpui_px(CARD_SIDE_PX));
+      s.length(s.at.padding[3], gpui_px(CARD_SIDE_PX));
       s.lengths(&s.at.corner_radii, gpui_px(PANEL_RADIUS_PX));
       s.solid_background([surface[0], surface[1], surface[2], CARD_ALPHA]);
    });
@@ -524,7 +530,7 @@ fn progress_bar(
    let time = |text: &str| -> Option<RawDiv> {
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(11.0));
+         s.length(s.at.font_size, gpui_px(10.5));
          s.length(s.at.line_height, gpui_px(PROGRESS_PX));
          s.float(s.at.flex_shrink, 0.0);
          s.hsla(s.at.text_color, muted);
@@ -538,7 +544,7 @@ fn progress_bar(
       s.float(s.at.flex_shrink, 1.0);
       s.length(s.at.size[1], gpui_px(BAR_PX));
       s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
-      s.solid_background(track);
+      s.solid_background([track[0], track[1], track[2], 0.45]);
    });
    let mut filled = raw_div()?;
    style_div(&mut filled, |s| {
