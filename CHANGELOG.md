@@ -2,6 +2,16 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 5 (2026.12.14.0835)
+
+### New
+- **RoleColorEverywhere:** mentions in chat and in the message box show the person's role color, and role headers in the member list show the role color.
+- **MentionAvatars:** user mentions show the person's avatar, and role mentions show the role icon.
+- **ImageZoom:** hold the left mouse button on an image in the media viewer to look at it through a zoom lens. Scroll to zoom, hold Shift while scrolling to change the lens size.
+
+### Fixed
+- **FakePresence:** others now see the status you picked, while you keep your real status yourself. For example, Do Not Disturb still mutes your notifications while others see you as invisible.
+
 ## Beta, Update 4 (2026.12.13.1928)
 
 ### New
