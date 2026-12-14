@@ -75,6 +75,8 @@ mod image_server;
 mod members;
 #[cfg(x86_desktop)]
 mod mention_colors;
+#[cfg(x86_desktop)]
+mod voice_colors;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
@@ -453,6 +455,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("accessories", || accessories::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("mention_colors", || mention_colors::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("voice_colors", || voice_colors::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("image_zoom", || image_zoom::install(&image, &ix));
    #[cfg(x86_desktop)]

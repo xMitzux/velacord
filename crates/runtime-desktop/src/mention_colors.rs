@@ -298,6 +298,13 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
    }
 }
 
+pub fn voice_tint(user: u64) -> Option<u32> {
+   if !active() {
+      return None;
+   }
+   color_of(user)
+}
+
 fn color_of(user: u64) -> Option<u32> {
    look_of(user).and_then(|look| look.tint)
 }

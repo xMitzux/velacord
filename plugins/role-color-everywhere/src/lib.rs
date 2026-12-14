@@ -46,8 +46,8 @@ const OPAQUE: u32 = 0xFF00_0000;
 struct Options {
    #[setting(
       key = "chatMentions",
-      title = "Chat mentions",
-      description = "Show role colors in chat mentions",
+      title = "Chat mentions and voice",
+      description = "Show role colors in chat mentions and voice channels",
       default = true
    )]
    chat_mentions: bool,
@@ -213,8 +213,8 @@ struct RoleColorEverywhere;
    grants: [gateway],
    settings: Options,
    tags: Hook,
-   description: "Shows role colors in chat mentions and member list role headers",
-   version: "1.0.0",
+   description: "Shows role colors in chat mentions, voice channels and member list role headers",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
