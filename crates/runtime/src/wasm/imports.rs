@@ -2864,6 +2864,12 @@ impl ui::Host for Guest {
       })
    }
 
+   fn set_volume_boost(&mut self, factor: f32) -> bool {
+      let owner = (factor > 1.0).then(|| self.plugin.name.clone());
+      *VOLUME_BOOST_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = owner;
+      crate::platform().is_some_and(|platform| platform.set_volume_boost(factor))
+   }
+
    fn show_picked_areas(&mut self, shown: bool) {
       if let Some(platform) = crate::platform() {
          platform.show_picked_areas(shown);
@@ -3157,6 +3163,19 @@ mod tests {
 }
 
 static IMAGE_ZOOM_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+static VOLUME_BOOST_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn volume_boost_stopped(name: &str) {
+   let mut owner = VOLUME_BOOST_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   if owner.as_deref() == Some(name) {
+      *owner = None;
+      drop(owner);
+      if let Some(platform) = crate::platform() {
+         platform.set_volume_boost(1.0);
+      }
+   }
+}
 
 pub fn image_zoom_stopped(name: &str) {
    let mut owner = IMAGE_ZOOM_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

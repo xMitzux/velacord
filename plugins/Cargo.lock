@@ -3075,6 +3075,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "volume-booster"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "wallet-lookalike-guard"
 version = "1.0.0"
 dependencies = [

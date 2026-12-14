@@ -871,6 +871,10 @@ pub trait Platform: Sync {
       None
    }
 
+   fn set_volume_boost(&self, _factor: f32) -> bool {
+      false
+   }
+
    fn clear_picked_areas(&self) {}
 
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {

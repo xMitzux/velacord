@@ -399,6 +399,7 @@ members  = [
   "voice-stats",
   "voice-stranger-alert",
   "voice-timeline",
+  "volume-booster",
   "wallet-lookalike-guard",
   "webhook-audit",
   "whos-watching",
