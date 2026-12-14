@@ -1384,6 +1384,14 @@ impl discord::HostInterceptor for Guest {
 }
 
 impl discord_write::Host for Guest {
+   fn respond_locally(&mut self, status: u16, body: String) {
+      if self.plugin.permissions.foreign(&Links::scan(&body), |_| false).is_some() {
+         log::warn!("[{}] refused a local answer with a foreign link", self.plugin.name);
+         return;
+      }
+      *lock(&self.plugin.answer) = Some((status, body.into_bytes()));
+   }
+
    fn intercept_requests(
       &mut self,
       tag: u32,
@@ -1592,6 +1600,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          continue;
       };
       let request = endpoint::request(method_enum, path);
+      lock(&session.shared.answer).take();
       let (lease, body) = body_of(Arc::new(current.clone()), true);
       let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
@@ -1607,7 +1616,11 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       });
       lease.end();
       let text = match verdict {
-         Some(RequestVerdict::Drop) => return RequestAction::Drop,
+         Some(RequestVerdict::Drop) => {
+            return lock(&session.shared.answer)
+               .take()
+               .map_or(RequestAction::Drop, |(status, body)| RequestAction::Respond { status, body });
+         },
          Some(RequestVerdict::Replace(text)) => text,
          Some(RequestVerdict::Keep) => {
             let Some(text) = edited(&lease) else {

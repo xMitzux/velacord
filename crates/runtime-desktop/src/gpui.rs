@@ -447,6 +447,7 @@ enum Action {
    SetPrerelease,
    ChannelStep(ChannelStep),
    ReloadAll,
+   ShowMore,
    SetAllPlugins(bool),
    OpenDevTools,
    JoinServer,
@@ -620,6 +621,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
+         Action::ShowMore => plugins::show_more(),
          Action::SetAllPlugins(on) => set_all_plugins(on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
@@ -2154,6 +2156,16 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
    })
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn shared_app() -> Option<*mut c_void> {
+   crate::redraw::app_on_this_thread()
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn shared_app() -> Option<*mut c_void> {
+   None
+}
+
 fn image_styled(source: &str, styled: impl FnOnce(&Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
@@ -2161,10 +2173,10 @@ fn image_styled(source: &str, styled: impl FnOnce(&Style)) -> Option<RawAnyEleme
    match img.new {
       ImgNew::Plain(new) => unsafe { new(&raw mut built, source.as_ptr(), source.len()) },
       ImgNew::WithCx(new) => {
-         let app = APP.get();
-         if app.is_null() {
-            return None;
-         }
+         let app = match APP.get() {
+            app if !app.is_null() => app,
+            _ => shared_app()?,
+         };
          unsafe { new(&raw mut built, source.as_ptr(), source.len(), app) }
       },
    };

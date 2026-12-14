@@ -1500,7 +1500,6 @@ dependencies = [
 name = "more-user-tags"
 version = "1.2.5"
 dependencies = [
- "base64",
  "velacord-sdk",
 ]
 
@@ -2398,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "show-hidden-channels"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "velacord-sdk",
 ]

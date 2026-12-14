@@ -61,6 +61,11 @@ enum CacheEntry {
 }
 
 const MAX_CACHE_ENTRIES: usize = 8192;
+const RETRY_BUSY: std::time::Duration = std::time::Duration::from_millis(50);
+const MOST_RETRIES: u8 = 120;
+const QUICK_RETRIES: u8 = 20;
+const RETRY_SLOW: std::time::Duration = std::time::Duration::from_millis(250);
+const REDRAW_EVERY: std::time::Duration = std::time::Duration::from_millis(30);
 pub const MIN_SNOWFLAKE: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +86,8 @@ impl Place {
                redraw::invalidate(&[Target::Dms]);
                crate::accessories::invalidate_discord_windows();
             }
+            #[cfg(x86_desktop)]
+            redraw::kick();
             #[cfg(not(any(x86_desktop, target_os = "macos")))]
             crate::accessories::invalidate_discord_windows();
          },
@@ -163,6 +170,10 @@ impl Decorations {
    }
 
    pub fn redecorate(&'static self, id: Option<u64>) {
+      #[cfg(x86_desktop)]
+      if self.place == Place::Members {
+         rows_cache::mark(id);
+      }
       let active = self.active();
       let mut queued = Vec::new();
       if let Ok(mut map) = self.cache.write() {
@@ -184,6 +195,11 @@ impl Decorations {
                let _ = map.remove(user);
             }
          }
+      }
+      #[cfg(x86_desktop)]
+      if self.place == Place::Members && queued.len() > 1 {
+         let shown = rows_cache::shown();
+         queued.sort_by_key(|uid| !shown.contains(uid));
       }
       if !queued.is_empty() {
          let worker = self.ensure_worker();
@@ -214,6 +230,10 @@ impl Decorations {
 
    pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
       if self.store_js(user_id, items) {
+         #[cfg(x86_desktop)]
+         if self.place == Place::Members {
+            rows_cache::mark(Some(user_id));
+         }
          self.place.redraw();
       }
    }
@@ -248,9 +268,24 @@ impl Decorations {
          let _ = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
+               let mut tries = std::collections::HashMap::<u64, u8>::new();
                while let Ok(id) = rx.recv() {
                   let mut any_drawn = false;
-                  for uid in batch(id, &rx) {
+                  let mut retry = Vec::new();
+                  let mut uids = batch(id, &rx);
+                  #[cfg(x86_desktop)]
+                  if self.place == Place::Members && uids.len() > 1 {
+                     let shown = rows_cache::shown();
+                     uids.sort_by_key(|uid| !shown.contains(uid));
+                  }
+                  let mut last_redraw = std::time::Instant::now();
+                  let mut longest = 0u8;
+                  for uid in uids {
+                     if any_drawn && last_redraw.elapsed() >= REDRAW_EVERY {
+                        self.place.redraw();
+                        any_drawn = false;
+                        last_redraw = std::time::Instant::now();
+                     }
                      if !self.active() {
                         break;
                      }
@@ -271,13 +306,43 @@ impl Decorations {
                            crate::js::ui::render_decorations(&engine, self.place, uid)
                         })
                      };
+                     let mut missed = false;
                      for &(decoration, side) in self.place.wasm() {
+                        let (rendered, busy) = phoenix_runtime::wasm_decorate_tried(decoration, uid);
+                        missed |= busy;
                         items.extend(
-                           phoenix_runtime::wasm_decorate(decoration, uid)
+                           rendered
                               .into_iter()
                               .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
                         );
                      }
+                     if missed {
+                        let tried = tries.entry(uid).or_insert(0);
+                        *tried += 1;
+                        if *tried <= MOST_RETRIES {
+                           let js = self.cache.read().ok().and_then(|map| match map.get(uid) {
+                              Some(CacheEntry::Partial(js)) => Some(js.clone()),
+                              _ => None,
+                           });
+                           let mut shown = js.unwrap_or_default().into_iter().chain(items.iter().cloned()).collect::<Vec<_>>();
+                           shown.sort_by_key(|a| a.priority);
+                           let before = self.stale_items(uid).unwrap_or_default();
+                           if shown != before {
+                              if let Ok(mut stale) = self.stale.write() {
+                                 stale.insert(uid, shown);
+                              }
+                              any_drawn = true;
+                              #[cfg(x86_desktop)]
+                              if self.place == Place::Members {
+                                 rows_cache::mark(Some(uid));
+                              }
+                           }
+                           longest = longest.max(*tried);
+                           retry.push(uid);
+                           continue;
+                        }
+                     }
+                     tries.remove(&uid);
                      let drawn = !items.is_empty();
                      let published = self.cache.write().is_ok_and(|mut map| {
                         let mut items = match map.get(uid) {
@@ -291,10 +356,26 @@ impl Decorations {
                            .is_some()
                      });
                      let cleared = self.stale.write().is_ok_and(|mut stale| stale.remove(uid).is_some());
-                     any_drawn |= cleared || (published && drawn);
+                     if cleared || (published && drawn) {
+                        any_drawn = true;
+                        #[cfg(x86_desktop)]
+                        if self.place == Place::Members {
+                           rows_cache::mark(Some(uid));
+                        }
+                     }
                   }
                   if any_drawn {
                      self.place.redraw();
+                  }
+                  if !retry.is_empty() {
+                     let _ = std::thread::Builder::new().name(format!("{name}-retry")).spawn(move || {
+                        std::thread::sleep(if longest <= QUICK_RETRIES { RETRY_BUSY } else { RETRY_SLOW });
+                        if let Some(worker) = self.worker.get() {
+                           for uid in retry {
+                              let _ = worker.send(uid);
+                           }
+                        }
+                     });
                   }
                }
             });
@@ -341,6 +422,8 @@ const ENV_IS_FRAME: usize = usize::MAX;
 static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   #[cfg(x86_desktop)]
+   rows_cache::install(image, ix);
    let member = crate::located::get("rows::member_row", || rows::member_row(ix));
    #[cfg(arm64_desktop)]
    if let Ok(MemberRow {
@@ -729,8 +812,10 @@ unsafe extern "C" fn builder_detour(
       return std::ptr::null_mut();
    };
    BUILT_FOR.set(user_id);
+   rows_cache::adopt_current(user_id);
    unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
 }
+
 
 unsafe extern "C" fn name_child_detour(
    out: *mut c_void,
@@ -1141,5 +1226,181 @@ mod arm64 {
          decorate(row, user_id, DM_LEAD, SideList::DirectMessages);
       }
       row
+   }
+}
+
+#[cfg(x86_desktop)]
+pub mod rows_cache {
+   use std::cell::Cell;
+   use std::collections::HashSet;
+   use std::sync::{Mutex, OnceLock, PoisonError};
+
+   use phoenix_hook::image::Image;
+
+   const ENTRY: usize = 168;
+   const ENTRY_WIDTH: usize = 160;
+   const STATE_FLAG: usize = 16;
+   const STATE_CTRL: usize = 0x5F8;
+   const STATE_MASK: usize = 0x600;
+   const MOST_HOLDERS: usize = 8;
+
+   type RowFn = unsafe extern "C" fn(usize, *const usize, usize, usize) -> usize;
+   static ORIG_ROW: OnceLock<RowFn> = OnceLock::new();
+
+   thread_local! {
+      static CURRENT: Cell<usize> = const { Cell::new(0) };
+      static HOLDERS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+   }
+
+   #[derive(Default)]
+   struct Dirty {
+      all:   bool,
+      users: HashSet<u64>,
+   }
+   static DIRTY: Mutex<Option<Dirty>> = Mutex::new(None);
+   static SHOWN: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+   const MOST_SHOWN: usize = 256;
+
+   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("rows::list_row", || phoenix_sigs::locate::rows::list_row(ix));
+      let target = match found {
+         Ok(target) => target,
+         Err(err) => {
+            log::warn!("desktop members: list rows not found, member list updates on scroll only: {err}");
+            return;
+         },
+      };
+      if let Some(orig) = unsafe {
+         crate::hook::<RowFn>(image, target, row_detour as *const () as usize, "desktop members: list row hook failed")
+      } {
+         let _ = ORIG_ROW.set(orig);
+      }
+   }
+
+   unsafe extern "C" fn row_detour(a1: usize, holder: *const usize, a3: usize, a4: usize) -> usize {
+      let Some(orig) = ORIG_ROW.get() else { return 0 };
+      let state = if holder.is_null() { 0 } else { unsafe { holder.add(12).read() } };
+      let prev = CURRENT.with(|c| c.replace(state));
+      let out = unsafe { orig(a1, holder, a3, a4) };
+      CURRENT.with(|c| c.set(prev));
+      out
+   }
+
+   pub fn shown() -> HashSet<u64> {
+      SHOWN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect()
+   }
+
+   pub fn adopt_current(user: u64) {
+      {
+         let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+         if !shown.contains(&user) {
+            shown.push_back(user);
+            if shown.len() > MOST_SHOWN {
+               shown.pop_front();
+            }
+         }
+      }
+      let state = CURRENT.with(Cell::get);
+      if state == 0 || !unsafe { plausible(state) } {
+         return;
+      }
+      HOLDERS.with(|holders| {
+         let mut holders = holders.borrow_mut();
+         if holders.contains(&state) {
+            return;
+         }
+         unsafe {
+            let weak = (state as *mut usize).add(1);
+            weak.write(weak.read() + 1);
+         }
+         holders.push(state);
+         if holders.len() > MOST_HOLDERS {
+            let old = holders.remove(0);
+            unsafe {
+               let weak = (old as *mut usize).add(1);
+               let left = weak.read().saturating_sub(1);
+               if left > 0 {
+                  weak.write(left);
+               }
+            }
+         }
+      });
+   }
+
+   unsafe fn plausible(state: usize) -> bool {
+      const MOST: usize = 1 << 20;
+      let read = |offset: usize| unsafe { (state as *const u8).add(offset).cast::<usize>().read() };
+      let (strong, weak) = (read(0), read(8));
+      let (ctrl, mask) = (read(STATE_CTRL), read(STATE_MASK));
+      let (room, items) = (read(STATE_MASK + 8), read(STATE_MASK + 16));
+      state % 8 == 0
+         && (1..MOST).contains(&strong)
+         && (1..MOST).contains(&weak)
+         && ctrl != 0
+         && mask < MOST
+         && (mask + 1).is_power_of_two()
+         && room <= mask + 1
+         && items <= mask + 1
+   }
+
+   pub fn mark(user: Option<u64>) {
+      let mut dirty = DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
+      let dirty = dirty.get_or_insert_with(Dirty::default);
+      match user {
+         Some(user) => {
+            dirty.users.insert(user);
+         },
+         None => dirty.all = true,
+      }
+   }
+
+   pub fn flush() -> Vec<(u32, u32)> {
+      let mut rows = Vec::new();
+      let Some(dirty) = DIRTY.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+         return rows;
+      };
+      let mut busy = false;
+      HOLDERS.with(|holders| {
+         for &state in holders.borrow().iter() {
+            unsafe {
+               let base = state as *const u8;
+               if (state as *const usize).read() == 0 {
+                  continue;
+               }
+               if !plausible(state) {
+                  continue;
+               }
+               if base.add(STATE_FLAG).cast::<isize>().read() != 0 {
+                  busy = true;
+                  continue;
+               }
+               let ctrl = base.add(STATE_CTRL).cast::<*mut u8>().read();
+               let mask = base.add(STATE_MASK).cast::<usize>().read();
+               if ctrl.is_null() || mask >= 1 << 20 {
+                  continue;
+               }
+               for slot in 0..=mask {
+                  if ctrl.add(slot).read() & 0x80 != 0 {
+                     continue;
+                  }
+                  let entry = ctrl.sub((slot + 1) * ENTRY);
+                  let key = entry.cast::<u64>().read();
+                  if dirty.all || dirty.users.contains(&key) {
+                     entry.add(ENTRY_WIDTH).cast::<f32>().write(f32::NAN);
+                     rows.push((entry.add(88).cast::<u32>().read(), entry.add(92).cast::<u32>().read()));
+                  }
+               }
+            }
+         }
+      });
+      if busy {
+         let mut slot = DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
+         let merged = slot.get_or_insert_with(Dirty::default);
+         merged.all |= dirty.all;
+         merged.users.extend(dirty.users);
+         drop(slot);
+         crate::redraw::retry_soon();
+      }
+      rows
    }
 }

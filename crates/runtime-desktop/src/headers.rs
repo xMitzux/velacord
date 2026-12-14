@@ -681,6 +681,21 @@ fn append_drawn(
 ) -> *mut c_void {
    let mut previous: Option<bool> = None;
    let mut slot = 0;
+   let drawn = drawn.into_iter().flat_map(|item| {
+      if item.pieces.is_empty() {
+         vec![item]
+      } else {
+         item.pieces
+            .into_iter()
+            .map(|piece| RenderedAccessory {
+               text: piece.text,
+               color: piece.color,
+               icons: piece.icons,
+               ..RenderedAccessory::default()
+            })
+            .collect()
+      }
+   });
    for item in drawn {
       let Some(fns) = &nodes.text else {
          if !item.icons.is_empty() {

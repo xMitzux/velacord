@@ -32,6 +32,7 @@ version = "1.0.0"
 android_logger          = { default-features = false, version = "0.15" }
 base64                  = "0.23"
 crc32fast               = "1"
+ed25519-dalek           = { default-features = false, version = "2.2" }
 flub                    = "0.1"
 futures                 = { default-features = false, features = [ "async-await", "executor", "std" ], version = "0.3" }
 iced-x86                = { default-features = false, features = [

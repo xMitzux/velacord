@@ -35,6 +35,21 @@ pub const ASSETS: &str = "https://assets.velacord.dev/";
 pub const RELEASES: &str = "https://github.com/xMitzux/velacord-releases/releases/latest/download/";
 pub const DISCORD_BUILDS: &str = "https://update.velacord.dev/discord.json";
 
+const SIGNING_KEYS: [[u8; 32]; 2] = [
+   [
+      0x13, 0x2A, 0x8F, 0x81, 0x65, 0xB5, 0x35, 0x6A, 0x1D, 0x75, 0x01, 0xB9, 0x8C, 0x84, 0xAD,
+      0x22, 0xD1, 0x76, 0x1A, 0xAB, 0x9A, 0x00, 0x4E, 0xC7, 0x3D, 0xDE, 0xC3, 0xF9, 0x71, 0xDC,
+      0x9D, 0xFB,
+   ],
+   [
+      0x5C, 0xC3, 0xC6, 0x68, 0xC7, 0xDB, 0x34, 0xA6, 0xFE, 0x02, 0x36, 0x23, 0xD2, 0xC7, 0xBB,
+      0xF8, 0x21, 0xB5, 0x5E, 0x05, 0x3B, 0x57, 0x9D, 0x00, 0x43, 0x72, 0x5E, 0xFF, 0x75, 0xBA,
+      0xA3, 0x2E,
+   ],
+];
+
+static HASHES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
 #[used]
 static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
 
@@ -268,6 +283,8 @@ pub(crate) struct Site {
    wasm_plugins:  BTreeMap<String, u32>,
    #[serde(default)]
    discord_loaders: BTreeMap<String, DiscordLoader>,
+   #[serde(default)]
+   sha256:          BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -278,9 +295,19 @@ pub struct DiscordLoader {
 
 impl Site {
    pub(crate) fn fetch() -> Result<Self, String> {
+      let base = assets();
       let body =
-         crate::fetch::get(&format!("{}version.json", assets())).map_err(|err| err.to_string())?;
-      serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))
+         crate::fetch::get(&format!("{base}version.json")).map_err(|err| err.to_string())?;
+      let signature = crate::fetch::get(&format!("{base}version.sig"))
+         .map_err(|err| format!("version.sig: {err}"))?;
+      signed_by(&SIGNING_KEYS, &body, &signature)?;
+      let site: Self =
+         serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
+      HASHES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clone_from(&site.sha256);
+      Ok(site)
    }
 
    pub(crate) fn selected(&self, name: &str) -> Result<crate::Code, String> {
@@ -485,11 +512,27 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
    if let Some(version) = found().and_then(|update| update.loader) {
       return Err(crate::Error::LoaderOutdated { version });
    }
-   let wasm = matches!(catalog(), Catalog::Loaded(listed) if listed
-      .iter()
-      .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
-   let format = if wasm { Format::Wasm } else { Format::Js };
-   crate::install(&format!("{}plugins/{name}.{}", assets(), format.extension()))
+   let site = Site::fetch().map_err(crate::Error::Unverified)?;
+   let (asset, bytes) = if let Some(&crc) = site.wasm_plugins.get(name) {
+      (format!("{name}.wasm"), download_component(name, Some(crc)))
+   } else if let Some(&crc) = site.plugins.get(name) {
+      let asset = format!("{name}.js");
+      (
+         asset.clone(),
+         fetch_asset(&asset).and_then(|bytes| check_crc(&asset, crc, &bytes).map(|()| bytes)),
+      )
+   } else {
+      return Err(crate::Error::Unverified(format!(
+         "{name} is not in the official catalog"
+      )));
+   };
+   let bytes = bytes.map_err(crate::Error::Unverified)?;
+   crate::add(
+      name.to_owned(),
+      bytes,
+      &format!("{}plugins/{asset}", assets()),
+      None,
+   )
 }
 
 pub fn install_item(item: &Listed) -> Result<crate::installer::Installed, crate::Error> {
@@ -653,7 +696,51 @@ fn check_crc(asset: &str, expected: u32, bytes: &[u8]) -> Result<(), String> {
          "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
       ));
    }
-   Ok(())
+   check_sha(asset, bytes)
+}
+
+fn listed_sha(asset: &str) -> Option<String> {
+   HASHES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(asset)
+      .cloned()
+}
+
+fn check_sha(asset: &str, bytes: &[u8]) -> Result<(), String> {
+   let actual = crate::repos::sha256(bytes);
+   if listed_sha(asset).is_some_and(|listed| listed.eq_ignore_ascii_case(&actual)) {
+      return Ok(());
+   }
+   Site::fetch()?;
+   match listed_sha(asset) {
+      Some(listed) if listed.eq_ignore_ascii_case(&actual) => Ok(()),
+      Some(_) => Err(format!("SHA-256 mismatch for {asset}")),
+      None => Err(format!("{asset} is not listed in the signed version.json")),
+   }
+}
+
+fn signed_by(keys: &[[u8; 32]], body: &[u8], signature: &[u8]) -> Result<(), String> {
+   use base64::Engine as _;
+   let text = std::str::from_utf8(signature)
+      .map_err(|_| "version.sig is not text".to_owned())?
+      .trim();
+   let raw = base64::engine::general_purpose::STANDARD
+      .decode(text)
+      .map_err(|_| "version.sig is not base64".to_owned())?;
+   let raw: [u8; 64] = raw
+      .try_into()
+      .map_err(|_| "version.sig has the wrong length".to_owned())?;
+   let signature = ed25519_dalek::Signature::from_bytes(&raw);
+   let trusted = keys.iter().any(|key| {
+      ed25519_dalek::VerifyingKey::from_bytes(key)
+         .is_ok_and(|key| key.verify_strict(body, &signature).is_ok())
+   });
+   if trusted {
+      Ok(())
+   } else {
+      Err("version.json is not signed by Velacord".to_owned())
+   }
 }
 
 pub fn download_loader(
@@ -1012,8 +1099,9 @@ pub fn verify_loader(
 pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
    let asset = format!("{name}.js");
    let bytes = fetch_asset(&asset)?;
-   if let Some(expected) = expected_crc {
-      check_crc(&asset, expected, &bytes)?;
+   match expected_crc {
+      Some(expected) => check_crc(&asset, expected, &bytes)?,
+      None => check_sha(&asset, &bytes)?,
    }
    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
 }
@@ -1472,10 +1560,84 @@ mod tests {
       assert!(note.contains("/src/target/libphoenix.so"), "{note}");
    }
 
+   fn listed(asset: &str, bytes: &[u8]) {
+      HASHES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(asset.to_owned(), crate::repos::sha256(bytes));
+   }
+
+   const NODE_KEY: [u8; 32] = [
+      0xEA, 0xAD, 0x8A, 0xA4, 0x1C, 0x73, 0xD8, 0xFC, 0xBF, 0xA2, 0x14, 0x1E, 0x52, 0x21, 0x53,
+      0x54, 0x98, 0x1B, 0x96, 0x2C, 0x3A, 0x20, 0xBF, 0x92, 0xFE, 0x76, 0x4E, 0xB1, 0x90, 0x93,
+      0xEA, 0xB5,
+   ];
+   const NODE_BODY: &[u8] = b"{\"loader\":\"test\",\"plugins\":{}}\n";
+   const NODE_SIG: &[u8] =
+      b"JWgtrYsDq+PYMD4rs3p2mgrYelLLtcv/bJ3QFESPgOMXyPwZ0zLtTOCX//i/t6pByrSVnIBx3x44FBEXq1QJDA==\n";
+
+   #[test]
+   fn accepts_release_signatures() {
+      assert!(signed_by(&[SIGNING_KEYS[0], NODE_KEY], NODE_BODY, NODE_SIG).is_ok());
+   }
+
+   #[test]
+   fn rejects_changed_or_foreign_manifests() {
+      let mut changed = NODE_BODY.to_vec();
+      changed[11] = b'x';
+      assert!(signed_by(&[NODE_KEY], &changed, NODE_SIG).is_err());
+      assert!(signed_by(&SIGNING_KEYS, NODE_BODY, NODE_SIG).is_err());
+      assert!(signed_by(&[NODE_KEY], NODE_BODY, b"").is_err());
+      assert!(signed_by(&[NODE_KEY], NODE_BODY, b"not base64!").is_err());
+      assert!(signed_by(&[NODE_KEY], NODE_BODY, b"AAAA").is_err());
+   }
+
+   #[test]
+   fn release_output_verifies() {
+      let Some(site) = std::env::var_os("VELACORD_RELEASE_SITE").map(PathBuf::from) else {
+         return;
+      };
+      let body = fs::read(site.join("version.json")).unwrap();
+      let signature = fs::read(site.join("version.sig")).unwrap();
+      signed_by(&SIGNING_KEYS, &body, &signature).unwrap();
+      let parsed = serde_json::from_slice::<Site>(&body).unwrap();
+      for (name, hash) in &parsed.sha256 {
+         let file = site.join("plugins").join(name);
+         if file.exists() {
+            assert_eq!(
+               &crate::repos::sha256(&fs::read(file).unwrap()),
+               hash,
+               "{name}"
+            );
+         }
+      }
+      let mut changed = body.clone();
+      let at = changed.len() / 2;
+      changed[at] ^= 1;
+      assert!(signed_by(&SIGNING_KEYS, &changed, &signature).is_err());
+   }
+
+   #[test]
+   fn reads_hashes() {
+      let site = serde_json::from_str::<Site>(
+         r#"{"loader": "1", "plugins": {}, "sha256": {"a.wasm": "ab"}}"#,
+      )
+      .unwrap();
+      assert_eq!(site.sha256.get("a.wasm").map(String::as_str), Some("ab"));
+   }
+
+   #[test]
+   fn accepts_bytes_with_the_listed_hash() {
+      listed("kept.js", b"original");
+      assert!(check_sha("kept.js", b"original").is_ok());
+      assert!(check_crc("kept.js", crc32fast::hash(b"original"), b"original").is_ok());
+   }
+
    #[test]
    fn verifies_assets() {
       let script = b"#!/bin/sh\necho hi\n";
       let crc = crc32fast::hash(script);
+      listed("a.sh", script);
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
       assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
       assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
@@ -1486,6 +1648,7 @@ mod tests {
       let plain = b"\0asm\x0d\0\x01\0a plugin body long enough to span a block".to_vec();
       let sealed = crate::seal::seal(&plain, [3; 16]);
       let crc = crc32fast::hash(&sealed);
+      listed("p.wasm", &sealed);
       assert!(verify_asset("p.wasm", crate::WASM_MAGIC, crc, &sealed).is_ok());
       assert!(verify_asset("p.wasm", crate::WASM_MAGIC, crc32fast::hash(&plain), &sealed).is_err());
       assert!(verify_asset("p.dll", b"MZ", crc, &sealed).is_err());
@@ -1496,6 +1659,7 @@ mod tests {
    fn verifies_loaders() {
       let dll = b"MZ...phoenix-version:2026.1-abc;...";
       let crc = crc32fast::hash(dll);
+      listed("phoenix-windows-x86_64.dll", dll);
       let listed = update(&[("phoenix-windows-x86_64.dll", crc)]);
       assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &listed).is_ok());
       assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.2-def", dll, &listed).is_err());

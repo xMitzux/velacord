@@ -88,6 +88,7 @@ interface discord-write {
    authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;
    intercept-responses: func(tag: u32, route: route) -> interceptor;
+   respond-locally: func(status: u16, body: string);
 }
 
 interface discord-write-handler {

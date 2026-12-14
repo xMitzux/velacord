@@ -30,6 +30,8 @@ use velacord::plugin::{
    host::{
       current_user,
       defer,
+      now,
+      sleep,
    },
    json::{
       Kind,
@@ -61,6 +63,8 @@ const FRIEND: u64 = 1;
 const CHECKED_LIMIT: usize = 20_000;
 const TAG_TEXT: &str = "LOOKALIKE";
 const TAG_COLOR: u32 = 0xFFF2_6B1D;
+const LOAD_RETRY_MS: u64 = 2_000;
+const SWEEP_MS: u32 = 1_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -83,6 +87,7 @@ struct State {
    checked:   HashSet<u64>,
    pending:   Vec<u64>,
    queued:    HashSet<u64>,
+   asked:     u64,
    decorator: Option<Decorator>,
    hooks:     Vec<Subscription>,
    observer:  Option<Interceptor>,
@@ -236,13 +241,41 @@ async fn load_user(user: u64) {
    judge(user, &names);
 }
 
+fn stale(state: &State) -> bool {
+   state.asked == 0 || now().saturating_sub(state.asked) > LOAD_RETRY_MS
+}
+
+fn ask_load(state: &mut State) {
+   if stale(state) {
+      state.asked = now().max(1);
+      defer(Hook::Load.into(), 0);
+   }
+}
+
+async fn drain() {
+   loop {
+      let batch = STATE.with_borrow_mut(|state| {
+         let batch = std::mem::take(&mut state.pending);
+         state.asked = if batch.is_empty() { 0 } else { now().max(1) };
+         batch
+      });
+      if batch.is_empty() {
+         return;
+      }
+      for user in batch {
+         load_user(user).await;
+         STATE.with_borrow_mut(|state| state.queued.remove(&user));
+      }
+   }
+}
+
 struct ImpostorTags;
 
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [gateway, discord_read],
    description: "Puts a LOOKALIKE tag next to people in chat whose name copies one of your friends but who are a different account",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ImpostorTags {
@@ -300,7 +333,7 @@ impl Plugin for ImpostorTags {
             && state.queued.insert(id)
          {
             state.pending.push(id);
-            defer(Hook::Load.into(), id);
+            ask_load(state);
          }
          false
       });
@@ -316,14 +349,16 @@ impl Plugin for ImpostorTags {
 
    async fn deferred(tag: Hook, _id: u64) {
       match tag {
-         Hook::Friends => load_friends().await,
-         Hook::Load => {
-            let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
-            for user in batch {
-               load_user(user).await;
-               STATE.with_borrow_mut(|state| state.queued.remove(&user));
+         Hook::Friends => {
+            load_friends().await;
+            loop {
+               sleep(SWEEP_MS).await;
+               if STATE.with_borrow(|state| !state.pending.is_empty() && stale(state)) {
+                  drain().await;
+               }
             }
          },
+         Hook::Load => drain().await,
          _ => {},
       }
    }

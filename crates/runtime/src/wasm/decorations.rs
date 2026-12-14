@@ -138,21 +138,34 @@ pub fn active(decoration: Decoration) -> bool {
    reason = "plugins may register or drop decorators, so the lock goes before calling them"
 )]
 pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
+   render_tried(decoration, id).0
+}
+
+#[must_use]
+pub fn render_tried(decoration: Decoration, id: u64) -> (Vec<Rendered>, bool) {
    let decorators = lock(&REGISTRATIONS)
       .iter()
       .filter(|registration| registration.decorator.decoration == decoration)
       .map(|registration| registration.decorator.id)
       .collect::<Vec<_>>();
-   let mut drawn = decorators
-      .into_iter()
-      .filter_map(|decorator| render_one(decorator, id))
-      .collect::<Vec<_>>();
+   let mut missed = false;
+   let mut drawn = Vec::new();
+   for decorator in decorators {
+      match attempt(decorator, id) {
+         Some(rendered) => drawn.extend(rendered),
+         None => missed = true,
+      }
+   }
    drawn.sort_by_key(|rendered| rendered.priority);
-   drawn
+   (drawn, missed)
 }
 
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
+   attempt(decorator, id).flatten()
+}
+
+fn attempt(decorator: u64, id: u64) -> Option<Option<Rendered>> {
    let (session, tag, priority) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
@@ -163,12 +176,20 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.decorator.priority,
          )
       })?;
-   let rendered = session.upgrade()?.blocking(async |accessor, exports| {
+   let Some(session) = session.upgrade() else {
+      return Some(None);
+   };
+   let Some(rendered) = session.blocking(async |accessor, exports| {
       match exports.ui.as_ref() {
          Some(handler) => handler.call_render(accessor, tag, id).await,
          None => Ok(None),
       }
-   })??;
+   }) else {
+      return None;
+   };
+   let Some(rendered) = rendered else {
+      return Some(None);
+   };
    let pieces = rendered
       .pieces
       .into_iter()
@@ -181,11 +202,11 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   Some((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,
-   })
+   }))
 }
 
 const TIP_MARK: &str = "#velacord-tip=";

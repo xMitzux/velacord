@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ const usage = `Usage: node scripts/release.mjs [options]
   --out <dir>         where dist goes (${join(repo, "dist")})
   --site <dir>        velacord-site checkout, its public/_assets is replaced with the new files
   --tag <tag>         release tag of the binaries (the loader version)
+  --key <file>        Ed25519 private key that signs version.json (or VELACORD_SIGNING_KEY)
 `;
 
 const options = { loader: join(target, "release", "phoenix.dll"), launcher: join(target, "release", "phoenix-inject.exe"), plugins: join(repo, "web", "plugins"), out: join(repo, "dist") };
@@ -27,7 +28,7 @@ for (let at = 0; at < args.length; at++) {
       process.exit(0);
    }
    const name = flag.replace(/^--/, "");
-   if (!["loader", "launcher", "plugins", "macos", "out", "site", "tag"].includes(name) || args[at + 1] === undefined) {
+   if (!["loader", "launcher", "plugins", "macos", "out", "site", "tag", "key"].includes(name) || args[at + 1] === undefined) {
       console.error(`Unknown or incomplete option ${flag}\n\n${usage}`);
       process.exit(1);
    }
@@ -39,6 +40,17 @@ const fail = (message) => {
    console.error(message);
    process.exit(1);
 };
+
+const keyFile = options.key ?? (process.env.VELACORD_SIGNING_KEY && resolve(process.env.VELACORD_SIGNING_KEY));
+if (!keyFile || !existsSync(keyFile)) fail("no signing key, pass --key or set VELACORD_SIGNING_KEY");
+const signingKey = createPrivateKey(readFileSync(keyFile));
+const trusted = [...(readFileSync(join(repo, "crates/runtime/src/update.rs"), "utf8").match(/const SIGNING_KEYS[\s\S]*?\n\];/)?.[0] ?? "").matchAll(/\[\s*(0x[^\[\]]+)\]/g)]
+   .map((match) => Buffer.from(match[1].split(",").map((byte) => byte.trim()).filter(Boolean).map(Number)))
+   .filter((key) => key.length === 32);
+if (!trusted.length) fail("no SIGNING_KEYS in crates/runtime/src/update.rs");
+const ownKey = createPublicKey(signingKey).export({ format: "der", type: "spki" }).subarray(-32);
+if (!trusted.some((key) => key.equals(ownKey))) fail(`${keyFile} is not one of the keys the runtime trusts`);
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 const LIMIT = Number(readFileSync(join(repo, "crates/runtime/src/fetch.rs"), "utf8").match(/pub const LIMIT: usize = (\d+) << 20;/)?.[1]) * 2 ** 20;
 if (!(LIMIT > 0)) fail("no LIMIT in crates/runtime/src/fetch.rs");
@@ -130,6 +142,7 @@ mkdirSync(join(out, "binaries"), { recursive: true });
 
 const plugins = {};
 const wasm_plugins = {};
+const sha256 = {};
 const listed = [];
 for (const entry of index) {
    if (typeof entry?.name !== "string" || !/^[a-z0-9_-]+$/i.test(entry.name)) fail(`index.json has an invalid entry ${JSON.stringify(entry)}`);
@@ -137,35 +150,45 @@ for (const entry of index) {
       const sealed = seal(need(join(options.plugins, `${entry.name}.wasm`), `${entry.name}.wasm`));
       writeFileSync(join(site, "plugins", `${entry.name}.wasm`), sealed);
       wasm_plugins[entry.name] = crc32(sealed);
+      sha256[`${entry.name}.wasm`] = sha(sealed);
    } else {
       const source = need(join(options.plugins, `${entry.name}.js`), `${entry.name}.js`);
       writeFileSync(join(site, "plugins", `${entry.name}.js`), source);
       plugins[entry.name] = crc32(source);
+      sha256[`${entry.name}.js`] = sha(source);
    }
    listed.push(entry);
 }
 writeFileSync(join(site, "plugins", "index.json"), JSON.stringify(listed, null, 2) + "\n");
 
 const launcher_crcs = { "velacord-windows-x86_64.exe": crc32(exe) };
+sha256["velacord-windows-x86_64.exe"] = sha(exe);
 if (macos) {
    const script = need(macScript, "velacord-macos.sh");
    copyFileSync(macScript, join(site, "plugins", "velacord-macos.sh"));
    launcher_crcs["velacord-macos.sh"] = crc32(script);
+   sha256["velacord-macos.sh"] = sha(script);
 }
 
 const loader_crcs = {};
 for (const [name, bytes] of binaries) {
    writeFileSync(join(out, "binaries", name), bytes);
    if (name.endsWith(".dll") || name.endsWith(".dylib")) loader_crcs[name] = crc32(bytes);
+   sha256[name] = sha(bytes);
 }
+writeFileSync(join(out, "binaries", "SHA256SUMS.txt"), [...binaries].map(([name, bytes]) => `${sha(bytes)}  ${name}\n`).join(""));
 
 const discord = JSON.parse(need(join(repo, "web", "discord.json"), "web/discord.json").toString("utf8"));
 if (!discord.desktop) fail("web/discord.json has no desktop versions");
 if (Object.keys(discord.loaders ?? {}).length) console.warn("web/discord.json maps Discord builds to older loaders, which this release does not carry; they are left out of version.json");
 copyFileSync(join(repo, "web", "discord.json"), join(site, "discord.json"));
 
-const version = { loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders: {} };
-writeFileSync(join(site, "version.json"), JSON.stringify(version, null, 2) + "\n");
+const version = { loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders: {}, sha256 };
+const manifest = Buffer.from(JSON.stringify(version, null, 2) + "\n");
+const signature = sign(null, manifest, signingKey);
+if (!verify(null, manifest, createPublicKey(signingKey), signature)) fail("the version.json signature does not verify");
+writeFileSync(join(site, "version.json"), manifest);
+writeFileSync(join(site, "version.sig"), signature.toString("base64") + "\n");
 writeFileSync(join(site, "release.json"), JSON.stringify({ tag, files: [...binaries.keys()].sort() }, null, 2) + "\n");
 
 if (options.site) {
@@ -181,4 +204,5 @@ const mb = (bytes) => `${(bytes / 2 ** 20).toFixed(1)} MB`;
 console.log(`Velacord ${loader}, release tag ${tag}`);
 console.log(`${Object.keys(wasm_plugins).length} sealed plugins, ${Object.keys(plugins).length} script plugins, site files ${mb(size(site))} in ${site}`);
 for (const [name, bytes] of binaries) console.log(`  ${basename(name)}  ${mb(bytes.length)}  crc ${crc32(bytes)}`);
+console.log(`version.json signed, ${Object.keys(sha256).length} SHA-256 hashes`);
 console.log(`Upload everything in ${join(out, "binaries")} to the ${tag} release of xMitzux/velacord-releases.`);

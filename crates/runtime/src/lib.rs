@@ -187,6 +187,8 @@ pub enum Error {
    Wasm(#[source] wasm::WasmError),
    #[error("{url}: the download is not UTF-8 text")]
    NotUtf8 { url: String },
+   #[error("{0}")]
+   Unverified(String),
    #[error(transparent)]
    Fetch(#[from] fetch::FetchError),
    #[error("update Velacord to {version} first, the site's plugins need it")]
@@ -652,6 +654,11 @@ pub fn wasm_decorate(decoration: Decoration, id: u64) -> Vec<Rendered> {
 }
 
 #[must_use]
+pub fn wasm_decorate_tried(decoration: Decoration, id: u64) -> (Vec<Rendered>, bool) {
+   wasm::decorations::render_tried(decoration, id)
+}
+
+#[must_use]
 pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
    wasm::decorations::render_one(decorator, id)
 }
@@ -969,7 +976,7 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
    add(name, bytes, file, None)
 }
 
-fn add(
+pub(crate) fn add(
    name: String,
    bytes: Vec<u8>,
    origin: &str,

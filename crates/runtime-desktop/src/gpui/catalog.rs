@@ -91,27 +91,43 @@ pub(super) fn render_tab(
    }
 
    let sources = repos::sources();
-   let cards = items
+   let matching: Vec<&Listed> = items
       .filter(|item| {
          ui.catalog_filter
             .is_none_or(|group| CatalogGroup::of(item) == group)
             && (matches_query(&item.name, Some(&item.description), &query)
                || matches_query(&phoenix_runtime::display::display_name(&item.name), None, &query))
       })
+      .collect();
+   let limit = super::plugins::shown_for(format!(
+      "catalog|{}|{}",
+      ui.catalog_filter.map_or(0, |group| group as u8 + 1),
+      query.trim()
+   ));
+   let left = matching.len().saturating_sub(limit);
+   let cards = matching
+      .iter()
+      .take(limit)
       .map(|item| {
          let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
          item_card(b, item, ours)
       })
       .collect();
-   b.push_div(
+   let root = b.push_div(
       root,
-      super::plugins::grid(
+      super::plugins::grid_counted(
          b,
          "Plugin catalog",
+         matching.len(),
          cards,
          "Nothing matches your search or filter.",
       ),
-   )
+   );
+   if left > 0 {
+      b.push_div(root, super::plugins::more_button(b, left))
+   } else {
+      root
+   }
 }
 
 fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {

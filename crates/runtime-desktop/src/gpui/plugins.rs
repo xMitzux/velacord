@@ -1,6 +1,12 @@
-use std::collections::{
-   BTreeSet,
-   HashSet,
+use std::{
+   collections::{
+      BTreeSet,
+      HashSet,
+   },
+   sync::{
+      Mutex,
+      PoisonError,
+   },
 };
 
 use phoenix_runtime::{
@@ -43,6 +49,37 @@ const INFO_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 
                         fill-rule=\"evenodd\" d=\"M12 2 A10 10 0 1 0 12 22 A10 10 0 1 0 12 2Z M12 \
                         3.8 A8.2 8.2 0 1 1 12 20.2 A8.2 8.2 0 1 1 12 3.8Z M10.9 10.5 H13.1 V17 \
                         H10.9Z M12 6.4 A1.35 1.35 0 1 0 12 9.1 A1.35 1.35 0 1 0 12 6.4Z\"/></svg>";
+
+const PAGE: usize = 40;
+
+static SHOWN: Mutex<(String, usize)> = Mutex::new((String::new(), PAGE));
+
+pub(super) fn shown_for(key: String) -> usize {
+   let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+   if shown.0 != key {
+      *shown = (key, PAGE);
+   }
+   shown.1
+}
+
+pub(super) fn show_more() {
+   SHOWN.lock().unwrap_or_else(PoisonError::into_inner).1 += PAGE;
+   crate::modal::force_redraw();
+}
+
+pub(super) fn more_button(b: &Builder, left: usize) -> RawDiv {
+   let mut row = b.h_row(0.0, false);
+   b.style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
+   let label = format!("Show {} more ({left} left)", left.min(PAGE));
+   b.push_button(
+      row,
+      "velacord-show-more",
+      &label,
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::ShowMore,
+   )
+}
 
 pub(super) struct Facts {
    pub(super) new:     bool,
@@ -205,12 +242,22 @@ pub(super) fn render_tab(
                .as_deref()
                .is_some_and(|author| matches_query(author, None, &query)))
    };
+   let matching: Vec<(&PluginInfo, &Facts)> = plugins
+      .iter()
+      .zip(&facts)
+      .filter(|(plugin, facts)| wanted(plugin, facts))
+      .collect();
+   let yours_total = matching.iter().filter(|(_, facts)| facts.yours).count();
+   let ours_total = matching.len() - yours_total;
+   let limit = shown_for(format!("plugins|{}|{}", ui.filter.label(), query.trim()));
+   let left = matching.len().saturating_sub(limit);
    let mut yours = Vec::new();
    let mut ours = Vec::new();
-   for (plugin, facts) in plugins.iter().zip(&facts) {
-      if !wanted(plugin, facts) {
-         continue;
-      }
+   let ordered = matching
+      .iter()
+      .filter(|(_, facts)| facts.yours)
+      .chain(matching.iter().filter(|(_, facts)| !facts.yours));
+   for (plugin, facts) in ordered.take(limit) {
       let drawn = card(b, plugin, facts);
       if facts.yours {
          yours.push(drawn);
@@ -218,16 +265,29 @@ pub(super) fn render_tab(
          ours.push(drawn);
       }
    }
+   let more = |root: RawDiv| {
+      if left > 0 {
+         b.push_div(root, more_button(b, left))
+      } else {
+         root
+      }
+   };
 
    let searching = !query.trim().is_empty();
    if ui.filter == PluginFilter::Yours {
       if yours.is_empty() && !searching {
          return b.push_div(root, yours_empty(b));
       }
-      return b.push_div(
+      return more(b.push_div(
          root,
-         grid(b, "Your plugins", yours, "None of your plugins match your search."),
-      );
+         grid_counted(
+            b,
+            "Your plugins",
+            yours_total,
+            yours,
+            "None of your plugins match your search.",
+         ),
+      ));
    }
    let empty = if plugins.is_empty() {
       "Open the plugin catalog to add some."
@@ -236,14 +296,17 @@ pub(super) fn render_tab(
    } else {
       "No plugins fit this filter right now."
    };
-   if yours.is_empty() {
-      return b.push_div(root, grid(b, "Plugins", ours, empty));
+   if yours_total == 0 {
+      return more(b.push_div(root, grid_counted(b, "Plugins", ours_total, ours, empty)));
    }
-   let root = b.push_div(root, grid(b, "Your plugins", yours, empty));
+   let root = b.push_div(root, grid_counted(b, "Your plugins", yours_total, yours, empty));
    if ours.is_empty() {
-      return root;
+      return more(root);
    }
-   b.push_div(root, grid(b, "Plugins that come with Velacord", ours, empty))
+   more(b.push_div(
+      root,
+      grid_counted(b, "Plugins that come with Velacord", ours_total, ours, empty),
+   ))
 }
 
 fn filter_row(b: &Builder, chosen: PluginFilter, shown: &[(PluginFilter, usize)]) -> RawDiv {
@@ -521,10 +584,21 @@ pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDi
 }
 
 pub(super) fn grid(b: &Builder, title: &str, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
+   let total = cards.len();
+   grid_counted(b, title, total, cards, empty)
+}
+
+pub(super) fn grid_counted(
+   b: &Builder,
+   title: &str,
+   total: usize,
+   cards: Vec<RawDiv>,
+   empty: &str,
+) -> RawDiv {
    const ALIGN_STRETCH: u8 = 6;
    let mut body = b.v_stack(10.0);
    if let Some(label) = b.text_line_weighted(
-      &format!("{title} ({})", cards.len()),
+      &format!("{title} ({total})"),
       b.theme.text,
       16.0,
       Some(600.0),

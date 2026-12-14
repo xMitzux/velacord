@@ -258,6 +258,21 @@ pub unsafe fn observe_app(app: *mut c_void) {
    }
 }
 
+pub fn app_on_this_thread() -> Option<*mut c_void> {
+   let (layout, app) = (LAYOUT.get()?, APP.get()?);
+   if app.thread != std::thread::current().id() {
+      return None;
+   }
+   let cell = ptr::with_exposed_provenance_mut::<usize>(app.cell);
+   unsafe {
+      let strong = cell.read();
+      if strong == 0 || strong == usize::MAX {
+         return None;
+      }
+      Some(cell.byte_add(layout.app.app_ptr).cast::<c_void>())
+   }
+}
+
 pub fn register(target: Target, entity: EntityId) {
    if APP.get().is_some() {
       queue().register(target, entity);
@@ -275,6 +290,20 @@ fn invalidate_with(enqueue: impl FnOnce(&mut Queue) -> Enqueue) -> bool {
       Enqueue::Unavailable => false,
       Enqueue::Coalesced => true,
       Enqueue::Post => post(wake, &mut queue),
+   }
+}
+
+pub fn retry_soon() {
+   if let Some(wake) = WAKE.get() {
+      let _ = wake.retry();
+   }
+}
+
+pub fn kick() {
+   let Some(wake) = WAKE.get() else { return };
+   let mut queue = queue();
+   if !mem::replace(&mut queue.wake_pending, true) {
+      post(wake, &mut queue);
    }
 }
 
@@ -419,6 +448,13 @@ fn drain() {
    };
    if app.thread != std::thread::current().id() {
       return;
+   }
+   #[cfg(x86_desktop)]
+   {
+      let rows = crate::members::rows_cache::flush();
+      if !rows.is_empty() {
+         queue().pending.extend(rows.into_iter().map(|(generation, idx)| EntityId { generation, idx }));
+      }
    }
 
    {

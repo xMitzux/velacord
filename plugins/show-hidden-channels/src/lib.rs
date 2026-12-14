@@ -3,8 +3,24 @@ use std::{
    collections::HashMap,
 };
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
+use exports::velacord::plugin::{
+   discord_write_handler::RequestVerdict,
+   rewrite_handler::Verdict,
+};
 use velacord::plugin::{
+   discord::{
+      Endpoint,
+      Interceptor,
+      Method,
+      Pattern,
+      Request,
+      Route,
+   },
+   discord_write::{
+      intercept_requests,
+      respond_locally,
+   },
+   entities::Body,
    gateway::{
       Filter,
       Payload,
@@ -23,7 +39,6 @@ use velacord::plugin::{
       enqueue,
       intercept,
    },
-   settings::request_restart,
    storage,
    stores::{
       Cell,
@@ -36,8 +51,12 @@ use velacord_sdk::Event;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const ADMINISTRATOR: u64 = 1 << 3;
 const MEMBER_OVERWRITE: u64 = 1;
+const OBFUSCATED: u64 = 1 << 17;
 const LOCK: &str = "🔒 ";
 const ORIGINAL_PREFIX: &str = "original:";
+const HIDDEN_NAME: &str = "___hidden___";
+const NO_ACCESS: &str = "No access";
+const LOCKED_TOPIC: &str = "Locked. Discord hides the name and messages of this channel from you.";
 const SHOWN_TYPES: [u64; 7] = [0, 2, 4, 5, 13, 15, 16];
 
 #[derive(velacord_sdk::Settings)]
@@ -66,6 +85,7 @@ enum Hook {
    Role,
    RoleDelete,
    Member,
+   Messages,
 }
 
 #[derive(Default, Clone)]
@@ -78,6 +98,7 @@ struct GuildInfo {
 #[derive(Default)]
 struct State {
    hooks:  Vec<Subscription>,
+   guards: Vec<Interceptor>,
    guilds: HashMap<u64, GuildInfo>,
    me:     Option<u64>,
 }
@@ -123,7 +144,8 @@ fn member_user(member: &Value) -> Option<u64> {
 }
 
 fn absorb_guild(guild: &Value, me: Option<u64>, extra_members: Vec<Value>) -> Option<u64> {
-   let id = id_of(guild.get("id"))?;
+   let id = id_of(guild.get("id"))
+      .or_else(|| id_of(guild.get("properties").and_then(|properties| properties.get("id"))))?;
    let owner = id_of(guild.get("properties").and_then(|properties| properties.get("owner_id")))
       .or_else(|| id_of(guild.get("owner_id")));
    let mut roles = list(guild.get("roles"));
@@ -233,31 +255,108 @@ fn remember_original(channel: u64, guild: u64, original: &str) {
    }
 }
 
-fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) {
+fn original_of(channel: u64) -> Option<Value> {
+   storage::get(&format!("{ORIGINAL_PREFIX}{channel}")).and_then(|json| Value::parse(&json))
+}
+
+fn opened_for(channel: &Value, me: u64) -> bool {
+   list(channel.get("permission_overwrites")).iter().any(|overwrite| {
+      id_of(overwrite.get("id")) == Some(me)
+         && overwrite.get("type").and_then(|kind| kind.unsigned()) == Some(MEMBER_OVERWRITE)
+         && id_of(overwrite.get("allow")).unwrap_or(0) & VIEW_CHANNEL != 0
+   })
+}
+
+fn shown_name(original: &str, options: &Options) -> String {
+   let plain = original.strip_prefix(LOCK).unwrap_or(original);
+   let plain = if plain == HIDDEN_NAME { NO_ACCESS } else { plain };
+   if options.mark_locked { format!("{LOCK}{plain}") } else { plain.to_owned() }
+}
+
+fn rename(channel: &Value, original: &str, options: &Options) -> bool {
+   let wanted = shown_name(original, options);
+   let current = channel.get("name").and_then(|name| name.text()).unwrap_or_default();
+   if current == wanted {
+      return false;
+   }
+   channel.set("name", &quoted(&wanted));
+   true
+}
+
+fn unveil(channel: &Value) -> bool {
+   let flags = channel.get("flags").and_then(|flags| flags.unsigned()).unwrap_or(0);
+   let mut changed = false;
+   if flags & OBFUSCATED != 0 {
+      channel.set("flags", &(flags & !OBFUSCATED).to_string());
+      changed = true;
+   }
+   if channel.get("topic").and_then(|topic| topic.text()).as_deref() != Some(LOCKED_TOPIC) {
+      channel.set("topic", &quoted(LOCKED_TOPIC));
+      changed = true;
+   }
+   if channel.get("last_message_id").is_some_and(|last| last.kind() != JsonKind::Null) {
+      channel.set("last_message_id", "null");
+      changed = true;
+   }
+   changed
+}
+
+fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) -> bool {
    let kind = channel.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0);
    if !SHOWN_TYPES.contains(&kind) {
-      return;
+      return false;
    }
    let Some(id) = id_of(channel.get("id")) else {
-      return;
+      return false;
    };
+   if let Some(original) = original_of(id)
+      && opened_for(channel, me)
+   {
+      let name = original.get("name").and_then(|name| name.text()).unwrap_or_default();
+      let renamed = rename(channel, &name, options);
+      return unveil(channel) || renamed;
+   }
    let overwrites = list(channel.get("permission_overwrites"));
    match can_view(guild, me, &overwrites) {
       Some(false) => {},
       Some(true) => {
          storage::delete(&format!("{ORIGINAL_PREFIX}{id}"));
-         return;
+         return false;
       },
-      None => return,
+      None => return false,
    }
    remember_original(id, guild, &channel.to_text());
    channel.set("permission_overwrites", &opened_overwrites(&overwrites, me));
-   if options.mark_locked {
-      let name = channel.get("name").and_then(|name| name.text()).unwrap_or_default();
-      if !name.starts_with(LOCK) {
-         channel.set("name", &quoted(&format!("{LOCK}{name}")));
+   let name = channel.get("name").and_then(|name| name.text()).unwrap_or_default();
+   rename(channel, &name, options);
+   unveil(channel);
+   true
+}
+
+async fn open_cached(options: &Options) -> usize {
+   let Some(me) = me() else {
+      return 0;
+   };
+   let Ok(rows) = sql("SELECT CAST(v AS TEXT) FROM channels".to_owned(), Vec::new()).await else {
+      write(Level::Warn, "show-hidden-channels: could not read the cached channels");
+      return 0;
+   };
+   let mut opened = 0;
+   for row in &rows.rows {
+      let Some(Cell::Text(json)) = row.first() else {
+         continue;
+      };
+      let Some(channel) = Value::parse(json) else {
+         continue;
+      };
+      let Some(guild) = id_of(channel.get("guild_id")) else {
+         continue;
+      };
+      if open_channel(&channel, guild, me, options) && enqueue(Event::ChannelUpdate.name(), &channel.to_text()).is_ok() {
+         opened += 1;
       }
    }
+   opened
 }
 
 fn open_guild_channels(guild: &Value, id: u64, me: u64, options: &Options) {
@@ -329,6 +428,60 @@ async fn seed_from_cache() {
    }
 }
 
+fn hidden_target(path: &str) -> Option<(u64, String)> {
+   let bare = path.split(['?', '#']).next().unwrap_or(path);
+   let rest = bare.trim_start_matches('/').strip_prefix("channels/")?;
+   let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+   let channel = id.parse::<u64>().ok()?;
+   storage::get(&format!("{ORIGINAL_PREFIX}{channel}"))?;
+   Some((channel, tail.trim_end_matches('/').to_owned()))
+}
+
+fn iso_time(millis: u64) -> String {
+   let secs = millis / 1000;
+   let days = secs / 86_400;
+   let day_secs = secs % 86_400;
+   let z = days + 719_468;
+   let era = z / 146_097;
+   let doe = z - era * 146_097;
+   let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+   let mp = (5 * doy + 2) / 153;
+   let day = doy - (153 * mp + 2) / 5 + 1;
+   let month = if mp < 10 { mp + 3 } else { mp - 9 };
+   let year = yoe + era * 400 + u64::from(month <= 2);
+   format!(
+      "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00",
+      day_secs / 3_600,
+      day_secs / 60 % 60,
+      day_secs % 60,
+      millis % 1000
+   )
+}
+
+fn lock_message(channel: u64) -> String {
+   let created = (channel >> 22) + 1_420_070_400_000;
+   let description = "Discord hides this channel from you. Its name, topic and messages never reach your \
+                      client, so there is nothing to read here.\\n\\nVelacord did not ask Discord for anything \
+                      in this channel.";
+   format!(
+      concat!(
+         "[{{\"id\":\"{c}\",\"channel_id\":\"{c}\",\"type\":0,\"content\":\"\",",
+         "\"webhook_id\":\"{c}\",",
+         "\"author\":{{\"id\":\"{c}\",\"username\":\"Velacord\",\"global_name\":null,",
+         "\"discriminator\":\"0000\",\"avatar\":null,\"bot\":true,\"public_flags\":0}},",
+         "\"embeds\":[{{\"type\":\"rich\",\"title\":\"🔒 Locked channel\",\"description\":\"{d}\",",
+         "\"color\":9133302}}],",
+         "\"attachments\":[],\"mentions\":[],\"mention_roles\":[],\"components\":[],",
+         "\"pinned\":false,\"mention_everyone\":false,\"tts\":false,\"flags\":0,",
+         "\"timestamp\":\"{t}\",\"edited_timestamp\":null}}]"
+      ),
+      c = channel,
+      d = description,
+      t = iso_time(created),
+   )
+}
+
 fn restore_all() -> usize {
    let mut restored = 0;
    for key in storage::keys().into_iter().filter(|key| key.starts_with(ORIGINAL_PREFIX)) {
@@ -347,9 +500,10 @@ struct ShowHiddenChannels;
 #[velacord_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite],
+   grants: [rewrite, discord_write],
+   min_velacord: "2026.12.14.1606",
    description: "Shows the channels a server hides from you, marked with a lock, so you know they exist",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -379,9 +533,46 @@ impl Plugin for ShowHiddenChannels {
          .into_iter()
          .filter_map(|(tag, event)| intercept(tag.into(), event, all()).ok()),
       );
-      STATE.with_borrow_mut(|state| state.hooks = hooks);
+      let guards = vec![intercept_requests(Hook::Messages.into(), &Route {
+         method:   None,
+         endpoint: Endpoint::Path(Pattern {
+            prefix: "/channels/".to_owned(),
+            suffix: None,
+         }),
+      })];
+      STATE.with_borrow_mut(|state| {
+         state.hooks = hooks;
+         state.guards = guards;
+      });
       seed_from_cache().await;
+      let options = Options::load();
+      if options.show_hidden {
+         let opened = open_cached(&options).await;
+         write(Level::Info, &format!("show-hidden-channels: opened {opened} hidden channels"));
+      }
       Ok(())
+   }
+
+   fn discord_request(_tag: Hook, request: Request, _body: &Body) -> RequestVerdict {
+      let Some((channel, rest)) = hidden_target(&request.path) else {
+         return RequestVerdict::Keep;
+      };
+      if !Options::load().show_hidden {
+         return RequestVerdict::Keep;
+      }
+      if request.method == Method::Get {
+         let paging = request
+            .query
+            .iter()
+            .any(|(key, _)| matches!(key.as_str(), "before" | "after" | "around"));
+         match rest.as_str() {
+            "messages" if !paging => respond_locally(200, &lock_message(channel)),
+            "messages" | "pins" => respond_locally(200, "[]"),
+            "messages/pins" => respond_locally(200, r#"{"items":[],"has_more":false}"#),
+            _ => {},
+         }
+      }
+      RequestVerdict::Drop
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
@@ -423,6 +614,7 @@ impl Plugin for ShowHiddenChannels {
                });
             }
          },
+         Hook::Messages => {},
          Hook::Member => {
             let guild = id_of(json.get("guild_id"));
             if let (Some(guild), Some(me)) = (guild, me())
@@ -439,8 +631,13 @@ impl Plugin for ShowHiddenChannels {
    async fn setting_changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::ShowHidden if options.show_hidden => {
-            request_restart();
-            toast("Restart Discord to show hidden channels again");
+            seed_from_cache().await;
+            let opened = open_cached(&options).await;
+            if opened == 1 {
+               toast("1 hidden channel is shown");
+            } else {
+               toast(&format!("{opened} hidden channels are shown"));
+            }
          },
          OptionsKey::ShowHidden => {
             let restored = restore_all();
@@ -452,10 +649,10 @@ impl Plugin for ShowHiddenChannels {
                toast(&format!("{restored} hidden channels are hidden again"));
             }
          },
-         OptionsKey::MarkLocked => {
-            request_restart();
-            toast("Restart Discord to update the channel names");
+         OptionsKey::MarkLocked if options.show_hidden => {
+            open_cached(&options).await;
          },
+         OptionsKey::MarkLocked => {},
       }
    }
 }

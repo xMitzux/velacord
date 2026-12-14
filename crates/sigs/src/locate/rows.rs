@@ -1181,3 +1181,26 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
       _ => None,
    }
 }
+
+const LIST_ROW: [&[u8]; 2] = [b"leyline::gpui_fields::ListRow", b"mana_html::gpui_fields::ListRow"];
+const LIST_ROW_LOADS: usize = 4;
+
+pub fn list_row(ix: &Index<'_>) -> Found<usize> {
+   let mut counts = std::collections::HashMap::<usize, usize>::new();
+   for name in LIST_ROW {
+      for hit in ix.text(name) {
+         for (site, _) in ix.loads_of(hit..hit + 1) {
+            if let Some(func) = ix.function(site) {
+               *counts.entry(func.start).or_default() += 1;
+            }
+         }
+      }
+   }
+   let most = counts.values().copied().max().unwrap_or(0);
+   let found = if most >= LIST_ROW_LOADS {
+      counts.into_iter().filter(|&(_, count)| count == most).map(|(start, _)| start).collect()
+   } else {
+      Vec::new()
+   };
+   crate::only(found, "leyline ListRow build")
+}

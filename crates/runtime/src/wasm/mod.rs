@@ -194,6 +194,7 @@ pub struct Shared {
    storage:     PathBuf,
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
+   answer:      Mutex<Option<(u16, Vec<u8>)>>,
 }
 
 pub struct Exports {
@@ -624,6 +625,7 @@ impl Host {
             stored:      imports::stored(&storage),
             storage,
             io:          Mutex::default(),
+            answer:      Mutex::new(None),
          }),
          bytes: bytes.into(),
          header,
