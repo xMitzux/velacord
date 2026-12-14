@@ -13,6 +13,52 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct MemberGroup {
+   pub header: usize,
+   pub theme:  usize,
+   pub slot:   isize,
+}
+
+pub fn member_group(ix: &Index<'_>, colors: usize) -> Found<MemberGroup> {
+   if ix.isa == Isa::Aarch64 {
+      return Err("arm64 not supported yet".to_owned());
+   }
+   let label = ix.literal(b"CHANNEL_MEMBERS_A11Y_LABEL");
+   let plural = ix.literal(b"{title}, {count, plural");
+   let Some(getter) = ix.function(colors).and_then(|func| {
+      func.steps().iter().find_map(|step| match step.op {
+         Op::Call(target) => Some(target),
+         _ => None,
+      })
+   }) else {
+      return Err("theme getter not found".to_owned());
+   };
+   let mut found = Vec::new();
+   for func in label.iter().filter(|func| plural.iter().any(|other| other.start == func.start)) {
+      let steps = func.steps();
+      let Some(theme) = steps.iter().find_map(|step| match step.op {
+         Op::Call(target) => Some(target),
+         _ => None,
+      }) else {
+         continue;
+      };
+      if theme != getter {
+         continue;
+      }
+      let slot = steps.iter().find_map(|step| match step.op {
+         Op::Load { size: 4, offset, .. } if (0x100..0x2000).contains(&offset) => Some(offset),
+         _ => None,
+      });
+      if let Some(slot) = slot {
+         found.push(MemberGroup { header: func.start, theme, slot });
+      }
+   }
+   found.sort();
+   found.dedup();
+   only(found, "member list group header")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ComposerMention {
    pub user:   usize,
    pub colors: usize,

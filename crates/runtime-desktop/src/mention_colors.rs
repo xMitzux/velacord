@@ -2,11 +2,16 @@ use std::{
    cell::Cell,
    collections::HashMap,
    sync::{
+      Condvar,
       LazyLock,
       Mutex,
       OnceLock,
       PoisonError,
       mpsc,
+   },
+   time::{
+      Duration,
+      Instant,
    },
 };
 
@@ -14,6 +19,8 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::mention_color::{
    ComposerMention,
+   MemberGroup,
+   member_group,
    composer_mention,
    LINK_BYTES,
    LINK_ID,
@@ -62,6 +69,8 @@ static PAIR: OnceLock<PairFn> = OnceLock::new();
 static USER_MENTION: OnceLock<UserMentionFn> = OnceLock::new();
 static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+static SETTLED: Condvar = Condvar::new();
+const HEADER_WAIT: Duration = Duration::from_millis(25);
 
 thread_local! {
    static LAST: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
@@ -101,7 +110,95 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = RGB.set(unsafe { std::mem::transmute::<usize, RgbFn>(found.rgb) });
    let _ = LAYOUT.set(found);
    log::info!("mention colors: hooked @ {:#x}, spans @ {:#x}", found.func, found.span_at);
+   install_groups(image, ix);
    install_composer(image, ix);
+}
+
+
+
+type GroupFn =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type ThemeFn = unsafe extern "C" fn(usize) -> usize;
+
+static GROUP: OnceLock<GroupFn> = OnceLock::new();
+static GROUP_LAYOUT: OnceLock<MemberGroup> = OnceLock::new();
+
+fn install_groups(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let colors = match crate::located::get("mention_color::composer", || composer_mention(ix)) {
+      Ok(found) => found.colors,
+      Err(err) => {
+         log::warn!("mention colors: member groups: {err}");
+         return;
+      },
+   };
+   let found = match crate::located::get("mention_color::member_header", || member_group(ix, colors)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("mention colors: member groups: {err}");
+         return;
+      },
+   };
+   let Some(original) = (unsafe {
+      crate::hook::<GroupFn>(image, found.header, group_detour as *const () as usize, "mention colors: group hook failed")
+   }) else {
+      return;
+   };
+   let _ = GROUP.set(original);
+   let _ = GROUP_LAYOUT.set(found);
+   log::info!("mention colors: member groups hooked @ {:#x}", found.header);
+}
+
+unsafe fn header_slot(cx: usize) -> Option<*mut u32> {
+   let layout = GROUP_LAYOUT.get()?;
+   let theme = unsafe { std::mem::transmute::<usize, ThemeFn>(layout.theme)(cx) };
+   if theme == 0 {
+      return None;
+   }
+   let tag: usize = unsafe { read(theme, 0x10) };
+   let base: usize = unsafe { read(theme, 0x18) };
+   if base == 0 {
+      return None;
+   }
+   let colors = match tag {
+      0 => base,
+      1 => base + 0x70,
+      _ => base + 0x10,
+   };
+   Some((colors as isize + layout.slot) as *mut u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn group_detour(
+   title: usize,
+   len: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+   a8: usize,
+   a9: usize,
+   a10: usize,
+   a11: usize,
+   cx: usize,
+) -> usize {
+   let original = GROUP.get().copied().expect("member group original");
+   let role = (title != 0 && (1..=20).contains(&len))
+      .then(|| unsafe { std::slice::from_raw_parts(title as *const u8, len) })
+      .and_then(|bytes| std::str::from_utf8(bytes).ok())
+      .and_then(|text| text.parse::<u64>().ok());
+   let color = role.filter(|_| active()).and_then(color_now);
+   let slot = color.and_then(|_| unsafe { header_slot(cx) });
+   let (Some(color), Some(slot)) = (color, slot) else {
+      return unsafe { original(title, len, a3, a4, a5, a6, a7, a8, a9, a10, a11, cx) };
+   };
+   unsafe {
+      let saved = slot.read_unaligned();
+      slot.write_unaligned(((color & 0x00FF_FFFF) << 8) | 0xFF);
+      let result = original(title, len, a3, a4, a5, a6, a7, a8, a9, a10, a11, cx);
+      slot.write_unaligned(saved);
+      result
+   }
 }
 
 fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -127,6 +224,10 @@ fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) 
    log::info!("mention colors: composer hooked @ {:#x}, colors @ {:#x}", found.user, found.colors);
 }
 
+fn redraw() {
+   crate::accessories::redraw();
+}
+
 fn active() -> bool {
    phoenix_runtime::wasm_decorates(Decoration::MentionName)
 }
@@ -141,7 +242,7 @@ pub fn redecorate(user: Option<u64>) {
          None => cache.clear(),
       }
    }
-   crate::accessories::redraw();
+   redraw();
 }
 
 fn worker() -> Option<&'static mpsc::Sender<u64>> {
@@ -176,8 +277,9 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
             changed |= color.is_some();
          }
       }
+      SETTLED.notify_all();
       if changed {
-         crate::accessories::redraw();
+         redraw();
       }
    }
 }
@@ -198,6 +300,26 @@ fn color_of(user: u64) -> Option<u32> {
       let _ = tx.send(user);
    }
    None
+}
+
+fn color_now(id: u64) -> Option<u32> {
+   if let Some(color) = color_of(id) {
+      return Some(color);
+   }
+   let deadline = Instant::now() + HEADER_WAIT;
+   let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+   loop {
+      match cache.get(&id) {
+         Some(Entry::Pending) => {},
+         Some(Entry::Ready(color)) => return *color,
+         None => return None,
+      }
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+         return None;
+      }
+      cache = SETTLED.wait_timeout(cache, left).unwrap_or_else(PoisonError::into_inner).0;
+   }
 }
 
 unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
