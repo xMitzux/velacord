@@ -155,6 +155,14 @@ impl Guest {
       self.register_action(tag, from_wit(target), action)
    }
 
+   pub(crate) fn add_role_row(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::Role, action)
+   }
+
    pub(crate) fn add_gif_action(
       &mut self,
       tag: u32,
@@ -442,7 +450,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
    match target {
       MenuTarget::User => Some(ui::MenuTarget::User),
       MenuTarget::Channel => Some(ui::MenuTarget::Channel),
-      MenuTarget::Guild => Some(ui::MenuTarget::Guild),
+      MenuTarget::Guild | MenuTarget::Role => Some(ui::MenuTarget::Guild),
       MenuTarget::Message => None,
    }
 }

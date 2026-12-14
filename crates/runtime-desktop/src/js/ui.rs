@@ -872,6 +872,7 @@ fn build_menu_context<'js>(
       MenuTarget::User => ("user", "userId"),
       MenuTarget::Channel => ("channel", "channelId"),
       MenuTarget::Guild => ("guild", "guildId"),
+      MenuTarget::Role => ("role", "roleId"),
       MenuTarget::Message => ("message", "messageId"),
    };
    arg.set("target", kind)?;

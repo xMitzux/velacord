@@ -2775,6 +2775,14 @@ impl ui::Host for Guest {
       self.add_menu_row(tag, target, action)
    }
 
+   fn add_role_action(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_role_row(tag, action)
+   }
+
    fn add_gif_action(
       &mut self,
       tag: u32,

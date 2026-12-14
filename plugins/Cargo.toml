@@ -20,6 +20,7 @@ members  = [
   "avatar-history",
   "away-presence",
   "back-to-mention",
+  "better-role-context",
   "better-sessions",
   "bigger-stream-preview",
   "birthday-book",

@@ -532,6 +532,7 @@ pub enum MenuTarget {
    User,
    Channel,
    Guild,
+   Role,
 }
 
 #[derive(Clone, Debug)]

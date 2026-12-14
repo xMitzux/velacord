@@ -280,6 +280,7 @@ interface ui {
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   add-role-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
    add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;

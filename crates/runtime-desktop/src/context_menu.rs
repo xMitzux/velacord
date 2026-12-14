@@ -155,6 +155,7 @@ pub fn supports(target: MenuTarget) -> bool {
       MenuTarget::User => TARGET_ORIG[0].get().is_some(),
       MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
+      MenuTarget::Role => ROLE_OPEN.get().is_some(),
    }
 }
 
@@ -168,6 +169,7 @@ pub enum Target {
    User(u64),
    Channel(u64),
    Guild(u64),
+   Role(u64),
 }
 
 impl Target {
@@ -177,17 +179,22 @@ impl Target {
          Self::User(_) => MenuTarget::User,
          Self::Channel(_) => MenuTarget::Channel,
          Self::Guild(_) => MenuTarget::Guild,
+         Self::Role(_) => MenuTarget::Role,
       }
    }
 
    const fn id(self) -> u64 {
       match self {
-         Self::Message { id, .. } | Self::User(id) | Self::Channel(id) | Self::Guild(id) => id,
+         Self::Message { id, .. }
+         | Self::User(id)
+         | Self::Channel(id)
+         | Self::Guild(id)
+         | Self::Role(id) => id,
       }
    }
 }
 
-const KINDS: usize = 4;
+const KINDS: usize = 5;
 
 const fn slot(kind: MenuTarget) -> usize {
    match kind {
@@ -195,6 +202,7 @@ const fn slot(kind: MenuTarget) -> usize {
       MenuTarget::User => 1,
       MenuTarget::Channel => 2,
       MenuTarget::Guild => 3,
+      MenuTarget::Role => 4,
    }
 }
 
@@ -219,6 +227,7 @@ pub enum Owner {
 }
 
 static ACTIVE_COUNT: [AtomicUsize; KINDS] = [
+   AtomicUsize::new(0),
    AtomicUsize::new(0),
    AtomicUsize::new(0),
    AtomicUsize::new(0),
@@ -426,7 +435,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                });
                let message = match click.target {
                   Target::Message { id, channel } => Some((id, channel)),
-                  Target::User(_) | Target::Channel(_) | Target::Guild(_) => None,
+                  Target::User(_) | Target::Channel(_) | Target::Guild(_) | Target::Role(_) => None,
                };
                match (owner, message) {
                   (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
@@ -656,6 +665,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.layout,
    );
    install_target_menus(image, ix);
+   install_role_menu(image, ix);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1607,4 +1617,84 @@ fn press_item(
    }
    unsafe { (*vec).len = 0 };
    true
+}
+
+type RoleOpenFn = unsafe extern "C" fn(usize, usize, f32, f32, *mut RawMenuVec, usize) -> usize;
+
+static ROLE_OPEN: OnceLock<RoleOpenFn> = OnceLock::new();
+const MOST_ROLE_DIGITS: usize = 20;
+
+fn install_role_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("menu::role_menu", || phoenix_sigs::locate::role_menu::role_menu(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, no rows on roles");
+         return;
+      },
+   };
+   if let Some(original) = unsafe {
+      crate::hook_call::<RoleOpenFn>(
+         image,
+         found.opened,
+         role_opened as *const () as usize,
+         "desktop context menu: role menu hook failed",
+      )
+   } {
+      let _ = ROLE_OPEN.set(original);
+      log::info!("desktop context menu: hooked the role menu @ {:#x}", found.opened);
+   }
+}
+
+unsafe fn role_of(syms: &MenuSymbols, vec: *const RawMenuVec) -> Option<u64> {
+   unsafe {
+      let vec = &*vec;
+      if vec.len == 0 || vec.ptr.is_null() {
+         return None;
+      }
+      let item = vec.ptr.cast::<u8>();
+      if ptr::read_unaligned(item.cast::<u64>()) != syms.layout.action_tag {
+         return None;
+      }
+      let rc = ptr::read_unaligned(item.add(syms.layout.on_click).cast::<*const u8>());
+      if rc.is_null() {
+         return None;
+      }
+      let words = ptr::read_unaligned(rc.add(16).cast::<[usize; 3]>());
+      let text = words.iter().position(|&word| word > 0xFFFF)?;
+      let len = words
+         .iter()
+         .enumerate()
+         .filter(|&(at, _)| at != text)
+         .map(|(_, &word)| word)
+         .min()?;
+      if len == 0 || len > MOST_ROLE_DIGITS {
+         return None;
+      }
+      let bytes = std::slice::from_raw_parts(words[text] as *const u8, len);
+      std::str::from_utf8(bytes).ok()?.parse().ok()
+   }
+}
+
+unsafe extern "C" fn role_opened(
+   window: usize,
+   menu: usize,
+   x: f32,
+   y: f32,
+   items: *mut RawMenuVec,
+   extra: usize,
+) -> usize {
+   let Some(&original) = ROLE_OPEN.get() else {
+      return 0;
+   };
+   if !items.is_null()
+      && active(MenuTarget::Role) > 0
+      && let Some(syms) = MENU_SYMS.get()
+   {
+      let _ = std::panic::catch_unwind(|| {
+         if let Some(role) = unsafe { role_of(syms, items) } {
+            append_plugin_actions(syms, items, Target::Role(role));
+         }
+      });
+   }
+   unsafe { original(window, menu, x, y, items, extra) }
 }
