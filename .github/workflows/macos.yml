@@ -13,21 +13,11 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.arch }}
+    name: arm64 + x86_64
     runs-on: macos-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     env:
       VELACORD_VERSION: ${{ inputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
-      TARGET: ${{ matrix.target }}
-      ARCH: ${{ matrix.arch }}
     steps:
       - name: Check the version
         run: |
@@ -42,42 +32,40 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: macos-both
 
       - name: Build
         run: |
           export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
-          cargo build --locked --release --target "$TARGET" -p phoenix-loader
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --locked --release --target "$target" -p phoenix-loader
+          done
 
       - name: Sign and name
         run: |
-          lib="target/$TARGET/release/libphoenix.dylib"
-          if ! LC_ALL=C grep -aq "phoenix-version:$VELACORD_VERSION;" "$lib"; then
-            echo "$lib does not carry phoenix-version:$VELACORD_VERSION;" >&2
-            exit 1
-          fi
           mkdir -p out
-          cp "$lib" "out/libphoenix-macos-$ARCH.dylib"
-          codesign --force --sign - "out/libphoenix-macos-$ARCH.dylib"
-          file "out/libphoenix-macos-$ARCH.dylib"
+          for pair in arm64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            lib="target/$target/release/libphoenix.dylib"
+            if ! LC_ALL=C grep -aq "phoenix-version:$VELACORD_VERSION;" "$lib"; then
+              echo "$lib does not carry phoenix-version:$VELACORD_VERSION;" >&2
+              exit 1
+            fi
+            cp "$lib" "out/libphoenix-macos-$arch.dylib"
+            codesign --force --sign - "out/libphoenix-macos-$arch.dylib"
+            file "out/libphoenix-macos-$arch.dylib"
+          done
           ls -l out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: libphoenix-macos-${{ matrix.arch }}
-          path: out/libphoenix-macos-${{ matrix.arch }}.dylib
-          if-no-files-found: error
-
-  merge:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/upload-artifact/merge@v4
-        with:
           name: velacord-macos
-          pattern: libphoenix-macos-*
-          delete-merged: true
+          path: |
+            out/libphoenix-macos-arm64.dylib
+            out/libphoenix-macos-x86_64.dylib
+          if-no-files-found: error
