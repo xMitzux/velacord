@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "dm-stats"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "message-vault"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "spotify-controls"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2880,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "user-messages-pronouns"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]

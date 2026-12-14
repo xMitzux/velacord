@@ -186,7 +186,7 @@ struct UserMessagesPronouns;
    tags: Hook,
    grants: [discord_read],
    description: "Shows people's pronouns next to their name in chat, not only on their profile",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -223,7 +223,7 @@ impl Plugin for UserMessagesPronouns {
       }
       Some(Rendered {
          pieces: vec![Piece {
-            text:  format!("• {pronouns}"),
+            text:  pronouns,
             color: Some(MUTED),
             icons: Vec::new(),
          }],
