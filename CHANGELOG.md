@@ -2,6 +2,23 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 6 (2026.12.14.1605)
+
+### New
+- **WhoReacted:** shows the avatars of the people who reacted, right under the reactions.
+- **VolumeBooster:** turn the user and stream volume up past 200%. The volume is remembered for every person.
+- **BetterRoleContext:** right click a role to copy its color or look at its icon.
+
+### Improved
+- Plugin panels like Spotify Controls and the account buttons now sit inside the user panel, under the voice buttons, or above your profile when you are not in a call.
+- **Spotify Controls:** play, pause, shuffle and repeat react the moment you click, and the progress bar moves smoothly.
+- **Message Vault** and **DM Stats** have a cleaner look. Saved images in Message Vault load much faster and open with a click.
+- Plugins use less memory. With all plugins on, Discord needs about 100 MB less.
+- Pictures in plugins have rounded corners everywhere.
+
+### Removed
+- **CallTimer:** Discord already shows how long you are in a call.
+
 ## Beta, Update 5 (2026.12.14.0835)
 
 ### New
