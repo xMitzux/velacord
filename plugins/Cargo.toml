@@ -176,6 +176,7 @@ members  = [
   "media-stats",
   "member-count",
   "member-insights",
+  "mention-avatars",
   "mention-stats",
   "message-cleaner",
   "message-collections",

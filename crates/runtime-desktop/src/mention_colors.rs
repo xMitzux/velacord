@@ -19,8 +19,11 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::mention_color::{
    ComposerMention,
+   ITEM_BYTES,
    MemberGroup,
+   MentionAvatar,
    member_group,
+   mention_avatar,
    composer_mention,
    LINK_BYTES,
    LINK_ID,
@@ -55,10 +58,16 @@ type RgbFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
 const MAX_ENTRIES: usize = 8192;
 const MAX_LINKS: usize = 4096;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+struct Look {
+   tint:   Option<u32>,
+   avatar: Option<std::sync::Arc<str>>,
+}
+
+#[derive(Clone)]
 enum Entry {
    Pending,
-   Ready(Option<u32>),
+   Ready(Look),
 }
 
 static ORIGINAL: OnceLock<ColorFn> = OnceLock::new();
@@ -112,6 +121,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("mention colors: hooked @ {:#x}, spans @ {:#x}", found.func, found.span_at);
    install_groups(image, ix);
    install_composer(image, ix);
+   install_avatars(image, ix);
 }
 
 
@@ -268,13 +278,17 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
          if !active() {
             break;
          }
-         let color = phoenix_runtime::wasm_decorate(Decoration::MentionName, user)
+         let rendered = phoenix_runtime::wasm_decorate(Decoration::MentionName, user);
+         let tint = rendered.iter().find_map(|rendered| rendered.tint);
+         let avatar = rendered
             .iter()
-            .find_map(|rendered| rendered.tint);
+            .flat_map(|rendered| &rendered.pieces)
+            .flat_map(|piece| &piece.icons)
+            .find_map(|glyph| glyph.uri.as_deref().map(std::sync::Arc::<str>::from));
          let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
          if matches!(cache.get(&user), Some(Entry::Pending)) {
-            cache.insert(user, Entry::Ready(color));
-            changed |= color.is_some();
+            changed |= tint.is_some() || avatar.is_some();
+            cache.insert(user, Entry::Ready(Look { tint, avatar }));
          }
       }
       SETTLED.notify_all();
@@ -285,9 +299,17 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
 }
 
 fn color_of(user: u64) -> Option<u32> {
+   look_of(user).and_then(|look| look.tint)
+}
+
+fn avatar_of(user: u64) -> Option<std::sync::Arc<str>> {
+   look_of(user).and_then(|look| look.avatar)
+}
+
+fn look_of(user: u64) -> Option<Look> {
    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
    match cache.get(&user) {
-      Some(Entry::Ready(color)) => return *color,
+      Some(Entry::Ready(look)) => return Some(look.clone()),
       Some(Entry::Pending) => return None,
       None => {},
    }
@@ -311,7 +333,7 @@ fn color_now(id: u64) -> Option<u32> {
    loop {
       match cache.get(&id) {
          Some(Entry::Pending) => {},
-         Some(Entry::Ready(color)) => return *color,
+         Some(Entry::Ready(look)) => return look.tint,
          None => return None,
       }
       let left = deadline.saturating_duration_since(Instant::now());
@@ -326,19 +348,27 @@ unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
    unsafe { ((base + offset) as *const T).read_unaligned() }
 }
 
-unsafe fn mentioned_user(model: usize, pos: usize) -> Option<u64> {
+unsafe fn link_at(model: usize, pos: usize, wanted: u32) -> Option<usize> {
    let list: usize = unsafe { read(model, LINKS_PTR) };
    let len: usize = unsafe { read(model, LINKS_LEN) };
    if list == 0 || len > MAX_LINKS {
       return None;
    }
-   (0..len).find_map(|index| {
-      let link = list + index * LINK_BYTES;
+   (0..len).map(|index| list + index * LINK_BYTES).find(|&link| {
       let start: usize = unsafe { read(link, 0) };
       let end: usize = unsafe { read(link, 8) };
       let tag: u32 = unsafe { read(link, LINK_TAG) };
-      (start <= pos && pos < end && tag == USER_LINK).then(|| unsafe { read::<u64>(link, LINK_ID) })
+      start <= pos && pos < end && tag == wanted
    })
+}
+
+unsafe fn mentioned_user(model: usize, pos: usize) -> Option<u64> {
+   unsafe { link_at(model, pos, USER_LINK) }.map(|link| unsafe { read::<u64>(link, LINK_ID) })
+}
+
+unsafe fn mentioned_role(model: usize, pos: usize) -> Option<u64> {
+   let link = unsafe { link_at(model, pos, ROLE_LINK) }?;
+   Some(unsafe { read::<u64>(link, ROLE_ID) }).filter(|id| *id > 1 << 32)
 }
 
 unsafe extern "C" fn detour(
@@ -447,4 +477,106 @@ unsafe extern "C" fn span_at_detour(out: *mut u8, model: *const u8, pos: usize) 
    let original = SPAN_AT.get().copied().expect("mention colors span original");
    LAST.with(|last| last.set((out as usize, model as usize, pos)));
    unsafe { original(out, model, pos) }
+}
+
+type ExtrasFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize) -> *mut u8;
+type InlineFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
+type SourceFn = unsafe extern "C" fn(*mut u8, *mut [usize; 3], u8, f32) -> *mut u8;
+type ScaleFn = unsafe extern "C" fn(f32) -> f32;
+type ConvertFn = unsafe extern "C" fn(*mut u8, *mut [usize; 3]) -> *mut u8;
+
+const BUILDER_BYTES: usize = 168;
+const ROLE_LINK: u32 = 7;
+const ROLE_ID: usize = 32;
+const AVATAR_ID: &str = "mention-avatar";
+
+static EXTRAS: OnceLock<ExtrasFn> = OnceLock::new();
+static AVATAR_LAYOUT: OnceLock<MentionAvatar> = OnceLock::new();
+
+fn install_avatars(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("mention_color::avatar_extras", || mention_avatar(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("mention colors: avatars: {err}");
+         return;
+      },
+   };
+   let Some(original) = (unsafe {
+      crate::hook::<ExtrasFn>(image, found.extras, extras_detour as *const () as usize, "mention colors: avatar hook failed")
+   }) else {
+      return;
+   };
+   let _ = EXTRAS.set(original);
+   let _ = AVATAR_LAYOUT.set(found);
+   log::info!("mention colors: avatars hooked @ {:#x}", found.extras);
+}
+
+fn owned_string(text: &str) -> Option<[usize; 3]> {
+   let ptr = crate::gpui::host_alloc(text.len().max(1), 1)?;
+   if ptr.is_null() {
+      return None;
+   }
+   unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
+   Some([text.len(), ptr as usize, text.len()])
+}
+
+unsafe fn avatar_item(layout: &MentionAvatar, url: &str, font: f32, at: usize, round: bool) -> Option<[u8; ITEM_BYTES]> {
+   let mut item = [0u8; ITEM_BYTES];
+   let mut source_url = owned_string(url)?;
+   let mut alt_url = owned_string(url)?;
+   unsafe {
+      let scale = std::mem::transmute::<usize, ScaleFn>(layout.scale);
+      let source = std::mem::transmute::<usize, SourceFn>(layout.source);
+      let convert = std::mem::transmute::<usize, ConvertFn>(layout.convert);
+      source(item.as_mut_ptr(), &raw mut source_url, 6, scale(font));
+      convert(item.as_mut_ptr().add(32), &raw mut alt_url);
+      let put = |at: usize, bytes: &[u8], item: &mut [u8; ITEM_BYTES]| item[at..at + bytes.len()].copy_from_slice(bytes);
+      put(56, &[0xFF], &mut item);
+      put(80, &[24], &mut item);
+      put(88, &(AVATAR_ID.as_ptr() as usize).to_le_bytes(), &mut item);
+      put(96, &AVATAR_ID.len().to_le_bytes(), &mut item);
+      put(104, &at.to_le_bytes(), &mut item);
+      put(132, &font.to_le_bytes(), &mut item);
+      let (after, before) = if round { (4.0f32, 1.0f32) } else { (3.0, 4.0) };
+      put(136, &after.to_le_bytes(), &mut item);
+      put(140, &before.to_le_bytes(), &mut item);
+      put(144, &3.2f32.to_le_bytes(), &mut item);
+      put(148, &(if round { font * 0.5 } else { 0.0 }).to_le_bytes(), &mut item);
+   }
+   Some(item)
+}
+
+unsafe extern "C" fn extras_detour(
+   out: *mut u8,
+   builder: *mut u8,
+   model: usize,
+   start: usize,
+   end: usize,
+   theme: usize,
+   font: usize,
+) -> *mut u8 {
+   let original = EXTRAS.get().copied().expect("mention extras original");
+   let picture = (model != 0 && font != 0 && active())
+      .then(|| unsafe {
+         mentioned_user(model, start)
+            .map(|user| (user, 0, true))
+            .or_else(|| mentioned_role(model, start).map(|role| (role, end.saturating_sub(start), false)))
+      })
+      .flatten();
+   if let (Some((id, at, round)), Some(layout)) = (picture, AVATAR_LAYOUT.get())
+      && let Some(url) = avatar_of(id)
+   {
+      let size: f32 = unsafe { read(font, 0x10) };
+      if size.is_finite() && size > 0.0 && size < 200.0
+         && let Some(item) = unsafe { avatar_item(layout, &url, size, at, round) }
+      {
+         unsafe {
+            let inline = std::mem::transmute::<usize, InlineFn>(layout.inline);
+            let mut moved = [0u8; BUILDER_BYTES];
+            inline(moved.as_mut_ptr(), builder, item.as_ptr());
+            std::ptr::copy_nonoverlapping(moved.as_ptr(), builder, BUILDER_BYTES);
+         }
+      }
+   }
+   unsafe { original(out, builder, model, start, end, theme, font) }
 }

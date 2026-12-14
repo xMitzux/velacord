@@ -59,6 +59,72 @@ pub fn member_group(ix: &Index<'_>, colors: usize) -> Found<MemberGroup> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct MentionAvatar {
+   pub extras:  usize,
+   pub inline:  usize,
+   pub source:  usize,
+   pub scale:   usize,
+   pub convert: usize,
+}
+
+pub const ITEM_BYTES: usize = 152;
+
+pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
+   if ix.isa == Isa::Aarch64 {
+      return Err("arm64 not supported yet".to_owned());
+   }
+   let mut found = Vec::new();
+   for func in ix.literal(b"mention-guild-icon").iter() {
+      let steps = func.steps();
+      let calls = steps
+         .iter()
+         .enumerate()
+         .filter_map(|(at, step)| match step.op {
+            Op::Call(target) => Some((at, target)),
+            _ => None,
+         })
+         .collect::<Vec<_>>();
+      let Some((source, scale)) = calls.iter().enumerate().skip(1).find_map(|(n, &(at, target))| {
+         steps[at.saturating_sub(3)..at]
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { value: 6, .. }))
+            .then(|| (target, calls[n - 1].1))
+      }) else {
+         continue;
+      };
+      let Some(convert) = ix.function(source).and_then(|func| {
+         func.steps().iter().find_map(|step| match step.op {
+            Op::Call(target) => Some(target),
+            _ => None,
+         })
+      }) else {
+         continue;
+      };
+      let mut inline = calls
+         .iter()
+         .map(|&(_, target)| target)
+         .filter(|&target| ix.function(target).is_some_and(|callee| callee.start == target && is_inline(&callee)))
+         .collect::<Vec<_>>();
+      inline.sort_unstable();
+      inline.dedup();
+      if let [inline] = inline[..] {
+         found.push(MentionAvatar { extras: func.start, inline, source, scale, convert });
+      }
+   }
+   found.sort();
+   found.dedup();
+   only(found, "mention extras")
+}
+
+fn is_inline(func: &Func<'_>) -> bool {
+   let steps = func.steps();
+   steps.len() <= 80
+      && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb)))
+      && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)))
+      && steps.iter().any(|step| matches!(step.op, Op::Imm { value, .. } if value == ITEM_BYTES as u64))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ComposerMention {
    pub user:   usize,
    pub colors: usize,
