@@ -220,6 +220,7 @@ pub enum Decoration {
    ServerTooltip,
    ProfileSection,
    MessageContentMarkup,
+   MentionName,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

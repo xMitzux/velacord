@@ -182,5 +182,6 @@ names! {
       ChannelStart = "channel-start",
       ChannelEnd = "channel-end",
       ServerTooltip = "server-tooltip",
+      MentionName = "mention-name",
    }
 }

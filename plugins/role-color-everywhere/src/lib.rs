@@ -1,0 +1,278 @@
+use std::{
+   cell::RefCell,
+   collections::{
+      HashMap,
+      HashSet,
+   },
+};
+
+use velacord::plugin::{
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      defer,
+      sleep,
+   },
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
+   stores::{
+      Cell,
+      sql,
+   },
+   ui::{
+      Decorator,
+      Rendered,
+      current_place,
+      decorate,
+   },
+};
+use velacord_sdk::{
+   Decoration,
+   Event,
+};
+
+const WATCH_MS: u32 = 500;
+const CACHE_LIMIT: usize = 20_000;
+const OPAQUE: u32 = 0xFF00_0000;
+
+#[derive(velacord_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "chatMentions",
+      title = "Chat mentions",
+      description = "Show role colors in chat mentions",
+      default = true
+   )]
+   chat_mentions: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   Mention,
+   Load,
+   Watch,
+   MemberUpdate,
+   RoleUpdate,
+}
+
+#[derive(Default)]
+struct State {
+   colors:    HashMap<(u64, u64), Option<u32>>,
+   pending:   Vec<(u64, u64)>,
+   queued:    HashSet<(u64, u64)>,
+   guild:     Option<u64>,
+   watching:  bool,
+   decorator: Option<Decorator>,
+   hooks:     Vec<Subscription>,
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+   static MENTIONS: RefCell<Option<bool>> = const { RefCell::new(None) };
+}
+
+fn mentions_on() -> bool {
+   MENTIONS.with_borrow_mut(|on| *on.get_or_insert_with(|| Options::load().chat_mentions))
+}
+
+fn invalidate(user: Option<u64>) {
+   STATE.with_borrow(|state| {
+      if let Some(decorator) = &state.decorator {
+         decorator.invalidate(user);
+      }
+   });
+}
+
+fn text_of(cell: Option<&Cell>) -> Option<String> {
+   match cell? {
+      Cell::Text(text) => Some(text.clone()),
+      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Integer(number) => Some(number.to_string()),
+      _ => None,
+   }
+}
+
+async fn row(table: &str, key: String) -> Option<Value> {
+   let rows = sql(format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1"), vec![key])
+      .await
+      .ok()?;
+   Value::parse(&text_of(rows.rows.first()?.first())?)
+}
+
+fn id_of(value: &Value) -> Option<u64> {
+   value.unsigned().or_else(|| value.text()?.parse().ok())
+}
+
+fn role_color(role: &Value) -> u32 {
+   let direct = role.get("color").and_then(|color| color.unsigned());
+   let nested = role
+      .get("colors")
+      .and_then(|colors| colors.get("primary_color"))
+      .and_then(|color| color.unsigned());
+   direct
+      .filter(|color| *color != 0)
+      .or(nested)
+      .and_then(|color| u32::try_from(color).ok())
+      .unwrap_or(0)
+}
+
+async fn load(guild: u64, user: u64) -> Option<u32> {
+   let member = row("members", format!("{guild:020}:{user:020}")).await?;
+   let held = member
+      .get("roles")
+      .map(|roles| roles.items().iter().filter_map(id_of).collect::<HashSet<_>>())
+      .unwrap_or_default();
+   if held.is_empty() {
+      return None;
+   }
+   let server = row("guilds", format!("{guild:020}")).await?;
+   server
+      .get("roles")
+      .map(|roles| roles.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|role| {
+         let id = role.get("id").as_ref().and_then(id_of)?;
+         if id == guild || !held.contains(&id) {
+            return None;
+         }
+         let color = role_color(role);
+         if color == 0 {
+            return None;
+         }
+         let position = role.get("position").and_then(|position| position.integer()).unwrap_or(0);
+         Some((position, id, color))
+      })
+      .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))
+      .map(|(_, _, color)| color)
+}
+
+struct RoleColorEverywhere;
+
+#[velacord_sdk::plugin(
+   grants: [gateway],
+   settings: Options,
+   tags: Hook,
+   description: "Shows people's top role color in chat mentions",
+   version: "1.0.0",
+   author: "Velacord",
+   enabled: false,
+)]
+impl Plugin for RoleColorEverywhere {
+   async fn init() -> Result<(), String> {
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let mut hooks = Vec::new();
+      for (hook, event) in [
+         (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
+         (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
+      ] {
+         match subscribe(hook.into(), event, all) {
+            Ok(subscription) => hooks.push(subscription),
+            Err(err) => write(Level::Info, &format!("role-color-everywhere: {event} is not tracked: {err:?}")),
+         }
+      }
+      let decorator =
+         decorate(Hook::Mention.into(), Decoration::MentionName.name(), 0).map_err(|err| err.name().to_owned())?;
+      STATE.with_borrow_mut(|state| {
+         state.hooks = hooks;
+         state.decorator = Some(decorator);
+      });
+      defer(Hook::Watch.into(), 0);
+      Ok(())
+   }
+
+   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+      if !mentions_on() {
+         return None;
+      }
+      let color = STATE.with_borrow_mut(|state| {
+         let guild = state.guild?;
+         match state.colors.get(&(guild, id)) {
+            Some(color) => *color,
+            None => {
+               if state.queued.insert((guild, id)) {
+                  state.pending.push((guild, id));
+                  defer(Hook::Load.into(), id);
+               }
+               None
+            },
+         }
+      })?;
+      Some(Rendered {
+         pieces: Vec::new(),
+         tint:   Some(OPAQUE | color),
+      })
+   }
+
+   async fn deferred(tag: Hook, _id: u64) {
+      match tag {
+         Hook::Load => {
+            let batch = STATE.with_borrow_mut(|state| std::mem::take(&mut state.pending));
+            for (guild, user) in batch {
+               let color = load(guild, user).await;
+               STATE.with_borrow_mut(|state| {
+                  if state.colors.len() >= CACHE_LIMIT {
+                     state.colors.clear();
+                  }
+                  state.colors.insert((guild, user), color);
+                  state.queued.remove(&(guild, user));
+               });
+               invalidate(Some(user));
+            }
+         },
+         Hook::Watch => {
+            if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.watching, true)) {
+               return;
+            }
+            loop {
+               let guild = current_place().guild;
+               let moved = STATE.with_borrow_mut(|state| {
+                  let moved = state.guild != guild;
+                  state.guild = guild;
+                  moved
+               });
+               if moved {
+                  invalidate(None);
+               }
+               sleep(WATCH_MS).await;
+            }
+         },
+         _ => {},
+      }
+   }
+
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      match tag {
+         Hook::MemberUpdate => {
+            let json = payload.json();
+            let Some(user) = json.get("user").and_then(|user| user.get("id")).as_ref().and_then(id_of) else {
+               return;
+            };
+            STATE.with_borrow_mut(|state| state.colors.retain(|(_, cached), _| *cached != user));
+            invalidate(Some(user));
+         },
+         Hook::RoleUpdate => {
+            let guild = payload.guild();
+            STATE.with_borrow_mut(|state| state.colors.retain(|(cached, _), _| Some(*cached) != guild));
+            invalidate(None);
+         },
+         _ => {},
+      }
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      MENTIONS.set(Some(options.chat_mentions));
+      invalidate(None);
+   }
+}

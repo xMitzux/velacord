@@ -2116,6 +2116,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "role-color-everywhere"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "role-compare"
 version = "1.0.0"
 dependencies = [

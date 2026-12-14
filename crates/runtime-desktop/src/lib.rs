@@ -70,6 +70,8 @@ pub mod mana_theme;
 mod managed;
 mod markup;
 mod members;
+#[cfg(x86_desktop)]
+mod mention_colors;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
@@ -446,6 +448,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("mention_colors", || mention_colors::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
@@ -1908,6 +1912,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::MessageContentMarkup
       | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
+      #[cfg(x86_desktop)]
+      Decoration::MentionName => mention_colors::redecorate(id),
+      #[cfg(not(x86_desktop))]
+      Decoration::MentionName => {},
       Decoration::ProfileSection => {},
       Decoration::MemberName
       | Decoration::AuthorName

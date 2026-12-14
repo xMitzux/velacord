@@ -143,6 +143,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       Decoration::ChannelStart
       | Decoration::ChannelEnd
       | Decoration::ServerTooltip
+      | Decoration::MentionName
       | Decoration::MessageText => None,
    }
 }
