@@ -6,7 +6,6 @@ mod block_evasion_alert;
 mod block_keywords;
 mod blur_nsfw;
 mod calc;
-mod call_timer;
 mod clear_urls;
 mod collapse_channels;
 mod dearrow;

@@ -93,27 +93,27 @@ thread_local! {
    static CARDS: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
 }
 
-const ICON_REMS: f32 = 1.25;
+const ICON_REMS: f32 = 1.0;
 const CURSOR_POINTING_HAND: u8 = 5;
 const ALIGN_CENTER: u8 = 4;
-const POSITION_ABSOLUTE: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
 const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
-const FRAME_PX: f32 = 17.0;
-const COMPACT_FRAME_PX: f32 = 13.0;
+const FRAME_PX: f32 = 12.0;
+const COMPACT_FRAME_PX: f32 = 10.0;
 const PANEL_RADIUS_PX: f32 = 8.0;
-const PANEL_GAP_PX: f32 = 4.0;
-const RAIL_PX: f32 = 66.0;
-const PANEL_ALPHA: f32 = 0.92;
+const PANEL_GAP_PX: f32 = 2.0;
+const CARD_INSET_PX: f32 = 8.0;
+const CARD_ALPHA: f32 = 0.35;
 const TEXT_PX: f32 = 38.0;
 const TITLE_LINE_PX: f32 = 20.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
-const GAP_PX: f32 = 6.0;
-const PROGRESS_PX: f32 = 24.0;
-const STRIP_PAD_PX: f32 = 4.0;
-const BAR_PX: f32 = 4.0;
-const BUTTONS_PX: f32 = 28.0;
+const GAP_PX: f32 = 4.0;
+const PROGRESS_PX: f32 = 14.0;
+const STRIP_PAD_PX: f32 = 0.0;
+const BAR_PX: f32 = 3.0;
+const TIME_GAP_PX: f32 = 6.0;
+const BUTTONS_PX: f32 = 22.0;
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
 
@@ -195,6 +195,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    let _ = ORIG.set(orig);
+   hook_slot(image, ix, found.render);
    log::info!(
       "user panel: hooked the render @ {:#x} ({} args, anchor {}, account buttons {})",
       found.render,
@@ -252,14 +253,123 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
    }
    let cards = if ours { CARDS.take() } else { Vec::new() };
    if !cards.is_empty() && !stack.is_null() {
-      unsafe {
-         let div = cards
-            .into_iter()
-            .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
-         stack.cast::<RawDiv>().write_unaligned(div);
-      }
+      unsafe { above_account(stack, cards) };
    }
    unsafe { wrap(slot, stack, rc) }
+}
+
+#[expect(
+   clippy::cast_ptr_alignment,
+   reason = "a Div's children sit word-aligned in it"
+)]
+unsafe fn items<'a>(div: *mut u8) -> Option<&'a mut [crate::gpui::RawAnyElement]> {
+   const INLINE: usize = 2;
+   let layout = crate::gpui::layout()?;
+   let children = unsafe { div.add(layout.div.children) };
+   unsafe {
+      let capacity = children.add(8 * 8).cast::<usize>().read_unaligned();
+      Some(if capacity <= INLINE {
+         std::slice::from_raw_parts_mut(children.cast::<crate::gpui::RawAnyElement>(), capacity)
+      } else {
+         let [heap, len] = children.cast::<[usize; 2]>().read_unaligned();
+         std::slice::from_raw_parts_mut(
+            ptr::with_exposed_provenance_mut::<crate::gpui::RawAnyElement>(heap),
+            len,
+         )
+      })
+   }
+}
+
+unsafe fn insert_before_last(div: *mut u8, cards: Vec<RawDiv>) {
+   let Some(existing) = (unsafe { items(div) }).map(|all| all.len()) else {
+      return;
+   };
+   let added = cards.len();
+   let grown = cards
+      .into_iter()
+      .fold(unsafe { div.cast::<RawDiv>().read_unaligned() }, push_div);
+   unsafe { div.cast::<RawDiv>().write_unaligned(grown) };
+   if let Some(all) = unsafe { items(div) }
+      && existing > 0
+      && all.len() == existing + added
+   {
+      all[existing - 1..].rotate_right(added);
+   }
+}
+
+unsafe fn above_account(stack: *mut u8, cards: Vec<RawDiv>) {
+   unsafe { insert_before_last(stack, cards) };
+}
+
+type SlotFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut crate::gpui::RawAnyElement, u8) -> *mut u8;
+
+static SLOT: OnceLock<SlotFn> = OnceLock::new();
+
+fn hook_slot(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render: usize) {
+   let found = match crate::located::get("user_panel::voice_slot_in_render", || {
+      phoenix_sigs::locate::voice_slot::voice_slot(ix, render)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("user panel: {err}, plugin panels sit above the panel");
+         return;
+      },
+   };
+   if let Some(original) = unsafe {
+      crate::hook_call::<SlotFn>(image, found.slot, slot_detour as *const () as usize, "user panel slot")
+   } {
+      let _ = SLOT.set(original);
+      log::info!("user panel: plugin panels sit in the voice slot @ {:#x}", found.slot);
+   }
+}
+
+fn panel_cards() -> Vec<RawDiv> {
+   let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut cards = panels
+      .iter()
+      .filter_map(|panel| card(panel, height(panel)))
+      .collect::<Vec<_>>();
+   drop(panels);
+   if OWN_ACCOUNT_ROW.load(Ordering::Acquire) {
+      cards.extend(account_strip());
+   }
+   cards
+}
+
+unsafe extern "C" fn slot_detour(
+   out: *mut u8,
+   name: *const u8,
+   len: usize,
+   element: *mut crate::gpui::RawAnyElement,
+   kind: u8,
+) -> *mut u8 {
+   let original = *SLOT.get().expect("the detour only runs once SLOT is set");
+   if !element.is_null() && IN_PANEL.get() && !crate::sidebar::collapsed() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { fill_slot(element) }));
+   }
+   unsafe { original(out, name, len, element, kind) }
+}
+
+unsafe fn fill_slot(element: *mut crate::gpui::RawAnyElement) {
+   let cards = panel_cards();
+   if cards.is_empty() {
+      return;
+   }
+   let Some(mut column) = v_stack(0.0) else {
+      return;
+   };
+   style_div(&mut column, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let held = unsafe { element.cast::<usize>().read_unaligned() } != 0;
+   if held && !crate::gpui::push_any(&mut column, unsafe { &mut *element }) {
+      return;
+   }
+   let column = cards.into_iter().fold(column, push_div);
+   if let Some(any) = crate::gpui::div_any(column) {
+      unsafe { ptr::write(element, any) };
+   }
 }
 
 pub fn hooked() -> bool {
@@ -290,81 +400,37 @@ pub fn remove(ids: &[u64]) {
    }
 }
 
-pub fn join(stack: *mut RawDiv) {
+pub fn join(_stack: *mut RawDiv) {
+   if SLOT.get().is_some() {
+      return;
+   }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
-      let mut top = 0.0;
-      let mut room = Vec::new();
-      let mut cards = Vec::new();
-      for panel in panels.iter() {
-         let px = height(panel);
-         if let Some(card) = card(panel, top, px) {
-            room.push(px + PANEL_GAP_PX);
-            cards.push(card);
-            top += px + PANEL_GAP_PX;
-         }
-      }
-      drop(panels);
-      let account = if OWN_ACCOUNT_ROW.load(Ordering::Acquire) {
-         account_strip()
-      } else {
-         None
-      };
-      if cards.is_empty() && account.is_none() {
-         return;
-      }
-      let mut div = unsafe { ptr::read(stack) };
-      for px in room {
-         if let Some(spacer) = spacer(px) {
-            div = push_div(div, spacer);
-         }
-      }
-      if let Some(account) = account {
-         div = push_div(div, account);
-      }
-      unsafe { ptr::write(stack, div) };
+      let cards = panel_cards();
       CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
 }
 
 fn account_strip() -> Option<RawDiv> {
    let row = crate::composer::buttons::account_row()?;
-   let palette = mana_theme::velacord_palette();
-   let (dx, dy) = drag::offset();
-   let mut line = h_row(0.0, false)?;
+   let mut line = v_stack(0.0)?;
    style_div(&mut line, |s| {
-      s.length(s.at.size[0], W_FULL);
       s.float(s.at.flex_shrink, 0.0);
-      s.length(s.at.padding[3], gpui_px(RAIL_PX));
-      s.length(s.at.inset[0], gpui_px(dy));
-      s.length(s.at.inset[3], gpui_px(dx));
+      s.length(s.at.padding[0], gpui_px(PANEL_GAP_PX));
+      s.length(s.at.padding[1], gpui_px(CARD_INSET_PX));
+      s.length(s.at.padding[2], gpui_px(PANEL_GAP_PX));
+      s.length(s.at.padding[3], gpui_px(CARD_INSET_PX));
    });
    let mut strip = h_row(0.0, false)?;
    style_div(&mut strip, |s| {
       s.float(s.at.flex_shrink, 0.0);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.lengths(&s.at.padding, gpui_px(STRIP_PAD_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(PANEL_RADIUS_PX));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, mana_theme::color_to_hsla(palette.border, Some(0.6)));
-      s.solid_background(mana_theme::color_to_hsla(palette.bg_surface, Some(PANEL_ALPHA)));
    });
    modal::block_mouse(&mut strip);
-   modal::listen_mouse_down(&mut strip, ptr::dangling_mut::<u8>(), &drag::PRESS_VTBL);
    Some(push_div(line, push_div(strip, row)))
 }
 
-fn spacer(px: f32) -> Option<RawDiv> {
-   let mut spacer = raw_div()?;
-   style_div(&mut spacer, |s| {
-      s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(px));
-      s.float(s.at.flex_shrink, 0.0);
-   });
-   Some(spacer)
-}
-
-fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
+fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::velacord_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
@@ -373,18 +439,13 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let surface = mana_theme::color_to_hsla(palette.bg_surface, None);
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(RAIL_PX));
+      s.float(s.at.flex_shrink, 0.0);
       s.length(s.at.size[1], gpui_px(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, gpui_px(if panel.subtitle.is_empty() { 6.0 } else { 8.0 }));
+      s.lengths(&s.at.padding, gpui_px(if panel.subtitle.is_empty() { 5.0 } else { 6.0 }));
       s.lengths(&s.at.corner_radii, gpui_px(PANEL_RADIUS_PX));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, [line[0], line[1], line[2], 0.6]);
-      s.solid_background([surface[0], surface[1], surface[2], PANEL_ALPHA]);
+      s.solid_background([surface[0], surface[1], surface[2], CARD_ALPHA]);
    });
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
@@ -404,7 +465,15 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       }
       card = push_div(card, row);
    }
-   Some(card)
+   let mut outer = v_stack(0.0)?;
+   style_div(&mut outer, |s| {
+      s.float(s.at.flex_shrink, 0.0);
+      s.length(s.at.padding[0], gpui_px(PANEL_GAP_PX));
+      s.length(s.at.padding[1], gpui_px(CARD_INSET_PX));
+      s.length(s.at.padding[2], gpui_px(PANEL_GAP_PX));
+      s.length(s.at.padding[3], gpui_px(CARD_INSET_PX));
+   });
+   Some(push_div(outer, card))
 }
 
 fn heading(panel: &Panel) -> Option<RawDiv> {
@@ -446,14 +515,27 @@ fn progress_bar(
    fill: [f32; 4],
    muted: [f32; 4],
 ) -> Option<RawDiv> {
-   let mut part = v_stack(4.0)?;
+   let mut part = h_row(TIME_GAP_PX, false)?;
    style_div(&mut part, |s| {
       s.length(s.at.size[0], W_FULL);
       s.length(s.at.size[1], gpui_px(PROGRESS_PX));
+      s.set(s.at.align_items, ALIGN_CENTER);
    });
+   let time = |text: &str| -> Option<RawDiv> {
+      let mut label = raw_div()?;
+      style_div(&mut label, |s| {
+         s.length(s.at.font_size, gpui_px(11.0));
+         s.length(s.at.line_height, gpui_px(PROGRESS_PX));
+         s.float(s.at.flex_shrink, 0.0);
+         s.hsla(s.at.text_color, muted);
+      });
+      push_any(&mut label, &mut str_to_any(text)?);
+      Some(label)
+   };
    let mut bar = raw_div()?;
    style_div(&mut bar, |s| {
       s.length(s.at.size[0], W_FULL);
+      s.float(s.at.flex_shrink, 1.0);
       s.length(s.at.size[1], gpui_px(BAR_PX));
       s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
       s.solid_background(track);
@@ -469,28 +551,16 @@ fn progress_bar(
       s.solid_background(fill);
    });
    bar = push_div(bar, filled);
+   part = push_div(part, time(&progress.start)?);
    part = push_div(part, bar);
-   let mut times = h_row(0.0, true)?;
-   style_div(&mut times, |s| s.length(s.at.size[0], W_FULL));
-   for text in [&progress.start, &progress.end] {
-      let mut label = raw_div()?;
-      style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(12.0));
-         s.length(s.at.line_height, gpui_px(16.0));
-         s.hsla(s.at.text_color, muted);
-      });
-      let mut text = str_to_any(text)?;
-      push_any(&mut label, &mut text);
-      times = push_div(times, label);
-   }
-   Some(push_div(part, times))
+   Some(push_div(part, time(&progress.end)?))
 }
 
 fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, gpui_px(4.0));
+      s.lengths(&s.at.padding, gpui_px(3.0));
    });
    if let Some(mut icon) = button
       .icon
@@ -557,145 +627,4 @@ fn press(id: u64) {
       tx
    });
    let _ = worker.send(id);
-}
-
-mod drag {
-   use std::{
-      ffi::c_void,
-      ptr,
-      sync::atomic::{
-         AtomicBool,
-         AtomicI32,
-         Ordering,
-      },
-      time::Duration,
-   };
-
-   use crate::{
-      gpui::RcFnVtbl,
-      modal,
-   };
-
-   const BUTTON: usize = 0x10;
-   const LEFT: u8 = 2;
-   const MOST_X: i32 = 320;
-   const MOST_UP: i32 = 900;
-   const START_PX: i32 = 4;
-   const FILE: &str = "account-strip-offset";
-
-   static X: AtomicI32 = AtomicI32::new(0);
-   static Y: AtomicI32 = AtomicI32::new(0);
-   static LOADED: AtomicBool = AtomicBool::new(false);
-   static DRAGGING: AtomicBool = AtomicBool::new(false);
-
-   pub static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-      drop_in_place: noop_drop as *const c_void,
-      size:          0,
-      align:         1,
-      call_once:     press as *const c_void,
-      call_mut:      press as *const c_void,
-      call:          press as *const c_void,
-      extra:         ptr::null(),
-   };
-
-   const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
-
-   fn file() -> Option<std::path::PathBuf> {
-      phoenix_runtime::state().map(|state| state.home.join(FILE))
-   }
-
-   fn load() {
-      if LOADED.swap(true, Ordering::AcqRel) {
-         return;
-      }
-      let Some(text) = file().and_then(|file| std::fs::read_to_string(file).ok()) else {
-         return;
-      };
-      let mut parts = text.split_whitespace().filter_map(|part| part.parse::<i32>().ok());
-      if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
-         X.store(x.clamp(0, MOST_X), Ordering::Release);
-         Y.store(y.clamp(-MOST_UP, 0), Ordering::Release);
-      }
-   }
-
-   fn save() {
-      if let Some(file) = file() {
-         let _ = std::fs::write(file, format!("{} {}", X.load(Ordering::Acquire), Y.load(Ordering::Acquire)));
-      }
-   }
-
-   #[expect(clippy::cast_precision_loss, reason = "small pixel offsets")]
-   pub fn offset() -> (f32, f32) {
-      load();
-      (X.load(Ordering::Acquire) as f32, Y.load(Ordering::Acquire) as f32)
-   }
-
-   #[cfg(windows)]
-   fn cursor() -> Option<(i32, i32, bool)> {
-      #[repr(C)]
-      struct Point {
-         x: i32,
-         y: i32,
-      }
-      #[link(name = "user32")]
-      unsafe extern "system" {
-         fn GetCursorPos(point: *mut Point) -> i32;
-         fn GetAsyncKeyState(key: i32) -> i16;
-      }
-      let mut point = Point { x: 0, y: 0 };
-      (unsafe { GetCursorPos(&raw mut point) } != 0)
-         .then(|| (point.x, point.y, unsafe { GetAsyncKeyState(0x01) } < 0))
-   }
-
-   #[cfg(not(windows))]
-   const fn cursor() -> Option<(i32, i32, bool)> {
-      None
-   }
-
-   unsafe fn press(
-      _data: *const u8,
-      event: *mut u8,
-      phase: u8,
-      hitbox: *const c_void,
-      window: *const c_void,
-      app: *mut u8,
-   ) {
-      let _ = std::panic::catch_unwind(|| {
-         if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
-            return;
-         }
-         unsafe { modal::stop_propagation(app) };
-         if unsafe { event.add(BUTTON).read() } != LEFT || DRAGGING.swap(true, Ordering::AcqRel) {
-            return;
-         }
-         let Some((start_x, start_y, _)) = cursor() else {
-            DRAGGING.store(false, Ordering::Release);
-            return;
-         };
-         let (base_x, base_y) = (X.load(Ordering::Acquire), Y.load(Ordering::Acquire));
-         let spawned = std::thread::Builder::new().name("velacord-strip-drag".to_owned()).spawn(move || {
-            let mut moved = false;
-            while let Some((x, y, held)) = cursor() {
-               let (dx, dy) = (x - start_x, y - start_y);
-               moved |= dx.abs() > START_PX || dy.abs() > START_PX;
-               if moved {
-                  X.store((base_x + dx).clamp(0, MOST_X), Ordering::Release);
-                  Y.store((base_y + dy).clamp(-MOST_UP, 0), Ordering::Release);
-                  crate::accessories::invalidate_discord_windows();
-               }
-               if !held {
-                  break;
-               }
-               std::thread::sleep(Duration::from_millis(16));
-            }
-            if moved {
-               save();
-            }
-            DRAGGING.store(false, Ordering::Release);
-         });
-         if spawned.is_err() {
-            DRAGGING.store(false, Ordering::Release);
-         }
-      });
-   }
 }

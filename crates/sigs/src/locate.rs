@@ -114,9 +114,9 @@ pub mod voice_join;
 #[cfg(desktop_locators)]
 pub mod voice_volume;
 #[cfg(desktop_locators)]
-pub mod voice_card;
-#[cfg(desktop_locators)]
 pub mod role_menu;
+#[cfg(desktop_locators)]
+pub mod voice_slot;
 #[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]

@@ -35,7 +35,6 @@ members  = [
   "bypass-status",
   "calc",
   "call-recap",
-  "call-timer",
   "canary",
   "caps-lock-warning",
   "catch-up",

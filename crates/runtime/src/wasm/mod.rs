@@ -977,7 +977,6 @@ impl Plugin {
       media::plugin_stopped(&self.shared.name);
       imports::image_zoom_stopped(&self.shared.name);
       imports::volume_boost_stopped(&self.shared.name);
-      imports::voice_card_stopped(&self.shared.name);
    }
 
    fn fail_start(&self, token: u64, message: String) {

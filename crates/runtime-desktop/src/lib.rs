@@ -12,7 +12,6 @@ mod brand;
 mod picker;
 #[cfg(x86_desktop)] mod image_zoom;
 #[cfg(x86_desktop)] mod volume_boost;
-#[cfg(x86_desktop)] mod voice_card;
 #[cfg(windows)]
 mod call_check;
 mod builtins;
@@ -457,8 +456,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("image_zoom", || image_zoom::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("volume_boost", || volume_boost::install(&image, &ix, home));
-   #[cfg(x86_desktop)]
-   feature("voice_card", || voice_card::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
@@ -1113,10 +1110,6 @@ impl Platform for Desktop {
       volume_boost::set_factor(factor)
    }
 
-   #[cfg(x86_desktop)]
-   fn set_voice_card_note(&self, note: Option<String>) -> bool {
-      voice_card::set_note(note)
-   }
 
    fn show_picked_areas(&self, shown: bool) {
       picker::set_shown(shown);
