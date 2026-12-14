@@ -3130,6 +3130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "who-reacted"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "whos-watching"
 version = "1.0.0"
 dependencies = [

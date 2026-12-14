@@ -95,6 +95,7 @@ pub struct RenderedAccessory {
    pub side:       Side,
    pub header:     bool,
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   pub pieces:     Vec<gpui::Piece>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,6 +105,8 @@ pub enum Side {
    Leading,
    End,
 }
+
+const MOST_PIECES: usize = 64;
 
 impl RenderedAccessory {
    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
@@ -117,6 +120,11 @@ impl RenderedAccessory {
          side,
          header: false,
          markup: None,
+         pieces: if rendered.pieces.iter().any(|piece| !piece.icons.is_empty()) && rendered.pieces.len() > 1 {
+            rendered.pieces.iter().take(MOST_PIECES).map(Self::piece_of).collect()
+         } else {
+            Vec::new()
+         },
       }
    }
 
@@ -175,6 +183,8 @@ pub fn mark_item(mark: &phoenix_runtime::lists::ListMark) -> RenderedAccessory {
    }
 }
 
+const ROUND: u8 = u8::MAX;
+
 fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
    const MAX_FRAMES: usize = 60;
    let frames = glyph
@@ -189,7 +199,7 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       frame_ms: glyph.frame_ms.clamp(16, 10_000),
       color: glyph.color,
       uri: glyph.uri.as_deref().map(std::sync::Arc::from),
-      radius: 0,
+      radius: if glyph.uri.as_deref().is_some_and(|uri| uri.contains("/avatars/")) { ROUND } else { 0 },
       tip: glyph.tip.as_deref().map(std::sync::Arc::from),
    })
 }
@@ -845,12 +855,13 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
    let lines = rest
       .into_iter()
-      .filter(|item| !item.text.is_empty())
+      .filter(|item| !item.text.is_empty() || !item.pieces.is_empty())
       .map(|item| {
          gpui::Line {
             text:   item.text,
             color:  item.color,
             markup: item.markup,
+            pieces: item.pieces,
          }
       })
       .collect::<Vec<_>>();

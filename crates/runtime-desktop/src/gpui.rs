@@ -1743,7 +1743,10 @@ pub struct Line {
    pub text:   String,
    pub color:  Option<u32>,
    pub markup: Option<Arc<crate::markup::Prepared>>,
+   pub pieces: Vec<Piece>,
 }
+
+const PICTURE_LINE_PX: f32 = 15.0;
 
 pub fn wrap_with_accessories(
    sret: *mut RawAnyElement,
@@ -1796,8 +1799,13 @@ pub fn wrap_with_accessories(
          text,
          color,
          markup,
+         pieces,
       } in lines
       {
+         if !pieces.is_empty() {
+            acc_box = b.push_div(acc_box, inline_row(&b, pieces, PICTURE_LINE_PX));
+            continue;
+         }
          if let Some(markup) = markup {
             acc_box = b.push_div(acc_box, markup::draw(&b, markup, message, *color));
             continue;
@@ -1834,7 +1842,7 @@ fn accessory_muted() -> [f32; 4] {
    crate::mana_theme::color_to_hsla(crate::mana_theme::velacord_palette().text_muted, Some(0.85))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
    pub text:  String,
    pub color: Option<u32>,

@@ -402,6 +402,7 @@ members  = [
   "volume-booster",
   "wallet-lookalike-guard",
   "webhook-audit",
+  "who-reacted",
   "whos-watching",
   "wiki-search",
   "word-censor",
