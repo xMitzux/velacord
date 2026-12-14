@@ -1,8 +1,17 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicU32,
-      Ordering,
+use std::{
+   collections::HashMap,
+   path::{
+      Path,
+      PathBuf,
+   },
+   sync::{
+      Mutex,
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         AtomicU32,
+         Ordering,
+      },
    },
 };
 
@@ -10,6 +19,16 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::voice_volume::sites;
 
 type CurveFn = extern "C" fn(f32) -> f32;
+type ReadFn = extern "C" fn(*const u8, u64) -> f32;
+type SetFn = extern "C" fn(usize, usize, u64, u8, f32, u8, u8, usize);
+type VolumesOfFn = extern "C" fn(usize) -> *mut u8;
+type Key = (u64, bool);
+
+const SAVED: &str = "volume-boost.json";
+const SYNC_TOP: f32 = 200.0;
+const PENDING_PTR: usize = 56;
+const PENDING_LEN: usize = 64;
+const PENDING_SIZE: usize = 16;
 
 const SLIDER_TOP: f32 = 200.0;
 const MIN_FACTOR: f32 = 1.0;
@@ -18,8 +37,15 @@ const MAX_FACTOR: f32 = 5.0;
 static FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static TO_SLIDER: OnceLock<CurveFn> = OnceLock::new();
 static TO_VOLUME: OnceLock<CurveFn> = OnceLock::new();
+static READ_USER: OnceLock<ReadFn> = OnceLock::new();
+static READ_STREAM: OnceLock<ReadFn> = OnceLock::new();
+static SET: OnceLock<SetFn> = OnceLock::new();
+static VOLUMES_OF: OnceLock<VolumesOfFn> = OnceLock::new();
+static FILE: OnceLock<PathBuf> = OnceLock::new();
+static DIRTY: AtomicBool = AtomicBool::new(false);
+static LOUD: Mutex<Option<HashMap<Key, f32>>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
    let found = match crate::located::get("voice_volume::sites", || sites(ix)) {
       Ok(found) => found,
       Err(err) => {
@@ -41,8 +67,140 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = TO_VOLUME.set(original);
       }
    }
-   if hooked() {
-      log::info!("volume boost: hooked {found:x?}");
+   if !hooked() {
+      return;
+   }
+   let file = home.join(SAVED);
+   *LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
+   let _ = FILE.set(file);
+   let _ = std::thread::Builder::new().name("volume-boost-save".to_owned()).spawn(|| {
+      loop {
+         std::thread::sleep(std::time::Duration::from_secs(1));
+         if DIRTY.swap(false, Ordering::AcqRel) {
+            let list = LOUD
+               .lock()
+               .unwrap_or_else(std::sync::PoisonError::into_inner)
+               .as_ref()
+               .map(|loud| loud.iter().map(|(&(user, stream), &volume)| (user, stream, volume)).collect::<Vec<_>>())
+               .unwrap_or_default();
+            save(&list);
+         }
+      }
+   });
+   let _ = VOLUMES_OF.set(unsafe { std::mem::transmute::<usize, VolumesOfFn>(found.volumes_of) });
+   if let Some(original) =
+      unsafe { crate::hook::<ReadFn>(image, found.user_volume, read_user as *const () as usize, "volume boost user") }
+   {
+      let _ = READ_USER.set(original);
+   }
+   if let Some(original) = unsafe {
+      crate::hook::<ReadFn>(image, found.stream_volume, read_stream as *const () as usize, "volume boost stream")
+   } {
+      let _ = READ_STREAM.set(original);
+   }
+   if let Some(original) =
+      unsafe { crate::hook::<SetFn>(image, found.set_volume, set as *const () as usize, "volume boost set") }
+   {
+      let _ = SET.set(original);
+   }
+   log::info!("volume boost: hooked {found:x?}");
+}
+
+fn load(file: &Path) -> HashMap<Key, f32> {
+   let Ok(text) = std::fs::read_to_string(file) else {
+      return HashMap::new();
+   };
+   serde_json::from_str::<Vec<(u64, bool, f32)>>(&text)
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|&(_, _, volume)| volume.is_finite() && volume >= 0.0)
+      .map(|(user, stream, volume)| ((user, stream), volume))
+      .collect()
+}
+
+fn save(list: &[(u64, bool, f32)]) {
+   let Some(file) = FILE.get() else {
+      return;
+   };
+   match serde_json::to_string(list).map(|text| std::fs::write(file, text)) {
+      Ok(Ok(())) => log::info!("volume boost: kept {} volumes", list.len()),
+      Ok(Err(err)) => log::warn!("volume boost: could not save: {err}"),
+      Err(err) => log::warn!("volume boost: could not save: {err}"),
+   }
+}
+
+fn remembered(key: Key) -> Option<f32> {
+   LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.get(&key).copied()
+}
+
+fn remember(key: Key, volume: f32) {
+   let mut guard = LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let loud = guard.get_or_insert_with(HashMap::new);
+   if loud.insert(key, volume) != Some(volume) {
+      DIRTY.store(true, Ordering::Release);
+   }
+}
+
+fn boosted(key: Key, stored: f32) -> f32 {
+   if factor() > MIN_FACTOR
+      && let Some(volume) = remembered(key)
+   {
+      return volume;
+   }
+   stored
+}
+
+extern "C" fn read_user(settings: *const u8, user: u64) -> f32 {
+   let Some(original) = READ_USER.get() else {
+      return 100.0;
+   };
+   boosted((user, false), original(settings, user))
+}
+
+extern "C" fn read_stream(settings: *const u8, user: u64) -> f32 {
+   let Some(original) = READ_STREAM.get() else {
+      return 100.0;
+   };
+   boosted((user, true), original(settings, user))
+}
+
+#[expect(clippy::too_many_arguments, reason = "mirrors the store setter")]
+extern "C" fn set(owner: usize, slot: usize, user: u64, stream: u8, volume: f32, a6: u8, a7: u8, cx: usize) {
+   let Some(original) = SET.get() else {
+      return;
+   };
+   if !volume.is_finite() || volume < 0.0 {
+      original(owner, slot, user, stream, volume, a6, a7, cx);
+      return;
+   }
+   remember((user, stream != 0), volume);
+   if volume <= SYNC_TOP {
+      original(owner, slot, user, stream, volume, a6, a7, cx);
+      return;
+   }
+   original(owner, slot, user, stream, SYNC_TOP, a6, a7, cx);
+   if let Some(volumes_of) = VOLUMES_OF.get() {
+      unsafe { keep_pending(volumes_of(cx), user, stream, volume) };
+   }
+}
+
+unsafe fn keep_pending(store: *mut u8, user: u64, stream: u8, volume: f32) {
+   if store.is_null() {
+      return;
+   }
+   unsafe {
+      let list = store.add(PENDING_PTR).cast::<*mut u8>().read_unaligned();
+      let len = store.add(PENDING_LEN).cast::<usize>().read_unaligned();
+      if list.is_null() || len > 4096 {
+         return;
+      }
+      for at in 0..len {
+         let entry = list.add(at * PENDING_SIZE);
+         if entry.cast::<u64>().read_unaligned() == user && entry.add(8).read() == stream {
+            entry.add(12).cast::<f32>().write_unaligned(volume);
+            return;
+         }
+      }
    }
 }
 

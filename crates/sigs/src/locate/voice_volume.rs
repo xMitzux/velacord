@@ -3,6 +3,7 @@ use iced_x86::{
    DecoderOptions,
    Instruction,
    Mnemonic,
+   Register,
 };
 
 use crate::{
@@ -24,6 +25,10 @@ pub struct VoiceVolume {
    pub keys_to_slider:    usize,
    pub keys_to_volume:    usize,
    pub dragged_to_volume: usize,
+   pub user_volume:       usize,
+   pub stream_volume:     usize,
+   pub set_volume:        usize,
+   pub volumes_of:        usize,
 }
 
 pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
@@ -82,12 +87,71 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
       .collect::<Vec<_>>();
    let dragged_to_volume = one(&dragged, "slider drags")?;
 
+   let menu = ix
+      .function(menu_to_slider)
+      .ok_or_else(|| format!("no function around {menu_to_slider:#x}"))?;
+   let before = menu
+      .calls_at()
+      .into_iter()
+      .filter(|&(site, _)| site < menu_to_slider)
+      .collect::<Vec<_>>();
+   let [.., (_, stream_reader), (_, user_reader)] = before[..] else {
+      return Err("the volume menu reads no volumes".to_owned());
+   };
+   let user_volume = reader(ix, user_reader).ok_or("the user volume reader moved")?;
+   let stream_volume = reader(ix, stream_reader).ok_or("the stream volume reader moved")?;
+   if user_volume == stream_volume {
+      return Err("the user and stream volume readers are the same".to_owned());
+   }
+
+   let drag = ix
+      .function(dragged_to_volume)
+      .ok_or_else(|| format!("no function around {dragged_to_volume:#x}"))?;
+   let set_volume = drag
+      .calls_at()
+      .into_iter()
+      .find(|&(site, _)| site > dragged_to_volume)
+      .map(|(_, callee)| callee)
+      .ok_or("the slider drag stores no volume")?;
+   let volumes_of = ix
+      .function(set_volume)
+      .and_then(|func| func.calls_at().first().map(|&(_, callee)| callee))
+      .ok_or("the volume setter has no store")?;
+
    Ok(VoiceVolume {
       menu_to_slider,
       drawn_to_slider,
       keys_to_slider,
       keys_to_volume,
       dragged_to_volume,
+      user_volume,
+      stream_volume,
+      set_volume,
+      volumes_of,
+   })
+}
+
+fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
+   const MOST: usize = 0x40;
+   let func = ix.function(wrapper)?;
+   func.calls().into_iter().find_map(|inner| {
+      let hop = decode(ix, inner, inner + 0x10);
+      let target = hop
+         .iter()
+         .take(3)
+         .find(|insn| insn.mnemonic() == Mnemonic::Jmp && insn.is_jmp_short_or_near())?
+         .near_branch_target();
+      let target = usize::try_from(target).ok()?;
+      let getter = decode(ix, target, target + MOST);
+      let end = getter.iter().position(|insn| insn.mnemonic() == Mnemonic::Ret)?;
+      let code = &getter[..end];
+      let reads = code.iter().any(|insn| {
+         insn.mnemonic() == Mnemonic::Movss
+            && insn.memory_base() == Register::RAX
+            && insn.memory_displacement64() == 8
+      });
+      let unset = code.iter().any(|insn| constant(ix, insn, Mnemonic::Movss).is_some());
+      (reads && unset).then_some(target)
    })
 }
 

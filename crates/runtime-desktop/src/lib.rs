@@ -455,7 +455,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("image_zoom", || image_zoom::install(&image, &ix));
    #[cfg(x86_desktop)]
-   feature("volume_boost", || volume_boost::install(&image, &ix));
+   feature("volume_boost", || volume_boost::install(&image, &ix, home));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
