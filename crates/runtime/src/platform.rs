@@ -875,6 +875,10 @@ pub trait Platform: Sync {
       false
    }
 
+   fn set_voice_card_note(&self, _note: Option<String>) -> bool {
+      false
+   }
+
    fn clear_picked_areas(&self) {}
 
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {

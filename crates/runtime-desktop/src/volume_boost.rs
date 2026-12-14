@@ -43,6 +43,8 @@ static SET: OnceLock<SetFn> = OnceLock::new();
 static VOLUMES_OF: OnceLock<VolumesOfFn> = OnceLock::new();
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 static DIRTY: AtomicBool = AtomicBool::new(false);
+static SEEN_SET: AtomicBool = AtomicBool::new(false);
+static SEEN_READ: AtomicBool = AtomicBool::new(false);
 static LOUD: Mutex<Option<HashMap<Key, f32>>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
@@ -145,6 +147,9 @@ fn boosted(key: Key, stored: f32) -> f32 {
    if factor() > MIN_FACTOR
       && let Some(volume) = remembered(key)
    {
+      if !SEEN_READ.swap(true, Ordering::Relaxed) {
+         log::info!("volume boost: restored {volume:.0}% over {stored:.0}%");
+      }
       return volume;
    }
    stored
@@ -172,6 +177,9 @@ extern "C" fn set(owner: usize, slot: usize, user: u64, stream: u8, volume: f32,
    if !volume.is_finite() || volume < 0.0 {
       original(owner, slot, user, stream, volume, a6, a7, cx);
       return;
+   }
+   if !SEEN_SET.swap(true, Ordering::Relaxed) {
+      log::info!("volume boost: first volume change {volume:.0}%");
    }
    remember((user, stream != 0), volume);
    if volume <= SYNC_TOP {

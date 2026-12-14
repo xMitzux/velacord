@@ -16,6 +16,7 @@ use velacord::plugin::{
       Panel,
       UserPanel,
       add_user_panel,
+      set_voice_card_note,
    },
 };
 use velacord_sdk::Event;
@@ -44,10 +45,30 @@ fn format(ms: u64) -> String {
    }
 }
 
-fn drawn(since: u64) -> Panel {
+fn show(state: &mut State, since: u64) {
+   let elapsed = format(now().saturating_sub(since));
+   if set_voice_card_note(Some(&elapsed)) {
+      return;
+   }
+   if state.panel.is_none() {
+      state.panel = add_user_panel(None).ok();
+   }
+   if let Some(panel) = &state.panel {
+      panel.update(Some(&drawn(&elapsed)));
+   }
+}
+
+fn hide(state: &State) {
+   set_voice_card_note(None);
+   if let Some(panel) = &state.panel {
+      panel.update(None);
+   }
+}
+
+fn drawn(elapsed: &str) -> Panel {
    Panel {
       image:    None,
-      title:    format!("In call \u{b7} {}", format(now().saturating_sub(since))),
+      title:    format!("In call \u{b7} {elapsed}"),
       subtitle: String::new(),
       progress: None,
       buttons:  Vec::new(),
@@ -66,9 +87,7 @@ fn follow(state: &mut State, channel: Option<u64>, session: Option<String>) -> O
    state.channel = channel;
    state.started = if channel.is_some() { now() } else { 0 };
    if state.started == 0 {
-      if let Some(panel) = &state.panel {
-         panel.update(None);
-      }
+      hide(state);
       return None;
    }
    Some(state.started)
@@ -79,8 +98,8 @@ struct CallTimer;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [gateway],
-   description: "Shows how long you have been in a voice call (Desktop, after a restart)",
-   version: "0.3.0",
+   description: "Shows how long you have been in a voice call, right in the voice panel",
+   version: "0.4.0",
    author: "Velacord",
 )]
 impl Plugin for CallTimer {
@@ -90,7 +109,6 @@ impl Plugin for CallTimer {
          guild:   None,
          author:  None,
       };
-      let panel = add_user_panel(None)?;
       let hooks = vec![
          subscribe(0, Event::Ready.name(), all)?,
          subscribe(0, Event::VoiceStateUpdate.name(), all)?,
@@ -98,7 +116,6 @@ impl Plugin for CallTimer {
 
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
-         state.panel = Some(panel);
          state.me = current_user();
       });
       Ok(())
@@ -131,10 +148,10 @@ impl Plugin for CallTimer {
          return;
       };
 
-      while STATE.with_borrow(|state| {
+      while STATE.with_borrow_mut(|state| {
          let live = state.started == since;
-         if live && let Some(panel) = &state.panel {
-            panel.update(Some(&drawn(since)));
+         if live {
+            show(state, since);
          }
          live
       }) {

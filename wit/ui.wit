@@ -301,6 +301,7 @@ interface ui {
    set-image-zoom: func(lens: option<zoom-lens>) -> bool;
    image-zoom-lens: func() -> option<zoom-lens>;
    set-volume-boost: func(factor: f32) -> bool;
+   set-voice-card-note: func(note: option<string>) -> bool;
    hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
    set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
