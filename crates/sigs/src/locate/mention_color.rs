@@ -13,6 +13,33 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ComposerMention {
+   pub user:   usize,
+   pub colors: usize,
+}
+
+pub fn composer_mention(ix: &Index<'_>) -> Found<ComposerMention> {
+   if ix.isa == Isa::Aarch64 {
+      return Err("arm64 not supported yet".to_owned());
+   }
+   let user = ix.literal(b"text-area-user-mention");
+   let role = ix.literal(b"text-area-role-mention");
+   let mut found = Vec::new();
+   for func in user.iter().filter(|func| !role.iter().any(|other| other.start == func.start)) {
+      let shared = func
+         .calls()
+         .into_iter()
+         .filter(|target| role.iter().any(|other| other.calls().contains(target)))
+         .filter(|&target| ix.function(target).is_some_and(|callee| callee.start == target && is_pair(&callee)))
+         .collect::<Vec<_>>();
+      if let [colors] = shared[..] {
+         found.push(ComposerMention { user: func.start, colors });
+      }
+   }
+   only(found, "composer user mention")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct MentionColor {
    pub func:  usize,
    pub kind:  isize,
@@ -51,6 +78,11 @@ pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
       }
    }
    only(found, "mention text color")
+}
+
+fn is_pair(func: &Func<'_>) -> bool {
+   let calls = func.calls();
+   calls.len() == 3 && calls[1] == calls[2] && calls[0] != calls[1] && func.steps().len() <= 40
 }
 
 fn is_span_at(func: &Func<'_>) -> bool {

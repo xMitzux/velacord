@@ -13,6 +13,8 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::mention_color::{
+   ComposerMention,
+   composer_mention,
    LINK_BYTES,
    LINK_ID,
    LINK_TAG,
@@ -27,6 +29,20 @@ use crate::cache::batch;
 
 type ColorFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, *const u8, *const u8) -> *mut u8;
 type SpanAtFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+type PairFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type UserMentionFn = unsafe extern "C" fn(
+   *mut u8,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut u8;
 type RgbFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
 
 const MAX_ENTRIES: usize = 8192;
@@ -42,11 +58,14 @@ static ORIGINAL: OnceLock<ColorFn> = OnceLock::new();
 static SPAN_AT: OnceLock<SpanAtFn> = OnceLock::new();
 static RGB: OnceLock<RgbFn> = OnceLock::new();
 static LAYOUT: OnceLock<MentionColor> = OnceLock::new();
+static PAIR: OnceLock<PairFn> = OnceLock::new();
+static USER_MENTION: OnceLock<UserMentionFn> = OnceLock::new();
 static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 thread_local! {
    static LAST: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+   static COMPOSER_USER: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -82,6 +101,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = RGB.set(unsafe { std::mem::transmute::<usize, RgbFn>(found.rgb) });
    let _ = LAYOUT.set(found);
    log::info!("mention colors: hooked @ {:#x}, spans @ {:#x}", found.func, found.span_at);
+   install_composer(image, ix);
+}
+
+fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found: ComposerMention = match crate::located::get("mention_color::composer", || composer_mention(ix)) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("mention colors: composer: {err}");
+         return;
+      },
+   };
+   let Some(pair) = (unsafe {
+      crate::hook::<PairFn>(image, found.colors, pair_detour as *const () as usize, "mention colors: composer colors hook failed")
+   }) else {
+      return;
+   };
+   let _ = PAIR.set(pair);
+   let Some(user) = (unsafe {
+      crate::hook::<UserMentionFn>(image, found.user, user_mention_detour as *const () as usize, "mention colors: composer mention hook failed")
+   }) else {
+      return;
+   };
+   let _ = USER_MENTION.set(user);
+   log::info!("mention colors: composer hooked @ {:#x}, colors @ {:#x}", found.user, found.colors);
 }
 
 fn active() -> bool {
@@ -210,6 +253,69 @@ unsafe extern "C" fn detour(
       rgb(converted.as_mut_ptr().cast(), context, 1, color & 0x00FF_FFFF);
       if converted[0] != 0 {
          std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), out, 16);
+      }
+   }
+   result
+}
+
+fn convert(color: u32, context: *const u8) -> Option<[u8; 16]> {
+   let rgb = RGB.get().copied()?;
+   let mut converted = [0u32; 8];
+   unsafe { rgb(converted.as_mut_ptr().cast(), context, 1, color & 0x00FF_FFFF) };
+   (converted[0] != 0).then(|| {
+      let mut hsla = [0u8; 16];
+      unsafe { std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), hsla.as_mut_ptr(), 16) };
+      hsla
+   })
+}
+
+#[repr(C)]
+struct PlainContext {
+   strength: f32,
+   pad:      u32,
+   disabled: u8,
+}
+
+unsafe extern "C" fn user_mention_detour(
+   out: *mut u8,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+   a8: usize,
+   a9: usize,
+   a10: usize,
+   a11: usize,
+) -> *mut u8 {
+   let original = USER_MENTION.get().copied().expect("composer mention original");
+   let previous = COMPOSER_USER.with(|user| user.replace(a2 as u64));
+   let result = unsafe { original(out, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   COMPOSER_USER.with(|user| user.set(previous));
+   result
+}
+
+unsafe extern "C" fn pair_detour(out: *mut u8, cx: *const u8) -> *mut u8 {
+   let original = PAIR.get().copied().expect("composer colors original");
+   let result = unsafe { original(out, cx) };
+   let user = COMPOSER_USER.with(Cell::get);
+   if user == 0 || out.is_null() || !active() {
+      return result;
+   }
+   let context = PlainContext {
+      strength: 1.0,
+      pad:      0,
+      disabled: 0,
+   };
+   if let Some(color) = color_of(user)
+      && let Some(hsla) = convert(color, (&raw const context).cast())
+   {
+      unsafe {
+         std::ptr::copy_nonoverlapping(hsla.as_ptr(), out, 16);
+         let mut tint = hsla;
+         tint[12..16].copy_from_slice(&0.2f32.to_le_bytes());
+         std::ptr::copy_nonoverlapping(tint.as_ptr(), out.add(16), 16);
       }
    }
    result
