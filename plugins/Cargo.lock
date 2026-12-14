@@ -278,13 +278,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "call-timer"
-version = "0.3.0"
-dependencies = [
- "velacord-sdk",
-]
-
-[[package]]
 name = "canary"
 version = "0.1.0"
 dependencies = [

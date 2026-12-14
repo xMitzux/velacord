@@ -48,7 +48,7 @@ use crate::{
    with_vault,
 };
 
-const PAGE: usize = 60;
+const PAGE: usize = 20;
 const REMOVE_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 6 18 18M18 6 6 18" stroke="#000" stroke-width="2.2" stroke-linecap="round"/></svg>"##;
 const RED: u32 = 0xF2_3F43;
 const GOLD: u32 = 0xF0_B232;
@@ -125,6 +125,9 @@ thread_local! {
    static PICKER: RefCell<Option<Picker>> = const { RefCell::new(None) };
 }
 
+const THUMB_WIDTH: u32 = 240;
+const THUMB_HEIGHT: u32 = 160;
+
 fn stack(gap: Space, align: Align, wrap: bool, vertical: bool) -> Option<Node> {
    let stack = Stack { gap, align, wrap };
    let component = if vertical {
@@ -161,7 +164,7 @@ fn image(url: &str, width: u32, height: u32) -> Option<Node> {
 pub(crate) fn avatar_url(user: u64, hash: Option<&str>) -> String {
    match hash {
       Some(hash) => {
-         let ext = if hash.starts_with("a_") { "gif" } else { "webp" };
+         let ext = if hash.starts_with("a_") { "gif" } else { "png" };
          format!("https://cdn.discordapp.com/avatars/{user}/{hash}.{ext}?size=64")
       },
       None => format!("https://cdn.discordapp.com/embed/avatars/{}.png", (user >> 22) % 6),
@@ -271,20 +274,18 @@ fn attachments_node(
       }
       match images::shown_source(file) {
          Some(source) => {
-            let cell = stack(Space::Xs, Align::Start, false, true)?;
-            let (width, height) = images::fit(file, 240, 160);
-            kit::add(&cell, image(&source, width, height));
-            let opened = open.contains(&(kept.id, at));
+            let (width, height) = images::fit(file, THUMB_WIDTH, THUMB_HEIGHT);
+            let thumb = images::thumb_source(file, width, height).unwrap_or_else(|| source.clone());
             kit::add(
-               &cell,
-               button(
-                  slot_tag(index, 2 + slot),
-                  if opened { "Hide" } else { "View" },
-                  ButtonStyle::Pill,
-               ),
+               &row,
+               Node::create(slot_tag(index, 2 + slot), &Component::Image(Image {
+                  url: thumb,
+                  width,
+                  height,
+               }))
+               .ok(),
             );
-            row.insert(&cell, None);
-            if opened {
+            if open.contains(&(kept.id, at)) {
                large.push((at, source));
             }
          },
@@ -308,7 +309,7 @@ fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
    let line = stack(Space::Md, Align::Start, false, false)?;
    kit::add(
       &line,
-      image(&avatar_url(kept.author, kept.avatar.as_deref()), 40, 40),
+      image(&avatar_url(kept.author, kept.avatar.as_deref()), 36, 36),
    );
    let body = stack(Space::Xs, Align::Stretch, false, true)?;
    let meta = stack(Space::Sm, Align::Center, true, false)?;
@@ -375,19 +376,10 @@ fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
                ButtonStyle::Ghost,
             ),
          );
+         kit::add(&bar, button(slot_tag(index, 2 + slot), "Close", ButtonStyle::Ghost));
          body.insert(&bar, None);
       }
    }
-   let ids = stack(Space::Md, Align::Center, true, false)?;
-   kit::add(
-      &ids,
-      kit::text(&format!("u:{}", kept.author), TextStyle::Label),
-   );
-   kit::add(
-      &ids,
-      kit::text(&format!("c:{}", kept.channel), TextStyle::Label),
-   );
-   body.insert(&ids, None);
    line.insert(&body, None);
    kit::add(
       &line,
@@ -459,7 +451,7 @@ fn build_list(vault: &mut Vault) -> Option<Node> {
 fn sync_clear(vault: &mut Vault, wanted: bool) {
    match (wanted, vault.clear.is_some()) {
       (true, false) => {
-         if let Some(node) = button(CLEAR_IMAGES, "Clear images", ButtonStyle::Primary) {
+         if let Some(node) = button(CLEAR_IMAGES, "Clear images", ButtonStyle::Secondary) {
             vault.footer.insert(&node, Some(&vault.export));
             vault.clear = Some(node);
          }
@@ -524,7 +516,7 @@ pub fn open_vault(place: &Place) {
       let counter = kit::text("", TextStyle::Muted)?;
       root.insert(&counter, None);
       let footer = stack(Space::Sm, Align::Center, false, false)?;
-      let export = button(EXPORT, "Export", ButtonStyle::Primary)?;
+      let export = button(EXPORT, "Export", ButtonStyle::Secondary)?;
       footer.insert(&export, None);
       kit::add(&footer, button(WIPE, "Wipe all", ButtonStyle::Danger));
       let mounted = open_dialog(
@@ -676,7 +668,7 @@ fn acronym(name: &str) -> String {
 
 fn icon_url(server: &Server) -> Option<String> {
    let hash = server.icon.as_deref()?;
-   let ext = if hash.starts_with("a_") { "gif" } else { "webp" };
+   let ext = if hash.starts_with("a_") { "gif" } else { "png" };
    Some(format!(
       "https://cdn.discordapp.com/icons/{}/{hash}.{ext}?size=32",
       server.id

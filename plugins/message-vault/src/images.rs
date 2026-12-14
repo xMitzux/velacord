@@ -540,6 +540,17 @@ pub fn shown_source(file: &File) -> Option<String> {
       .cloned()
 }
 
+pub fn thumb_source(file: &File, width: u32, height: u32) -> Option<String> {
+   if file.cache.is_some() {
+      return shown_source(file);
+   }
+   if let Some(proxy) = file.proxy.as_ref().filter(|proxy| !expired(proxy)) {
+      let joint = if proxy.contains('?') { '&' } else { '?' };
+      return Some(format!("{proxy}{joint}width={}&height={}", width * 2, height * 2));
+   }
+   shown_source(file)
+}
+
 pub fn fit(file: &File, max_width: u32, max_height: u32) -> (u32, u32) {
    let (Some(width), Some(height)) = (file.width, file.height) else {
       return (max_width, max_height);

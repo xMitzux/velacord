@@ -299,9 +299,10 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
       },
       ui::Component::Image(image) => {
          PageKind::Image {
-            url:    image.url.clone(),
-            width:  image.width,
-            height: image.height,
+            url:       image.url.clone(),
+            width:     image.width,
+            height:    image.height,
+            pressable: data.tag != 0,
          }
       },
       ui::Component::Icon(icon) => PageKind::Icon(icon.clone().into()),

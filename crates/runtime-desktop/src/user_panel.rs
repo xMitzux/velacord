@@ -101,22 +101,20 @@ const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 const FRAME_PX: f32 = 16.0;
 const COMPACT_FRAME_PX: f32 = 10.0;
-const PANEL_RADIUS_PX: f32 = 8.0;
-const PANEL_GAP_PX: f32 = 2.0;
-const CARD_INSET_PX: f32 = 8.0;
-const CARD_ALPHA: f32 = 0.45;
-const CARD_SIDE_PX: f32 = 10.0;
+const CARD_SIDE_PX: f32 = 14.0;
+const BUTTON_RADIUS_PX: f32 = 999.0;
+const HOVER_ALPHA: f32 = 0.22;
 const TEXT_PX: f32 = 38.0;
 const TITLE_LINE_PX: f32 = 20.0;
 const SUBTITLE_LINE_PX: f32 = 18.0;
 const GAP_PX: f32 = 4.0;
 const PROGRESS_PX: f32 = 14.0;
-const STRIP_PAD_PX: f32 = 6.0;
+const STRIP_PAD_PX: f32 = 10.0;
 const BAR_PX: f32 = 4.0;
 const TIME_GAP_PX: f32 = 6.0;
 const BUTTONS_PX: f32 = 22.0;
 const IMAGE_GAP_PX: f32 = 8.0;
-const IMAGE_RADIUS_PX: f32 = 6.0;
+const IMAGE_RADIUS_PX: f32 = 8.0;
 
 fn height(panel: &Panel) -> f32 {
    let extra =
@@ -381,7 +379,73 @@ pub fn inside() -> bool {
    IN_PANEL.get()
 }
 
+static STAMPS: Mutex<Vec<(u64, f32, u64)>> = Mutex::new(Vec::new());
+const TICK_MS: u64 = 200;
+const MOST_AHEAD_MS: u64 = 1500;
+
+fn playing(panel: &Panel) -> bool {
+   panel.buttons.iter().any(|button| button.label == "Pause")
+}
+
+fn seconds(clock: &str) -> Option<u64> {
+   clock
+      .split(':')
+      .try_fold(0_u64, |total, part| Some(total * 60 + part.trim().parse::<u64>().ok()?))
+}
+
+fn shown_value(panel: &Panel, progress: &Progress) -> f32 {
+   let value = progress.value.clamp(0.0, 1.0);
+   if !playing(panel) {
+      return value;
+   }
+   let Some(total) = seconds(&progress.end).filter(|&total| total > 0) else {
+      return value;
+   };
+   let stamps = STAMPS.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(&(_, at_value, at)) = stamps.iter().find(|(id, ..)| *id == panel.id) else {
+      return value;
+   };
+   let ahead = crate::gpui::now_ms().saturating_sub(at).min(MOST_AHEAD_MS);
+   #[expect(clippy::cast_precision_loss, reason = "milliseconds of a song")]
+   let moved = ahead as f32 / (total * 1000) as f32;
+   (at_value + moved).clamp(0.0, 1.0)
+}
+
+fn stamp(panel: &Panel) {
+   let mut stamps = STAMPS.lock().unwrap_or_else(PoisonError::into_inner);
+   stamps.retain(|(id, ..)| *id != panel.id);
+   if let Some(progress) = &panel.progress {
+      stamps.push((panel.id, progress.value.clamp(0.0, 1.0), crate::gpui::now_ms()));
+   }
+}
+
+fn ensure_ticker() {
+   static STARTED: AtomicBool = AtomicBool::new(false);
+   if STARTED.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   let _ = std::thread::Builder::new()
+      .name("velacord-panel-tick".to_owned())
+      .spawn(|| {
+         loop {
+            std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            let moving = PANELS
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .iter()
+               .any(|panel| panel.progress.is_some() && playing(panel));
+            if moving {
+               accessories::invalidate_discord_windows();
+            }
+         }
+      });
+}
+
 pub fn set(panel: Panel) {
+   stamp(&panel);
+   if panel.progress.is_some() {
+      ensure_ticker();
+   }
    let mut panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
    match panels.binary_search_by_key(&panel.id, |known| known.id) {
       Ok(at) => panels[at] = panel,
@@ -416,10 +480,6 @@ fn account_strip() -> Option<RawDiv> {
    let mut line = v_stack(0.0)?;
    style_div(&mut line, |s| {
       s.float(s.at.flex_shrink, 0.0);
-      s.length(s.at.padding[0], gpui_px(PANEL_GAP_PX));
-      s.length(s.at.padding[1], gpui_px(CARD_INSET_PX));
-      s.length(s.at.padding[2], gpui_px(PANEL_GAP_PX));
-      s.length(s.at.padding[3], gpui_px(CARD_INSET_PX));
    });
    let mut strip = h_row(0.0, false)?;
    style_div(&mut strip, |s| {
@@ -438,7 +498,6 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
    let icon = mana_theme::color_to_hsla(palette.icon, None);
    let accent = mana_theme::color_to_hsla(palette.accent, None);
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
-   let surface = mana_theme::color_to_hsla(palette.bg_surface, None);
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
       s.float(s.at.flex_shrink, 0.0);
@@ -450,12 +509,11 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
       s.length(s.at.padding[2], gpui_px(tall));
       s.length(s.at.padding[1], gpui_px(CARD_SIDE_PX));
       s.length(s.at.padding[3], gpui_px(CARD_SIDE_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(PANEL_RADIUS_PX));
-      s.solid_background([surface[0], surface[1], surface[2], CARD_ALPHA]);
+      s.length(s.at.size[0], W_FULL);
    });
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
-      card = push_div(card, progress_bar(progress, line, accent, muted)?);
+      card = push_div(card, progress_bar(shown_value(panel, progress), progress, line, accent, muted)?);
    }
    if !panel.buttons.is_empty() {
       let mut row = h_row(0.0, true)?;
@@ -465,7 +523,7 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
       });
       for button in &panel.buttons {
          let color = if button.active { accent } else { icon };
-         if let Some(cell) = button_cell(button, color) {
+         if let Some(cell) = button_cell(button, color, accent) {
             row = push_div(row, cell);
          }
       }
@@ -474,10 +532,6 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
    let mut outer = v_stack(0.0)?;
    style_div(&mut outer, |s| {
       s.float(s.at.flex_shrink, 0.0);
-      s.length(s.at.padding[0], gpui_px(PANEL_GAP_PX));
-      s.length(s.at.padding[1], gpui_px(CARD_INSET_PX));
-      s.length(s.at.padding[2], gpui_px(PANEL_GAP_PX));
-      s.length(s.at.padding[3], gpui_px(CARD_INSET_PX));
    });
    Some(push_div(outer, card))
 }
@@ -500,7 +554,7 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    };
    let mut row = h_row(IMAGE_GAP_PX, false)?;
    style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
-   if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, 0.0) {
+   if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, IMAGE_RADIUS_PX) {
       let mut frame = raw_div()?;
       style_div(&mut frame, |s| {
          s.length(s.at.size[0], gpui_px(TEXT_PX));
@@ -516,6 +570,7 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
 }
 
 fn progress_bar(
+   value: f32,
    progress: &Progress,
    track: [f32; 4],
    fill: [f32; 4],
@@ -550,7 +605,7 @@ fn progress_bar(
    style_div(&mut filled, |s| {
       s.length(
          s.at.size[0],
-         crate::gpui::fraction(progress.value.clamp(0.0, 1.0)),
+         crate::gpui::fraction(value),
       );
       s.length(s.at.size[1], gpui_px(BAR_PX));
       s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
@@ -562,12 +617,25 @@ fn progress_bar(
    Some(push_div(part, time(&progress.end)?))
 }
 
-fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
+fn button_cell(button: &Button, color: [f32; 4], accent: [f32; 4]) -> Option<RawDiv> {
+   let main = matches!(button.label.as_str(), "Play" | "Pause");
+   let color = if main { [0.0, 0.0, 1.0, 1.0] } else { color };
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, gpui_px(3.0));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.lengths(&s.at.padding, gpui_px(if main { 5.0 } else { 4.0 }));
+      s.lengths(&s.at.corner_radii, gpui_px(BUTTON_RADIUS_PX));
+      if main {
+         s.solid_background(accent);
+      }
    });
+   let hover = if main {
+      [accent[0], accent[1], (accent[2] + 0.08).min(1.0), accent[3]]
+   } else {
+      [accent[0], accent[1], accent[2], HOVER_ALPHA]
+   };
+   crate::gpui::hover_background(&mut cell, &format!("velacord-panel-button-{}", button.id), hover);
    if let Some(mut icon) = button
       .icon
       .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))

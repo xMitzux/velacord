@@ -71,6 +71,7 @@ mod looks;
 pub mod mana_theme;
 mod managed;
 mod markup;
+mod image_server;
 mod members;
 #[cfg(x86_desktop)]
 mod mention_colors;

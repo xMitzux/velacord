@@ -973,7 +973,7 @@ struct MessageVault;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_read, http],
    description: "Stores messages deleted around you in a private local database and lets you browse, search and export them from a dedicated panel. Everything stays on your machine.",
-   version: "1.2.1",
+   version: "1.2.2",
    author: "Velacord",
    enabled: false,
 )]

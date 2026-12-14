@@ -309,7 +309,7 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
          multiline,
          ..
       } => input(page, node.key, text, placeholder, *multiline),
-      PageKind::Image { url, width, height } => {
+      PageKind::Image { url, width, height, .. } => {
          view(
             ViewKind::Image,
             vec![

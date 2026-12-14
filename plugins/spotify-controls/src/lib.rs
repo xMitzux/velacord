@@ -108,8 +108,11 @@ impl Track {
    }
 }
 
+const HOLD_MS: u64 = 2500;
+
 #[derive(Default)]
 struct State {
+   held_until: u64,
    panel: Option<UserPanel>,
    token: Option<String>,
    track: Option<Track>,
@@ -319,7 +322,22 @@ async fn refresh() -> bool {
       };
       match read_player(&token).await {
          Fetched::Playing(track) => {
-            STATE.with_borrow_mut(|state| state.track = Some(track));
+            STATE.with_borrow_mut(|state| {
+               let mut track = track;
+               if now() < state.held_until
+                  && let Some(shown) = &state.track
+                  && shown.title == track.title
+               {
+                  if track.playing != shown.playing {
+                     track.progress = shown.position(now());
+                     track.read_at = now();
+                  }
+                  track.playing = shown.playing;
+                  track.shuffle = shown.shuffle;
+                  track.repeat = shown.repeat;
+               }
+               state.track = Some(track);
+            });
             draw();
             return true;
          },
@@ -404,10 +422,33 @@ async fn press(tag: Hook) {
       toast("Nothing is playing on Spotify");
       return;
    };
-   let (method, path, done) = wanted(tag, &track);
+   let (method, path, _done) = wanted(tag, &track);
+   let at = now();
+   STATE.with_borrow_mut(|state| {
+      let Some(shown) = state.track.as_mut() else {
+         return;
+      };
+      match tag {
+         Hook::PlayPause => {
+            shown.progress = shown.position(at);
+            shown.read_at = at;
+            shown.playing = !shown.playing;
+         },
+         Hook::Shuffle => shown.shuffle = !shown.shuffle,
+         Hook::Repeat => shown.repeat = shown.repeat.next(),
+         _ => {},
+      }
+   });
+   STATE.with_borrow_mut(|state| state.held_until = at + HOLD_MS);
+   draw();
    let mut status = None;
    for _ in 0..2 {
       let Some(token) = token().await else {
+         STATE.with_borrow_mut(|state| {
+            state.held_until = 0;
+            state.track = Some(track.clone());
+         });
+         draw();
          toast("Could not reach your Spotify account. Check that it is connected to Discord");
          return;
       };
@@ -420,11 +461,23 @@ async fn press(tag: Hook) {
    }
    match status {
       Some(200..=299) => {
-         toast(&done);
-         sleep(400).await;
+         sleep(HOLD_MS as u32).await;
          nudge();
          refresh().await;
       },
+      _ => {
+         STATE.with_borrow_mut(|state| {
+            state.held_until = 0;
+            state.track = Some(track.clone());
+         });
+         draw();
+         failed(status);
+      },
+   }
+}
+
+fn failed(status: Option<u16>) {
+   match status {
       Some(403) => toast("Spotify Premium is needed to control playback"),
       Some(404) => toast("Open Spotify on one of your devices first"),
       Some(429) => toast("Spotify is busy. Try again in a moment"),
@@ -439,7 +492,7 @@ struct SpotifyControls;
    tags: Hook,
    grants: [discord_read, http],
    description: "Shows what you are playing on Spotify above your account panel, with buttons to control it",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SpotifyControls {

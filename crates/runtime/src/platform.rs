@@ -429,9 +429,10 @@ pub enum PageKind {
       columns:    u8,
    },
    Image {
-      url:    String,
-      width:  u32,
-      height: u32,
+      url:       String,
+      width:     u32,
+      height:    u32,
+      pressable: bool,
    },
    Icon(IconSpec),
    Toggle {

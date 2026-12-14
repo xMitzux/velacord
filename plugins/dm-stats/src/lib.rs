@@ -65,7 +65,6 @@ use velacord::plugin::{
       Mounted,
       Node,
       Piece,
-      Progress,
       Rendered,
       Space,
       TextStyle,
@@ -1072,7 +1071,7 @@ fn avatar_url(contact: &Contact, size: u32) -> String {
    if contact.avatar.is_empty() {
       format!("https://cdn.discordapp.com/embed/avatars/{}.png", (contact.user >> 22) % 6)
    } else {
-      let ext = if contact.avatar.starts_with("a_") { "gif" } else { "webp" };
+      let ext = if contact.avatar.starts_with("a_") { "gif" } else { "png" };
       format!(
          "https://cdn.discordapp.com/avatars/{}/{}.{ext}?size={size}",
          contact.user, contact.avatar
@@ -1101,23 +1100,23 @@ fn ranked() -> Vec<Contact> {
    list
 }
 
-fn section(title: &str) -> Option<Node> {
-   let card = kit::card(Some(title), None)?;
-   let body = kit::column(0, Space::Sm)?;
-   card.insert(&body, None);
-   Some(card)
+const VIOLET: u32 = 0x7C_5CF6;
+const GREEN: u32 = 0x57_F287;
+const BLUE: u32 = 0x5B_8DEF;
+
+fn section(title: &str, accent: u32) -> Option<(Node, Node)> {
+   let card = kit::card(Some(title), Some(accent))?;
+   let tiles = kit::row(0, Space::Sm)?;
+   card.insert(&tiles, None);
+   Some((card, tiles))
 }
 
-fn stat_row(parent: &Node, label: &str, value: &str, sub: Option<&str>) {
-   let Some(line) = kit::row(0, Space::Md) else {
-      return;
-   };
-   kit::add(&line, kit::text(label, TextStyle::Muted));
-   kit::add(&line, kit::text(value, TextStyle::Heading));
-   if let Some(sub) = sub {
-      kit::add(&line, kit::text(sub, TextStyle::Label));
-   }
-   parent.insert(&line, None);
+fn times(count: u64) -> String {
+   if count == 1 { "1 time".to_owned() } else { format!("{count} times") }
+}
+
+fn tile(tiles: &Node, label: &str, value: &str, hint: Option<&str>, accent: u32) {
+   kit::add(tiles, kit::stat(label, value, hint, Some(accent)));
 }
 
 fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
@@ -1128,8 +1127,13 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
       kit::add(&bar, kit::button(BACK, "\u{2190} Back", ButtonStyle::Ghost));
       column.insert(&bar, None);
    }
-   let header = kit::row(0, Space::Md)?;
-   kit::add(&header, avatar(contact, 56));
+   let header = Node::create(0, &Component::Row(velacord::plugin::ui::Stack {
+      gap:   Space::Md,
+      align: velacord::plugin::ui::Align::Center,
+      wrap:  false,
+   }))
+   .ok()?;
+   kit::add(&header, avatar(contact, 48));
    let identity = kit::column(0, Space::Xs)?;
    kit::add(&identity, kit::text(name, TextStyle::Heading));
    let total = contact.mine + contact.theirs;
@@ -1143,82 +1147,66 @@ fn person_node(contact: &Contact, can_go_back: bool) -> Option<Node> {
    header.insert(&identity, None);
    column.insert(&header, None);
 
+   let (messages, tiles) = section("Messages", VIOLET)?;
+   tile(&tiles, "You sent", &thousands(contact.mine), None, VIOLET);
+   tile(&tiles, &format!("{name} sent"), &thousands(contact.theirs), None, VIOLET);
+   let active = contact.active_days.max(contact.days.len() as u64);
+   tile(&tiles, "Active days", &days_word(active), Some(&format!("{} in total", thousands(total))), VIOLET);
+   column.insert(&messages, None);
+
    let my_avg = average(&contact.my_replies);
    let their_avg = average(&contact.their_replies);
-   let replies = section("Average Response Time")?;
    let median_hint = |samples: &[u64]| {
       let middle = median(samples);
       (middle > 0).then(|| format!("median {}", fmt_ms(middle)))
    };
-   stat_row(&replies, "You reply in", &fmt_ms(my_avg), median_hint(&contact.my_replies).as_deref());
-   stat_row(
-      &replies,
+   let (replies, tiles) = section("Response Time", BLUE)?;
+   tile(&tiles, "You reply in", &fmt_ms(my_avg), median_hint(&contact.my_replies).as_deref(), BLUE);
+   tile(
+      &tiles,
       &format!("{name} replies in"),
       &fmt_ms(their_avg),
       median_hint(&contact.their_replies).as_deref(),
+      BLUE,
    );
    let sample = contact.my_replies.len() + contact.their_replies.len();
    if sample > 0 {
       let faster = if my_avg > 0 && their_avg > 0 && my_avg < their_avg {
-         "you're faster on average".to_owned()
+         "You're faster on average".to_owned()
       } else {
          format!("{name} is faster on average")
       };
-      stat_row(&replies, "Sample", &format!("{sample} direct replies"), Some(&faster));
+      kit::add(
+         &replies,
+         kit::text(&format!("{faster} \u{b7} based on {sample} direct replies"), TextStyle::Muted),
+      );
    }
    column.insert(&replies, None);
 
-   let messages = section("Messages")?;
-   stat_row(&messages, "You sent", &thousands(contact.mine), None);
-   stat_row(&messages, &format!("{name} sent"), &thousands(contact.theirs), None);
-   stat_row(&messages, "Total", &thousands(total), None);
-   let active = contact.active_days.max(contact.days.len() as u64);
-   stat_row(&messages, "Active days", &days_word(active), None);
-   column.insert(&messages, None);
-
-   let talks = section("Conversations")?;
+   let (talks, tiles) = section("Conversations", GREEN)?;
    let started = contact.started_by_me + contact.started_by_them;
    if started == 0 {
-      stat_row(&talks, "Not enough data yet", "\u{2014}", None);
+      kit::add(&talks, kit::text("Not enough data yet", TextStyle::Muted));
    } else {
       let mine = round_div(contact.started_by_me * 100, started);
-      stat_row(
-         &talks,
-         "Started by you",
-         &format!("{} ({mine}%)", contact.started_by_me),
-         None,
-      );
-      stat_row(
-         &talks,
+      tile(&tiles, "Started by you", &format!("{mine}%"), Some(&times(contact.started_by_me)), GREEN);
+      tile(
+         &tiles,
          &format!("Started by {name}"),
-         &format!("{} ({}%)", contact.started_by_them, 100 - mine),
-         None,
-      );
-      kit::add(
-         &talks,
-         Node::create_progress(0, &Progress {
-            value: mine as f32 / 100.0,
-            label: String::new(),
-         })
-         .ok(),
+         &format!("{}%", 100 - mine),
+         Some(&times(contact.started_by_them)),
+         GREEN,
       );
    }
    column.insert(&talks, None);
 
    if !contact.call_days.is_empty() {
       let (longest, current) = streaks(&contact.call_days);
-      let calls = section("Voice Calls")?;
-      stat_row(&calls, "Longest streak", &days_word(longest), None);
-      if current > 0 {
-         stat_row(&calls, "Current streak", &days_word(current), None);
-      }
-      stat_row(
-         &calls,
-         "Total days in call",
-         &days_word(contact.call_days.len() as u64),
-         None,
-      );
-      stat_row(&calls, "Total voice time", &fmt_minutes(contact.call_ms / 60_000), None);
+      let (calls, tiles) = section("Voice Calls", AMBER)?;
+      tile(&tiles, "Voice time", &fmt_minutes(contact.call_ms / 60_000), None, AMBER);
+      tile(&tiles, "Days in call", &days_word(contact.call_days.len() as u64), None, AMBER);
+      let hint = (current > 0).then(|| format!("current {}", days_word(current)));
+      tile(&tiles, "Longest streak", &days_word(longest), hint.as_deref(), AMBER);
       column.insert(&calls, None);
    }
    Some(column)
@@ -1482,7 +1470,7 @@ struct DmStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Open any direct message and see how long the other person takes to reply, how often each of you starts the conversation, and the days you have spent in voice calls together. Also warns you when someone you haven't written with in a long time suddenly sends a link or file, the typical sign of a hacked account. Everything is collected locally and the contents of your messages are never stored.",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

@@ -2,7 +2,7 @@
 target = "wasm32-unknown-unknown"
 
 [target.wasm32-unknown-unknown]
-rustflags = [ "-Cpanic=immediate-abort", "-Zunstable-options" ]
+rustflags = [ "-Cpanic=immediate-abort", "-Zunstable-options", "-Clink-arg=-zstack-size=262144" ]
 
 [unstable]
 build-std = [ "panic_abort", "std" ]

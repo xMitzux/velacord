@@ -2758,9 +2758,50 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
    Some(d)
 }
 
+const IMAGE_CORNER_PX: f32 = 10.0;
+
+const INLINE_LIMIT: usize = 8 << 10;
+
+static SPILLED: LazyLock<Mutex<HashMap<(usize, u64), Option<String>>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn spilled(url: &str) -> Option<String> {
+   if url.len() < INLINE_LIMIT || !url.starts_with("data:") {
+      return None;
+   }
+   let bytes = url.as_bytes();
+   let edge = |part: &[u8]| part.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+      (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+   });
+   let key = (url.len(), edge(&bytes[..256]) ^ edge(&bytes[bytes.len() - 1024..]).rotate_left(1));
+   let mut known = SPILLED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(found) = known.get(&key) {
+      return found.clone();
+   }
+   let made = (|| {
+      use base64::Engine as _;
+      let (head, body) = url.split_once(',')?;
+      let kind = head.strip_prefix("data:")?.split(';').next()?;
+      let ext = kind.strip_prefix("image/").unwrap_or("bin");
+      let data = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+      let dir = crate::image_server::folder();
+      std::fs::create_dir_all(&dir).ok()?;
+      let path = dir.join(format!("{:x}-{:x}.{ext}", key.0, key.1));
+      if !path.exists() {
+         std::fs::write(&path, data).ok()?;
+      }
+      crate::image_server::url(&path.file_name()?.to_string_lossy())
+   })();
+   known.insert(key, made.clone());
+   made
+}
+
 fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
    let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
-   let mut image = gpui::image_any(url, px(width), px(height), 0.0)?;
+   let (wide, tall) = (px(width), px(height));
+   let radius = (wide.min(tall) / 5.0).clamp(4.0, IMAGE_CORNER_PX);
+   let local = spilled(url);
+   let mut image = gpui::image_any(local.as_deref().unwrap_or(url), wide, tall, radius)?;
    let mut wrap = gpui::raw_div()?;
    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
 }
@@ -2784,40 +2825,50 @@ fn weighted_text(text: &str, argb: u32, font_px: f32, weight: f32) -> Option<Raw
 }
 
 fn card_div(accent: Option<u32>) -> Option<RawDiv> {
-   let pal = crate::mana_theme::velacord_palette();
-   let edge = accent.map_or_else(
-      || crate::mana_theme::color_to_hsla(pal.border, Some(0.6)),
-      |rgb| {
-         let [h, s, l, _] = argb_to_hsla(0xFF00_0000 | rgb);
-         [h, s, l, 0.55]
-      },
-   );
-   let mut card = gpui::v_stack(10.0)?;
+   let fill = accent.map_or([0.0, 0.0, 1.0, 0.035], |rgb| {
+      let [h, s, l, _] = argb_to_hsla(0xFF00_0000 | rgb);
+      [h, s, l, 0.09]
+   });
+   let mut card = gpui::v_stack(12.0)?;
    gpui::style_div(&mut card, |s| {
       s.length(s.at.size[0], W_FULL);
       s.lengths(&s.at.padding, gpui_px(14.0));
-      s.lengths(&s.at.corner_radii, gpui_px(12.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, edge);
-      s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_surface, Some(0.55)));
+      s.lengths(&s.at.corner_radii, gpui_px(14.0));
+      s.solid_background(fill);
    });
    Some(card)
 }
 
+fn card_title(title: &str, accent: Option<u32>) -> Option<RawDiv> {
+   let mut row = gpui::h_row(8.0, false)?;
+   gpui::style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_CENTER));
+   if let Some(rgb) = accent {
+      let mut dot = gpui::raw_div()?;
+      gpui::style_div(&mut dot, |s| {
+         s.length(s.at.size[0], gpui_px(8.0));
+         s.length(s.at.size[1], gpui_px(8.0));
+         s.lengths(&s.at.corner_radii, gpui_px(3.0));
+         s.solid_background(argb_to_hsla(0xFF00_0000 | rgb));
+      });
+      row = gpui::push_div(row, dot);
+   }
+   Some(gpui::push_div(row, weighted_text(title, col_text(), 14.0, 650.0)?))
+}
+
 fn stat_div(label: &str, value: &str, hint: Option<&str>, accent: Option<u32>) -> Option<RawDiv> {
-   let pal = crate::mana_theme::velacord_palette();
-   let mut tile = gpui::v_stack(2.0)?;
+   let mut tile = gpui::v_stack(3.0)?;
    gpui::style_div(&mut tile, |s| {
-      s.length(s.at.min_size[0], gpui_px(150.0));
-      s.lengths(&s.at.padding, gpui_px(12.0));
+      s.length(s.at.min_size[0], gpui_px(120.0));
+      s.length(s.at.padding[0], gpui_px(12.0));
+      s.length(s.at.padding[2], gpui_px(12.0));
+      s.length(s.at.padding[1], gpui_px(14.0));
+      s.length(s.at.padding[3], gpui_px(14.0));
       s.lengths(&s.at.corner_radii, gpui_px(10.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, Some(0.45)));
-      s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_surface, Some(0.8)));
+      s.solid_background([0.0, 0.0, 0.0, 0.22]);
    });
-   tile = gpui::push_div(tile, weighted_text(&label.to_uppercase(), col_muted(), 11.0, 700.0)?);
+   tile = gpui::push_div(tile, weighted_text(&label.to_uppercase(), col_muted(), 10.5, 700.0)?);
    let shade = accent.map_or_else(col_text, |rgb| 0xFF00_0000 | rgb);
-   tile = gpui::push_div(tile, weighted_text(value, shade, 20.0, 700.0)?);
+   tile = gpui::push_div(tile, weighted_text(value, shade, 22.0, 750.0)?);
    if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
       tile = gpui::push_div(tile, plain_text_div(hint, Some(col_muted()), 12.0)?);
    }
@@ -3394,16 +3445,48 @@ impl Tree<'_> {
       match &node.kind {
          PageKind::Row { gap, align, wrap } => {
             let mut row = gpui::h_row(gap.px(), false)?;
+            let tiles = !node.children.is_empty()
+               && node.children.iter().all(|child| matches!(child.kind, PageKind::Stat { .. }));
             gpui::style_div(&mut row, |s| {
                s.set(s.at.align_items, align_items(*align));
-               s.set(s.at.flex_wrap, if *wrap { FLEX_WRAP } else { FLEX_NOWRAP });
+               s.set(
+                  s.at.flex_wrap,
+                  if *wrap && !tiles { FLEX_WRAP } else { FLEX_NOWRAP },
+               );
+               if tiles {
+                  s.length(s.at.size[0], W_FULL);
+                  s.set(s.at.align_items, align_items(Align::Stretch));
+               }
             });
-            Some(self.children(row, node))
+            if !tiles {
+               return Some(self.children(row, node));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let share = 1.0 / node.children.len() as f32;
+            for child in &node.children {
+               if let Some(mut tile) = self.build(child) {
+                  gpui::style_div(&mut tile, |s| {
+                     s.length(s.at.size[0], gpui::fraction(share));
+                     s.length(s.at.min_size[0], gpui_px(0.0));
+                     s.float(s.at.flex_shrink, 1.0);
+                  });
+                  row = gpui::push_div(row, tile);
+               }
+            }
+            Some(row)
          },
          PageKind::Column { gap, align } => {
             let mut column = gpui::v_stack(gap.px())?;
+            let figure = node
+               .children
+               .first()
+               .is_some_and(|first| matches!(first.kind, PageKind::Image { .. }));
             gpui::style_div(&mut column, |s| {
-               s.length(s.at.size[0], W_FULL);
+               if figure {
+                  s.float(s.at.flex_shrink, 0.0);
+               } else {
+                  s.length(s.at.size[0], W_FULL);
+               }
                s.set(s.at.align_items, align_items(*align));
             });
             Some(self.children(column, node))
@@ -3441,11 +3524,20 @@ impl Tree<'_> {
          PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
          PageKind::Button {
             label,
+            icon,
             style,
             active,
             disabled,
-            ..
-         } => self.button(node, label, *style, *active, *disabled),
+         } => {
+            if matches!(style, ButtonStyle::Ghost | ButtonStyle::Pill | ButtonStyle::Icon)
+               && gpui::supports_hover_style()
+               && let Some(soft) =
+                  self.soft_button(node, label, icon.as_ref(), *style, *active, *disabled)
+            {
+               return Some(soft);
+            }
+            self.button(node, label, *style, *active, *disabled)
+         },
          PageKind::Input {
             text,
             placeholder,
@@ -3484,7 +3576,24 @@ impl Tree<'_> {
             Some(line)
          },
          PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
-         PageKind::Image { url, width, height } => image_div(url, *width, *height),
+         PageKind::Image {
+            url,
+            width,
+            height,
+            pressable,
+         } => {
+            let mut image = image_div(url, *width, *height)?;
+            if *pressable {
+               let key = node.key;
+               let on_event = Arc::clone(self.on_event);
+               let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+                  on_event(PageEvent::Pressed(key));
+               })));
+               gpui::pointing(&mut image);
+               listen_mouse_down(&mut image, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+            }
+            Some(image)
+         },
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
          _ => self.discords(node),
       }
@@ -3529,6 +3638,21 @@ impl Tree<'_> {
             let mut row = gpui::h_row(0.0, false)?;
             gpui::push_any(&mut row, &mut checkbox).then_some(row)
          },
+         PageKind::Badge { text, color } if gpui::supports_hover_style() => {
+            let shade = color.map_or_else(col_muted, |rgb| 0xFF00_0000 | rgb);
+            let [h, s, l, _] = argb_to_hsla(shade);
+            let mut pill = gpui::h_row(0.0, false)?;
+            gpui::style_div(&mut pill, |st| {
+               st.float(st.at.flex_shrink, 0.0);
+               st.length(st.at.padding[0], gpui_px(1.0));
+               st.length(st.at.padding[2], gpui_px(1.0));
+               st.length(st.at.padding[1], gpui_px(6.0));
+               st.length(st.at.padding[3], gpui_px(6.0));
+               st.lengths(&st.at.corner_radii, gpui_px(4.0));
+               st.solid_background([h, s, l, 0.16]);
+            });
+            Some(gpui::push_div(pill, weighted_text(&text.to_uppercase(), shade, 10.0, 700.0)?))
+         },
          PageKind::Badge { text, color } => {
             let mut badge = gpui::hosted::badge(text, color.map(|rgb| rgb << 8 | 0xFF))?;
             let mut row = gpui::h_row(0.0, false)?;
@@ -3537,7 +3661,7 @@ impl Tree<'_> {
          PageKind::Card { title, accent } => {
             let mut card = card_div(*accent)?;
             if let Some(title) = title {
-               card = gpui::push_div(card, weighted_text(title, col_text(), 14.0, 600.0)?);
+               card = gpui::push_div(card, card_title(title, *accent)?);
             }
             Some(self.children(card, node))
          },
@@ -3751,6 +3875,80 @@ impl Tree<'_> {
       }));
       let wrap = gpui::raw_div()?;
       Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
+   }
+
+   fn soft_button(
+      &self,
+      node: &PageNode,
+      label: &str,
+      icon: Option<&IconSpec>,
+      style: ButtonStyle,
+      active: bool,
+      disabled: bool,
+   ) -> Option<RawDiv> {
+      let pal = crate::mana_theme::velacord_palette();
+      let accent = crate::mana_theme::color_to_hsla(pal.accent, Some(1.0));
+      let only_icon = matches!(style, ButtonStyle::Icon);
+      let glyph = icon.and_then(crate::icons::path);
+      let text_color = match (active, disabled) {
+         (_, true) => [0.0, 0.0, 0.6, 0.45],
+         (true, false) => argb_to_hsla(col_text()),
+         (false, false) => argb_to_hsla(col_muted()),
+      };
+      let rest = match style {
+         ButtonStyle::Pill if active => Some([accent[0], accent[1], accent[2], 0.28]),
+         ButtonStyle::Pill => Some([0.0, 0.0, 1.0, 0.06]),
+         _ if active => Some([accent[0], accent[1], accent[2], 0.22]),
+         _ => None,
+      };
+      let mut cell = gpui::h_row(6.0, false)?;
+      gpui::style_div(&mut cell, |s| {
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.float(s.at.flex_shrink, 0.0);
+         let (y, x) = if only_icon && glyph.is_some() { (6.0, 6.0) } else { (4.0, 10.0) };
+         s.length(s.at.padding[0], gpui_px(y));
+         s.length(s.at.padding[2], gpui_px(y));
+         s.length(s.at.padding[1], gpui_px(x));
+         s.length(s.at.padding[3], gpui_px(x));
+         s.lengths(
+            &s.at.corner_radii,
+            gpui_px(if matches!(style, ButtonStyle::Pill) { 999.0 } else { 8.0 }),
+         );
+         if let Some(rest) = rest {
+            s.solid_background(rest);
+         }
+      });
+      if let Some(path) = glyph
+         && let Some(mut svg) = gpui::svg_any(path, gpui_px(16.0), text_color)
+      {
+         gpui::push_any(&mut cell, &mut svg);
+      }
+      if !(only_icon && glyph.is_some()) {
+         let mut text = gpui::raw_div()?;
+         gpui::style_div(&mut text, |s| {
+            s.length(s.at.font_size, gpui_px(13.0));
+            s.length(s.at.line_height, gpui_px(18.0));
+            s.hsla(s.at.text_color, text_color);
+            if let Some(field) = s.at.font_weight {
+               s.float(field, 550.0);
+            }
+         });
+         let mut words = gpui::str_to_any(label)?;
+         gpui::push_any(&mut text, &mut words);
+         cell = gpui::push_div(cell, text);
+      }
+      if disabled {
+         return Some(cell);
+      }
+      gpui::hover_background(&mut cell, &self.id(node), [0.0, 0.0, 1.0, 0.09]);
+      let key = node.key;
+      let on_event = Arc::clone(self.on_event);
+      let action =
+         register_modal_action(ModalAction::PageButton(Arc::new(move || {
+            on_event(PageEvent::Pressed(key));
+         })));
+      gpui::pointing(&mut cell);
+      listen_mouse_down(&mut cell, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(cell)
    }
 
    fn input(
