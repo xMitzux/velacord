@@ -2507,6 +2507,12 @@ unsafe extern "C" fn overlay_render_detour(
       {
          push_overlay(sret, layer);
       }
+      #[cfg(x86_desktop)]
+      if !sret.is_null()
+         && let Ok(Some(layer)) = std::panic::catch_unwind(|| crate::image_zoom::overlay(window, app))
+      {
+         push_overlay(sret, layer);
+      }
       if !sret.is_null() {
          let _ = std::panic::catch_unwind(|| {
             if let Some(notices) = unsafe { crate::notices::build(window, app) } {

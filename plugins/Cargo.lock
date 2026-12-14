@@ -1103,6 +1103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-zoom"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "impostor-tags"
 version = "1.0.0"
 dependencies = [

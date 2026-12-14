@@ -250,3 +250,17 @@ fn fields<const N: usize>(ix: &Index<'_>, anchor: &[u8], names: [&[u8]; N]) -> F
    }
    Ok(offsets)
 }
+
+pub fn image_view(ix: &Index<'_>) -> Found<usize> {
+   let mut found = ix.literal(b"media-viewer-image-menu").iter().map(|func| func.start).collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [one] => {
+         crate::locate::entry_hookable(ix, one)?;
+         Ok(one)
+      },
+      [] => Err("nothing names \"media-viewer-image-menu\"".to_owned()),
+      _ => Err(format!("{} functions name \"media-viewer-image-menu\"", found.len())),
+   }
+}

@@ -606,6 +606,15 @@ pub enum Gesture {
    Edit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ZoomLens {
+   pub zoom:   f32,
+   pub size:   f32,
+   pub speed:  f32,
+   pub square: bool,
+   pub invert: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TapModifiers {
    pub ctrl:  bool,
@@ -853,6 +862,14 @@ pub trait Platform: Sync {
    }
 
    fn show_picked_areas(&self, _shown: bool) {}
+
+   fn set_image_zoom(&self, _lens: Option<ZoomLens>) -> bool {
+      false
+   }
+
+   fn image_zoom_lens(&self) -> Option<ZoomLens> {
+      None
+   }
 
    fn clear_picked_areas(&self) {}
 

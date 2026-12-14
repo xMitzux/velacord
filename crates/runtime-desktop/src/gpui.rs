@@ -2118,7 +2118,27 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
    image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
 }
 
+pub fn image_placed(source: &str, left: f32, top: f32, width: f32, height: f32) -> Option<RawAnyElement> {
+   image_styled(source, |s| {
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
+      s.float(s.at.flex_shrink, 0.0);
+      s.set(s.at.position, 1);
+      s.length(s.at.inset[0], gpui_px(top));
+      s.length(s.at.inset[3], gpui_px(left));
+   })
+}
+
 fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+   image_styled(source, |s| {
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      s.lengths(&s.at.corner_radii, radius);
+      s.float(s.at.flex_shrink, 0.0);
+   })
+}
+
+fn image_styled(source: &str, styled: impl FnOnce(&Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2140,14 +2160,10 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
          .read_unaligned()
    };
    if !style.is_null() {
-      let s = Style {
+      styled(&Style {
          ptr: style,
          at:  &sym.layout.style,
-      };
-      s.length(s.at.size[0], width);
-      s.length(s.at.size[1], height);
-      s.lengths(&s.at.corner_radii, radius);
-      s.float(s.at.flex_shrink, 0.0);
+      });
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    unsafe {

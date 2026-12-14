@@ -10,6 +10,7 @@ mod badges;
 pub mod blur;
 mod brand;
 mod picker;
+#[cfg(x86_desktop)] mod image_zoom;
 #[cfg(windows)]
 mod call_check;
 mod builtins;
@@ -450,6 +451,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("accessories", || accessories::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("mention_colors", || mention_colors::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("image_zoom", || image_zoom::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
@@ -1087,6 +1090,16 @@ impl Platform for Desktop {
       }
       picker::set_picking(active);
       true
+   }
+
+   #[cfg(x86_desktop)]
+   fn set_image_zoom(&self, lens: Option<phoenix_runtime::ZoomLens>) -> bool {
+      image_zoom::set_lens(lens)
+   }
+
+   #[cfg(x86_desktop)]
+   fn image_zoom_lens(&self) -> Option<phoenix_runtime::ZoomLens> {
+      image_zoom::lens()
    }
 
    fn show_picked_areas(&self, shown: bool) {

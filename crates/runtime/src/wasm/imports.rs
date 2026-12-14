@@ -2841,6 +2841,29 @@ impl ui::Host for Guest {
       crate::platform().is_some_and(|platform| platform.set_picker(active))
    }
 
+   fn set_image_zoom(&mut self, lens: Option<ui::ZoomLens>) -> bool {
+      let lens = lens.map(|lens| crate::ZoomLens {
+         zoom:   lens.zoom,
+         size:   lens.size,
+         speed:  lens.speed,
+         square: lens.square,
+         invert: lens.invert,
+      });
+      let owner = lens.is_some().then(|| self.plugin.name.clone());
+      *IMAGE_ZOOM_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = owner;
+      crate::platform().is_some_and(|platform| platform.set_image_zoom(lens))
+   }
+
+   fn image_zoom_lens(&mut self) -> Option<ui::ZoomLens> {
+      crate::platform().and_then(|platform| platform.image_zoom_lens()).map(|lens| ui::ZoomLens {
+         zoom:   lens.zoom,
+         size:   lens.size,
+         speed:  lens.speed,
+         square: lens.square,
+         invert: lens.invert,
+      })
+   }
+
    fn show_picked_areas(&mut self, shown: bool) {
       if let Some(platform) = crate::platform() {
          platform.show_picked_areas(shown);
@@ -3130,5 +3153,18 @@ mod tests {
       let later = r#"{"guild_id":"1","id":"everyone","ops":[{"op":"SYNC","range":[100,199],"items":[]}]}"#;
       assert_ne!(Some(first.clone()), synced_list(&parse(later)));
       assert_eq!(Some(first), synced_list(&parse(sync)));
+   }
+}
+
+static IMAGE_ZOOM_OWNER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn image_zoom_stopped(name: &str) {
+   let mut owner = IMAGE_ZOOM_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   if owner.as_deref() == Some(name) {
+      *owner = None;
+      drop(owner);
+      if let Some(platform) = crate::platform() {
+         platform.set_image_zoom(None);
+      }
    }
 }

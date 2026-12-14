@@ -112,6 +112,7 @@ pub use platform::{
    Space,
    StreamRefusal,
    TapModifiers,
+   ZoomLens,
    TextStyle,
    ThemeInfo,
    Tweak,

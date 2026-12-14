@@ -146,6 +146,7 @@ members  = [
   "highlight-people",
   "ignore-activities",
   "ignore-calls",
+  "image-zoom",
   "impostor-tags",
   "in-role",
   "invisible-chat",
