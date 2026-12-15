@@ -4,10 +4,12 @@ use crate::{
    Found,
    index::{
       Func,
+      Funcs,
       Index,
       Isa,
       Native,
       Op,
+      Step,
    },
    only,
 };
@@ -63,8 +65,25 @@ pub struct MentionAvatar {
    pub extras:  usize,
    pub inline:  usize,
    pub source:  usize,
-   pub scale:   usize,
-   pub convert: usize,
+   pub scale:   PictureScale,
+   pub convert: TextCopy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum PictureScale {
+   Whole(usize),
+   Parts {
+      fixed:  usize,
+      read:   usize,
+      screen: usize,
+      zoom:   usize,
+   },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum TextCopy {
+   Owned(usize),
+   Borrowed(usize),
 }
 
 pub const ITEM_BYTES: usize = 152;
@@ -88,16 +107,12 @@ pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
          steps[at.saturating_sub(3)..at]
             .iter()
             .any(|step| matches!(step.op, Op::Imm { value: 6, .. }))
-            .then(|| (target, calls[n - 1].1))
+            .then(|| Some((target, picture_scale(&steps, &calls[..n])?)))
+            .flatten()
       }) else {
          continue;
       };
-      let Some(convert) = ix.function(source).and_then(|func| {
-         func.steps().iter().find_map(|step| match step.op {
-            Op::Call(target) => Some(target),
-            _ => None,
-         })
-      }) else {
+      let Some(convert) = ix.function(source).and_then(|func| text_copy(&func)) else {
          continue;
       };
       let mut inline = calls
@@ -116,17 +131,49 @@ pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
    only(found, "mention extras")
 }
 
+fn picture_scale(steps: &[Step], calls: &[(usize, usize)]) -> Option<PictureScale> {
+   let key_before = |at: usize| {
+      steps[at.saturating_sub(2)..at].iter().find_map(|step| match step.op {
+         Op::Addr { target, .. } => Some(target),
+         _ => None,
+      })
+   };
+   if let [.., (_, fixed), (first, read), (second, again)] = *calls
+      && read == again
+      && let (Some(screen), Some(zoom)) = (key_before(first), key_before(second))
+   {
+      return Some(PictureScale::Parts { fixed, read, screen, zoom });
+   }
+   calls.last().map(|&(_, scale)| PictureScale::Whole(scale))
+}
+
+fn text_copy(func: &Func<'_>) -> Option<TextCopy> {
+   let steps = func.steps();
+   let (at, target) = steps.iter().enumerate().find_map(|(at, step)| match step.op {
+      Op::Call(target) => Some((at, target)),
+      _ => None,
+   })?;
+   let takes_length = steps[..at]
+      .iter()
+      .any(|step| matches!(step.op, Op::Load { offset: 0x10, size: 8, .. }));
+   Some(if takes_length { TextCopy::Borrowed(target) } else { TextCopy::Owned(target) })
+}
+
+const COPIES_ITEM: usize = 3;
+
 fn is_inline(func: &Func<'_>) -> bool {
    let steps = func.steps();
-   steps.len() <= 80
-      && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb)))
+   let moves = steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb)))
+      || func.calls().iter().any(|target| func.calls().iter().filter(|other| *other == target).count() >= COPIES_ITEM);
+   steps.len() <= 160
+      && moves
       && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)))
       && steps.iter().any(|step| matches!(step.op, Op::Imm { value, .. } if value == ITEM_BYTES as u64))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ComposerMention {
-   pub user:   usize,
+   pub user:   Option<usize>,
    pub colors: usize,
 }
 
@@ -145,10 +192,35 @@ pub fn composer_mention(ix: &Index<'_>) -> Found<ComposerMention> {
          .filter(|&target| ix.function(target).is_some_and(|callee| callee.start == target && is_pair(&callee)))
          .collect::<Vec<_>>();
       if let [colors] = shared[..] {
-         found.push(ComposerMention { user: func.start, colors });
+         found.push(ComposerMention { user: Some(func.start), colors });
       }
    }
+   if found.is_empty() {
+      found = shared_colors(ix, &user, &role)
+         .into_iter()
+         .map(|colors| ComposerMention { user: None, colors })
+         .collect();
+   }
    only(found, "composer user mention")
+}
+
+fn shared_colors(ix: &Index<'_>, user: &Funcs<'_>, role: &Funcs<'_>) -> Vec<usize> {
+   let near_role = role
+      .iter()
+      .flat_map(Func::calls)
+      .filter_map(|target| ix.function(target))
+      .filter(|callee| callee.steps().len() <= 40)
+      .flat_map(|callee| callee.calls())
+      .collect::<Vec<_>>();
+   let mut found = user
+      .iter()
+      .flat_map(Func::calls)
+      .filter(|target| near_role.contains(target))
+      .filter(|&target| ix.function(target).is_some_and(|callee| callee.start == target && is_pair(&callee)))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -156,7 +228,7 @@ pub struct MentionColor {
    pub func:  usize,
    pub kind:  isize,
    pub color: isize,
-   pub span_at: usize,
+   pub span_at: Option<usize>,
    pub rgb:   usize,
 }
 
@@ -174,7 +246,13 @@ pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
          span_at.push(target);
       }
    }
-   let span_at = only(span_at, "span style lookup")?;
+   span_at.sort_unstable();
+   span_at.dedup();
+   let span_at = match span_at[..] {
+      [] => None,
+      [span_at] => Some(span_at),
+      _ => return Err(format!("span style lookup matched {} times", span_at.len())),
+   };
    let mut found = Vec::new();
    for style in trees.iter().flat_map(Func::calls) {
       let Some(style) = ix.function(style) else {
@@ -204,7 +282,7 @@ fn is_span_at(func: &Func<'_>) -> bool {
       && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)))
 }
 
-fn shape(func: &Func<'_>, span_at: usize) -> Option<MentionColor> {
+fn shape(func: &Func<'_>, span_at: Option<usize>) -> Option<MentionColor> {
    let steps = func.steps();
    if steps.len() > 160 {
       return None;

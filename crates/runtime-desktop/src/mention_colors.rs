@@ -22,6 +22,8 @@ use phoenix_sigs::locate::mention_color::{
    ITEM_BYTES,
    MemberGroup,
    MentionAvatar,
+   PictureScale,
+   TextCopy,
    member_group,
    mention_avatar,
    composer_mention,
@@ -95,21 +97,33 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let Some(span_at) = (unsafe {
+   let _ = RGB.set(unsafe { std::mem::transmute::<usize, RgbFn>(found.rgb) });
+   let _ = LAYOUT.set(found);
+   match found.span_at {
+      Some(span_at) => install_text(image, found.func, span_at),
+      None => log::warn!("mention colors: the span lookup is inlined, mentions keep their own text color"),
+   }
+   install_groups(image, ix);
+   install_composer(image, ix);
+   install_avatars(image, ix);
+}
+
+fn install_text(image: &Image<'static>, func: usize, span_at: usize) {
+   let Some(original) = (unsafe {
       crate::hook::<SpanAtFn>(
          image,
-         found.span_at,
+         span_at,
          span_at_detour as *const () as usize,
          "mention colors: span hook failed",
       )
    }) else {
       return;
    };
-   let _ = SPAN_AT.set(span_at);
+   let _ = SPAN_AT.set(original);
    let Some(original) = (unsafe {
       crate::hook::<ColorFn>(
          image,
-         found.func,
+         func,
          detour as *const () as usize,
          "mention colors: hook failed",
       )
@@ -117,15 +131,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    let _ = ORIGINAL.set(original);
-   let _ = RGB.set(unsafe { std::mem::transmute::<usize, RgbFn>(found.rgb) });
-   let _ = LAYOUT.set(found);
-   log::info!("mention colors: hooked @ {:#x}, spans @ {:#x}", found.func, found.span_at);
-   install_groups(image, ix);
-   install_composer(image, ix);
-   install_avatars(image, ix);
+   log::info!("mention colors: hooked @ {func:#x}, spans @ {span_at:#x}");
 }
-
-
 
 type GroupFn =
    unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
@@ -220,19 +227,23 @@ fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) 
          return;
       },
    };
+   let Some(user) = found.user else {
+      log::warn!("mention colors: composer: this Discord build has no separate user mention");
+      return;
+   };
    let Some(pair) = (unsafe {
       crate::hook::<PairFn>(image, found.colors, pair_detour as *const () as usize, "mention colors: composer colors hook failed")
    }) else {
       return;
    };
    let _ = PAIR.set(pair);
-   let Some(user) = (unsafe {
-      crate::hook::<UserMentionFn>(image, found.user, user_mention_detour as *const () as usize, "mention colors: composer mention hook failed")
+   let Some(original) = (unsafe {
+      crate::hook::<UserMentionFn>(image, user, user_mention_detour as *const () as usize, "mention colors: composer mention hook failed")
    }) else {
       return;
    };
-   let _ = USER_MENTION.set(user);
-   log::info!("mention colors: composer hooked @ {:#x}, colors @ {:#x}", found.user, found.colors);
+   let _ = USER_MENTION.set(original);
+   log::info!("mention colors: composer hooked @ {user:#x}, colors @ {:#x}", found.colors);
 }
 
 fn redraw() {
@@ -510,6 +521,9 @@ type ExtrasFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usiz
 type InlineFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
 type SourceFn = unsafe extern "C" fn(*mut u8, *mut [usize; 3], u8, f32) -> *mut u8;
 type ScaleFn = unsafe extern "C" fn(f32) -> f32;
+type FixedFn = unsafe extern "C" fn() -> bool;
+type ReadScaleFn = unsafe extern "C" fn(usize) -> f32;
+type CopyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, *mut [usize; 3]) -> *mut u8;
 
 const BUILDER_BYTES: usize = 168;
@@ -547,16 +561,41 @@ fn owned_string(text: &str) -> Option<[usize; 3]> {
    Some([text.len(), ptr as usize, text.len()])
 }
 
+unsafe fn scaled(scale: PictureScale, font: f32) -> f32 {
+   match scale {
+      PictureScale::Whole(func) => unsafe { std::mem::transmute::<usize, ScaleFn>(func)(font) },
+      PictureScale::Parts { fixed, read, screen, zoom } => {
+         let read = unsafe { std::mem::transmute::<usize, ReadScaleFn>(read) };
+         let size = font * unsafe { read(screen) };
+         if unsafe { std::mem::transmute::<usize, FixedFn>(fixed)() } {
+            size
+         } else {
+            size * unsafe { read(zoom) }
+         }
+      },
+   }
+}
+
+unsafe fn copy_text(copy: TextCopy, out: *mut u8, text: &str) -> Option<()> {
+   match copy {
+      TextCopy::Owned(func) => {
+         let mut owned = owned_string(text)?;
+         unsafe { std::mem::transmute::<usize, ConvertFn>(func)(out, &raw mut owned) };
+      },
+      TextCopy::Borrowed(func) => {
+         unsafe { std::mem::transmute::<usize, CopyFn>(func)(out, text.as_ptr(), text.len()) };
+      },
+   }
+   Some(())
+}
+
 unsafe fn avatar_item(layout: &MentionAvatar, url: &str, font: f32, at: usize, round: bool) -> Option<[u8; ITEM_BYTES]> {
    let mut item = [0u8; ITEM_BYTES];
    let mut source_url = owned_string(url)?;
-   let mut alt_url = owned_string(url)?;
    unsafe {
-      let scale = std::mem::transmute::<usize, ScaleFn>(layout.scale);
       let source = std::mem::transmute::<usize, SourceFn>(layout.source);
-      let convert = std::mem::transmute::<usize, ConvertFn>(layout.convert);
-      source(item.as_mut_ptr(), &raw mut source_url, 6, scale(font));
-      convert(item.as_mut_ptr().add(32), &raw mut alt_url);
+      source(item.as_mut_ptr(), &raw mut source_url, 6, scaled(layout.scale, font));
+      copy_text(layout.convert, item.as_mut_ptr().add(32), url)?;
       let put = |at: usize, bytes: &[u8], item: &mut [u8; ITEM_BYTES]| item[at..at + bytes.len()].copy_from_slice(bytes);
       put(56, &[0xFF], &mut item);
       put(80, &[24], &mut item);
