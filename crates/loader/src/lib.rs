@@ -123,6 +123,8 @@ fn desktop() {
 
 fn run() {
    match panic::catch_unwind(AssertUnwindSafe(|| {
+      #[cfg(windows)]
+      windows::settled_home();
       let home = home();
       #[cfg(target_os = "android")]
       let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
@@ -371,6 +373,10 @@ mod windows {
             Ordering,
          },
       },
+      time::{
+         Duration,
+         Instant,
+      },
    };
 
    #[link(name = "kernel32")]
@@ -382,6 +388,7 @@ mod windows {
    }
 
    static CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
+   static MOVED_CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
    static SEEN: AtomicUsize = AtomicUsize::new(0);
 
    fn image(base: *mut c_void) -> (usize, usize) {
@@ -394,6 +401,33 @@ mod windows {
          *((nt + 0x50) as *const u32) as usize
       };
       (start, start + size)
+   }
+
+   const MOVE_WAIT: Duration = Duration::from_secs(15);
+
+   pub fn settled_home() {
+      if env::var_os("PHOENIX_HOME").is_some() {
+         return;
+      }
+      let Some(moved) = env::current_exe()
+         .ok()
+         .and_then(|exe| crate::channel::moved_data_dir(crate::channel::root(exe.parent()?)?))
+      else {
+         return;
+      };
+      if !moved.is_dir() && moves_data() {
+         let deadline = Instant::now() + MOVE_WAIT;
+         while !moved.is_dir() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+         }
+         log::info!("data folder: {} is there: {}", moved.display(), moved.is_dir());
+      }
+      let _ = MOVED_CRASH_FILE.set(super::home().join("last-crash.txt"));
+   }
+
+   fn moves_data() -> bool {
+      const NAME: &[u8] = b"-PhoenixData";
+      phoenix_runtime::target().is_ok_and(|image| !image.find_bytes(NAME).is_empty())
    }
 
    fn own_image() -> (usize, usize) {
@@ -445,7 +479,7 @@ mod windows {
          }
          at += 8;
       }
-      if let Some(path) = CRASH_FILE.get() {
+      if let Some(path) = MOVED_CRASH_FILE.get().or_else(|| CRASH_FILE.get()) {
          let _ = std::fs::write(path, text);
       }
       KEEP_SEARCHING
