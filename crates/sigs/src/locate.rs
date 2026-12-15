@@ -1578,6 +1578,116 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "mention colors",
+      families: DESKTOP,
+      run:      |ix| {
+         mention_color::mention_color(ix).and_then(|found| {
+            found
+               .span_at
+               .map(|_| format!("{found:x?}"))
+               .ok_or_else(|| "the span lookup is inlined, mention text keeps its color".to_owned())
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "composer mention",
+      families: DESKTOP,
+      run:      |ix| {
+         mention_color::composer_mention(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "member header",
+      families: DESKTOP,
+      run:      |ix| {
+         mention_color::composer_mention(ix)
+            .and_then(|found| mention_color::member_group(ix, found.colors))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "mention avatar",
+      families: DESKTOP,
+      run:      |ix| {
+         mention_color::mention_avatar(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice name",
+      families: DESKTOP,
+      run:      |ix| {
+         voice_name::voice_name(ix).and_then(|found| {
+            found
+               .model
+               .map(|_| format!("{found:x?}"))
+               .ok_or_else(|| "name styles not found".to_owned())
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "image viewer",
+      families: DESKTOP,
+      run:      |ix| {
+         media_viewer::image_view(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "reaction pill",
+      families: DESKTOP,
+      run:      |ix| {
+         reaction_pill::reaction_pill(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "list row",
+      families: DESKTOP,
+      run:      |ix| {
+         rows::list_row(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "role menu",
+      families: DESKTOP,
+      run:      |ix| {
+         role_menu::role_menu(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "dispatch observers",
+      families: DESKTOP,
+      run:      |ix| {
+         gateway::dispatch_observers(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gateway sink",
+      families: DESKTOP,
+      run:      |ix| {
+         gateway::send(ix).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "plugin requests",
+      families: DESKTOP,
+      run:      |ix| {
+         http::http_transport(ix)
+            .and_then(|http| http::plugin_requests(ix, &http))
+            .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "user volume",
       families: DESKTOP,
       run:      |ix| voice_volume::sites(ix).map(|found| format!("{found:x?}")),
