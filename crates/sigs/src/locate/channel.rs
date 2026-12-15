@@ -2,7 +2,6 @@ use iced_x86::Mnemonic;
 
 use crate::{
    Found,
-   layout,
    index::{
       Func,
       Index,
@@ -17,6 +16,7 @@ use crate::{
          Val,
       },
    },
+   layout,
    locate::{
       CodePatch,
       Frame,
@@ -119,10 +119,7 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
    })
 }
 
-fn width_callers<'ix>(
-   ix: &Index<'_>,
-   width: &Func<'ix>,
-) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
+fn width_callers<'ix>(ix: &Index<'_>, width: &Func<'ix>) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
    width
       .callers()
       .filter(|func| func.size() <= SMALL)
@@ -664,7 +661,10 @@ fn frame_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    let (call_at, label, name) = label_call(ix, &steps, stored_at, (loaded_at, channel))?;
    let call = steps[call_at];
    let Op::Call(setter) = call.op else {
-      return Err(format!("the label call at {:#x} is no direct call", call.at));
+      return Err(format!(
+         "the label call at {:#x} is no direct call",
+         call.at
+      ));
    };
    if !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
@@ -731,13 +731,22 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
       ));
    }
    let Val::Stack(sp_at) = sp_at else {
-      return Err(format!("the stack pointer is lost at the label call {:#x}", call.at));
+      return Err(format!(
+         "the stack pointer is lost at the label call {:#x}",
+         call.at
+      ));
    };
    let Some(Val::Stack(name)) = passed[2] else {
-      return Err(format!("the label call at {:#x} passes no name slot", call.at));
+      return Err(format!(
+         "the label call at {:#x} passes no name slot",
+         call.at
+      ));
    };
    if !passed.iter().all(|arg| matches!(arg, Some(Val::Stack(_)))) {
-      return Err(format!("the label call at {:#x} passes no stack slots", call.at));
+      return Err(format!(
+         "the label call at {:#x} passes no stack slots",
+         call.at
+      ));
    }
    if matches!(ix.isa, Isa::X86_64 { .. }) && !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
@@ -745,7 +754,11 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    let overlaps = |slot: isize, from: usize| {
       writes.iter().any(|&(index, at, size)| {
          (from..call_at).contains(&index)
-            && if size == 0 { at == slot } else { at < slot + 8 && slot < at + size }
+            && if size == 0 {
+               at == slot
+            } else {
+               at < slot + 8 && slot < at + size
+            }
       })
    };
    if overlaps(channel, stored_at) {
@@ -753,11 +766,15 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    }
    let from_sp = |slot: isize| usize::try_from(slot - sp_at).ok();
    let spill = |reg: Reg| {
-      let (index, _, slot) = spills.iter().find(|&&(index, of, _)| of == reg && index < call_at)?;
+      let (index, _, slot) = spills
+         .iter()
+         .find(|&&(index, of, _)| of == reg && index < call_at)?;
       (!overlaps(*slot, index + 1)).then_some(())?;
       from_sp(*slot)
    };
-   let args = spill(window).zip(spill(app)).map(|(window, app)| RenderArgs { window, app });
+   let args = spill(window)
+      .zip(spill(app))
+      .map(|(window, app)| RenderArgs { window, app });
    Ok(ChannelRow {
       func: func.start,
       site: call.at,
@@ -823,7 +840,9 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             found.writes.extend(write);
          },
          Op::Offset { base, offset, .. } => {
-            found.writes.extend(at(base, offset).map(|slot| (index, slot, 0)));
+            found
+               .writes
+               .extend(at(base, offset).map(|slot| (index, slot, 0)));
          },
          Op::Call(callee) => {
             let arg = |reg: Option<Reg>| reg.map(|reg| regs[usize::from(reg)]);
@@ -1089,7 +1108,10 @@ fn start_slot_call(
       .collect::<Vec<_>>();
    let (call, slot) = one("channel row start slot setter call", &calls)?;
    if !rows::hookable(ix, &call) {
-      return Err(format!("the start slot call at {:#x} cannot be hooked", call.at));
+      return Err(format!(
+         "the start slot call at {:#x} cannot be hooked",
+         call.at
+      ));
    }
    Ok(StartSlot {
       site: call.at,

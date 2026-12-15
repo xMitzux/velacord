@@ -458,7 +458,9 @@ fn modal_new(ix: &Index<'_>) -> Found<usize> {
    }
    let modal_new = clear_winner("Modal::new", ranked, 4)?;
    if !takes_shared_title(ix, modal_new)? {
-      return Err(format!("Modal::new {modal_new:#x} takes no SharedString title"));
+      return Err(format!(
+         "Modal::new {modal_new:#x} takes no SharedString title"
+      ));
    }
    Ok(modal_new)
 }
@@ -518,11 +520,7 @@ fn into_any(ix: &Index<'_>, names: Vec<usize>, label: &str) -> Found<(usize, usi
    Ok((func, size))
 }
 
-fn pushers(
-   ix: &Index<'_>,
-   element_into_any: usize,
-   size: usize,
-) -> Vec<(usize, VecPush, usize)> {
+fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, VecPush, usize)> {
    let (Some(vec_arg), Some(element_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Vec::new();
    };
@@ -876,7 +874,11 @@ fn on_mouse_down(
          .or_else(|| inlined_push(ix, &steps, first, interactivity_size))?;
 
    let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
-   let wrapper = if outlined { wrapper.flat_steps() } else { wrapper.steps() };
+   let wrapper = if outlined {
+      wrapper.flat_steps()
+   } else {
+      wrapper.steps()
+   };
    let tests_phase = |step: &Step| {
       match step.native {
          Native::X86(Mnemonic::Test) => {
@@ -935,21 +937,25 @@ fn on_mouse_down(
          },
       }
    };
-   let propagate_event = after.iter().enumerate().skip(branch + 1).find_map(|(index, step)| {
-      match step.op {
-         Op::Store {
-            value,
-            offset,
-            size: 1,
-            ..
-         } if cleared(index, value) => {
-            usize::try_from(offset)
-               .ok()
-               .filter(|&offset| offset < 0x10000)
-         },
-         _ => None,
-      }
-   })?;
+   let propagate_event = after
+      .iter()
+      .enumerate()
+      .skip(branch + 1)
+      .find_map(|(index, step)| {
+         match step.op {
+            Op::Store {
+               value,
+               offset,
+               size: 1,
+               ..
+            } if cleared(index, value) => {
+               usize::try_from(offset)
+                  .ok()
+                  .filter(|&offset| offset < 0x10000)
+            },
+            _ => None,
+         }
+      })?;
    Some(Dismiss {
       mouse_down_listeners: listeners,
       listener_push,

@@ -163,7 +163,12 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    });
    let (args, handle, test) = unique(tests, "rich-text focus test")?;
    let (entity, clone, source) = match args {
-      ObserverArgs::Captures => clones.first().copied().ok_or("rich-text weak entity clone")?,
+      ObserverArgs::Captures => {
+         clones
+            .first()
+            .copied()
+            .ok_or("rich-text weak entity clone")?
+      },
       ObserverArgs::Context => context_entity(ix, &observer)?,
    };
    if !loads(ix, clone, source, 8) {
@@ -224,7 +229,9 @@ fn context_entity(ix: &Index<'_>, body: &Func<'_>) -> Found<(usize, usize, usize
             return;
          };
          found.extend(clones.iter().filter_map(|(into, clone, source)| {
-            let Expr::Stack(into) = *into else { return None };
+            let Expr::Stack(into) = *into else {
+               return None;
+            };
             Some((usize::try_from(into - cx).ok()?, *clone, *source))
          }));
       });
@@ -334,12 +341,7 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    unique(found, "author mention editor update")
 }
 
-fn draws_editor(
-   ix: &Index<'_>,
-   render: &Func<'_>,
-   editor: usize,
-   map: Option<usize>,
-) -> bool {
+fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
    };
@@ -398,9 +400,9 @@ fn draws_editor(
       direct_slots.contains(&slot)
          && body[..at]
             .iter()
-            .filter(|step| {
-               matches!(step.op, Op::Store { base, offset, .. } if (base, offset) == slot)
-            })
+            .filter(
+               |step| matches!(step.op, Op::Store { base, offset, .. } if (base, offset) == slot),
+            )
             .count()
             == 1
    };
@@ -458,13 +460,13 @@ fn draws_editor(
       });
       direct
          || read
-         .and_then(|target| ix.func(target).ok())
-         .is_some_and(|get| {
-            steps(ix, &get).iter().any(|s| {
-               matches!(s.op, Op::Addr { target, .. }
+            .and_then(|target| ix.func(target).ok())
+            .is_some_and(|get| {
+               steps(ix, &get).iter().any(|s| {
+                  matches!(s.op, Op::Addr { target, .. }
             if ix.image.read(target, RICH.len()) == Some(RICH))
+               })
             })
-         })
    })
 }
 
@@ -477,7 +479,9 @@ pub enum Insertion {
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
    let view = current_view(ix)?;
-   let map = crate::locate::fields::entity_map(ix).ok().map(|(_, get)| get);
+   let map = crate::locate::fields::entity_map(ix)
+      .ok()
+      .map(|(_, get)| get);
    let draws = |render: &Func<'_>| {
       render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
          && draws_editor(ix, render, editor, map)
@@ -486,7 +490,12 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let field = if draws(&bar) {
       None
    } else {
-      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+      Some(
+         ix.literal(b"composer-field")
+            .filter(draws)
+            .one("message box render")?
+            .start,
+      )
    };
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {

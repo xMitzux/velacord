@@ -28,14 +28,14 @@ const WORD_COUNT: isize = 8;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
-   pub grid:      usize,
-   pub layer:     usize,
-   pub args:      Option<usize>,
-   pub mask_size: usize,
-   pub layout:    LayerLayout,
-   pub source:    usize,
-   pub folder_id: Option<usize>,
-   pub id:        Option<IdLayout>,
+   pub grid:       usize,
+   pub layer:      usize,
+   pub args:       Option<usize>,
+   pub mask_size:  usize,
+   pub layout:     LayerLayout,
+   pub source:     usize,
+   pub folder_id:  Option<usize>,
+   pub id:         Option<IdLayout>,
    pub takes_name: bool,
 }
 
@@ -132,9 +132,7 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       .flat_map(|at| ix.loads_of(at..at + 1))
       .flat_map(|(site, _)| {
          match ix.function(site) {
-            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => {
-               ix.call_sites(stub.start)
-            },
+            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => ix.call_sites(stub.start),
             _ => vec![site],
          }
       })
@@ -659,10 +657,13 @@ fn keeps_single_word(ix: &Index<'_>, write: usize, kept: isize) -> bool {
    let steps = func.steps();
    let hashers = crate::locate::selectable::holders(isa, &steps, this);
    let words = crate::locate::selectable::holders(isa, &steps, word);
-   let keeps = steps.iter().zip(hashers.iter().zip(&words)).any(|(step, (hasher, word))| {
-      matches!(step.op, Op::Store { value: Value::Reg(value), base, offset, size: 8 }
+   let keeps = steps
+      .iter()
+      .zip(hashers.iter().zip(&words))
+      .any(|(step, (hasher, word))| {
+         matches!(step.op, Op::Store { value: Value::Reg(value), base, offset, size: 8 }
          if offset == kept && hasher & 1 << base != 0 && word & 1 << value != 0)
-   });
+      });
    let counts = steps.iter().zip(&hashers).any(|(step, hasher)| {
       matches!(step.op, Op::Load { base, offset, size: 4, .. }
          if offset == kept + WORD_COUNT && hasher & 1 << base != 0)
