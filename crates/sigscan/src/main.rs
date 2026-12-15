@@ -338,7 +338,7 @@ fn check(
                None => Err("no http transport".to_owned()),
             },
          );
-         report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
+         report("access enforced", locate::access_enforced_patches(ix).map(|found| format!("{found:x?}")));
          if abi == x86::Abi::SysV && !macho {
             report(
                "va scaler lookup",
@@ -589,7 +589,7 @@ fn check(
          );
          report(
             "access enforced",
-            phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start)),
+            phoenix_sigs::locate::access_enforced_patches(ix).map(|found| format!("{found:x?}")),
          );
          if macho {
             report(

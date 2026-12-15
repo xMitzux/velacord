@@ -649,12 +649,10 @@ fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 }
 
 fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE};
-   let answer: &[u8] = if X86_CODE { &X86_RETURN_FALSE } else { &RETURN_FALSE };
-   let enforced = located::get("locate::access_enforced", || {
-      phoenix_sigs::locate::access_enforced(ix).map(|func| func.start)
+   let enforced = located::get("locate::access_enforced_patches", || {
+      phoenix_sigs::locate::access_enforced_patches(ix)
    });
-   match enforced.map(|at| unsafe { image.write_code(at, answer) }) {
+   match enforced.map(|patches| unsafe { phoenix_sigs::locate::apply_all(image, &patches, true) }) {
       Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
       Ok(Err(err)) => log::error!("access gate: {err}"),
       Err(err) => log::warn!("access gate: {err}, message alerts stay off"),
