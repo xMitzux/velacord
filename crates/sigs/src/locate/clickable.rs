@@ -140,7 +140,7 @@ fn element_placement(
       .filter(|(func, _)| {
          inner(func).is_some_and(|(inner, size)| {
             size == div
-               && names_by_text(ix.isa, func)
+               && names_by_text(ix, func)
                && unset_bytes(ix, func, simd)
                   .iter()
                   .any(|&byte| byte >= inner + size)
@@ -198,11 +198,15 @@ fn element_placement(
    Ok((new, size, tooltip))
 }
 
-fn names_by_text(isa: Isa, new: &Func<'_>) -> bool {
+fn names_by_text(ix: &Index<'_>, new: &Func<'_>) -> bool {
+   let isa = ix.isa;
    let skipped = usize::from(isa.slot() == isa.arg(0));
    let (Some(name), Some(length)) = (isa.arg(skipped), isa.arg(skipped + 1)) else {
       return false;
    };
+   if named_by_literal(ix, new, name, length) {
+      return true;
+   }
    let steps = new.flat_steps();
    [name, length].into_iter().all(|entry| {
       let mut read = false;
@@ -216,6 +220,38 @@ fn names_by_text(isa: Isa, new: &Func<'_>) -> bool {
          };
       });
       !read
+   })
+}
+
+fn named_by_literal(ix: &Index<'_>, new: &Func<'_>, name: Reg, length: Reg) -> bool {
+   const LONGEST: usize = 0x80;
+   new.callers().iter().any(|caller| {
+      let steps = caller.steps();
+      steps
+         .iter()
+         .enumerate()
+         .filter(|(_, step)| step.op == Op::Call(new.start))
+         .any(|(at, _)| {
+            let set = |reg: Reg| {
+               steps[..at]
+                  .iter()
+                  .rev()
+                  .take(12)
+                  .take_while(|step| !flow::calls(step))
+                  .find(|step| step.writes & 1 << reg != 0)
+                  .map(|step| step.op)
+            };
+            let (Some(Op::Addr { target, .. }), Some(Op::Imm { value, .. })) =
+               (set(name), set(length))
+            else {
+               return false;
+            };
+            usize::try_from(value)
+               .ok()
+               .filter(|len| (2..=LONGEST).contains(len))
+               .and_then(|len| ix.image.read(target, len))
+               .is_some_and(|text| text.iter().all(|byte| byte.is_ascii_graphic()))
+         })
    })
 }
 
