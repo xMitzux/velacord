@@ -3,7 +3,8 @@
     "commands",
     "favorite poster",
     "gif item",
-    "avatar viewer"
+    "avatar viewer",
+    "favorite media"
   ],
   "macos-x86_64": [
     "hitbox behavior",
@@ -17,7 +18,8 @@
     "gif item",
     "autocomplete",
     "avatar viewer",
-    "server list entries"
+    "server list entries",
+    "scroll handle"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -25,7 +27,9 @@
     "state resend",
     "commands",
     "avatar viewer",
-    "server list entries"
+    "server list entries",
+    "native modal",
+    "user volume"
   ],
   "linux-x86_64": [
     "header tooltip",
@@ -38,6 +42,7 @@
     "gif item",
     "autocomplete",
     "avatar viewer",
-    "server list entries"
+    "server list entries",
+    "video HTTP source check"
   ]
 }

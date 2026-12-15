@@ -2,6 +2,20 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 10
+
+### Works with the new Discord
+- Velacord now supports Discord 2.0.101652 on Windows and macOS. Discord updates itself to that version, and many plugins stopped working there.
+- Every new Discord version is now checked automatically, and an update only goes out after that check has passed.
+
+### Fixed
+- **VolumeBooster:** the volume you set for a person stays where you put it. Before, the slider jumped back when you opened the menu again and the person could suddenly be far too loud.
+- **VolumeBooster** now remembers boosted volumes after a restart, and a quieter volume always wins over a remembered louder one.
+- Keyboard shortcuts and plugin dropdowns without a selection no longer pass a broken value to Discord.
+
+### Improved
+- **VolumeBooster** now also works on Intel Macs.
+
 ## Beta, Update 9
 
 ### Safer
