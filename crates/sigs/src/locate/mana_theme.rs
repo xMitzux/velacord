@@ -54,17 +54,23 @@ pub fn mana_theme(ix: &Index<'_>) -> Found<ManaTheme> {
    if let [global] = globals[..] {
       return from_global(ix, global, &starts);
    }
+   let mut missed = Vec::new();
    let found = globals
       .iter()
-      .filter_map(|&global| from_global(ix, global, &starts).ok())
+      .filter_map(|&global| {
+         from_global(ix, global, &starts)
+            .map_err(|err| missed.push(format!("{:#x}: {err}", global.start)))
+            .ok()
+      })
       .collect::<Vec<_>>();
    match <[ManaTheme; 1]>::try_from(found) {
       Ok([theme]) => Ok(theme),
       Err(found) => {
          Err(format!(
-            "App::global::<ManaTheme> matched {} times, {} decode",
+            "App::global::<ManaTheme> matched {} times, {} decode: {}",
             globals.len(),
-            found.len()
+            found.len(),
+            missed.join("; ")
          ))
       },
    }
@@ -352,10 +358,13 @@ fn writes_through(ix: &Index<'_>, lookup: &Func<'_>) -> bool {
 }
 
 fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
-   const TOKENS: [&[u8]; 3] = [
+   const TOKENS: [&[u8]; 6] = [
       b"background-base-lowest",
       b"background-brand",
       b"text-default",
+      b"activity-timebar-progress-background",
+      b"android-navigation-scrim-background",
+      b"badge-premium-background-gradient-end",
    ];
 
    let mut starts = TOKENS
