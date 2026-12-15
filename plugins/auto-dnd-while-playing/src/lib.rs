@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use velacord::plugin::{
+   discord::get,
    discord_write::{
       Write,
       WriteMethod,
@@ -12,6 +13,7 @@ use velacord::plugin::{
       Subscription,
       subscribe,
    },
+   host::current_user,
    json::Value,
    log::{
       Level,
@@ -263,6 +265,22 @@ fn playing_in(sessions: &Value) -> bool {
    })
 }
 
+async fn real_status() -> Option<String> {
+   let response = match get(SETTINGS_PATH.to_owned()).await {
+      Ok(response) if (200..300).contains(&response.status) => response,
+      Ok(response) => {
+         write(Level::Warn, &format!("auto-dnd-while-playing: reading the status returned {}", response.status));
+         return None;
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("auto-dnd-while-playing: reading the status failed: {err:?}"));
+         return None;
+      },
+   };
+   let proto = Value::parse(&response.body)?.get("settings")?.text()?;
+   Some(status_in(&proto)?.unwrap_or_else(|| "online".to_owned()))
+}
+
 async fn follow_games(playing: bool) {
    let changed = STATE.with_borrow_mut(|state| {
       let changed = state.playing != playing;
@@ -273,8 +291,10 @@ async fn follow_games(playing: bool) {
       return;
    }
    let target = Options::load().status_to_set.as_str();
-   let current = STATE.with_borrow(|state| state.status.clone()).unwrap_or_else(|| "online".to_owned());
    if playing {
+      let Some(current) = real_status().await else {
+         return;
+      };
       if current == target || current == "invisible" {
          return;
       }
@@ -290,7 +310,7 @@ async fn follow_games(playing: bool) {
    let Some(saved) = STATE.with_borrow_mut(|state| state.saved.take()) else {
       return;
    };
-   if current == saved {
+   if real_status().await.is_none_or(|current| current == saved || current != target) {
       return;
    }
    if set_status(&saved).await {
@@ -336,14 +356,17 @@ impl Plugin for AutoDndWhilePlaying {
       let json = payload.json();
       match tag {
          Hook::Ready => {
+            let account = json.get("user").and_then(|user| user.get("id")).and_then(|id| id.unsigned());
+            if account != current_user() {
+               return;
+            }
             let status = json
                .get("user_settings_proto")
                .and_then(|proto| proto.text())
                .and_then(|proto| status_in(&proto))
-               .flatten()
-               .unwrap_or_else(|| "online".to_owned());
+               .map(|found| found.unwrap_or_else(|| "online".to_owned()));
             STATE.with_borrow_mut(|state| {
-               state.status = Some(status);
+               state.status = status;
                state.saved = None;
                state.expected = None;
             });

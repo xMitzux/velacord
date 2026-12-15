@@ -17,7 +17,7 @@ All notable changes to Velacord. Versions are named after their build date.
 - On Windows the new Discord moves its data to another folder. Velacord now follows it, so your plugins and settings stay.
 
 - **ShowHiddenChannels:** channels you are allowed to open are no longer locked. This happened when two accounts were signed in, even on your own server. Channels that were locked by mistake are repaired when Discord starts.
-- **StatusWhileActive** no longer guesses your status when Discord gives no answer. It could show you as online while you were invisible.
+- **StatusWhileActive** no longer guesses your status when Discord gives no answer. It could show you as online while you were invisible. **AutoDndWhilePlaying** got the same fix, and both no longer mix up two signed-in accounts.
 - **JumpToDate**, **RpcStats** and **SecuritySounds** use your time zone correctly.
 - **LinkDestination** now really follows short links step by step and stops before known IP loggers.
 - **ReadingList** can now open links to other websites.

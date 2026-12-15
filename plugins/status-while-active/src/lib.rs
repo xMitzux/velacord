@@ -271,9 +271,6 @@ fn heard_status(status: String) {
 }
 
 async fn current_status() -> Option<String> {
-   if let Some(known) = STATE.with_borrow(|state| state.status.clone()) {
-      return Some(known);
-   }
    let fetched = match get(SETTINGS_PATH.to_owned()).await {
       Ok(response) if (200..300).contains(&response.status) => {
          Value::parse(&response.body)
@@ -384,6 +381,10 @@ impl Plugin for StatusWhileActive {
       let json = payload.json();
       match tag {
          Hook::Ready => {
+            let account = json.get("user").and_then(|user| user.get("id")).and_then(|id| id.unsigned());
+            if account != current_user() {
+               return;
+            }
             let status = json
                .get("user_settings_proto")
                .and_then(|proto| proto.text())
