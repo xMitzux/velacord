@@ -1265,17 +1265,16 @@ pub const LOCATORS: &[Locator] = &[
       name:     "settings section",
       families: DESKTOP,
       run:      |ix| {
-         settings::settings_section(ix)
-            .map(|section| {
-               let args = match section.args {
-                  settings::SectionArgs::Direct => "",
-                  settings::SectionArgs::Captured => ", captured arguments",
-               };
-               format!(
-                  "{:#x} (page +{:#x}{args})",
-                  section.func, section.page_offset
-               )
-            })
+         settings::settings_section(ix).map(|section| {
+            let args = match section.args {
+               settings::SectionArgs::Direct => "",
+               settings::SectionArgs::Captured => ", captured arguments",
+            };
+            format!(
+               "{:#x} (page +{:#x}{args})",
+               section.func, section.page_offset
+            )
+         })
       },
    },
    #[cfg(desktop_locators)]
@@ -1501,8 +1500,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "pending delete",
       families: DESKTOP,
       run:      |ix| {
-         pending::pending_delete(ix)
-            .map(|found| format!("record {:#x}, remove {:#x}", found.record, found.remove))
+         pending::pending_delete(ix).map(|found| {
+            let copy = found.announced.map_or_else(String::new, |copy| {
+               format!(
+                  ", copy {:#x} announcing {:#x} through {:#x}",
+                  copy.remove, copy.event, copy.notify
+               )
+            });
+            format!(
+               "record {:#x}, remove {:#x}{copy}",
+               found.record, found.remove
+            )
+         })
       },
    },
    #[cfg(desktop_locators)]
