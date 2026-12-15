@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use phoenix_hook::image::Format;
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
 
 use crate::{
    Found,
@@ -8,6 +11,7 @@ use crate::{
       Func,
       Funcs,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -89,15 +93,16 @@ fn continues_prose(ix: &Index<'_>, at: usize) -> bool {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VisibilityGuard {
-   pub cmp:  usize,
-   pub len:  u8,
-   pub span: u8,
+   pub cmp:   usize,
+   pub len:   u8,
+   pub span:  u8,
+   pub first: u8,
 }
 
 impl VisibilityGuard {
    #[must_use]
    pub const fn page(&self) -> u8 {
-      FIRST_GATED + self.span
+      self.first + self.span
    }
 
    #[must_use]
@@ -107,7 +112,9 @@ impl VisibilityGuard {
 
    #[must_use]
    pub const fn lowered(&self, cmp: u32) -> u32 {
-      (cmp & !(0xFFF << 10)) | ((self.span as u32 - 1) << 10)
+      const NO_PAGE: u32 = 0xFFF;
+      let span = if self.first == 0 { NO_PAGE } else { self.span as u32 - 1 };
+      (cmp & !(0xFFF << 10)) | (span << 10)
    }
 }
 
@@ -119,6 +126,7 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
    const TABLE: usize = 8;
    const FRAME: usize = 2;
    const SPANS: std::ops::RangeInclusive<u64> = 12..=24;
+   const PAGES: std::ops::RangeInclusive<u64> = 21..=33;
 
    let guard = |head: &[Step]| {
       (1..OPENS.min(head.len().saturating_sub(1))).find_map(|at| {
@@ -140,11 +148,12 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
                cmp: head[at].at,
                len: head[at].len,
                span,
+               first: FIRST_GATED,
             },
          )
       })
    };
-   let found = ix
+   let mut found = ix
       .heads(FRAME + OPENS, |head| {
          head[x86_frame(ix, head)..]
             .iter()
@@ -158,6 +167,19 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
          guard(&head[x86_frame(ix, &head)..])
       })
       .collect::<Vec<_>>();
+   if found.is_empty() && ix.isa == Isa::Aarch64 {
+      found = ix
+         .heads(HEAD, |head| {
+            compared_page(head).is_some()
+               && head
+                  .iter()
+                  .any(|step| matches!(step.op, Op::Cmp { value, .. } if PAGES.contains(&value)))
+         })
+         .into_iter()
+         .filter_map(|func| compared_guard(&func.steps()))
+         .filter(|guard| PAGES.contains(&u64::from(guard.page())))
+         .collect();
+   }
    if found.iter().any(|guard| guard.span != found[0].span) {
       return Err(format!("settings visibility guards disagree on the span: {found:x?}"));
    }
@@ -165,6 +187,75 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
       1..=4 => Ok(found),
       count => Err(format!("settings visibility guard matched {count} times")),
    }
+}
+
+fn compared_page(steps: &[Step]) -> Option<Reg> {
+   let by_flag = steps.iter().any(|step| {
+      matches!(step.native, Native::Arm64(Insn::Tbz { rt: 1, bit: 0, .. }))
+   });
+   by_flag.then(|| {
+      steps.iter().find_map(|step| {
+         match step.native {
+            Native::Arm64(Insn::Other(word)) if word & 0xFFFF_FFE0 == 0x1200_1C00 => {
+               Some((word & 0x1F) as Reg)
+            },
+            _ => None,
+         }
+      })
+   })?
+}
+
+fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
+   const NE: u8 = 1;
+   const FLAGS: u32 = 1;
+
+   if steps.iter().any(|step| matches!(step.op, Op::Call(_))) {
+      return None;
+   }
+   let page = compared_page(steps)?;
+   let compared = |step: &Step| {
+      match step.op {
+         Op::Cmp { reg, value } if reg == page => Some(value),
+         _ => None,
+      }
+   };
+   let last = steps.iter().filter_map(compared).max()?;
+   if !steps
+      .iter()
+      .any(|step| compared(step) == Some(u64::from(FIRST_GATED)))
+   {
+      return None;
+   }
+   let shows = |target: usize| {
+      steps
+         .iter()
+         .any(|step| step.at == target && matches!(step.op, Op::Imm { value: 1, .. }))
+   };
+   let reads_flag = |step: &Step| {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         return false;
+      };
+      word & 0xFFC0_0000 == 0xD340_0000
+         && (word >> 5) & 0x1F == FLAGS
+         && (word >> 16) & 0x3F == (word >> 10) & 0x3F
+   };
+   let guards = steps
+      .windows(3)
+      .filter(|window| {
+         compared(&window[0]) == Some(last)
+            && matches!(window[1].native, Native::Arm64(Insn::BCond { cond: NE, target }) if shows(target))
+            && reads_flag(&window[2])
+      })
+      .collect::<Vec<_>>();
+   let [guard] = guards[..] else {
+      return None;
+   };
+   Some(VisibilityGuard {
+      cmp:   guard[0].at,
+      len:   guard[0].len,
+      span:  u8::try_from(last).ok()?,
+      first: 0,
+   })
 }
 
 fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
@@ -183,7 +274,7 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
             disp.unsigned_abs(),
          ))
       },
-      Native::Arm64(phoenix_hook::arm64::Insn::Other(word))
+      Native::Arm64(Insn::Other(word))
          if word & 0xFFC0_0000 == 0x5100_0000 =>
       {
          Some(((word & 0x1F) as Reg, u64::from((word >> 10) & 0xFFF)))
