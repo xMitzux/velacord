@@ -404,8 +404,8 @@ struct Calc;
 
 #[velacord_sdk::plugin(
    grants: [],
-   description: "Works out calculations with /calc, from simple sums to powers, roots, percentages and angles, and shows the result only to you",
-   version: "1.0.0",
+   description: "Works out calculations with /calc, from simple sums to powers, roots, percentages and angles, and shows the result only to you unless you choose to send it",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for Calc {

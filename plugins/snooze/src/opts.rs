@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::settings::{
    Choice as SettingChoice,
    IdKind,
@@ -7,23 +5,10 @@ use crate::velacord::plugin::settings::{
    Kind,
    Select as SettingSelect,
    Spec,
-   SwitchSpec,
    Value as SettingValue,
    define_id_lists,
    get,
 };
-
-pub fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Switch(SwitchSpec {
-         default,
-         holds: None,
-      }),
-   }
-}
 
 pub fn picker(key: &str, title: &str, description: &str, choices: &[(&str, &str)], default: &str) -> Spec {
    Spec {
@@ -54,38 +39,6 @@ pub fn text(key: &str, title: &str, description: &str, default: &str) -> Spec {
    }
 }
 
-pub fn lines(key: &str, title: &str, description: &str, default: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Multiline(default.to_owned()),
-   }
-}
-
-pub fn button(key: &str, title: &str, description: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Button(None),
-   }
-}
-
-pub fn people(keys: &[&str]) {
-   define_id_lists(
-      &keys
-         .iter()
-         .map(|key| {
-            IdList {
-               key:  (*key).to_owned(),
-               kind: IdKind::Users,
-            }
-         })
-         .collect::<Vec<_>>(),
-   );
-}
-
 pub fn id_lists(lists: &[(&str, IdKind)]) {
    define_id_lists(
       &lists
@@ -98,13 +51,6 @@ pub fn id_lists(lists: &[(&str, IdKind)]) {
          })
          .collect::<Vec<_>>(),
    );
-}
-
-pub fn flag(key: &str, default: bool) -> bool {
-   match get(key) {
-      SettingValue::Switch(on) => on,
-      _ => default,
-   }
 }
 
 pub fn words(key: &str, default: &str) -> String {

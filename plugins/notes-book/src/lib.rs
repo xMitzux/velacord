@@ -216,7 +216,7 @@ struct NotesBook;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a /notes command that shows every note you wrote about people in one searchable list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for NotesBook {

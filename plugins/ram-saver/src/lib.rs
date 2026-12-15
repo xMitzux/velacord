@@ -414,9 +414,10 @@ struct RamSaver;
    tags: Hook,
    platform: "desktop",
    grants: [gateway],
-   description: "Frees Discord's memory while it is in the background, and quietly reloads it when needed. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.1",
+   description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "Restarts Discord by itself while it is in the background and uses over 1000 MB, at most once an hour and never during a call. You can turn this off",
 )]
 impl Plugin for RamSaver {
    async fn init() -> Result<(), String> {

@@ -299,8 +299,9 @@ struct ExpressionManager;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Adds a message menu to copy emojis into your own servers and copy emoji or sticker links",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Downloads the emoji from Discord when you copy it, then uploads it to the server you picked. It uses no other site",
 )]
 impl Plugin for ExpressionManager {
    async fn init() -> Result<(), String> {

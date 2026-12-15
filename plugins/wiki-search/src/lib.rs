@@ -122,7 +122,8 @@ struct WikiSearch;
    grants: [http],
    settings: Options,
    description: "Adds /wiki, which shows a short Wikipedia summary of any topic with a link, only to you unless you share it",
-   version: "1.0.0",
+   warning: "Sends the topic you look up to Wikipedia",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for WikiSearch {

@@ -39,6 +39,7 @@ const MOST_MESSAGES: i64 = 2000;
 const PAGE: i64 = 100;
 const PAUSE_MS: u32 = 400;
 const MOST_RETRIES: u32 = 5;
+const MOST_FAILS_IN_A_ROW: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
@@ -49,6 +50,7 @@ enum Hook {
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
+   static STOPPING: Cell<bool> = const { Cell::new(false) };
    static WANTED: Cell<i64> = const { Cell::new(DEFAULT_MESSAGES) };
 }
 
@@ -121,8 +123,9 @@ async fn clean(channel: u64, wanted: i64) -> (u64, u64, bool) {
    let mut looked = 0;
    let mut removed = 0;
    let mut failed = 0;
+   let mut fails_in_a_row = 0;
    let mut before = None;
-   while looked < wanted {
+   while looked < wanted && !STOPPING.get() {
       let Some(messages) = page(channel, before).await else {
          return (removed, failed, looked == 0);
       };
@@ -136,6 +139,9 @@ async fn clean(channel: u64, wanted: i64) -> (u64, u64, bool) {
          };
          before = Some(id);
          for reaction in message.get("reactions").map(|list| list.items()).unwrap_or_default() {
+            if STOPPING.get() || fails_in_a_row >= MOST_FAILS_IN_A_ROW {
+               return (removed, failed, false);
+            }
             if reaction.get("me").and_then(|me| me.boolean()) != Some(true) {
                continue;
             }
@@ -144,8 +150,10 @@ async fn clean(channel: u64, wanted: i64) -> (u64, u64, bool) {
             };
             if remove(channel, id, &emoji).await {
                removed += 1;
+               fails_in_a_row = 0;
             } else {
                failed += 1;
+               fails_in_a_row += 1;
             }
             sleep(PAUSE_MS).await;
          }
@@ -156,6 +164,7 @@ async fn clean(channel: u64, wanted: i64) -> (u64, u64, bool) {
       if i64::try_from(messages.len()).unwrap_or(0) < PAGE {
          break;
       }
+      sleep(PAUSE_MS).await;
    }
    (removed, failed, false)
 }
@@ -178,7 +187,7 @@ struct ReactionCleaner;
    tags: Hook,
    grants: [gateway, discord_write],
    description: "Takes back all your reactions in the chat you have open with /reactioncleanup, so they don't show where you have been reading",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -200,14 +209,16 @@ impl Plugin for ReactionCleaner {
          return Outcome::Reply("Open a chat first, then run this again.".to_owned());
       };
       if BUSY.get() {
-         return Outcome::Reply("Still removing reactions from the last run. Please wait until it is done.".to_owned());
+         STOPPING.set(true);
+         return Outcome::Reply("Stopping the cleanup that is still running.".to_owned());
       }
       let wanted = wanted_from(&given);
       BUSY.set(true);
+      STOPPING.set(false);
       WANTED.set(wanted);
       defer(Hook::Run.into(), channel);
       Outcome::Reply(format!(
-         "Looking through the newest {wanted} messages for your reactions. You can keep using Discord, a notification tells you when it is done."
+         "Looking through the newest {wanted} messages for your reactions. You can keep using Discord, a notification tells you when it is done. Run the command again to stop early."
       ))
    }
 
@@ -217,10 +228,13 @@ impl Plugin for ReactionCleaner {
       }
       let (removed, failed, unreadable) = clean(channel, WANTED.get()).await;
       BUSY.set(false);
+      let stopped = STOPPING.replace(false);
       let info = cache::channel_info(channel).await;
       let place = if info.guild.is_some() { cache::place_label(channel, None).await } else { "this chat".to_owned() };
       let body = if unreadable {
          "Couldn't read the messages in this chat. Please try again in a moment.".to_owned()
+      } else if stopped {
+         format!("Stopped. Removed {removed} of your reactions in {place} before that.")
       } else if removed == 0 && failed == 0 {
          format!("You had no reactions in the newest messages of {place}.")
       } else if failed == 0 {

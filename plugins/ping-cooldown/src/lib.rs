@@ -141,7 +141,7 @@ struct PingCooldown;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "After a chat notifies you, keeps its next messages quiet for a few minutes, so a busy group chat or channel pings you once instead of every message",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

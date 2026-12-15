@@ -125,8 +125,9 @@ struct ReverseImageSearch;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Searches the web for an image in a message, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Opens the search engine you pick in your browser and gives it the link of the picture: Google, Yandex, Bing, TinEye, SauceNAO or IQDB",
 )]
 impl Plugin for ReverseImageSearch {
    async fn init() -> Result<(), String> {

@@ -1,6 +1,6 @@
 [package]
 name              = "startup-digest"
-version           = "1.0.0"
+version           = "1.0.2"
 edition.workspace = true
 publish.workspace = true
 

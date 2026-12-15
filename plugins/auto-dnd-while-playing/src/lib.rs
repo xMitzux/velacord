@@ -307,7 +307,8 @@ struct AutoDndWhilePlaying;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Switches your status to Do Not Disturb (or another status you pick) while you play a game and switches it back afterwards",
-   version: "1.0.0",
+   warning: "Changes the status of your account by itself when a game starts and ends. If Discord closes during a game, the status stays changed",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

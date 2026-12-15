@@ -213,7 +213,7 @@ struct StartupDigest;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "When Discord starts, tells you how many mentions you missed and where, and lists them with /unread so you can go through them one by one",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

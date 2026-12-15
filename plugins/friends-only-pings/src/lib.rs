@@ -117,7 +117,7 @@ struct FriendsOnlyPings;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "Only your friends can notify you: mentions, replies and messages from everyone else still arrive, just without a sound or popup, switched with /friendsonly",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -156,7 +156,8 @@ struct Dictionary;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Adds /define to look up an English word and /urban for slang on Urban Dictionary, shown only to you unless you share it",
-   version: "1.0.0",
+   warning: "Sends the word you look up to dictionaryapi.dev for /define or to Urban Dictionary for /urban",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for Dictionary {

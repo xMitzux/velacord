@@ -496,7 +496,7 @@ struct UpdateWatcher;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Tells you after a Discord update when parts that Velacord plugins hook into went missing, with a report to copy",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for UpdateWatcher {

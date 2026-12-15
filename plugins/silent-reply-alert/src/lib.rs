@@ -110,7 +110,7 @@ struct SilentReplyAlert;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Tells you when someone replies to your message in a server but turned the ping off, so quiet replies don't slip by",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

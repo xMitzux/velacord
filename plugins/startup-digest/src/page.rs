@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 
 use crate::{
@@ -69,10 +67,6 @@ pub fn fill(fresh: Option<Node>) {
       page.body.insert(&fresh, None);
       page.content = Some(fresh);
    });
-}
-
-pub fn is_open() -> bool {
-   PAGE.with_borrow(Option::is_some)
 }
 
 pub fn close() {

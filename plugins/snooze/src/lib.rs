@@ -196,7 +196,7 @@ struct Snooze;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "Snoozes every notification for as long as you like with /snooze, without changing your status, and tells you what you missed when it ends",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

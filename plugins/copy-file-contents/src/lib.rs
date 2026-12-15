@@ -127,8 +127,9 @@ struct CopyFileContents;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Adds a message action that copies the text inside a text file attachment",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Downloads the file from Discord when you press Copy file contents. Nothing is uploaded",
 )]
 impl Plugin for CopyFileContents {
    async fn init() -> Result<(), String> {
