@@ -484,8 +484,8 @@ struct FakeDeafen;
    tags: Hook,
    platform: "desktop",
    grants: [gateway_send],
-   description: "Toggle a fake deafen via hotkey (default Ctrl+F9). Others in your voice channel see your headphone icon crossed out, but you still hear them perfectly. Your real mute/deafen state is restored when you toggle off. Does NOT transmit any audio while active, so there's no leaking speaking indicator.",
-   version: "1.0.1",
+   description: "Toggle a fake deafen via hotkey (default Ctrl+F9). Others in your voice channel see your headphone icon crossed out, but you still hear them perfectly. Your real mute/deafen state is restored when you toggle off. It doesn't turn off your microphone, so mute yourself if nobody should hear you.",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
