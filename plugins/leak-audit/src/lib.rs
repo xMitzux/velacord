@@ -413,7 +413,7 @@ fn activity_rows(activities: &[Activity]) -> Vec<Row> {
          }
          let mut value = activity.name.clone();
          if let Some(details) = &activity.details {
-            value.push_str(" — ");
+            value.push_str(", ");
             value.push_str(details);
          }
          if let Some(start) = activity.start {
@@ -490,7 +490,7 @@ fn rows() -> Vec<Row> {
             value: platforms.join(", "),
             level: Exposure::Visible,
             hint:  mobile
-               .then(|| "Mobile is visible — reveals you're on your phone.".to_owned()),
+               .then(|| "Mobile is visible, so others can tell you're on your phone.".to_owned()),
          });
       }
       let activities = footprint
@@ -522,7 +522,7 @@ fn rows() -> Vec<Row> {
                value: if flags.is_empty() {
                   place
                } else {
-                  format!("{place} — {}", flags.join(", "))
+                  format!("{place}: {}", flags.join(", "))
                },
                level: if sensitive {
                   Exposure::Sensitive
@@ -581,7 +581,7 @@ fn content_node() -> Option<Node> {
    kit::add(
       &head,
       kit::text(
-         "This is what your Discord client is broadcasting about you right now — updated live.",
+         "This is what your Discord client is broadcasting about you right now, updated live.",
          TextStyle::Muted,
       ),
    );
@@ -672,8 +672,8 @@ struct LeakAudit;
 
 #[velacord_sdk::plugin(
    grants: [gateway, gateway_send, discord_read],
-   description: "Shows exactly what your Discord client is broadcasting about you right now — status, platform (desktop/mobile/web), activities, custom status, voice and streaming state — plus who can see it. A live mirror of your own footprint so you know how visible you are. Purely read-only, nothing leaves your machine.",
-   version: "1.1.2",
+   description: "Shows exactly what your Discord client is broadcasting about you right now: status, platform (desktop/mobile/web), activities, custom status, voice and streaming state, plus who can see it. A live mirror of your own footprint so you know how visible you are. It only reads. It sends nothing to anyone.",
+   version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for LeakAudit {

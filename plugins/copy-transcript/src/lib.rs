@@ -109,7 +109,7 @@ fn transcript(messages: &[Value], options: &Options) -> (String, usize) {
          if day.is_some() {
             out.push(String::new());
          }
-         out.push(format!("— {} —", clock::date(at)));
+         out.push(format!("- {} -", clock::date(at)));
          day = Some(today);
       }
       out.push(line);
@@ -193,7 +193,7 @@ struct CopyTranscript;
    grants: [discord_read],
    settings: Options,
    description: "Copies a stretch of a conversation as readable text with names and times, from the message menu",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

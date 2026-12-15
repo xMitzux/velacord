@@ -261,7 +261,8 @@ struct OnlineAlerts;
    settings: Options,
    tags: Hook,
    description: "Sends you an alert when people you pick come online",
-   version: "1.0.0",
+   warning: "Saves the IDs of the people you pick with a right click on this PC. Nothing is sent anywhere",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for OnlineAlerts {

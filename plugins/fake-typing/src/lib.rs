@@ -449,7 +449,7 @@ async fn start() {
    refresh_menu();
    if toasts {
       toast(&format!(
-         "FakeTyping: ON — {} is now \"typing\" in {} channel(s)",
+         "FakeTyping ON: {} is now \"typing\" in {} channel(s)",
          my_name().await,
          found.len()
       ));
@@ -711,9 +711,9 @@ struct FakeTyping;
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [discord_write],
-   description: "Toggle (default Ctrl+F11) to make others see you as permanently typing in chosen channels. Choose between current channel, a custom list, or every open DM. Refreshes every N seconds so the typing indicator never disappears. Pure prank — no message is ever sent.",
+   description: "Toggle (default Ctrl+F11) to make others see you as permanently typing in chosen channels. Choose between current channel, a custom list, or every open DM. Refreshes every N seconds so the typing indicator never disappears. Pure prank, no message is ever sent.",
    warning: "While it is on, your account keeps sending typing signals to the chats you picked",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

@@ -266,7 +266,8 @@ struct ReadingMarks;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Lets you set a reading mark in any chat and jump back to it later with /resume, so you can read long chats over several days",
-   version: "1.0.1",
+   warning: "Saves up to 300 marks on this PC, each with the sender's name and the first 140 characters of the message",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

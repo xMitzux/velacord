@@ -222,7 +222,8 @@ struct StrangerLinkLock;
    grants: [rewrite],
    settings: Options,
    description: "Makes links in DMs from people who aren't your friends unclickable until you unlock them, so a quick tap can't open a scam page",
-   version: "1.0.1",
+   warning: "Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

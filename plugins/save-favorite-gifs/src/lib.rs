@@ -65,8 +65,8 @@ struct SaveFavoriteGifs;
 #[velacord_sdk::plugin(
    grants: [discord_read, http],
    description: "Copies the links of all your favorite GIFs with /savegifs, so you can keep a backup",
-   warning: "Only when you use the only_working option, contacts the website of each favorite GIF to see if its link still works. Those sites see your IP address",
-   version: "1.0.1",
+   warning: "Only if you turn on the only_working option of /savegifs, contacts the website of each favorite GIF to see if its link still works. Those sites see your IP address",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for SaveFavoriteGifs {

@@ -373,8 +373,8 @@ struct Translate;
    settings: Options,
    grants: [gateway, http],
    description: "Translates messages from the message menu, or every message in selected channels, using Kagi or Google",
-   warning: "Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google",
-   version: "0.3.3",
+   warning: "Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google. Google is asked with a key that is built into the plugin, not with your Google account",
+   version: "0.3.4",
    author: "Velacord",
 )]
 impl Plugin for Translate {

@@ -392,8 +392,8 @@ struct FileUpload;
    settings: Options,
    grants: [http],
    description: "Uploads a file to your own Zipline, Nest or WebDAV storage with /upload and gives you the link",
-   warning: "Sends the file you pick with /upload, and the token or password you entered, to the service you chose: your Zipline, nest.rip or your WebDAV storage",
-   version: "1.0.1",
+   warning: "Sends the file you pick with /upload, and the token or password you entered, to the service you chose: your Zipline, nest.rip or your WebDAV storage. Use addresses that start with https, otherwise they travel unprotected",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for FileUpload {

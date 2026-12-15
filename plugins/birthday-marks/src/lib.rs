@@ -546,8 +546,9 @@ struct BirthdayMarks;
    settings: Options,
    tags: Hook,
    description: "Save birthdays with a right click and see a cake next to people in your DM and member lists when the day comes",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "Saves the user IDs and birthdays you enter, and who you already greeted today, on this PC",
    enabled: false,
 )]
 impl Plugin for BirthdayMarks {

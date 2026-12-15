@@ -326,10 +326,10 @@ struct ReadingList;
 
 #[velacord_sdk::plugin(
    grants: [navigation, http],
-   warning: "Opens a saved link in your browser when you press Open. It contacts no site by itself",
+   warning: "Saves the links you add, with the sender's name and the message and channel IDs, on this PC. Opens a saved link in your browser when you press Open. It contacts no site by itself",
    settings: Options,
    description: "Adds Read later to messages with links and keeps them on a reading list you open with /readinglist",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

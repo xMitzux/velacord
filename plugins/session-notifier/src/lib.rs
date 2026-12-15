@@ -275,7 +275,8 @@ struct SessionNotifier;
    grants: [discord_read],
    settings: Options,
    description: "Warns you when your account signs in on a kind of device it has never used before",
-   version: "1.3.0",
+   warning: "Asks Discord for your signed-in devices every 20 minutes by default. Saves their session IDs and the device kinds, without places, on this PC",
+   version: "1.3.1",
    author: "Velacord",
 )]
 impl Plugin for SessionNotifier {

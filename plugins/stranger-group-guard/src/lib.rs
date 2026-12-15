@@ -202,9 +202,9 @@ struct StrangerGroupGuard;
    tags: Hook,
    grants: [rewrite, discord_write],
    settings: Options,
-   description: "When someone who isn't your friend adds you to a group chat full of strangers, keeps it quiet or leaves it for you, which stops most spam groups",
-   warning: "If you choose to leave, it leaves group chats by itself when a stranger adds you",
-   version: "1.0.1",
+   description: "When someone who isn't your friend adds you to a group chat full of strangers, keeps it quiet or leaves it for you",
+   warning: "If you choose to leave, it leaves group chats by itself when a stranger adds you. Saves the IDs of the groups it kept quiet on this PC",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

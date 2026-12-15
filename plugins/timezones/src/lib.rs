@@ -374,7 +374,8 @@ struct Timezones;
    tags: Hook,
    grants: [],
    description: "Shows people's local time in chat and in their profile once you set their time zone",
-   version: "1.1.1",
+   warning: "Saves the time zones you set for people, with their user IDs, on this PC",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]

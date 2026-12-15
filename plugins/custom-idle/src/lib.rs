@@ -48,9 +48,9 @@ struct CustomIdle;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [gateway_send],
-   description: "Keeps you online when you step away instead of letting Discord set you idle",
-   warning: "Others see you as online even when you are away",
-   version: "1.0.1",
+   description: "Keeps your chosen status when you step away, instead of letting Discord set you idle",
+   warning: "Others do not see that you are away. Discord also treats you as active, so it may not send push messages to your phone while you are away",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -89,7 +89,7 @@ impl Plugin for CustomIdle {
          return Verdict::Keep;
       }
       if Options::load().tell_when_kept {
-         toast("You stepped away, so Discord tried to set you idle. You stay online.");
+         toast("You stepped away, so Discord tried to set you idle. Your status stays as you chose it.");
       }
       Verdict::Replace(presence.to_text())
    }

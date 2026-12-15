@@ -186,7 +186,8 @@ struct IgnoreCalls;
    grants: [rewrite],
    tags: Hook,
    description: "Silences ringing from people you pick, without ignoring or blocking them",
-   version: "1.0.1",
+   version: "1.0.2",
+   warning: "Saves the IDs of the chats whose calls you silence on this PC",
    author: "Velacord",
 )]
 impl Plugin for IgnoreCalls {

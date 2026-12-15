@@ -70,7 +70,7 @@ use crate::{
 type Word = MaybeUninit<usize>;
 const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
-type ConvertFn = unsafe extern "C" fn(*mut u8, *const u8, Word, Word, u32, bool) -> *mut u8;
+type ConvertFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
@@ -1136,6 +1136,7 @@ unsafe fn convert(
    out: *mut u8,
    entry: usize,
    command: &Entry,
+   state: Word,
    intl: Word,
    intl_vtable: Word,
 ) -> bool {
@@ -1143,7 +1144,12 @@ unsafe fn convert(
       return false;
    };
    unsafe {
-      (located.convert)(out, entry as *const u8, intl, intl_vtable, 0, false);
+      let (entry, none) = (Word::new(entry), Word::new(0));
+      if located.code.takes_state {
+         (located.convert)(out, state, entry, intl, intl_vtable, none);
+      } else {
+         (located.convert)(out, entry, intl, intl_vtable, none, none);
+      }
       made(located, out, command)
    }
 }
@@ -1192,7 +1198,7 @@ unsafe extern "C" fn matcher(
    };
    let tail = located.code.command_size;
    unsafe {
-      convert(out, entry, command, intl, intl_vtable);
+      convert(out, entry, command, state, intl, intl_vtable);
       for (index, word) in section.into_iter().enumerate() {
          write_word(out, tail + index * WORD, word);
       }
@@ -1260,7 +1266,7 @@ unsafe extern "C" fn by_id(
    let Ok(Some((entry, command))) = found else {
       return unsafe { orig(out, state, channel, id, len, intl, intl_vtable) };
    };
-   unsafe { convert(out, entry, command, intl, intl_vtable) };
+   unsafe { convert(out, entry, command, state, intl, intl_vtable) };
    out
 }
 
@@ -2166,6 +2172,7 @@ mod tests {
          convert:      callee,
          matcher:      callee,
          by_id:        callee,
+         takes_state:  true,
          command_size: 0x238,
          id_at:        0x190,
       };

@@ -322,6 +322,7 @@ pub struct BuiltinCode {
    pub convert:      Callee,
    pub matcher:      Callee,
    pub by_id:        Callee,
+   pub takes_state:  bool,
    pub command_size: usize,
    pub id_at:        usize,
 }
@@ -357,14 +358,49 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    ] {
       at_most(ix, func, most, what)?;
    }
+   let takes_state = entry_second(ix, &convert, table.key_at)?;
    Ok(BuiltinCode {
       collect: Callee::of(ix, &collect),
       convert: Callee::of(ix, &convert),
+      takes_state,
       matcher,
       by_id: Callee::of(ix, &by_id),
       command_size,
       id_at,
    })
+}
+
+fn entry_second(ix: &Index<'_>, convert: &Func<'_>, key_at: usize) -> Found<bool> {
+   const APART: isize = 1 << 30;
+   let key_at = isize::try_from(key_at).map_err(|err| err.to_string())?;
+   let width = isize::try_from(ix.image.pointer_width).map_err(|err| err.to_string())?;
+   let first = usize::from(!slot_in_x8(ix, convert));
+   let arg = |n: usize| ix.isa.arg(n).ok_or("no argument register");
+   let steps = crate::locate::seeded_steps(ix, convert.flat_steps(), &[
+      (arg(first)?, 0),
+      (arg(first + 1)?, APART),
+   ]);
+   let regs = crate::locate::regs_of(ix, &steps);
+   let read = steps
+      .iter()
+      .zip(&regs)
+      .flat_map(|(step, regs)| {
+         let (base, offset, words) = match step.op {
+            Op::Load { base, offset, .. } => (base, offset, 1),
+            Op::LoadPair { base, offset, .. } => (base, offset, 2),
+            _ => return Vec::new(),
+         };
+         crate::locate::arg_offset(regs[usize::from(base)])
+            .map(|at| (0..words).map(|word| at + offset + word * width).collect())
+            .unwrap_or_default()
+      })
+      .collect::<std::collections::HashSet<isize>>();
+   let keyed = |start: isize| (0..2).all(|word| read.contains(&(start + key_at + word * width)));
+   match (keyed(0), keyed(APART)) {
+      (true, false) => Ok(false),
+      (false, true) => Ok(true),
+      found => Err(format!("built-in command convert reads its entry from {found:?}")),
+   }
 }
 
 fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {

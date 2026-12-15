@@ -308,7 +308,8 @@ struct EditUsers;
    tags: Hook,
    grants: [rewrite, discord_write],
    description: "Lets you give people a nickname that only you can see",
-   version: "1.0.1",
+   version: "1.0.2",
+   warning: "Saves the nicknames you give, with the IDs of the people, on this PC",
    author: "Velacord",
    enabled: false,
 )]

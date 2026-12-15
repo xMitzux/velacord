@@ -33,7 +33,20 @@ All notable changes to Velacord. Versions are named after their build date.
 ### Corrected descriptions
 - **FakeDeafen** does not mute your microphone. Others can still hear you, the old description said they can't.
 - **VoiceSpy** only sees servers you share with someone, not every server.
-- Several other descriptions promised more than the plugin does and were corrected.
+- **Shield** is not an antivirus. It looks for warning signs in files, links and messages, so keep your own antivirus.
+- **QuickBlur:** a blur outside of messages stays at its place on the screen, so it can cover something else after you scroll or switch channels.
+- **StreamQuiet** and **StreamSafeServers** only work while you go live on Discord, not with other screen sharing.
+- **Snooze** silences message notifications. Calls and friend requests still come through.
+- **ClientSideBlock** hides messages and typing of a person, not everything.
+- **HiddenChats:** the PIN only locks the screen, it does not protect your files.
+- **SilentEdit** loses attachments, reactions and pins of the old message.
+- About 70 more plugins got a clearer description, or a note about what they save on your PC.
+
+### Removed
+- **ReviewDB** is no longer in the catalog. It shows public reviews about people, written by strangers, on a service we don't run. It also signed in to that service with another app's name instead of Velacord, which was wrong. If you have it installed it stays, but it gets no more updates. You can uninstall it in the plugin list.
+- **ThemeLibrary** is no longer in the catalog. It loaded its themes from the theme site of another project, used a lot of memory, and could only use the colors and corners of a theme, so most themes did not look like their picture. We are working on our own theme support. Until then, DesktopThemes has built-in themes and takes your own theme files.
+- **FixEmbeds:** one mirror for X links was removed because of its offensive name.
+- **QuickBlur:** Auto mode was removed. It only faded message texts and did not hide avatars, and six of its switches did nothing. Press F8 and click what you want blurred, that is a real blur. **HideComposerButtons** and **NoAccidentalCalls** each lost a switch that only worked on phones.
 
 ### Not working on Discord 2.0.101652 yet
 - **Everywhere:** colored mention text in chat, some plugin commands, AvatarViewer, and favorites for media.

@@ -128,8 +128,8 @@ struct StreamQuiet;
    tags: Hook,
    grants: [rewrite],
    settings: Options,
-   description: "Keeps message notifications from popping up while you share your screen, so viewers can't read your DMs, and sums up what you missed afterwards",
-   version: "1.0.0",
+   description: "Keeps message notifications from popping up while you go live on Discord, so viewers are less likely to see your DMs, and sums up what you missed afterwards. Other screen sharing is not detected",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

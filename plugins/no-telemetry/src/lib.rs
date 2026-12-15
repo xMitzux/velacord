@@ -48,8 +48,8 @@ struct NoTelemetry;
    tags: Hook,
    settings: Options,
    grants: [discord_write],
-   description: "Blocks Discord's analytics and metrics requests completely, not just the personalization",
-   version: "0.1.0",
+   description: "Blocks Discord's usage analytics and performance metrics requests. Other requests Discord needs still go out",
+   version: "0.1.1",
    author: "Velacord",
 )]
 impl Plugin for NoTelemetry {

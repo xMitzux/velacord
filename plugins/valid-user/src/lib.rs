@@ -410,7 +410,8 @@ struct ValidUser;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
-   version: "1.1.1",
+   warning: "Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC",
+   version: "1.1.2",
    author: "Velacord",
    tags: Hook,
 )]

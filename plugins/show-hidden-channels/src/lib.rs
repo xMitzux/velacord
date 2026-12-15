@@ -654,7 +654,8 @@ struct ShowHiddenChannels;
    grants: [rewrite, discord_write],
    min_velacord: "2026.12.14.1606",
    description: "Shows the channels a server hides from you, marked with a lock, so you know they exist",
-   version: "1.0.2",
+   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Turn off Show hidden channels before you turn the plugin off. Sometimes asks Discord for a server's channel list again, but changes nothing there",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

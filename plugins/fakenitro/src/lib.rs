@@ -1669,7 +1669,8 @@ struct Fakenitro;
    grants: [rewrite, discord_write, messages],
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   version: "0.7.8",
+   warning: "Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers you send go out as links, and a sticker you pick is sent as a message by the plugin. Your chosen theme is saved on this PC",
+   version: "0.7.9",
    author: "Velacord", enabled: false
 )]
 impl Plugin for Fakenitro {

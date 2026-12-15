@@ -221,7 +221,8 @@ struct HideMedia;
    tags: Hook,
    grants: [rewrite, discord_write],
    description: "Hides the pictures, videos, files and link previews of single messages on your screen, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the IDs of the messages whose media you hide on this PC",
    author: "Velacord",
 )]
 impl Plugin for HideMedia {

@@ -586,7 +586,8 @@ struct ReadAll;
    grants: [gateway, rewrite, discord_read, discord_write],
    settings: Options,
    description: "Marks every server as read with one click under Home and keeps unread dots in sync with your other devices",
-   version: "2.2.1",
+   warning: "Marks all your servers as read on your Discord account when you press the button, so your other devices show them as read too. Saves the IDs of channels you can't open on this PC",
+   version: "2.2.2",
    author: "Velacord",
 )]
 impl Plugin for ReadAll {

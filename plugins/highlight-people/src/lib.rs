@@ -225,7 +225,8 @@ struct HighlightPeople;
    settings: Options,
    tags: Hook,
    description: "Shows messages from people you pick in a color of your choice, so you never miss what they write",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the IDs of the people you pick on this PC",
    author: "Velacord",
    enabled: false,
 )]

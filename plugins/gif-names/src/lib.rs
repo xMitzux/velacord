@@ -758,8 +758,8 @@ struct GifNames;
 #[velacord_sdk::plugin(
    grants: [messages, http],
    description: "Names your GIFs so :name: in a message sends them, with a library of every name",
-   warning: "Naming a GIF or opening the library can load the GIFs straight from the site they are on, like Tenor or Giphy",
-   version: "1.1.2",
+   warning: "Naming a GIF or opening the library can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves the names you give with the GIF links on this PC",
+   version: "1.1.3",
    author: "Velacord",
    enabled: false,
 )]

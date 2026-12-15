@@ -77,8 +77,8 @@ struct DetectBlock;
 
 #[velacord_sdk::plugin(
    grants: [discord_read],
-   description: "Adds a row to someone's menu that checks whether they have blocked you",
-   version: "1.0.1",
+   description: "Adds a row to someone's menu that tells you whether they seem to have blocked you",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for DetectBlock {

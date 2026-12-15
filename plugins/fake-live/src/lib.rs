@@ -197,8 +197,9 @@ struct FakeLive;
    settings: Options,
    platform: "desktop",
    grants: [gateway],
+   warning: "While it is on, others see you streaming, but they only see your text. The hotkey works in all apps, also in games, and is active right after you install the plugin",
    description: "Go live in your voice channel without sharing anything: everyone sees you streaming, but whoever opens the stream only sees your own text. Start and stop with a global hotkey that also works in games.",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for FakeLive {

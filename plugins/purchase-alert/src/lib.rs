@@ -301,9 +301,9 @@ struct PurchaseAlert;
    grants: [discord_read],
    settings: Options,
    description: "Tells you when something is bought with your Discord account or a new payment method is added",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
-   warning: "Reads your purchases and payment methods from Discord every 15 minutes. Only their IDs are saved on this PC",
+   warning: "Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC",
 )]
 impl Plugin for PurchaseAlert {
    async fn init() -> Result<(), String> {

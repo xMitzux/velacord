@@ -249,10 +249,10 @@ struct ReplyEditWatch;
 #[velacord_sdk::plugin(
    grants: [gateway],
    settings: Options,
-   description: "Tells you when someone changes a message after you replied to it, so nobody can twist what you answered",
-   version: "1.0.1",
+   description: "Tells you when someone changes a message after you replied to it, while Discord is open and for 3 days after your reply",
+   version: "1.0.2",
    author: "Velacord",
-   warning: "Saves up to 300 messages you replied to on this PC, so it can notice edits",
+   warning: "Saves the text and sender of up to 300 messages you replied to, for 3 days, on this PC, so it can notice edits",
    enabled: false,
 )]
 impl Plugin for ReplyEditWatch {

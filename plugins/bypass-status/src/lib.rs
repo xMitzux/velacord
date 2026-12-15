@@ -410,7 +410,8 @@ struct BypassStatus;
    settings: Options,
    tags: Hook,
    description: "Still alerts you about chosen people, channels and servers while you are on do not disturb",
-   version: "1.0.0",
+   warning: "Saves the IDs of the people, channels and servers you pick on this PC",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for BypassStatus {

@@ -186,7 +186,8 @@ struct UserMessagesPronouns;
    tags: Hook,
    grants: [discord_read],
    description: "Shows people's pronouns next to their name in chat, not only on their profile",
-   version: "1.0.2",
+   warning: "Asks Discord for the profile of people whose messages you see, one every 1.5 seconds, to read their pronouns. Turn off Look up pronouns to stop this",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

@@ -230,7 +230,8 @@ struct MessageNotifier;
    settings: Options,
    tags: Hook,
    description: "Sends you an alert whenever someone you picked posts a message",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the IDs of the people you pick on this PC",
    author: "Velacord",
 )]
 impl Plugin for MessageNotifier {

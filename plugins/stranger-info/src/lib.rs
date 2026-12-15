@@ -365,7 +365,8 @@ struct StrangerInfo;
    settings: Options,
    grants: [gateway, discord_read],
    description: "In direct messages with someone who is not your friend, shows how old their account is and what you have in common",
-   version: "1.0.1",
+   warning: "Asks Discord for the profile of people who are not your friends, to count servers and friends you share. Nothing is saved",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

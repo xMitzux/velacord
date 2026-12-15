@@ -78,7 +78,7 @@ struct Options {
    #[setting(
       key = "usersToBlock",
       title = "Hidden people",
-      description = "You can also right-click someone and pick Hide everywhere",
+      description = "You can also right-click someone and pick Hide messages",
       default = "",
       ids = "users"
    )]
@@ -349,7 +349,7 @@ fn array_text(items: &[Value]) -> String {
 fn menu_row() -> MenuAction {
    MenuAction {
       row:         Choice {
-         label:  "Hide everywhere".to_owned(),
+         label:  "Hide messages".to_owned(),
          icon:   Some(Icon::Mana("EyeSlash".to_owned())),
          danger: false,
       },
@@ -369,8 +369,9 @@ struct ClientSideBlock;
    grants: [rewrite, discord_write],
    settings: Options,
    tags: Hook,
-   description: "Hides almost everything from a person on your side only, without blocking or ignoring them",
-   version: "1.0.1",
+   description: "Hides the messages and typing of a person on your side only, without blocking or ignoring them",
+   warning: "Saves the IDs of the people you hide on this PC. Hiding also removes their messages from the copy of chats that Discord keeps on this PC. Their voice, profile, member list entry and reactions stay visible",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

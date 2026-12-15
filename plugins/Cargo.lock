@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account-guard"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -85,7 +85,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-access-watch"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "auto-delete-sent"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "away-presence"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -189,14 +189,14 @@ dependencies = [
 
 [[package]]
 name = "birthday-book"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "birthday-marks"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "bypass-status"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "channel-notes"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -356,14 +356,14 @@ dependencies = [
 
 [[package]]
 name = "clear-urls"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "client-side-block"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "copy-transcript"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -475,14 +475,14 @@ dependencies = [
 
 [[package]]
 name = "custom-commands"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "custom-idle"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "detect-block"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "dox-alert"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -601,14 +601,14 @@ dependencies = [
 
 [[package]]
 name = "early-access"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "edit-users"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "experiments"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -705,35 +705,35 @@ dependencies = [
 
 [[package]]
 name = "fake-deafen"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "fake-live"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "fake-presence"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "fake-typing"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "fakenitro"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "velacord-sdk",
 ]
@@ -776,14 +776,14 @@ dependencies = [
 
 [[package]]
 name = "file-upload"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "fix-embeds"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "focus-servers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "friend-anniversaries"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "gif-collections"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "gif-names"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "gif-provider-switcher"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "global-badges"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1021,7 +1021,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hidden-chats"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "hmac-sha256",
  "velacord-sdk",
@@ -1036,14 +1036,14 @@ dependencies = [
 
 [[package]]
 name = "hide-composer-buttons"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "hide-media"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1057,14 +1057,14 @@ dependencies = [
 
 [[package]]
 name = "hide-servers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "highlight-people"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "ignore-calls"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "keep-current-channel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "leak-audit"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1247,7 +1247,7 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "link-destination"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1304,7 +1304,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lurk-mode"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1384,14 +1384,14 @@ dependencies = [
 
 [[package]]
 name = "message-cleaner"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "message-collections"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "message-notifier"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "meta-strip"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "new-member-check"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "no-accidental-calls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1638,14 +1638,14 @@ dependencies = [
 
 [[package]]
 name = "no-animations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "no-blocked-messages"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1687,14 +1687,14 @@ dependencies = [
 
 [[package]]
 name = "no-reply-mention"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "no-telemetry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1757,7 +1757,7 @@ dependencies = [
 
 [[package]]
 name = "online-alerts"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "pause-invites-forever"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "purchase-alert"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "quick-blur"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1981,14 +1981,14 @@ dependencies = [
 
 [[package]]
 name = "ram-saver"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "reaction-cleaner"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "read-all"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2030,14 +2030,14 @@ dependencies = [
 
 [[package]]
 name = "reading-list"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "reading-marks"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "reply-edit-watch"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2117,13 +2117,6 @@ dependencies = [
 [[package]]
 name = "reverse-image-search"
 version = "1.0.1"
-dependencies = [
- "velacord-sdk",
-]
-
-[[package]]
-name = "reviewdb"
-version = "0.3.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2179,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "save-favorite-gifs"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2220,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "security-sounds"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2367,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "session-notifier"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2388,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "shield"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "miniz_oxide",
  "regress",
@@ -2397,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "show-hidden-channels"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2425,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "silence-users"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2439,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "silent-edit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2502,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "snooze"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2656,21 +2649,21 @@ dependencies = [
 
 [[package]]
 name = "stranger-group-guard"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "stranger-info"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "stranger-link-lock"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2712,14 +2705,14 @@ dependencies = [
 
 [[package]]
 name = "stream-quiet"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "stream-safe-servers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2795,15 +2788,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "theme-library"
-version = "1.1.2"
-dependencies = [
- "velacord-sdk",
-]
-
-[[package]]
 name = "timezones"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2817,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "translate"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2879,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "user-messages-pronouns"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2907,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "valid-user"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -3082,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "wallet-lookalike-guard"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]

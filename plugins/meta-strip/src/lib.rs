@@ -61,8 +61,8 @@ struct MetaStrip;
 #[velacord_sdk::plugin(
    platform: "desktop",
    settings: Options,
-   description: "Removes hidden metadata (EXIF, GPS location, camera info, comments) from images before they are uploaded. Discord only strips this inconsistently — JPEGs mostly, but PNG text chunks and file-attachment uploads keep it, so your location can travel with a photo. JPEG/PNG/WebP are cleaned losslessly (no quality change); BMP, TIFF and GIF are left as they are. On any error the original file is uploaded untouched, so uploads never break.",
-   version: "1.0.0",
+   description: "Removes hidden metadata (EXIF, GPS location, camera info, comments) from images before they are uploaded. Discord does not always remove this itself, so your location can travel with a photo. JPEG/PNG/WebP are cleaned losslessly (no quality change); BMP, TIFF and GIF are left as they are. On any error the original file is uploaded untouched, so uploads never break.",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for MetaStrip {

@@ -17,8 +17,8 @@ struct NoAnimations;
    platform: ["windows-x86_64", "linux-x86_64", "macos-x86_64"],
    settings: Options,
    grants: [],
-   description: "Turns off the fade of new and deleted messages and other small animations, without the rest of Reduced Motion",
-   version: "0.1.0",
+   description: "Shows new and deleted messages at once instead of fading them in and out, without the rest of Reduced Motion",
+   version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]

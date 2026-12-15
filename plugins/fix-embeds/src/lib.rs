@@ -28,7 +28,7 @@ struct Options {
    #[setting(
       key = "customTwitterDomain",
       title = "Custom X / Twitter domain",
-      description = "Overrides preset when non-empty (e.g. goyimx.com)",
+      description = "Overrides preset when non-empty (e.g. fixupx.com)",
       default = ""
    )]
    custom_twitter_domain:   String,
@@ -87,8 +87,6 @@ struct Options {
 enum TwitterMirror {
    #[choice(value = "fixupx.com", label = "fixupx.com")]
    Fixupx,
-   #[choice(value = "goyimx.com", label = "goyimx.com")]
-   Goyimx,
    #[choice(value = "fxtwitter.com", label = "fxtwitter.com")]
    Fxtwitter,
    #[choice(value = "vxtwitter.com", label = "vxtwitter.com")]
@@ -322,7 +320,7 @@ thread_local! {
 
 struct FixEmbeds;
 
-#[velacord_sdk::plugin(settings: Options, grants: [messages, http], description: "Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds", warning: "Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it", version: "1.3.1", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(settings: Options, grants: [messages], description: "Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds", warning: "Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it", version: "1.3.2", author: "Velacord", enabled: false)]
 impl Plugin for FixEmbeds {
    async fn init() -> Result<(), String> {
       HOOKS.set(Some(Hooks {

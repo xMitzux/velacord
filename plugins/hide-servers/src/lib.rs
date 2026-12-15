@@ -143,7 +143,8 @@ struct HideServers;
    grants: [],
    tags: Hook,
    description: "Hide servers from your server list with a right click",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the IDs of the servers you hide on this PC",
    author: "Velacord",
    enabled: false,
 )]

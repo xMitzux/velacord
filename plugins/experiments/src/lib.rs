@@ -474,7 +474,8 @@ struct Experiments;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Lets you pick the treatment Discord uses for any experiment on your account",
-   version: "1.1.0",
+   warning: "Experiments can break parts of Discord. Your overrides are saved on this PC",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

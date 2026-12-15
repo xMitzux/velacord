@@ -428,7 +428,8 @@ struct NoBlockedMessages;
 #[velacord_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Removes messages from blocked (and optionally ignored) users completely, with no blocked message placeholder",
-   version: "1.2.1",
+   warning: "Reads your block list from Discord and saves the IDs of blocked and ignored people on this PC. Deletes their messages from the message cache on this PC. Nothing is sent anywhere",
+   version: "1.2.2",
    author: "Velacord",
    enabled: false,
    restart: true,

@@ -212,8 +212,8 @@ struct PauseInvitesForever;
 
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write],
-   description: "Adds a row to the server menu that pauses invites with no end date, or turns them back on",
-   version: "1.0.0",
+   description: "Adds a row to the server menu that pauses all invites until you turn them back on, or turns them back on. Needs the Manage Server permission",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for PauseInvitesForever {

@@ -299,8 +299,9 @@ struct ChannelNotes;
    grants: [gateway],
    settings: Options,
    description: "Lets you keep a private note for any channel or server, opened from its menu or with /channelnote",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
+   warning: "Saves your notes, with the ID of each channel or server, on this PC",
    enabled: false,
 )]
 impl Plugin for ChannelNotes {

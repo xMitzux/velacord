@@ -485,7 +485,8 @@ struct MessageCleaner;
    settings: Options,
    grants: [discord_write],
    description: "Deletes your own messages in a chat in bulk with /cleanup, with a count, an age and a text filter",
-   version: "1.0.0",
+   warning: "Permanently deletes your own messages in the chat where you run /cleanup. Deleted messages can't be brought back",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

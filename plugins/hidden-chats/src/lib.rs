@@ -377,7 +377,7 @@ fn define_settings() {
       switch(
          PC_CHECK_MODE,
          "PC check mode",
-         "For PC checks where Discord has to stay open: while protection is on, Discord keeps nothing from protected chats in memory (messages, mentions, typing), the image cache is cleared and their IDs are removed from Discord's log files. New messages there are not lost, they load when you open the chat after turning protection off.",
+         "For PC checks where Discord has to stay open: while protection is on, messages, mentions and typing of protected chats are kept out of Discord's lists, the image cache is cleared and their IDs are removed from Discord's log files. This lowers what is left on this PC, but it can't promise that nothing is left. New messages there are not lost, they load when you open the chat after turning protection off.",
          true,
       ),
       switch(
@@ -1144,8 +1144,8 @@ struct HiddenChats;
    platform: "desktop",
    grants: [rewrite, discord_write, navigation],
    description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and a decoy screen.",
-   warning: "Hidden chats aren't encrypted, turning this plugin off shows them again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics",
-   version: "1.0.1",
+   warning: "Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

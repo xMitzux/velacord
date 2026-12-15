@@ -58,7 +58,8 @@ struct KeepCurrentChannel;
 #[velacord_sdk::plugin(
    grants: [navigation],
    description: "Opens the channel you were in when you closed Discord, instead of the friends list",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the channel you were last in on this PC",
    author: "Velacord",
    enabled: false,
 )]

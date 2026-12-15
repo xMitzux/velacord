@@ -245,7 +245,8 @@ struct CustomCommands;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Allows you to create custom slash commands / tags",
-   version: "1.0.0",
+   version: "1.0.1",
+   warning: "Saves the commands you create on this PC",
    author: "Velacord",
 )]
 impl Plugin for CustomCommands {

@@ -60,7 +60,6 @@ const TWITTER: &[&str] = &[
    "fixvx.com",
    "fxtwitter.com",
    "vxtwitter.com",
-   "goyimx.com",
 ];
 const TIKTOK: &[&str] = &["tiktok.com", "tnktok.com", "vxtiktok.com", "tfxktok.com"];
 const AMAZON: &[&str] = &["amazon.*"];
@@ -388,7 +387,7 @@ struct ClearUrls;
 #[velacord_sdk::plugin(
    grants: [rewrite, messages],
    description: "Removes tracking parameters from links you send and receive",
-   version: "0.4.1",
+   version: "0.4.2",
    author: "Velacord",
 )]
 impl Plugin for ClearUrls {

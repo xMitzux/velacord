@@ -36,10 +36,6 @@ use velacord::plugin::{
       get,
    },
    storage,
-   tweaks::{
-      Held,
-      hide,
-   },
    types::{
       Icon,
       Place,
@@ -48,11 +44,9 @@ use velacord::plugin::{
       Button,
       ButtonStyle,
       Component,
-      Decorator,
       Gesture,
       Mounted,
       Node,
-      Rendered,
       Shortcut,
       Text,
       TextStyle,
@@ -62,27 +56,14 @@ use velacord::plugin::{
       show_picked_areas,
       clear_picked_areas,
       add_shortcut,
-      decorate,
       mount,
       toast,
    },
 };
-use velacord_sdk::{
-   Decoration,
-   Slot,
-};
+use velacord_sdk::Slot;
 
 const HOTKEY: &str = "hotkey";
-const MODE: &str = "mode";
 const PICKED_BLURS: &str = "pickedBlurs";
-const BLUR_USERNAMES: &str = "blurUsernames";
-const BLUR_AVATARS: &str = "blurAvatars";
-const BLUR_DM_LIST: &str = "blurDMList";
-const BLUR_SERVER_LIST: &str = "blurServerList";
-const BLUR_SEARCH_BAR: &str = "blurSearchBar";
-const BLUR_CUSTOM_STATUS: &str = "blurCustomStatus";
-const BLUR_CHANNEL_NAMES: &str = "blurChannelNames";
-const BLUR_MESSAGE_CONTENT: &str = "blurMessageContent";
 const SHOW_INDICATOR: &str = "showIndicator";
 const SHOW_TOAST: &str = "showToast";
 const AUTO_DISABLE_MINUTES: &str = "autoDisableMinutes";
@@ -90,28 +71,15 @@ const TOGGLE: &str = "togglePrivacyMode";
 const CLEAR: &str = "clearPickedBlurs";
 
 const DEFAULT_HOTKEY: &str = "F8";
-const PICK: &str = "pick";
-const AUTO: &str = "auto";
-const BLURRED_TEXT: u32 = 0x1C80_848E;
 const MINUTE_MS: u32 = 60_000;
 
 const PICK_HINT: &str = "Click = blur / unblur · Esc = done · Del = clear all";
-
-const CATEGORIES_WITHOUT_BLUR: [(&str, &str); 6] = [
-   (BLUR_USERNAMES, "usernames"),
-   (BLUR_DM_LIST, "DM list"),
-   (BLUR_SERVER_LIST, "server list"),
-   (BLUR_SEARCH_BAR, "search bar"),
-   (BLUR_CUSTOM_STATUS, "custom statuses"),
-   (BLUR_CHANNEL_NAMES, "channel names"),
-];
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Hotkey,
    Indicator,
    Hint,
-   Messages,
    Picking,
    AutoDisable,
    Done,
@@ -126,7 +94,6 @@ struct Shown {
 thread_local! {
    static ACTIVE: Cell<bool> = const { Cell::new(false) };
    static PICKING: Cell<bool> = const { Cell::new(false) };
-   static BLUR_ALL_MESSAGES: Cell<bool> = const { Cell::new(false) };
    static ROUND: Cell<u64> = const { Cell::new(0) };
    static PICKS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
    static KEYS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
@@ -135,8 +102,6 @@ thread_local! {
    static PICK_SHORTCUTS: RefCell<Vec<Mounted>> = const { RefCell::new(Vec::new()) };
    static INDICATOR: RefCell<Option<Shown>> = const { RefCell::new(None) };
    static HINT: RefCell<Option<Shown>> = const { RefCell::new(None) };
-   static AVATARS: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static MESSAGES: RefCell<Option<Decorator>> = const { RefCell::new(None) };
 }
 
 fn switch(key: &str, title: &str, description: &str, default: bool) -> Spec {
@@ -184,65 +149,6 @@ fn define_settings() {
          ),
          kind: Kind::Text(DEFAULT_HOTKEY.to_owned()),
       },
-      Spec {
-         key: MODE.to_owned(),
-         title: "Mode".to_owned(),
-         description: Some("What the hotkey does.".to_owned()),
-         kind: Kind::Select(Select {
-            options: choices(&[
-               (
-                  PICK,
-                  "Pick: hotkey, then click whatever you want blurred (Esc = done, Del = clear all)",
-               ),
-               (AUTO, "Auto: blur every category ticked below"),
-            ]),
-            default: PICK.to_owned(),
-         }),
-      },
-      switch(
-         BLUR_USERNAMES,
-         "Blur Usernames",
-         "Blur usernames everywhere (chat, member list, popouts, profile cards).",
-         true,
-      ),
-      switch(BLUR_AVATARS, "Blur Avatars", "Blur user avatars and profile pictures everywhere.", true),
-      switch(
-         BLUR_DM_LIST,
-         "Blur DM List",
-         "Blur the entire DM list in the left sidebar (names and last-message previews).",
-         true,
-      ),
-      switch(
-         BLUR_SERVER_LIST,
-         "Blur Server List",
-         "Blur the server icons sidebar on the far left of Discord.",
-         true,
-      ),
-      switch(
-         BLUR_SEARCH_BAR,
-         "Blur Search Bar",
-         "Blur the search bar in the top right (unblurs automatically when you click into it).",
-         true,
-      ),
-      switch(
-         BLUR_CUSTOM_STATUS,
-         "Blur Custom Status",
-         "Blur custom statuses and activity strings.",
-         true,
-      ),
-      switch(
-         BLUR_CHANNEL_NAMES,
-         "Blur Channel Names",
-         "Blur channel names in the server sidebar (useful for hiding private channel names).",
-         false,
-      ),
-      switch(
-         BLUR_MESSAGE_CONTENT,
-         "Blur Message Content",
-         "Blur the actual text of every message. Off by default so screenshots can still show conversation \
-          content.",
-         false,
-      ),
       switch(
          SHOW_INDICATOR,
          "Show Indicator",
@@ -291,10 +197,6 @@ fn text(key: &str, default: &str) -> String {
       Value::Text(text) => text,
       _ => default.to_owned(),
    }
-}
-
-fn is_pick_mode() -> bool {
-   text(MODE, PICK) != AUTO
 }
 
 fn auto_disable_minutes() -> u32 {
@@ -377,14 +279,6 @@ fn save_picks() {
    if let Err(err) = storage::set(PICKED_BLURS, &json) {
       write(Level::Warn, &format!("saving picks: {err:?}"));
    }
-}
-
-fn redraw_messages(id: Option<u64>) {
-   MESSAGES.with_borrow(|decorator| {
-      if let Some(decorator) = decorator {
-         decorator.invalidate(id);
-      }
-   });
 }
 
 fn shown(tag: Hook, component: &Component) -> Option<Shown> {
@@ -499,7 +393,6 @@ fn clear_picks() {
    clear_picked_areas();
    PICKS.with_borrow_mut(BTreeSet::clear);
    save_picks();
-   redraw_messages(None);
 }
 
 fn toggle_pick(id: u64) {
@@ -513,36 +406,6 @@ fn toggle_pick(id: u64) {
    });
    set_blurred(id, picked && ACTIVE.get());
    save_picks();
-   redraw_messages(Some(id));
-}
-
-fn blur_avatars(on: bool) {
-   if !on {
-      AVATARS.set(None);
-      return;
-   }
-   if AVATARS.with_borrow(Option::is_some) {
-      return;
-   }
-   match hide("avatars") {
-      Ok(held) => AVATARS.set(Some(held)),
-      Err(err) => write(Level::Warn, &format!("avatars can't be blurred here: {}", err.name())),
-   }
-}
-
-fn missing_categories() -> Vec<&'static str> {
-   CATEGORIES_WITHOUT_BLUR
-      .iter()
-      .filter(|(key, _)| flag(key, *key != BLUR_CHANNEL_NAMES))
-      .map(|(_, label)| *label)
-      .collect()
-}
-
-fn apply_categories(active: bool) {
-   let auto = active && !is_pick_mode();
-   blur_avatars(auto && flag(BLUR_AVATARS, true));
-   BLUR_ALL_MESSAGES.set(auto && flag(BLUR_MESSAGE_CONTENT, false));
-   redraw_messages(None);
 }
 
 fn schedule_auto_disable() {
@@ -559,8 +422,7 @@ fn set_active(next: bool) {
    ACTIVE.set(next);
    show_picks(next);
    show_picked_areas(next);
-   apply_categories(next);
-   if next && is_pick_mode() {
+   if next {
       start_picking();
    } else {
       stop_picking();
@@ -569,12 +431,6 @@ fn set_active(next: bool) {
    show_hint();
    if flag(SHOW_TOAST, true) {
       toast(if next { "Privacy Mode On" } else { "Privacy Mode Off" });
-   }
-   if next && !is_pick_mode() {
-      let missing = missing_categories();
-      if !missing.is_empty() {
-         toast(&format!("QuickBlur can't blur these in Velacord yet: {}", missing.join(", ")));
-      }
    }
    schedule_auto_disable();
 }
@@ -590,28 +446,20 @@ async fn auto_disable(round: u64) {
    }
 }
 
-fn is_blurred(id: u64) -> bool {
-   ACTIVE.get() && BLUR_ALL_MESSAGES.get() && !PICKS.with_borrow(|picks| picks.contains(&id))
-}
-
 struct QuickBlur;
 
 #[velacord_sdk::plugin(
    tags: Hook,
    platform: "desktop",
    grants: [messages],
-   description: "Toggle Privacy Mode with a single hotkey, then click exactly the messages you want blurred. Click again to unblur, Esc when done. Your picks are remembered. Alternatively blur all avatars and message texts automatically. Useful for screenshots, screen sharing and streaming.",
-   version: "1.0.1",
+   description: "Toggle Privacy Mode with a single hotkey, then click exactly what you want blurred. Click again to unblur, Esc when done. Your picks are remembered. Only what you pick is blurred, so check your screen before you share it. Outside of messages a blur stays at its place on the screen: if a list scrolls or you open another channel, it covers something else.",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for QuickBlur {
    async fn init() -> Result<(), String> {
       define_settings();
       load_picks();
-      match decorate(Hook::Messages.into(), Decoration::MessageContent.name(), -10) {
-         Ok(decorator) => MESSAGES.set(Some(decorator)),
-         Err(err) => write(Level::Warn, &format!("messages can't be blurred here: {}", err.name())),
-      }
       bind_hotkey();
       Ok(())
    }
@@ -632,15 +480,6 @@ impl Plugin for QuickBlur {
          Hook::ClearAll => clear_picks(),
          _ => {},
       }
-   }
-
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      (tag == Hook::Messages && is_blurred(id)).then(|| {
-         Rendered {
-            pieces: Vec::new(),
-            tint:   Some(BLURRED_TEXT),
-         }
-      })
    }
 
    fn double_tapped(_tag: Hook, message: &Message) -> Option<Gesture> {

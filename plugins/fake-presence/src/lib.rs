@@ -488,16 +488,16 @@ fn toggle() {
    }
    match (on, sent) {
       (true, true) => toast(&format!(
-         "FakePresence: ON — others now see you as {}",
+         "FakePresence ON: others now see you as {}",
          status().to_uppercase()
       )),
       (true, false) => toast(&format!(
-         "FakePresence: ON — others see you as {} the next time Discord sends your status",
+         "FakePresence ON: others see you as {} the next time Discord sends your status",
          status().to_uppercase()
       )),
-      (false, true) => toast("FakePresence: OFF — others now see your real status"),
+      (false, true) => toast("FakePresence OFF: others now see your real status"),
       (false, false) => {
-         toast("FakePresence: OFF — pick your status once more to show the real one right away");
+         toast("FakePresence OFF: pick your status once more to show the real one right away");
       },
    }
 }
@@ -670,9 +670,9 @@ struct FakePresence;
    tags: Hook,
    platform: "desktop",
    grants: [gateway_send, discord_write, rewrite],
-   description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also auto-clear activities (games / Spotify / custom status) so nothing leaks.",
+   description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also clear your activities (games / Spotify / custom status) from what others see while it is on.",
    warning: "Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]

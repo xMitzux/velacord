@@ -232,9 +232,9 @@ fn look(channel: Option<u64>) -> Component {
       }
    });
    let label = if on {
-      format!("Auto-delete ON ({}s) — click to turn off{place}", delay_seconds())
+      format!("Auto-delete ON ({}s). Click to turn off{place}", delay_seconds())
    } else {
-      format!("Auto-delete OFF — click to turn on{place}")
+      format!("Auto-delete OFF. Click to turn on{place}")
    };
    Component::Button(Button {
       label,
@@ -424,7 +424,7 @@ struct AutoDeleteSent;
    grants: [gateway, discord_write],
    description: "Auto-deletes your messages X seconds after sending. Toggle it per channel via the chat bar button or the right-click menu. Nothing runs by default; you pick each channel/DM yourself. A skip keyword (default !keep) keeps individual messages from being deleted.",
    warning: "Permanently deletes messages you send in the chats where you turn it on. Deleted messages can't be brought back",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

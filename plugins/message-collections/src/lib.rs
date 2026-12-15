@@ -392,7 +392,8 @@ struct MessageCollections;
    grants: [navigation],
    settings: Options,
    description: "Saves messages into your own named collections on this device and lists them with /collections",
-   version: "1.0.1",
+   version: "1.0.2",
+   warning: "Saves the text, author name and place of each message you save on this PC",
    author: "Velacord",
    enabled: false,
 )]

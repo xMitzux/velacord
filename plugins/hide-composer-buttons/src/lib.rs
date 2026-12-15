@@ -1,5 +1,5 @@
 #[derive(velacord_sdk::Settings)]
-#[expect(dead_code, reason = "the host reads these switches itself")]
+#[expect(dead_code, reason = "the host reads this switch itself")]
 struct Options {
    #[setting(
       key = "gift",
@@ -8,15 +8,7 @@ struct Options {
       default = true,
       hide = "composer.gift"
    )]
-   gift:  bool,
-   #[setting(
-      key = "voice",
-      title = "Hide Voice Message button",
-      description = "Remove the Record Voice Message button from the chat composer",
-      default = false,
-      hide = "Record Voice Message"
-   )]
-   voice: bool,
+   gift: bool,
 }
 
 struct HideComposerButtons;
@@ -24,8 +16,8 @@ struct HideComposerButtons;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [],
-   description: "Hides extra buttons in the message bar (Gift, Voice Message, etc.)",
-   version: "1.1.0",
+   description: "Hides the Gift button in the message bar",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

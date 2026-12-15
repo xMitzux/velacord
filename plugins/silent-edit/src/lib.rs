@@ -343,8 +343,8 @@ struct SilentEdit;
    tags: Hook,
    settings: Options,
    grants: [gateway, discord_write],
-   description: "Changes your last message without the edited tag by sending it again and deleting the old one",
-   version: "1.0.0",
+   description: "Changes your last message without the edited tag by sending it again as new text and deleting the old one. Attachments, reactions and pins of the old message are lost",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SilentEdit {

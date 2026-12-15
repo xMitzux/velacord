@@ -246,7 +246,8 @@ struct LurkMode;
    grants: [gateway, discord_write, messages],
    settings: Options,
    description: "Lets you read the servers you pick without giving yourself away by accident: stops typing, messages, reactions and voice joins there. You still show up in the member list",
-   version: "1.0.1",
+   version: "1.0.2",
+   warning: "Saves the IDs of the servers you pick on this PC",
    author: "Velacord",
    enabled: false,
 )]

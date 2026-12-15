@@ -294,8 +294,8 @@ struct DoxAlert;
    grants: [gateway, discord_read],
    settings: Options,
    description: "Warns you right away when someone posts your phone number, email, login token or other private details you list, anywhere you can read",
-   warning: "Reads your email and phone number from Discord to look for them. They stay on this PC",
-   version: "1.0.1",
+   warning: "Reads your email and phone number from Discord to look for them. They are only kept while Discord runs. Saves a list of past alerts, with the name and ID of the poster and a message link, on this PC",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

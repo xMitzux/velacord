@@ -576,8 +576,9 @@ struct BirthdayBook;
    grants: [gateway],
    settings: Options,
    description: "Remembers your friends' birthdays on your device with /birthday, reminds you on the day and shows them on their profile",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "Saves the user IDs and birthdays you enter, and which reminders were sent, on this PC",
    enabled: false,
 )]
 impl Plugin for BirthdayBook {

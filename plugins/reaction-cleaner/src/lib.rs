@@ -186,8 +186,8 @@ struct ReactionCleaner;
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [gateway, discord_write],
-   description: "Takes back all your reactions in the chat you have open with /reactioncleanup, so they don't show where you have been reading",
-   version: "1.0.1",
+   description: "Takes back your reactions on the newest 200 messages of the chat you have open with /reactioncleanup (up to 2000 if you ask), so they don't show where you have been reading",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

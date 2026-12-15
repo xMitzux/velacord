@@ -101,7 +101,7 @@ fn define_settings() {
       switch(
          FAKE_CAMERA,
          "Fake camera on",
-         "Also pretend your camera is on (rarely useful — purely cosmetic)",
+         "Also pretend your camera is on (rarely useful, purely cosmetic)",
          false,
       ),
       Spec {
@@ -281,11 +281,11 @@ fn toggle() {
       return;
    }
    toast(match (on, sent, mode()) {
-      (true, true, Mode::Deafened) => "FakeDeafen: ON — others now see you as deafened",
-      (true, true, Mode::Muted) => "FakeDeafen: ON — others now see you as muted",
-      (true, false, _) => "FakeDeafen: ON — others see it with your next voice change",
-      (false, true, _) => "FakeDeafen: OFF — others now see your real state",
-      (false, false, _) => "FakeDeafen: OFF — mute and unmute once to show your real state right away",
+      (true, true, Mode::Deafened) => "FakeDeafen ON: others now see you as deafened",
+      (true, true, Mode::Muted) => "FakeDeafen ON: others now see you as muted",
+      (true, false, _) => "FakeDeafen ON: others see it with your next voice change",
+      (false, true, _) => "FakeDeafen OFF: others now see your real state",
+      (false, false, _) => "FakeDeafen OFF: mute and unmute once to show your real state right away",
    });
 }
 
@@ -485,7 +485,8 @@ struct FakeDeafen;
    platform: "desktop",
    grants: [gateway_send],
    description: "Toggle a fake deafen via hotkey (default Ctrl+F9). Others in your voice channel see your headphone icon crossed out, but you still hear them perfectly. Your real mute/deafen state is restored when you toggle off. It doesn't turn off your microphone, so mute yourself if nobody should hear you.",
-   version: "1.0.2",
+   warning: "While it is on, others in your voice channel see you as deafened, but you still hear them, and they hear you unless you mute yourself",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

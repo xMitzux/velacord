@@ -174,7 +174,7 @@ struct LinkDestination;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Adds a Where does this lead message action that follows short links and redirects step by step and shows the final site without opening it",
-   version: "1.0.1",
+   version: "1.0.2",
    min_velacord: "2026.12.15.1700",
    author: "Velacord",
    warning: "After you press Check the links, contacts every site the links lead through. Those sites see your IP address. It stops before known IP loggers, but it can't know all of them",
@@ -210,8 +210,8 @@ impl Plugin for LinkDestination {
          Some("Check where these links lead?".to_owned()),
          Some(
             "Velacord asks each site in the chain where it sends you, without showing you the page. Those sites see \
-             your IP address like on a normal visit. A link straight to a known IP logger is not contacted, but a short \
-             link that leads to one is."
+             your IP address like on a normal visit. It stops before known IP loggers, but it \
+             can't know all of them."
                .to_owned(),
          ),
          vec![option("Check the links"), option("Cancel")],

@@ -19,7 +19,7 @@ thread_local! {
 
 struct NoReplyMention;
 
-#[velacord_sdk::plugin(grants: [discord_write], description: "Makes your replies not ping by default, so you don't have to switch off the @ every time", version: "0.2.0", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(grants: [discord_write], description: "Stops your replies from pinging the person you reply to, so you don't have to switch off the @ every time. Switching the @ on does nothing while this is on", version: "0.2.1", author: "Velacord", enabled: false)]
 impl Plugin for NoReplyMention {
    async fn init() -> Result<(), String> {
       let hook = intercept_requests(0, &Route {

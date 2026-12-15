@@ -151,7 +151,8 @@ struct SilenceUsers;
    settings: Options,
    tags: Hook,
    description: "Stops people you pick from pinging you, while their messages still show as normal",
-   version: "1.0.0",
+   warning: "Saves the IDs of the people you silence with a right click on this PC. Nothing is sent anywhere",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
