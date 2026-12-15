@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -11,14 +9,6 @@ pub enum Kind {
 }
 
 impl Kind {
-   pub const fn words(self) -> &'static str {
-      match self {
-         Self::Wallet => "wallet address",
-         Self::Iban => "bank account",
-         Self::PayPal => "PayPal link",
-      }
-   }
-
    pub const fn code(self) -> &'static str {
       match self {
          Self::Wallet => "w",
@@ -35,16 +25,6 @@ pub struct Detail {
 }
 
 impl Detail {
-   pub fn hint(&self) -> String {
-      let chars = self.value.chars().collect::<Vec<_>>();
-      if chars.len() <= 10 {
-         return self.value.clone();
-      }
-      let head = chars[..4].iter().collect::<String>();
-      let tail = chars[chars.len() - 4..].iter().collect::<String>();
-      format!("{head}\u{2026}{tail}")
-   }
-
    pub fn ends(&self) -> (String, String) {
       let chars = self.value.chars().collect::<Vec<_>>();
       let take = 4.min(chars.len());

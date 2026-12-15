@@ -93,7 +93,7 @@ struct ForwardGuard;
    grants: [gateway, discord_write],
    settings: Options,
    description: "Asks once more before you forward a message from a DM or group chat into a server, so private talk doesn't end up in public by accident",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -116,7 +116,7 @@ struct VoiceStrangerAlert;
    grants: [gateway, audio],
    settings: Options,
    description: "Plays a soft tone when someone who isn't your friend joins the voice channel you are talking in, so nobody listens in unnoticed",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

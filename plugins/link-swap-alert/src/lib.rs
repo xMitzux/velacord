@@ -181,7 +181,7 @@ struct LinkSwapAlert;
    grants: [gateway],
    settings: Options,
    description: "Marks messages whose link was added or changed by an edit after they were posted, a trick to slip a scam link into a message people already trust",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

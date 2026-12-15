@@ -450,7 +450,7 @@ struct BotAudit;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a Bots and apps row to the server menu that shows every bot, who added it and which risky permissions it has",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn invisible(letter: char) -> bool {
    matches!(
       letter,
@@ -56,28 +54,6 @@ fn latin_twin(letter: char) -> Option<char> {
    })
 }
 
-pub fn fold(name: &str) -> String {
-   let mut out = String::new();
-   for letter in name.chars().filter(|letter| !invisible(*letter)) {
-      for lower in letter.to_lowercase() {
-         if let Some(twin) = latin_twin(lower) {
-            out.push(twin);
-         } else if lower.is_alphanumeric() {
-            out.push(lower);
-         }
-      }
-   }
-   let mut squeezed = String::new();
-   for letter in out.replace("rn", "m").replace("vv", "w").chars() {
-      if letter == 'l' {
-         squeezed.push('i');
-      } else {
-         squeezed.push(letter);
-      }
-   }
-   squeezed
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Script {
    Latin,
@@ -113,37 +89,14 @@ pub fn mixed_word(name: &str) -> bool {
    })
 }
 
-pub fn distance(a: &str, b: &str) -> usize {
-   let a = a.chars().collect::<Vec<_>>();
-   let b = b.chars().collect::<Vec<_>>();
-   let mut row = (0..=b.len()).collect::<Vec<_>>();
-   for (i, left) in a.iter().enumerate() {
-      let mut previous = row[0];
-      row[0] = i + 1;
-      for (j, right) in b.iter().enumerate() {
-         let current = row[j + 1];
-         row[j + 1] = if left == right {
-            previous
-         } else {
-            1 + previous.min(row[j]).min(row[j + 1])
-         };
-         previous = current;
-      }
-   }
-   row[b.len()]
-}
-
 #[cfg(test)]
 mod tests {
    use super::*;
 
    #[test]
-   fn folds_lookalikes() {
-      assert_eq!(fold("Pаypаl"), fold("paypal"));
-      assert_eq!(fold("M0d_Team"), fold("modteam"));
+   fn spots_mixed_words() {
       assert!(mixed_word("Pаypal"));
       assert!(!mixed_word("Привет"));
       assert!(!mixed_word("Hello World"));
-      assert_eq!(distance("kitten", "sitting"), 3);
    }
 }

@@ -185,7 +185,7 @@ struct ProfileLinkCheck;
    grants: [discord_read],
    settings: Options,
    description: "Shows the sites linked in someone's profile and warns about IP loggers, lookalike sites and hidden short links before you click",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -328,8 +328,9 @@ struct BlockEvasionAlert;
    settings: Options,
    grants: [gateway],
    description: "Warns you when someone who messages you or sends a friend request looks like a person you blocked",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Keeps the IDs of people it already warned you about on this PC",
 )]
 impl Plugin for BlockEvasionAlert {
    async fn init() -> Result<(), String> {

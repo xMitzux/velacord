@@ -256,7 +256,8 @@ struct CopycatAlert;
    grants: [gateway],
    settings: Options,
    description: "Warns you when someone in a server you share uses your name, a sign they want to pass as you, and lists them with /copycats",
-   version: "1.0.0",
+   warning: "Saves the names of the people it finds on this PC, up to 200",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

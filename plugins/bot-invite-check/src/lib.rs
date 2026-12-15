@@ -646,7 +646,7 @@ struct BotInviteCheck;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Checks bot invite links in the chat before you use them and shows right under the link which app it is, how old it is and whether it asks for dangerous rights",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

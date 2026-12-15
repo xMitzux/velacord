@@ -435,8 +435,9 @@ struct BetterSessions;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Shows exact times for your logged-in devices and lets you give each one your own name",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
+   warning: "Keeps the names you give your devices and which logins you have seen on this PC",
 )]
 impl Plugin for BetterSessions {
    async fn init() -> Result<(), String> {

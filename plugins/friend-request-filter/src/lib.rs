@@ -225,7 +225,8 @@ struct FriendRequestFilter;
    grants: [gateway, discord_write],
    settings: Options,
    description: "Declines friend requests from brand new accounts you have nothing in common with, and lists them with /filteredrequests",
-   version: "1.0.0",
+   warning: "Declines matching friend requests by itself. The last 100 are listed on this PC with name and reason",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

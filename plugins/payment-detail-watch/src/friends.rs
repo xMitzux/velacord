@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::{
       Cell,
@@ -25,10 +23,6 @@ pub async fn load() {
       FRIENDS.set(found);
       LOADED.set(true);
    }
-}
-
-pub fn loaded() -> bool {
-   LOADED.get()
 }
 
 pub fn is_friend(user: u64) -> bool {

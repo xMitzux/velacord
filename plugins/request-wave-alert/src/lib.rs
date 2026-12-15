@@ -152,7 +152,7 @@ struct RequestWaveAlert;
    grants: [gateway],
    settings: Options,
    description: "Warns you when lots of strangers suddenly send friend requests or DMs, a sign your name was posted in a raid or scam list",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

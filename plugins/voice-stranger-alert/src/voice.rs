@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::HashMap,
@@ -64,28 +62,6 @@ impl Change {
          (Some(before), Some(after)) if before.channel != after.channel => Some(after.channel),
          _ => None,
       }
-   }
-
-   pub fn left(&self) -> Option<u64> {
-      match (self.before, self.after) {
-         (Some(before), None) => Some(before.channel),
-         (Some(before), Some(after)) if before.channel != after.channel => Some(before.channel),
-         _ => None,
-      }
-   }
-
-   pub fn started_stream(&self) -> bool {
-      self.after.is_some_and(|after| after.stream)
-         && !self
-            .before
-            .is_some_and(|before| before.stream && Some(before.channel) == self.after.map(|after| after.channel))
-   }
-
-   pub fn stopped_stream(&self) -> bool {
-      self.before.is_some_and(|before| before.stream)
-         && !self
-            .after
-            .is_some_and(|after| after.stream && Some(after.channel) == self.before.map(|before| before.channel))
    }
 }
 
@@ -270,50 +246,4 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
 
 pub fn of(user: u64) -> Option<Voice> {
    LIVE.with_borrow(|live| live.get(&user).copied())
-}
-
-pub fn in_channel(channel: u64) -> Vec<(u64, Voice)> {
-   let mut found = LIVE.with_borrow(|live| {
-      live.iter()
-         .filter(|(_, voice)| voice.channel == channel)
-         .map(|(user, voice)| (*user, *voice))
-         .collect::<Vec<_>>()
-   });
-   found.sort_by_key(|(_, voice)| voice.since);
-   found
-}
-
-pub fn everyone() -> Vec<(u64, Voice)> {
-   LIVE.with_borrow(|live| live.iter().map(|(user, voice)| (*user, *voice)).collect())
-}
-
-pub fn count_in(channel: u64) -> usize {
-   LIVE.with_borrow(|live| live.values().filter(|voice| voice.channel == channel).count())
-}
-
-pub fn count_in_guild(guild: u64) -> usize {
-   LIVE.with_borrow(|live| live.values().filter(|voice| voice.guild == Some(guild)).count())
-}
-
-pub fn clear() {
-   LIVE.with_borrow_mut(HashMap::clear);
-}
-
-pub fn net(changes: Vec<Change>) -> Vec<Change> {
-   let mut merged: Vec<Change> = Vec::new();
-   for change in changes {
-      match merged.iter_mut().find(|known| known.user == change.user) {
-         Some(known) => {
-            known.after = change.after;
-            known.seeding = known.seeding && change.seeding;
-         },
-         None => merged.push(change),
-      }
-   }
-   merged.retain(|change| match (change.before, change.after) {
-      (None, None) => false,
-      (Some(before), Some(after)) => !before.same_state(&after),
-      _ => true,
-   });
-   merged
 }

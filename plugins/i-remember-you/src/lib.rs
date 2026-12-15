@@ -463,8 +463,9 @@ struct IRememberYou;
    grants: [gateway],
    tags: Hook,
    description: "Keeps a list on your device of friends and people you chat with, so you can find them again if you lose your account",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
+   warning: "Saves on this PC a list of your friends, the people in your DMs and everyone who mentions you or replies to you",
 )]
 impl Plugin for IRememberYou {
    async fn init() -> Result<(), String> {

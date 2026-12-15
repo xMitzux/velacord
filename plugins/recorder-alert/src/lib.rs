@@ -157,7 +157,7 @@ struct RecorderAlert;
    grants: [gateway, audio],
    settings: Options,
    description: "Tells you when a bot joins the voice channel you are in, and says so clearly when it looks like a recording or transcription bot",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

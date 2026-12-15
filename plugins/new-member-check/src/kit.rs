@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    types::Icon,
    ui::{
@@ -9,8 +7,6 @@ use crate::velacord::plugin::{
       ButtonStyle,
       Card,
       Component,
-      Input,
-      InputStyle,
       Node,
       Scroll,
       Space,
@@ -75,19 +71,6 @@ pub fn button(tag: u32, label: &str, style: ButtonStyle) -> Option<Node> {
    Node::create(tag, &look(label, style, None)).ok()
 }
 
-pub fn search(tag: u32, initial: &str, placeholder: &str) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style: InputStyle::Search,
-         multiline: false,
-      }),
-   )
-   .ok()
-}
-
 pub fn scroll() -> Option<Node> {
    Node::create(
       0,
@@ -97,10 +80,6 @@ pub fn scroll() -> Option<Node> {
       }),
    )
    .ok()
-}
-
-pub fn divider() -> Option<Node> {
-   Node::create(0, &Component::Divider).ok()
 }
 
 pub fn badge(value: &str, color: u32) -> Option<Node> {

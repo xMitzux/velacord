@@ -279,8 +279,9 @@ struct AppAccessWatch;
    grants: [discord_read],
    settings: Options,
    description: "Tells you when a new app gets access to your Discord account, so you notice what you didn't allow",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Checks your authorized apps at Discord about every 30 minutes and keeps the list on this PC",
 )]
 impl Plugin for AppAccessWatch {
    async fn init() -> Result<(), String> {

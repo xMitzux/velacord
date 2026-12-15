@@ -133,8 +133,12 @@ async fn friends() -> HashSet<u64> {
       vec![FRIEND.to_string()],
    )
    .await;
-   let Ok(rows) = rows else {
-      return HashSet::new();
+   let rows = match rows {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Warn, &format!("could not read friends: {err}"));
+         return HashSet::new();
+      },
    };
    (0..rows.rows.len())
       .filter_map(|row| {
@@ -240,7 +244,7 @@ struct GroupAddAlert;
    settings: Options,
    grants: [gateway],
    description: "Notifies you when someone adds you to a group chat, with who did it and how many strangers are in it",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for GroupAddAlert {

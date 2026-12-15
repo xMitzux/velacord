@@ -592,8 +592,9 @@ struct RaidAlert;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Alerts you when a lot of people join one of your servers within a few minutes, which often means a raid",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "Saves the last 20 waves of joins on this PC, with up to 12 names each",
    enabled: true,
 )]
 impl Plugin for RaidAlert {

@@ -311,8 +311,9 @@ struct ModImpostorCheck;
    grants: [gateway],
    settings: Options,
    description: "Warns you when someone writes to you or sends a friend request using the name of an owner or moderator of a server you share, from a different account",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves on this PC which accounts it marked as fake moderators",
    enabled: false,
 )]
 impl Plugin for ModImpostorCheck {

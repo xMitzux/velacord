@@ -242,7 +242,8 @@ struct ConnectionWatch;
    grants: [discord_read],
    settings: Options,
    description: "Tells you when an account like Steam or Twitch gets linked to or removed from your Discord",
-   version: "1.0.0",
+   warning: "Saves the names of your linked accounts on this PC to notice changes",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ConnectionWatch {

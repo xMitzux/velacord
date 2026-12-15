@@ -200,7 +200,7 @@ struct StrangerCallGuard;
    grants: [rewrite],
    settings: Options,
    description: "Keeps calls from people who aren't your friends from ringing, a common start of screen share scams, and tells you about them quietly",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

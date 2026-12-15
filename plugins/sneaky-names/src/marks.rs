@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::BTreeMap,
@@ -66,10 +64,6 @@ pub fn start(tag: u32, chat: Option<&str>, lists: &[SideList]) {
       marks.shelves = shelves;
    });
    publish();
-}
-
-pub fn stop_chat() {
-   MARKS.with_borrow_mut(|marks| marks.decorator = None);
 }
 
 pub fn stop_lists() {
@@ -153,13 +147,6 @@ pub fn set_many(found: Vec<(u64, String, u32)>) {
    }
 }
 
-pub fn remove(user: u64) {
-   let removed = MARKS.with_borrow_mut(|marks| marks.people.remove(&user).is_some());
-   if removed {
-      refresh(Some(user));
-   }
-}
-
 pub fn clear() {
    MARKS.with_borrow_mut(|marks| marks.people.clear());
    refresh(None);
@@ -167,14 +154,6 @@ pub fn clear() {
 
 pub fn has(user: u64) -> bool {
    MARKS.with_borrow(|marks| marks.people.contains_key(&user))
-}
-
-pub fn label(user: u64) -> Option<String> {
-   MARKS.with_borrow(|marks| marks.people.get(&user).map(|(text, _)| text.clone()))
-}
-
-pub fn count() -> usize {
-   MARKS.with_borrow(|marks| marks.people.len())
 }
 
 pub fn render(user: u64) -> Option<Rendered> {

@@ -352,7 +352,8 @@ struct JoinThenDmAlert;
    grants: [gateway],
    settings: Options,
    description: "Warns you when a stranger messages you right after joining a server you share, a typical scam pattern",
-   version: "1.0.0",
+   warning: "Keeps the IDs of people it already warned you about on your PC, so it warns only once",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for JoinThenDmAlert {

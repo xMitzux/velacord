@@ -905,7 +905,8 @@ struct ZipPreview;
 #[velacord_sdk::plugin(
    grants: [gateway, http],
    description: "Shows what is inside ZIP files right in the chat, with programs and scripts marked in red, and the full list a right click away",
-   version: "1.2.1",
+   warning: "Downloads parts of a ZIP file from Discord by itself when one is shown in a chat, to list what is inside. Nothing is uploaded",
+   version: "1.2.2",
    author: "Velacord",
    enabled: false,
 )]

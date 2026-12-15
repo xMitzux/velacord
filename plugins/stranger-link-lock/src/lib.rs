@@ -222,7 +222,7 @@ struct StrangerLinkLock;
    grants: [rewrite],
    settings: Options,
    description: "Makes links in DMs from people who aren't your friends unclickable until you unlock them, so a quick tap can't open a scam page",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

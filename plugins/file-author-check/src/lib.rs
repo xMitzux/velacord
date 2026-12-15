@@ -251,8 +251,9 @@ struct FileAuthorCheck;
 #[velacord_sdk::plugin(
    grants: [gateway, http],
    description: "After you send a PDF or Office file, checks whether it carries an author or company name and tells you, since that often is your real name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Downloads the PDF or Office file you just sent from Discord by itself to check it on your PC. Nothing is uploaded",
    enabled: false,
 )]
 impl Plugin for FileAuthorCheck {

@@ -314,7 +314,8 @@ struct AccountGuard;
    settings: Options,
    tags: Hook,
    description: "Warns you when your account email, phone, two-factor login or username changes, or Discord limits your account",
-   version: "1.0.0",
+   warning: "Saves your username and a fingerprint of your email and phone number on this PC to notice changes",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for AccountGuard {

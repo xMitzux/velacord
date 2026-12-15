@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn invisible(letter: char) -> bool {
    matches!(
       letter,
@@ -18,10 +16,6 @@ pub fn invisible(letter: char) -> bool {
          | '\u{FEFF}'
          | '\u{FFA0}'
    )
-}
-
-pub fn reverses(letter: char) -> bool {
-   letter == '\u{202E}'
 }
 
 fn latin_twin(letter: char) -> Option<char> {
@@ -78,41 +72,6 @@ pub fn fold(name: &str) -> String {
    squeezed
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Script {
-   Latin,
-   Cyrillic,
-   Greek,
-   Other,
-}
-
-pub fn script_of(letter: char) -> Option<Script> {
-   if !letter.is_alphabetic() {
-      return None;
-   }
-   Some(match letter as u32 {
-      0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => Script::Latin,
-      0x400..=0x52F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Script::Cyrillic,
-      0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
-      _ => Script::Other,
-   })
-}
-
-pub fn mixed_word(name: &str) -> bool {
-   name.split(|letter: char| !letter.is_alphabetic()).any(|word| {
-      let mut latin = 0;
-      let mut foreign = 0;
-      for letter in word.chars() {
-         match script_of(letter) {
-            Some(Script::Latin) => latin += 1,
-            Some(Script::Cyrillic | Script::Greek) if latin_twin(letter.to_lowercase().next().unwrap_or(letter)).is_some() => foreign += 1,
-            _ => {},
-         }
-      }
-      latin >= 2 && foreign >= 1
-   })
-}
-
 pub fn distance(a: &str, b: &str) -> usize {
    let a = a.chars().collect::<Vec<_>>();
    let b = b.chars().collect::<Vec<_>>();
@@ -141,9 +100,6 @@ mod tests {
    fn folds_lookalikes() {
       assert_eq!(fold("Pаypаl"), fold("paypal"));
       assert_eq!(fold("M0d_Team"), fold("modteam"));
-      assert!(mixed_word("Pаypal"));
-      assert!(!mixed_word("Привет"));
-      assert!(!mixed_word("Hello World"));
       assert_eq!(distance("kitten", "sitting"), 3);
    }
 }

@@ -203,7 +203,8 @@ struct StrangerGroupGuard;
    grants: [rewrite, discord_write],
    settings: Options,
    description: "When someone who isn't your friend adds you to a group chat full of strangers, keeps it quiet or leaves it for you, which stops most spam groups",
-   version: "1.0.0",
+   warning: "If you choose to leave, it leaves group chats by itself when a stranger adds you",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -250,7 +251,9 @@ impl Plugin for StrangerGroupGuard {
          return Verdict::Keep;
       }
       if let Some(message) = payload.message() {
-         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
+            write(Level::Warn, &format!("stranger-group-guard: making a message quiet: {err:?}"));
+         }
       }
       Verdict::Keep
    }

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::BTreeMap,
@@ -160,21 +158,8 @@ pub fn remove(user: u64) {
    }
 }
 
-pub fn clear() {
-   MARKS.with_borrow_mut(|marks| marks.people.clear());
-   refresh(None);
-}
-
 pub fn has(user: u64) -> bool {
    MARKS.with_borrow(|marks| marks.people.contains_key(&user))
-}
-
-pub fn label(user: u64) -> Option<String> {
-   MARKS.with_borrow(|marks| marks.people.get(&user).map(|(text, _)| text.clone()))
-}
-
-pub fn count() -> usize {
-   MARKS.with_borrow(|marks| marks.people.len())
 }
 
 pub fn render(user: u64) -> Option<Rendered> {

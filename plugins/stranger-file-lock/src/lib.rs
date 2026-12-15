@@ -181,7 +181,7 @@ struct StrangerFileLock;
    grants: [rewrite],
    settings: Options,
    description: "Holds back programs, scripts and disk images that people who aren't your friends send you in DMs, until you choose to show them",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -475,7 +475,7 @@ struct FileDetails;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Warns right in the chat when a file is a program or not what its name says, and adds a File details message action with the type, size, dimensions and link expiry of every attachment",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

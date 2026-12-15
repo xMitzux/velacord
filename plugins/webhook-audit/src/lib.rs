@@ -312,7 +312,7 @@ struct WebhookAudit;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a Webhooks row to the server menu that shows every webhook, who made it and when",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

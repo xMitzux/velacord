@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -43,12 +41,6 @@ impl Detail {
       let head = chars[..4].iter().collect::<String>();
       let tail = chars[chars.len() - 4..].iter().collect::<String>();
       format!("{head}\u{2026}{tail}")
-   }
-
-   pub fn ends(&self) -> (String, String) {
-      let chars = self.value.chars().collect::<Vec<_>>();
-      let take = 4.min(chars.len());
-      (chars[..take].iter().collect(), chars[chars.len() - take..].iter().collect())
    }
 
    pub fn fingerprint(&self) -> String {

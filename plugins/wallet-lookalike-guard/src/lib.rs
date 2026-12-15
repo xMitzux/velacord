@@ -120,7 +120,7 @@ struct WalletLookalikeGuard;
 #[velacord_sdk::plugin(
    grants: [messages],
    description: "Stops you from sending a crypto wallet address that starts and ends like one you used before but differs in the middle, the trick behind address poisoning and clipboard stealers",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

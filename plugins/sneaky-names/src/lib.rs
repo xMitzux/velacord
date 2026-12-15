@@ -129,7 +129,7 @@ struct SneakyNames;
    grants: [gateway],
    settings: Options,
    description: "Marks people whose name hides invisible characters, flips the text direction or mixes alphabets to look like someone else",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

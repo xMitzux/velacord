@@ -249,7 +249,8 @@ struct FileHash;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Adds a File fingerprint message action that shows a file's SHA-256 so you can compare it or look it up on VirusTotal without uploading the file",
-   version: "1.0.0",
+   warning: "Only when you press Look up on VirusTotal, opens virustotal.com in your browser with the file's fingerprint. The file itself is never uploaded",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

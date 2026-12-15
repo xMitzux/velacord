@@ -104,7 +104,7 @@ struct SpammerMarks;
    grants: [gateway],
    settings: Options,
    description: "Marks people Discord itself has flagged as a likely spammer, in chat and in your lists, not only in message requests",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

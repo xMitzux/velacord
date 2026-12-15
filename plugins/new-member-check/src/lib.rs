@@ -668,8 +668,9 @@ struct NewMemberCheck;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Checks everyone who joins your servers for warning signs like a brand new account or a name that pretends to be staff",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves the last 200 people who joined servers you own or picked on this PC, with their names and warning signs",
    enabled: false,
 )]
 impl Plugin for NewMemberCheck {

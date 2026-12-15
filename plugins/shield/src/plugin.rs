@@ -1911,7 +1911,8 @@ struct Shield;
    tags: Hook,
    grants: [gateway, discord_read, http, messages],
    description: "Antivirus for Discord, in DMs and servers: checks files (disguised programs, macros and hidden programs in documents and ZIPs), warns about IP loggers, scam sites, lookalike links, scam messages and fake invites. Nothing is run or uploaded.",
-   version: "1.1.1",
+   warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for Shield {
