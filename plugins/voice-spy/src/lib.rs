@@ -702,8 +702,8 @@ struct VoiceSpy;
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [gateway, discord_read],
-   description: "Live tracker for your friends' voice activity across every server. See who joins, leaves, mutes, deafens, or streams, without having to be in the same server. Purely read-only.",
-   version: "1.1.1",
+   description: "Live tracker for your friends' voice activity in the servers you share with them. See who joins, leaves, mutes, deafens or streams. It only reads what Discord already sends you.",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for VoiceSpy {
