@@ -194,7 +194,7 @@ struct GameQuiet;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "Keeps notifications quiet while you play a game, without changing your status, and tells you what you missed when you stop",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

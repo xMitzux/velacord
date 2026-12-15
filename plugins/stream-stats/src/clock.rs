@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::host::{
    local_offset,
    now,
@@ -54,19 +52,6 @@ pub fn stamp(at: u64) -> String {
       format!("Today, {}", time(at))
    } else {
       format!("{}, {}", date(at), time(at))
-   }
-}
-
-pub fn ago(at: u64) -> String {
-   let gone = now().saturating_sub(at);
-   if gone < 60_000 {
-      "just now".to_owned()
-   } else if gone < 3_600_000 {
-      format!("{} min ago", gone / 60_000)
-   } else if gone < 86_400_000 {
-      format!("{} h ago", gone / 3_600_000)
-   } else {
-      stamp(at)
    }
 }
 

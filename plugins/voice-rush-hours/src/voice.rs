@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::HashMap,
@@ -51,42 +49,8 @@ impl Voice {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Change {
-   pub user:    u64,
    pub before:  Option<Voice>,
    pub after:   Option<Voice>,
-   pub seeding: bool,
-}
-
-impl Change {
-   pub fn joined(&self) -> Option<u64> {
-      match (self.before, self.after) {
-         (None, Some(after)) => Some(after.channel),
-         (Some(before), Some(after)) if before.channel != after.channel => Some(after.channel),
-         _ => None,
-      }
-   }
-
-   pub fn left(&self) -> Option<u64> {
-      match (self.before, self.after) {
-         (Some(before), None) => Some(before.channel),
-         (Some(before), Some(after)) if before.channel != after.channel => Some(before.channel),
-         _ => None,
-      }
-   }
-
-   pub fn started_stream(&self) -> bool {
-      self.after.is_some_and(|after| after.stream)
-         && !self
-            .before
-            .is_some_and(|before| before.stream && Some(before.channel) == self.after.map(|after| after.channel))
-   }
-
-   pub fn stopped_stream(&self) -> bool {
-      self.before.is_some_and(|before| before.stream)
-         && !self
-            .after
-            .is_some_and(|after| after.stream && Some(after.channel) == self.before.map(|before| before.channel))
-   }
 }
 
 thread_local! {
@@ -114,7 +78,7 @@ fn learn_name(user: u64, state: &Value) {
    }
 }
 
-fn set(user: u64, next: Option<Voice>, seeding: bool, changes: &mut Vec<Change>) {
+fn set(user: u64, next: Option<Voice>, changes: &mut Vec<Change>) {
    let before = LIVE.with_borrow(|live| live.get(&user).copied());
    let after = match (before, next) {
       (Some(before), Some(mut next)) if before.channel == next.channel => {
@@ -135,19 +99,17 @@ fn set(user: u64, next: Option<Voice>, seeding: bool, changes: &mut Vec<Change>)
       };
    });
    changes.push(Change {
-      user,
       before,
       after,
-      seeding,
    });
 }
 
-fn apply_state(state: &Value, guild: Option<u64>, seeding: bool, changes: &mut Vec<Change>) {
+fn apply_state(state: &Value, guild: Option<u64>, changes: &mut Vec<Change>) {
    let Some(user) = cache::id(state, "user_id") else {
       return;
    };
    learn_name(user, state);
-   set(user, voice_of(state, guild, now()), seeding, changes);
+   set(user, voice_of(state, guild, now()), changes);
 }
 
 fn seed_guild(guild: u64, states: &[Value], changes: &mut Vec<Change>) {
@@ -156,7 +118,7 @@ fn seed_guild(guild: u64, states: &[Value], changes: &mut Vec<Change>) {
       if let Some(user) = cache::id(state, "user_id") {
          present.push(user);
       }
-      apply_state(state, Some(guild), true, changes);
+      apply_state(state, Some(guild), changes);
    }
    let gone = LIVE.with_borrow(|live| {
       live.iter()
@@ -165,7 +127,7 @@ fn seed_guild(guild: u64, states: &[Value], changes: &mut Vec<Change>) {
          .collect::<Vec<_>>()
    });
    for user in gone {
-      set(user, None, true, changes);
+      set(user, None, changes);
    }
 }
 
@@ -183,7 +145,7 @@ fn seed_guilds(list: &Value, changes: &mut Vec<Change>) {
 pub fn handle(event: &str, json: &Value) -> Vec<Change> {
    let mut changes = Vec::new();
    match event {
-      "VOICE_STATE_UPDATE" => apply_state(json, None, false, &mut changes),
+      "VOICE_STATE_UPDATE" => apply_state(json, None, &mut changes),
       "VOICE_STATE_UPDATE_BATCH" => {
          let list = if json.kind() == JsonKind::Array {
             json.items()
@@ -191,13 +153,13 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
             json.get("voice_states").map(|list| list.items()).unwrap_or_default()
          };
          for state in list {
-            apply_state(&state, None, false, &mut changes);
+            apply_state(&state, None, &mut changes);
          }
       },
       "PASSIVE_UPDATE_V2" => {
          let guild = cache::id(json, "guild_id");
          for state in json.get("updated_voice_states").map(|list| list.items()).unwrap_or_default() {
-            apply_state(&state, guild, false, &mut changes);
+            apply_state(&state, guild, &mut changes);
          }
          for user in json
             .get("removed_voice_states")
@@ -208,14 +170,14 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
          {
             let here = LIVE.with_borrow(|live| live.get(&user).is_some_and(|voice| voice.guild == guild));
             if here {
-               set(user, None, false, &mut changes);
+               set(user, None, &mut changes);
             }
          }
       },
       "READY" => {
          let everyone = LIVE.with_borrow(|live| live.keys().copied().collect::<Vec<_>>());
          for user in everyone {
-            set(user, None, true, &mut changes);
+            set(user, None, &mut changes);
          }
          if let Some(guilds) = json.get("guilds") {
             seed_guilds(&guilds, &mut changes);
@@ -246,7 +208,7 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
                if let (Some(voice), Some(channel)) = (voice.as_mut(), channel) {
                   voice.channel = channel;
                }
-               set(user, voice, true, &mut changes);
+               set(user, voice, &mut changes);
             }
          }
       },
@@ -259,7 +221,7 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
                   .collect::<Vec<_>>()
             });
             for user in gone {
-               set(user, None, false, &mut changes);
+               set(user, None, &mut changes);
             }
          }
       },
@@ -268,52 +230,6 @@ pub fn handle(event: &str, json: &Value) -> Vec<Change> {
    changes
 }
 
-pub fn of(user: u64) -> Option<Voice> {
-   LIVE.with_borrow(|live| live.get(&user).copied())
-}
-
-pub fn in_channel(channel: u64) -> Vec<(u64, Voice)> {
-   let mut found = LIVE.with_borrow(|live| {
-      live.iter()
-         .filter(|(_, voice)| voice.channel == channel)
-         .map(|(user, voice)| (*user, *voice))
-         .collect::<Vec<_>>()
-   });
-   found.sort_by_key(|(_, voice)| voice.since);
-   found
-}
-
-pub fn everyone() -> Vec<(u64, Voice)> {
-   LIVE.with_borrow(|live| live.iter().map(|(user, voice)| (*user, *voice)).collect())
-}
-
-pub fn count_in(channel: u64) -> usize {
-   LIVE.with_borrow(|live| live.values().filter(|voice| voice.channel == channel).count())
-}
-
 pub fn count_in_guild(guild: u64) -> usize {
    LIVE.with_borrow(|live| live.values().filter(|voice| voice.guild == Some(guild)).count())
-}
-
-pub fn clear() {
-   LIVE.with_borrow_mut(HashMap::clear);
-}
-
-pub fn net(changes: Vec<Change>) -> Vec<Change> {
-   let mut merged: Vec<Change> = Vec::new();
-   for change in changes {
-      match merged.iter_mut().find(|known| known.user == change.user) {
-         Some(known) => {
-            known.after = change.after;
-            known.seeding = known.seeding && change.seeding;
-         },
-         None => merged.push(change),
-      }
-   }
-   merged.retain(|change| match (change.before, change.after) {
-      (None, None) => false,
-      (Some(before), Some(after)) => !before.same_state(&after),
-      _ => true,
-   });
-   merged
 }

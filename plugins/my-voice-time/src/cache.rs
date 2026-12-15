@@ -1,11 +1,6 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+   collections::HashMap,
 };
 
 use crate::velacord::plugin::{
@@ -20,9 +15,6 @@ use crate::velacord::plugin::{
    },
 };
 
-pub const DM: i64 = 1;
-pub const GROUP_DM: i64 = 3;
-pub const FRIEND: i64 = 1;
 const NAME_LIMIT: usize = 3000;
 
 #[derive(Clone, Default)]
@@ -30,7 +22,6 @@ pub struct ChannelInfo {
    pub kind:  Option<i64>,
    pub name:  Option<String>,
    pub guild: Option<u64>,
-   pub limit: u64,
 }
 
 thread_local! {
@@ -87,29 +78,6 @@ pub fn name_in(user: &Value) -> Option<String> {
    })
 }
 
-pub fn known_user(user: u64) -> Option<String> {
-   USERS.with_borrow(|users| users.get(&user).cloned())
-}
-
-pub async fn user_name(user: u64) -> String {
-   if let Some(name) = known_user(user) {
-      return name;
-   }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
-   .await;
-   match cell_text(row.first()).or_else(|| cell_text(row.get(1))) {
-      Some(name) => {
-         learn_user(user, &name);
-         name
-      },
-      None => "Someone".to_owned(),
-   }
-}
-
 pub async fn server_name(guild: u64) -> Option<String> {
    if let Some(name) = SERVERS.with_borrow(|servers| servers.get(&guild).cloned()) {
       return Some(name);
@@ -131,7 +99,7 @@ pub async fn channel_info(channel: u64) -> ChannelInfo {
    }
    let row = first_row(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.guild_id'), json_extract(CAST(v AS TEXT), '$.user_limit') \
+       json_extract(CAST(v AS TEXT), '$.guild_id') \
        FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
@@ -140,16 +108,11 @@ pub async fn channel_info(channel: u64) -> ChannelInfo {
       kind:  cell_text(row.first()).and_then(|kind| kind.parse().ok()),
       name:  cell_text(row.get(1)),
       guild: cell_text(row.get(2)).and_then(|guild| guild.parse().ok()),
-      limit: cell_text(row.get(3)).and_then(|limit| limit.parse().ok()).unwrap_or(0),
    };
    if info.kind.is_some() {
       CHANNELS.with_borrow_mut(|channels| remember(channels, channel, info.clone()));
    }
    info
-}
-
-pub fn forget_channel(channel: u64) {
-   CHANNELS.with_borrow_mut(|channels| channels.remove(&channel));
 }
 
 pub async fn place_label(channel: u64, guild: Option<u64>) -> String {
@@ -167,41 +130,6 @@ pub async fn place_label(channel: u64, guild: Option<u64>) -> String {
       },
       (None, None) => "a private call".to_owned(),
    }
-}
-
-pub async fn friends() -> Option<HashSet<u64>> {
-   let found = sql(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await;
-   let found = match found {
-      Ok(found) => found,
-      Err(err) => {
-         write(Level::Info, &format!("reading friends: {err}"));
-         return None;
-      },
-   };
-   Some(
-      found
-         .rows
-         .iter()
-         .filter(|row| cell_text(row.get(1)).and_then(|kind| kind.parse::<i64>().ok()) == Some(FRIEND))
-         .filter_map(|row| cell_text(row.first())?.parse::<u64>().ok())
-         .collect(),
-   )
-}
-
-pub async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}:{me:020}")],
-   )
-   .await;
-   cell_text(row.first())
-      .and_then(|text| Value::parse(&text))
-      .map(|roles| roles.items().iter().filter_map(Value::unsigned).collect())
-      .unwrap_or_default()
 }
 
 pub fn id(json: &Value, key: &str) -> Option<u64> {
@@ -225,11 +153,4 @@ pub fn plural(count: u64, one: &str, many: &str) -> String {
    } else {
       format!("{count} {many}")
    }
-}
-
-pub fn id_list(text: &str) -> HashSet<u64> {
-   text
-      .split(|letter: char| letter == ',' || letter.is_whitespace())
-      .filter_map(|part| part.trim().parse().ok())
-      .collect()
 }

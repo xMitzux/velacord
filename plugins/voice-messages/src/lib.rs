@@ -242,7 +242,8 @@ struct VoiceMessages;
 #[velacord_sdk::plugin(
    grants: [discord_write, http],
    description: "Sends an audio file as a real voice message with /voicemessage",
-   version: "1.0.0",
+   warning: "Uploads the audio file you pick to Discord and sends it as a voice message. No other service is contacted",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for VoiceMessages {

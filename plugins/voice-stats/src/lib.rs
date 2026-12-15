@@ -382,7 +382,8 @@ struct VoiceStats;
    settings: Options,
    grants: [gateway],
    description: "Shows on someone's profile how long you have spent in voice together",
-   version: "1.0.0",
+   warning: "Saves how long you were in voice with each person, on this PC",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

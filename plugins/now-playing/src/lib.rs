@@ -202,7 +202,7 @@ struct NowPlaying;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Shows what your friends are doing right now on one page, grouped by game, with what they listen to and for how long, with /nowplaying",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -236,8 +236,8 @@ impl Plugin for NowPlaying {
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {
-      let seen = presence::handle(&payload.event(), &payload.json());
-      if !seen.is_empty() && page::is_open() && !WAITING.replace(true) {
+      let changed = presence::handle(&payload.event(), &payload.json());
+      if changed && page::is_open() && !WAITING.replace(true) {
          defer(HOOK_REFRESH, 0);
       }
    }

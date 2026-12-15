@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::{
       Cell as Flag,
@@ -14,10 +12,7 @@ use std::{
 use crate::{
    cache,
    velacord::plugin::{
-      host::{
-         current_user,
-         now,
-      },
+      host::current_user,
       json::{
          Kind as JsonKind,
          Value,
@@ -41,8 +36,6 @@ pub const LISTENING: i64 = 2;
 pub const WATCHING: i64 = 3;
 pub const CUSTOM: i64 = 4;
 pub const COMPETING: i64 = 5;
-const FRESH_MS: u64 = 3 * 60_000;
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Act {
    pub kind:    i64,
@@ -51,16 +44,6 @@ pub struct Act {
    pub state:   Option<String>,
    pub started: Option<u64>,
    pub url:     Option<String>,
-}
-
-impl Act {
-   pub fn fresh(&self) -> bool {
-      self.started.is_none_or(|started| now().saturating_sub(started) < FRESH_MS)
-   }
-
-   pub fn same(&self, other: &Self) -> bool {
-      self.kind == other.kind && self.name == other.name
-   }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -74,55 +57,6 @@ impl Presence {
    pub fn online(&self) -> bool {
       !self.status.is_empty() && self.status != "offline" && self.status != "invisible"
    }
-
-   pub fn game(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == PLAYING)
-   }
-
-   pub fn listening(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == LISTENING)
-   }
-
-   pub fn has(&self, act: &Act) -> bool {
-      self.acts.iter().any(|known| known.same(act))
-   }
-}
-
-#[derive(Clone, Debug)]
-pub struct Seen {
-   pub user:    u64,
-   pub before:  Option<Presence>,
-   pub after:   Presence,
-   pub seeding: bool,
-}
-
-impl Seen {
-   pub fn started(&self) -> Vec<Act> {
-      self.after
-         .acts
-         .iter()
-         .filter(|act| !self.before.as_ref().is_some_and(|before| before.has(act)))
-         .cloned()
-         .collect()
-   }
-
-   pub fn stopped(&self) -> Vec<Act> {
-      self.before
-         .as_ref()
-         .map(|before| {
-            before
-               .acts
-               .iter()
-               .filter(|act| !self.after.has(act))
-               .cloned()
-               .collect()
-         })
-         .unwrap_or_default()
-   }
-
-   pub fn known_before(&self) -> bool {
-      self.before.is_some() || SEEDED.get()
-   }
 }
 
 thread_local! {
@@ -135,10 +69,6 @@ thread_local! {
 }
 
 const KEPT_LIMIT: usize = 5000;
-
-pub fn also_follow(users: HashSet<u64>) {
-   EXTRA.set(users);
-}
 
 fn followed(user: u64) -> bool {
    !FRIENDS_LOADED.get()
@@ -203,7 +133,7 @@ fn user_of(json: &Value) -> Option<u64> {
    cache::id(json, "user_id").or_else(|| json.get("user").as_ref().and_then(|user| cache::id(user, "id")))
 }
 
-fn read_one(json: &Value, seeding: bool, out: &mut Vec<Seen>) {
+fn read_one(json: &Value, changed: &mut bool) {
    let Some(user) = user_of(json) else {
       return;
    };
@@ -231,12 +161,7 @@ fn read_one(json: &Value, seeding: bool, out: &mut Vec<Seen>) {
    if before.is_none() && !after.online() {
       return;
    }
-   out.push(Seen {
-      user,
-      before,
-      after,
-      seeding,
-   });
+   *changed = true;
 }
 
 fn read_friends(list: &Value) {
@@ -272,13 +197,13 @@ fn read_sessions(list: &Value) {
    MINE.set(mine);
 }
 
-pub fn handle(event: &str, json: &Value) -> Vec<Seen> {
-   let mut out = Vec::new();
+pub fn handle(event: &str, json: &Value) -> bool {
+   let mut changed = false;
    match event {
-      "PRESENCE_UPDATE" => read_one(json, false, &mut out),
+      "PRESENCE_UPDATE" => read_one(json, &mut changed),
       "PRESENCES_REPLACE" => {
          for presence in json.items() {
-            read_one(&presence, true, &mut out);
+            read_one(&presence, &mut changed);
          }
          SEEDED.set(true);
       },
@@ -290,13 +215,13 @@ pub fn handle(event: &str, json: &Value) -> Vec<Seen> {
             read_sessions(&sessions);
          }
          for presence in json.get("presences").map(|list| list.items()).unwrap_or_default() {
-            read_one(&presence, true, &mut out);
+            read_one(&presence, &mut changed);
          }
       },
       "READY_SUPPLEMENTAL" => {
          if let Some(friends) = json.get("merged_presences").and_then(|merged| merged.get("friends")) {
             for presence in friends.items() {
-               read_one(&presence, true, &mut out);
+               read_one(&presence, &mut changed);
             }
          }
          SEEDED.set(true);
@@ -323,7 +248,7 @@ pub fn handle(event: &str, json: &Value) -> Vec<Seen> {
       },
       _ => {},
    }
-   out
+   changed
 }
 
 pub async fn load_friends() {
@@ -343,24 +268,8 @@ pub fn is_friend(user: u64) -> bool {
    FRIENDS.with_borrow(|friends| friends.contains(&user))
 }
 
-pub fn friends() -> Vec<u64> {
-   FRIENDS.with_borrow(|friends| friends.iter().copied().collect())
-}
-
-pub fn friends_loaded() -> bool {
-   FRIENDS_LOADED.get()
-}
-
-pub fn of(user: u64) -> Option<Presence> {
-   PRESENCES.with_borrow(|known| known.get(&user).cloned())
-}
-
 pub fn everyone() -> Vec<(u64, Presence)> {
    PRESENCES.with_borrow(|known| known.iter().map(|(user, presence)| (*user, presence.clone())).collect())
-}
-
-pub fn mine() -> Option<Presence> {
-   MINE.with_borrow(Clone::clone)
 }
 
 pub fn seeded() -> bool {

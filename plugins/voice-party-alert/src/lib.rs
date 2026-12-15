@@ -127,7 +127,7 @@ struct VoicePartyAlert;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Tells you when a voice channel in a server you pick fills up, so you can join while the group is together",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

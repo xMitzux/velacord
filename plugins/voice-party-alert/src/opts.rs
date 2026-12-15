@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::settings::{
    Choice as SettingChoice,
    IdKind,
@@ -52,38 +50,6 @@ pub fn text(key: &str, title: &str, description: &str, default: &str) -> Spec {
       description: Some(description.to_owned()),
       kind:        Kind::Text(default.to_owned()),
    }
-}
-
-pub fn lines(key: &str, title: &str, description: &str, default: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Multiline(default.to_owned()),
-   }
-}
-
-pub fn button(key: &str, title: &str, description: &str) -> Spec {
-   Spec {
-      key:         key.to_owned(),
-      title:       title.to_owned(),
-      description: Some(description.to_owned()),
-      kind:        Kind::Button(None),
-   }
-}
-
-pub fn people(keys: &[&str]) {
-   define_id_lists(
-      &keys
-         .iter()
-         .map(|key| {
-            IdList {
-               key:  (*key).to_owned(),
-               kind: IdKind::Users,
-            }
-         })
-         .collect::<Vec<_>>(),
-   );
 }
 
 pub fn id_lists(lists: &[(&str, IdKind)]) {

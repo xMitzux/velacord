@@ -185,8 +185,8 @@ struct IgnoreCalls;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    tags: Hook,
-   description: "Silences ringing from people or groups you pick, without ignoring or blocking them",
-   version: "1.0.0",
+   description: "Silences ringing from people you pick, without ignoring or blocking them",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for IgnoreCalls {

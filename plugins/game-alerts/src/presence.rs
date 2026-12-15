@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::{
       Cell as Flag,
@@ -36,11 +34,7 @@ pub const EVENTS: [&str; 7] = [
 ];
 
 pub const PLAYING: i64 = 0;
-pub const STREAMING: i64 = 1;
-pub const LISTENING: i64 = 2;
-pub const WATCHING: i64 = 3;
 pub const CUSTOM: i64 = 4;
-pub const COMPETING: i64 = 5;
 const FRESH_MS: u64 = 3 * 60_000;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -73,14 +67,6 @@ pub struct Presence {
 impl Presence {
    pub fn online(&self) -> bool {
       !self.status.is_empty() && self.status != "offline" && self.status != "invisible"
-   }
-
-   pub fn game(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == PLAYING)
-   }
-
-   pub fn listening(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == LISTENING)
    }
 
    pub fn has(&self, act: &Act) -> bool {
@@ -337,32 +323,4 @@ pub async fn load_friends() {
       FRIENDS_LOADED.set(true);
       PRESENCES.with_borrow_mut(|known| known.retain(|user, _| followed(*user)));
    }
-}
-
-pub fn is_friend(user: u64) -> bool {
-   FRIENDS.with_borrow(|friends| friends.contains(&user))
-}
-
-pub fn friends() -> Vec<u64> {
-   FRIENDS.with_borrow(|friends| friends.iter().copied().collect())
-}
-
-pub fn friends_loaded() -> bool {
-   FRIENDS_LOADED.get()
-}
-
-pub fn of(user: u64) -> Option<Presence> {
-   PRESENCES.with_borrow(|known| known.get(&user).cloned())
-}
-
-pub fn everyone() -> Vec<(u64, Presence)> {
-   PRESENCES.with_borrow(|known| known.iter().map(|(user, presence)| (*user, presence.clone())).collect())
-}
-
-pub fn mine() -> Option<Presence> {
-   MINE.with_borrow(Clone::clone)
-}
-
-pub fn seeded() -> bool {
-   SEEDED.get()
 }

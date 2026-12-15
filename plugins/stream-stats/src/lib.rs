@@ -671,7 +671,8 @@ struct StreamStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Keeps stats for your streams: how long they ran, how many people watched and who watched the longest",
-   version: "1.0.0",
+   warning: "Saves who watched your streams and for how long on this PC",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for StreamStats {

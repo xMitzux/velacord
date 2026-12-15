@@ -300,7 +300,8 @@ struct CallRecap;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "After you leave a voice channel or call, tells you how long it lasted, who you spent the most time with and how long you were muted, with past recaps on /callrecaps",
-   version: "1.0.0",
+   warning: "Saves your last 30 call recaps on this PC, with the names of the people you were with and the times",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

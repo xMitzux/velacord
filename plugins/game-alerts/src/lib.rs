@@ -123,7 +123,7 @@ struct GameAlerts;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Tells you when people you pick start playing a game, or only the games you name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

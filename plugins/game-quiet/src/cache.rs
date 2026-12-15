@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::{
@@ -20,7 +18,6 @@ use crate::velacord::plugin::{
    },
 };
 
-pub const DM: i64 = 1;
 pub const GROUP_DM: i64 = 3;
 pub const FRIEND: i64 = 1;
 const NAME_LIMIT: usize = 3000;
@@ -30,7 +27,6 @@ pub struct ChannelInfo {
    pub kind:  Option<i64>,
    pub name:  Option<String>,
    pub guild: Option<u64>,
-   pub limit: u64,
 }
 
 thread_local! {
@@ -87,29 +83,6 @@ pub fn name_in(user: &Value) -> Option<String> {
    })
 }
 
-pub fn known_user(user: u64) -> Option<String> {
-   USERS.with_borrow(|users| users.get(&user).cloned())
-}
-
-pub async fn user_name(user: u64) -> String {
-   if let Some(name) = known_user(user) {
-      return name;
-   }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
-   .await;
-   match cell_text(row.first()).or_else(|| cell_text(row.get(1))) {
-      Some(name) => {
-         learn_user(user, &name);
-         name
-      },
-      None => "Someone".to_owned(),
-   }
-}
-
 pub async fn server_name(guild: u64) -> Option<String> {
    if let Some(name) = SERVERS.with_borrow(|servers| servers.get(&guild).cloned()) {
       return Some(name);
@@ -131,7 +104,7 @@ pub async fn channel_info(channel: u64) -> ChannelInfo {
    }
    let row = first_row(
       "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.guild_id'), json_extract(CAST(v AS TEXT), '$.user_limit') \
+       json_extract(CAST(v AS TEXT), '$.guild_id') \
        FROM channels WHERE k LIKE ? LIMIT 1",
       vec![format!("%:{channel:020}")],
    )
@@ -140,16 +113,11 @@ pub async fn channel_info(channel: u64) -> ChannelInfo {
       kind:  cell_text(row.first()).and_then(|kind| kind.parse().ok()),
       name:  cell_text(row.get(1)),
       guild: cell_text(row.get(2)).and_then(|guild| guild.parse().ok()),
-      limit: cell_text(row.get(3)).and_then(|limit| limit.parse().ok()).unwrap_or(0),
    };
    if info.kind.is_some() {
       CHANNELS.with_borrow_mut(|channels| remember(channels, channel, info.clone()));
    }
    info
-}
-
-pub fn forget_channel(channel: u64) {
-   CHANNELS.with_borrow_mut(|channels| channels.remove(&channel));
 }
 
 pub async fn place_label(channel: u64, guild: Option<u64>) -> String {

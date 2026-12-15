@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::{
       Cell as Flag,
@@ -36,11 +34,7 @@ pub const EVENTS: [&str; 7] = [
 ];
 
 pub const PLAYING: i64 = 0;
-pub const STREAMING: i64 = 1;
-pub const LISTENING: i64 = 2;
-pub const WATCHING: i64 = 3;
 pub const CUSTOM: i64 = 4;
-pub const COMPETING: i64 = 5;
 const FRESH_MS: u64 = 3 * 60_000;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -79,10 +73,6 @@ impl Presence {
       self.acts.iter().find(|act| act.kind == PLAYING)
    }
 
-   pub fn listening(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == LISTENING)
-   }
-
    pub fn has(&self, act: &Act) -> bool {
       self.acts.iter().any(|known| known.same(act))
    }
@@ -90,7 +80,6 @@ impl Presence {
 
 #[derive(Clone, Debug)]
 pub struct Seen {
-   pub user:    u64,
    pub before:  Option<Presence>,
    pub after:   Presence,
    pub seeding: bool,
@@ -105,24 +94,6 @@ impl Seen {
          .cloned()
          .collect()
    }
-
-   pub fn stopped(&self) -> Vec<Act> {
-      self.before
-         .as_ref()
-         .map(|before| {
-            before
-               .acts
-               .iter()
-               .filter(|act| !self.after.has(act))
-               .cloned()
-               .collect()
-         })
-         .unwrap_or_default()
-   }
-
-   pub fn known_before(&self) -> bool {
-      self.before.is_some() || SEEDED.get()
-   }
 }
 
 thread_local! {
@@ -135,10 +106,6 @@ thread_local! {
 }
 
 const KEPT_LIMIT: usize = 5000;
-
-pub fn also_follow(users: HashSet<u64>) {
-   EXTRA.set(users);
-}
 
 fn followed(user: u64) -> bool {
    !FRIENDS_LOADED.get()
@@ -232,7 +199,6 @@ fn read_one(json: &Value, seeding: bool, out: &mut Vec<Seen>) {
       return;
    }
    out.push(Seen {
-      user,
       before,
       after,
       seeding,
@@ -343,24 +309,8 @@ pub fn is_friend(user: u64) -> bool {
    FRIENDS.with_borrow(|friends| friends.contains(&user))
 }
 
-pub fn friends() -> Vec<u64> {
-   FRIENDS.with_borrow(|friends| friends.iter().copied().collect())
-}
-
-pub fn friends_loaded() -> bool {
-   FRIENDS_LOADED.get()
-}
-
-pub fn of(user: u64) -> Option<Presence> {
-   PRESENCES.with_borrow(|known| known.get(&user).cloned())
-}
-
 pub fn everyone() -> Vec<(u64, Presence)> {
    PRESENCES.with_borrow(|known| known.iter().map(|(user, presence)| (*user, presence.clone())).collect())
-}
-
-pub fn mine() -> Option<Presence> {
-   MINE.with_borrow(Clone::clone)
 }
 
 pub fn seeded() -> bool {

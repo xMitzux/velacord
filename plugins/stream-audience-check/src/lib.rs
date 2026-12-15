@@ -142,7 +142,7 @@ struct StreamAudienceCheck;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "When you go live, tells you who can watch and which of them aren't your friends, and warns you when a stranger joins while you share your screen",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -986,7 +986,8 @@ struct VoiceActivity;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts how long people spend in voice in your servers, with a leaderboard per server and a list of recent visitors per voice channel",
-   version: "1.0.1",
+   warning: "Saves who was in voice in your servers and for how long, on this PC",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

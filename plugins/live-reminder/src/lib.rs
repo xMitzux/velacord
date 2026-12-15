@@ -156,7 +156,7 @@ struct LiveReminder;
 #[velacord_sdk::plugin(
    grants: [gateway, audio],
    description: "Reminds you every so often that you are still sharing your screen or camera, with how long and how many people can see it",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

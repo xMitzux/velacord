@@ -350,7 +350,7 @@ struct VoiceFavorites;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Lets you star voice channels from their menu, marks them in the channel list with how many people are inside and lists them all with /voicefav",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

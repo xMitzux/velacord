@@ -130,7 +130,7 @@ struct PlayTogetherAlert;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Tells you when several of your friends are playing the same game at the same time, so you can join in",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -315,7 +315,8 @@ struct VoiceRushHours;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a Voice rush hours row to the server menu that shows at which hours and weekdays people usually hang out in voice there",
-   version: "1.0.0",
+   warning: "Saves how many people are in voice in your servers at each hour, on this PC. No names are saved",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
