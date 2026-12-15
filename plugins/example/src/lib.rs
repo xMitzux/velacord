@@ -33,6 +33,10 @@ use velacord::plugin::{
       Payload,
       Subscription,
    },
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
@@ -448,7 +452,7 @@ struct Example;
    settings: Options,
    grants: [rewrite, messages],
    description: "Demo plugin covering settings, UI, gateway rewrites and slash commands",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "Velacord",
    enabled: false,
    unlisted: true,
@@ -517,7 +521,9 @@ impl Plugin for Example {
          .and_then(|json| json.parse::<u64>().ok())
          .unwrap_or(0)
          + 1;
-      let _ = storage::set("seen", &seen.to_string());
+      if let Err(err) = storage::set("seen", &seen.to_string()) {
+         write(Level::Warn, &format!("saving the count: {}", err.name()));
+      }
       #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a small count")]
       let every = options.every.round().max(1.0) as u64;
       if !seen.is_multiple_of(every) {
