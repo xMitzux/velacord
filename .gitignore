@@ -95,9 +95,11 @@
 !scripts/*.py
 !scripts/*.sh
 !scripts/*.mjs
+!scripts/optional-locators.json
 
 !web/
 !web/discord.json
+!web/discord-checked.json
 !web/external.json
 !web/tools/
 !web/tools/*.ts

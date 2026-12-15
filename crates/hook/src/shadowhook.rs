@@ -111,3 +111,41 @@ impl Hook for ShadowHook {
       })
    }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn phoenix_strlcpy(
+   into: *mut std::ffi::c_char,
+   from: *const std::ffi::c_char,
+   size: usize,
+) -> usize {
+   let length = unsafe { CStr::from_ptr(from) }.count_bytes();
+   if let Some(room) = size.checked_sub(1) {
+      let copied = length.min(room);
+      unsafe {
+         ptr::copy_nonoverlapping(from, into, copied);
+         into.add(copied).write(0);
+      }
+   }
+   length
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+   use super::phoenix_strlcpy;
+
+   #[test]
+   fn copies_like_strlcpy() {
+      for (size, kept) in [(0, None), (1, Some(c"")), (4, Some(c"lib")), (16, Some(c"libc.so"))] {
+         let mut into = [0x7f; 16];
+         let length = unsafe { phoenix_strlcpy(into.as_mut_ptr(), c"libc.so".as_ptr(), size) };
+         assert_eq!(length, 7);
+         match kept {
+            Some(kept) => {
+               assert_eq!(unsafe { std::ffi::CStr::from_ptr(into.as_ptr()) }, kept);
+            },
+            None => assert_eq!(into, [0x7f; 16]),
+         }
+      }
+   }
+}

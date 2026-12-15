@@ -1,0 +1,36 @@
+name: Discord build check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-build
+
+jobs:
+  check:
+    name: Newest Discord build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: discord-build
+
+      - name: Build sigscan
+        run: cargo build --locked --profile dev-fast -p sigscan
+
+      - name: Check the newest build
+        run: node scripts/check-build.mjs --sigscan target/dev-fast/sigscan --if-new

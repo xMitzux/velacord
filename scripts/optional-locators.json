@@ -1,0 +1,43 @@
+{
+  "windows-x86_64": [
+    "commands",
+    "favorite poster",
+    "gif item",
+    "avatar viewer"
+  ],
+  "macos-x86_64": [
+    "hitbox behavior",
+    "header tooltip",
+    "go live",
+    "state resend",
+    "commands",
+    "render blur",
+    "favorite media",
+    "favorite poster",
+    "gif item",
+    "autocomplete",
+    "avatar viewer",
+    "server list entries"
+  ],
+  "macos-aarch64": [
+    "hitbox behavior",
+    "go live",
+    "state resend",
+    "commands",
+    "avatar viewer",
+    "server list entries"
+  ],
+  "linux-x86_64": [
+    "header tooltip",
+    "go live",
+    "state resend",
+    "commands",
+    "render blur",
+    "favorite media",
+    "favorite poster",
+    "gif item",
+    "autocomplete",
+    "avatar viewer",
+    "server list entries"
+  ]
+}
