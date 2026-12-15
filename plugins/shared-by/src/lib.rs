@@ -342,7 +342,8 @@ struct SharedBy;
 #[velacord_sdk::plugin(
    grants: [discord_read, navigation],
    description: "Adds a Shared by them row to people's menu that lists the links, files and pictures they posted in the server or chat you have open",
-   version: "1.0.0",
+   warning: "Opens the link you click in your browser",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

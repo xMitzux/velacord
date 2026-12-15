@@ -1150,7 +1150,7 @@ fn deleted_in(
                return false;
             }
             let at = **id;
-            (low.is_none() || at > low.unwrap()) && (high.is_none() || at < high.unwrap())
+            low.is_none_or(|low| at > low) && high.is_none_or(|high| at < high)
          })
          .filter_map(|(_, entry)| {
             entry
@@ -1176,8 +1176,9 @@ struct MessageLogger;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history, warns you about ghost pings and lists everything on a logs page",
-   version: "0.6.1",
+   version: "0.6.2",
    author: "Velacord",
+   warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,
    tags: Hook,
    settings: Options,
@@ -1977,8 +1978,6 @@ async fn resolve_names(id: u64) {
 }
 
 fn define_settings() {
-   let options = Options::load();
-   let _ = options;
    velacord::plugin::settings::define(&[
       Spec {
          key:         "keepDeleted".to_owned(),

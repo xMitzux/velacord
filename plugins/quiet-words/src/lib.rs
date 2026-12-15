@@ -112,7 +112,7 @@ struct QuietWords;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "Keeps @everyone, role pings and other notifications quiet when the message contains words you pick, like giveaway or reminder, while the message still shows",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

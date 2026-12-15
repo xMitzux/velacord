@@ -365,7 +365,8 @@ struct GifHistory;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Remembers the GIFs you send and shows them again with /recentgifs, ready to put back in the message box",
-   version: "1.0.0",
+   warning: "Saves links to the last 120 GIFs you send on this PC",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for GifHistory {

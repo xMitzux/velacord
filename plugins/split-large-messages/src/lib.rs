@@ -226,7 +226,8 @@ struct SplitLargeMessages;
    settings: Options,
    grants: [messages, discord_write],
    description: "Sends a too-long message as several normal messages instead of a message.txt file",
-   version: "1.0.0",
+   warning: "Sends a long message as several messages in a row by itself",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

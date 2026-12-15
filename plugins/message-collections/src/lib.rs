@@ -392,7 +392,7 @@ struct MessageCollections;
    grants: [navigation],
    settings: Options,
    description: "Saves messages into your own named collections on this device and lists them with /collections",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

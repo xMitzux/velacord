@@ -256,7 +256,7 @@ struct NameMentions;
    grants: [gateway],
    settings: Options,
    description: "Marks messages that say your name without pinging you, so you notice when people talk about you",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

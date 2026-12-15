@@ -358,7 +358,7 @@ struct ReplyChain;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a Show reply chain message action that lays out the whole conversation a reply belongs to, oldest first, with a jump button for each message",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

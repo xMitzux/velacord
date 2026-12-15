@@ -377,7 +377,8 @@ struct SharedSongs;
    grants: [gateway, discord_read, navigation],
    settings: Options,
    description: "Adds a /songs command that lists the songs, albums and playlists shared in the chat you have open, from Spotify, Apple Music, YouTube and more",
-   version: "1.0.0",
+   warning: "Opens the link you click in your browser",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SharedSongs {

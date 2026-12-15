@@ -311,7 +311,7 @@ struct ReactionTools;
 #[velacord_sdk::plugin(
    grants: [discord_write],
    description: "Adds a Reactions row to messages that shows who reacted, copies the reactions, adds the same ones or removes all of yours",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

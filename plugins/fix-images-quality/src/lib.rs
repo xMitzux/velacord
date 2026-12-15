@@ -20,6 +20,10 @@ use velacord::plugin::{
       Kind,
       Value,
    },
+   log::{
+      Level,
+      write,
+   },
    rewrite::{
       intercept,
       set_raw_json,
@@ -196,8 +200,8 @@ struct FixImagesQuality;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [rewrite, discord_write],
-   description: "Loads images in chat at full quality instead of a blurry preview",
-   version: "1.0.0",
+   description: "Loads images in chat without the blurry compression, or as the original upload if you choose it",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -230,8 +234,10 @@ impl Plugin for FixImagesQuality {
 
    fn rewrite(_tag: u32, payload: &Payload) -> Verdict {
       let message = payload.json();
-      if improve(&message, Options::load().quality) {
-         let _ = set_raw_json(payload, &message.to_text());
+      if improve(&message, Options::load().quality)
+         && let Err(err) = set_raw_json(payload, &message.to_text())
+      {
+         write(Level::Warn, &format!("an image was not improved: {err:?}"));
       }
       Verdict::Keep
    }

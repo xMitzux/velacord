@@ -337,7 +337,7 @@ struct TextStats;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Counts the characters, words and sentences of a message and shows its reading time and likely language, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

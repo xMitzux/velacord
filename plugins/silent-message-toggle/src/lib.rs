@@ -19,6 +19,10 @@ use velacord::plugin::{
       Body,
       MessageFlags,
    },
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
@@ -78,7 +82,7 @@ impl Toggle {
 
 struct SilentMessageToggle;
 
-#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends every message silently, or only the ones that start with your own short prefix, without typing @silent", version: "1.1.0", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends every message silently, or only the ones that start with your own short prefix, without typing @silent", version: "1.1.1", author: "Velacord", enabled: false)]
 impl Plugin for SilentMessageToggle {
    async fn init() -> Result<(), String> {
       let hook = intercept_requests(0, &Route {
@@ -111,7 +115,9 @@ impl Plugin for SilentMessageToggle {
          return discord_write_handler::RequestVerdict::Keep;
       }
       for message in body.messages() {
-         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
+            write(Level::Warn, &format!("silent-message-toggle: making a message silent: {err:?}"));
+         }
       }
       discord_write_handler::RequestVerdict::Keep
    }

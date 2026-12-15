@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    log::{
       Level,
@@ -57,11 +55,4 @@ pub async fn guild_name(plugin: &str, guild: u64) -> Option<String> {
    .await;
    let row = found.into_iter().next()?;
    cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
-pub async fn place_title(plugin: &str, channel: u64, what: &str) -> String {
-   match channel_name(plugin, channel).await {
-      Some(name) => format!("{what} in {name}"),
-      None => format!("{what} in this chat"),
-   }
 }

@@ -73,7 +73,7 @@ struct ExactTimestamps;
    grants: [],
    settings: Options,
    description: "Shows the exact time a message was sent, down to the second or with the full date, next to the author's name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -299,7 +299,7 @@ struct ChannelNotes;
    grants: [gateway],
    settings: Options,
    description: "Lets you keep a private note for any channel or server, opened from its menu or with /channelnote",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

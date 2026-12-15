@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    log::{
       Level,
@@ -45,18 +43,6 @@ pub async fn channel_name(plugin: &str, channel: u64) -> Option<String> {
       return None;
    }
    cell_text(row.first()).map(|name| format!("#{name}"))
-}
-
-pub async fn guild_name(plugin: &str, guild: u64) -> Option<String> {
-   let found = rows(
-      plugin,
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), json_extract(CAST(v AS TEXT), '$.name') \
-       FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
-   )
-   .await;
-   let row = found.into_iter().next()?;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
 }
 
 pub async fn place_title(plugin: &str, channel: u64, what: &str) -> String {

@@ -246,7 +246,7 @@ struct ContentWarning;
    settings: Options,
    tags: Hook,
    description: "Blurs messages that contain words you pick until you click them",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -277,8 +277,10 @@ impl Plugin for ContentWarning {
 
    fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
       let json = payload.json();
-      if warn(&json) {
-         let _ = set_raw_json(payload, &json.to_text());
+      if warn(&json)
+         && let Err(err) = set_raw_json(payload, &json.to_text())
+      {
+         write(Level::Warn, &format!("a message was not blurred: {err:?}"));
       }
       Verdict::Keep
    }

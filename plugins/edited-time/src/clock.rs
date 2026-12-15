@@ -1,9 +1,4 @@
-#![allow(dead_code)]
-
-use crate::velacord::plugin::host::{
-   local_offset,
-   now,
-};
+use crate::velacord::plugin::host::local_offset;
 
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
@@ -67,14 +62,6 @@ pub fn time(at: u64) -> String {
 
 pub fn full(at: u64) -> String {
    format!("{}, {}", date(at), time(at))
-}
-
-pub fn short(at: u64) -> String {
-   if day_number(at) == day_number(now()) {
-      format!("Today, {}", time(at))
-   } else {
-      full(at)
-   }
 }
 
 pub fn span(ms: u64) -> String {
@@ -149,17 +136,4 @@ pub fn iso_ms(text: &str) -> Option<u64> {
 
 pub fn day_key(at: u64) -> i64 {
    day_number(at)
-}
-
-pub fn ago(at: u64) -> String {
-   let current = now();
-   if at >= current {
-      return "just now".to_owned();
-   }
-   format!("{} ago", span(current - at))
-}
-
-pub fn day_start(at: u64) -> u64 {
-   let into_day = shifted(at).rem_euclid(DAY_MS);
-   at.saturating_sub(u64::try_from(into_day).unwrap_or(0))
 }

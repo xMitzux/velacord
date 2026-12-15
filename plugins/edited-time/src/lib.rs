@@ -134,7 +134,7 @@ struct EditedTime;
    grants: [gateway],
    settings: Options,
    description: "Shows when a message was edited, like edited 14:32, next to the author's name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

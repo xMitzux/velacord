@@ -499,7 +499,7 @@ struct EmojiOrigin;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds an Emoji details message action that shows where custom emojis, stickers and reactions come from and when they were made",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

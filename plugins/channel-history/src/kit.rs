@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    types::Icon,
    ui::{
@@ -7,10 +5,7 @@ use crate::velacord::plugin::{
       Badge,
       Button,
       ButtonStyle,
-      Card,
       Component,
-      Input,
-      InputStyle,
       Node,
       Scroll,
       Space,
@@ -75,19 +70,6 @@ pub fn button(tag: u32, label: &str, style: ButtonStyle) -> Option<Node> {
    Node::create(tag, &look(label, style, None)).ok()
 }
 
-pub fn search(tag: u32, initial: &str, placeholder: &str) -> Option<Node> {
-   Node::create(
-      tag,
-      &Component::Input(Input {
-         initial: initial.to_owned(),
-         placeholder: placeholder.to_owned(),
-         style: InputStyle::Search,
-         multiline: false,
-      }),
-   )
-   .ok()
-}
-
 pub fn scroll() -> Option<Node> {
    Node::create(
       0,
@@ -110,21 +92,6 @@ pub fn badge(value: &str, color: u32) -> Option<Node> {
    })
    .ok()
    .or_else(|| tinted(value, TextStyle::Label, color))
-}
-
-pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
-   Node::create_card(0, &Card {
-      title:  title.map(str::to_owned),
-      accent,
-   })
-   .ok()
-   .or_else(|| {
-      let fallback = column(0, Space::Sm)?;
-      if let Some(title) = title {
-         add(&fallback, text(title, TextStyle::Heading));
-      }
-      Some(fallback)
-   })
 }
 
 pub fn stat(label: &str, value: &str, hint: Option<&str>, accent: Option<u32>) -> Option<Node> {

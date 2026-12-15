@@ -679,7 +679,8 @@ struct ChannelHistory;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Keeps a history of renamed, created and deleted channels and of changed topics, slow mode and permissions",
-   version: "1.0.0",
+   warning: "Saves channel changes with server and channel names on this PC, for 30 days unless you change it",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

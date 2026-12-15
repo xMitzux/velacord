@@ -973,8 +973,9 @@ struct MessageVault;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_read, http],
    description: "Stores messages deleted around you in a private local database and lets you browse, search and export them from a dedicated panel. Everything stays on your machine.",
-   version: "1.2.2",
+   version: "1.2.3",
    author: "Velacord",
+   warning: "Saves deleted and edited messages on this PC, from DMs and the servers you pick. Pictures in those chats are downloaded from Discord as they arrive. A link preview picture you open can load from its original site, which then sees your IP address",
    enabled: false,
 )]
 impl Plugin for MessageVault {

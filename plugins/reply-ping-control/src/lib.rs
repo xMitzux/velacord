@@ -126,8 +126,8 @@ struct ReplyPingControl;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [rewrite],
-   description: "Decides for every reply whether it pings, with lists of people who always or never get pinged",
-   version: "1.0.0",
+   description: "Replies stop pinging you, except from people you pick or when you turn on pings for every reply",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

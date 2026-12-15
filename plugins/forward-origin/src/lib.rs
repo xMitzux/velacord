@@ -479,7 +479,7 @@ struct ForwardOrigin;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Shows under forwarded messages where they came from and how old they are, with the full details and the original a right click away",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]

@@ -126,14 +126,18 @@ fn spoilerize(message: &Message) {
    if let Some(content) = message.content()
       && let Some(wrapped) = wrap_text(&content)
    {
-      let _ = message.set_content(&wrapped);
+      if let Err(err) = message.set_content(&wrapped) {
+         write(Level::Warn, &format!("spoiler-mode: hiding the text: {err:?}"));
+      }
    }
    for attachment in message.attachments() {
       let Some(filename) = attachment.filename() else {
          continue;
       };
       if !filename.starts_with("SPOILER_") {
-         let _ = attachment.set_filename(&format!("SPOILER_{filename}"));
+         if let Err(err) = attachment.set_filename(&format!("SPOILER_{filename}")) {
+            write(Level::Warn, &format!("spoiler-mode: hiding a file: {err:?}"));
+         }
       }
    }
 }
@@ -176,7 +180,7 @@ thread_local! {
 
 struct SpoilerMode;
 
-#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Adds a toggle to automatically spoiler everything you send", version: "1.4.0", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Adds a toggle to automatically spoiler everything you send", version: "1.4.1", author: "Velacord", enabled: false)]
 impl Plugin for SpoilerMode {
    async fn init() -> Result<(), String> {
       let saved = storage::get(KEY).is_some_and(|json| json == "true");

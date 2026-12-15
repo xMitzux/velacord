@@ -147,7 +147,7 @@ struct AutoCapitalize;
    grants: [messages],
    settings: Options,
    description: "Starts your sentences with a capital letter and writes i as I in the messages you send, leaving links, mentions and code alone",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

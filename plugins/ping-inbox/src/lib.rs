@@ -352,8 +352,9 @@ struct PingInbox;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Collects your mentions, replies and direct messages in one inbox you can tick off, kept across restarts, with /inbox",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves your last 300 mentions, replies and direct messages on this PC, with the sender and up to 200 characters of each",
    enabled: false,
 )]
 impl Plugin for PingInbox {

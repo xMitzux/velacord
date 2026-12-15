@@ -66,6 +66,7 @@ const SEEN_MAX: usize = 2000;
 const SNIPPET_MAX: usize = 140;
 const GUILD_RELOAD_MS: u64 = 60_000;
 const API_TRIES: u32 = 3;
+const SEARCH_TRIES: u32 = 5;
 const API_RETRY_MS: u32 = 2_000;
 
 #[derive(Clone, Copy, velacord_sdk::Tag)]
@@ -644,7 +645,7 @@ async fn search_page(guild: &str, min_id: u64, offset: usize) -> Option<Vec<Valu
       "/guilds/{guild}/messages/search?min_id={min_id}&sort_by=timestamp&sort_order=asc&\
        offset={offset}"
    );
-   loop {
+   for _ in 0..SEARCH_TRIES {
       let response = discord::get(path.clone()).await.ok()?;
       sleep(SEARCH_GAP_MS).await;
       let body = Value::parse(&response.body);
@@ -668,6 +669,7 @@ async fn search_page(guild: &str, min_id: u64, offset: usize) -> Option<Vec<Valu
             .collect(),
       );
    }
+   None
 }
 
 async fn catch_up(since: u64) -> u64 {
@@ -741,8 +743,10 @@ struct KeywordNotify;
    tags: Hook,
    grants: [gateway, discord_read],
    description: "Notifies you when someone says one of your keywords or regexes in the servers you pick",
-   version: "1.0.1",
-   author: "Velacord", enabled: false
+   version: "1.0.2",
+   author: "Velacord",
+   warning: "Saves the last 50 matches on this PC, with the author and the start of the message. If you turn on Catch up, it also searches your servers by itself with your account",
+   enabled: false,
 )]
 impl Plugin for KeywordNotify {
    async fn init() -> Result<(), String> {

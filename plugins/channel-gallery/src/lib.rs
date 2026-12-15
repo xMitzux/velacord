@@ -228,7 +228,7 @@ struct ChannelGallery;
    grants: [gateway, discord_read, navigation],
    settings: Options,
    description: "Adds a /gallery command that shows the pictures of the chat you have open in one grid",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ChannelGallery {

@@ -150,14 +150,13 @@ impl State {
       for rel in list {
          self.apply_relationship(rel);
       }
-      let _ = storage::set(
-         CACHE_KEY,
-         &Cache {
-            blocked: self.blocked.clone(),
-            ignored: self.ignored.clone(),
-         }
-         .to_json(),
-      );
+      let cache = Cache {
+         blocked: self.blocked.clone(),
+         ignored: self.ignored.clone(),
+      };
+      if let Err(err) = storage::set(CACHE_KEY, &cache.to_json()) {
+         write(Level::Warn, &format!("no-blocked-messages: list not saved: {}", err.name()));
+      }
    }
 
    fn read_cache(&mut self) {
@@ -429,7 +428,7 @@ struct NoBlockedMessages;
 #[velacord_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Removes messages from blocked (and optionally ignored) users completely, with no blocked message placeholder",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "Velacord",
    enabled: false,
    restart: true,

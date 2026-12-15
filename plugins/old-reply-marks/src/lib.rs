@@ -119,7 +119,7 @@ struct OldReplyMarks;
    grants: [gateway],
    settings: Options,
    description: "Marks replies to old messages with how much earlier the original was sent, so you know an answer isn't about today",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

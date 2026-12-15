@@ -1,7 +1,6 @@
 mod clock;
 mod history;
 mod kit;
-mod media;
 mod names;
 
 use std::{
@@ -135,7 +134,13 @@ fn summarize(mut messages: Vec<Value>, me: u64) -> Summary {
             links.push((id, link));
          }
       }
-      media_count += media::items_in(message).iter().filter(|item| !item.embedded).count();
+      media_count += message
+         .get("attachments")
+         .map(|list| list.items())
+         .unwrap_or_default()
+         .iter()
+         .filter(|attachment| history::text_of(attachment, "url").is_some())
+         .count();
    }
    let mut people = counts.into_iter().collect::<Vec<_>>();
    people.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -296,7 +301,7 @@ struct CatchUp;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a /catchup command that sums up what happened in a chat since your last message: who wrote, what was for you, questions and links",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for CatchUp {

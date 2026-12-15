@@ -219,7 +219,7 @@ struct AtSomeone;
    grants: [gateway, messages],
    settings: Options,
    description: "Turns @someone in your messages into a mention of a random person who chats in that channel",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
