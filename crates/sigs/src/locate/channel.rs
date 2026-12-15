@@ -48,7 +48,26 @@ pub enum HandleGate {
    Field(CodePatch),
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SidebarSites {
+   pub sidebar: ChannelSidebar,
+   pub inlined: Option<usize>,
+}
+
 pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
+   let found = sidebar_sites(ix)?;
+   match found.inlined {
+      Some(site) => {
+         Err(format!(
+            "the workspace publishes the width inline, call {site:#x} needs a hook: {:x?}",
+            found.sidebar
+         ))
+      },
+      None => Ok(found.sidebar),
+   }
+}
+
+pub fn sidebar_sites(ix: &Index<'_>) -> Found<SidebarSites> {
    let named = ix.literal(SIDEBAR_RESIZE);
    if named.is_empty() {
       return Err("SidebarResize is never named in code".to_owned());
@@ -70,17 +89,16 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       .collect::<Vec<_>>();
    widths.sort_unstable_by_key(|func| func.start);
    widths.dedup_by_key(|func| func.start);
+   let split = |func: &Func<'_>| {
+      let (publishes, columns) = width_callers(ix, func);
+      matches!((&publishes[..], &columns[..]), ([_], [column])
+         if straight(column) && flat_calls(column).len() == 2)
+   };
+   if !widths.iter().any(split) {
+      widths = named.iter().copied().filter(split).collect();
+   }
    let width = one("sidebar width getter", &widths)?;
-
-   let small = width
-      .callers()
-      .filter(|func| func.size() <= SMALL)
-      .into_iter()
-      .collect::<Vec<_>>();
-   let target = ix.isa.arg(2).ok_or("no third argument register")?;
-   let (publishes, columns) = small
-      .iter()
-      .partition::<Vec<_>, _>(|func| passes_stack(ix, func, width.start, target));
+   let (publishes, columns) = width_callers(ix, &width);
    let publish = one("sidebar width publish", &publishes)?;
    let column = one("sidebar column width", &columns)?;
    let rail = flat_calls(&column)
@@ -104,15 +122,59 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
-   let gate = covered(ix, publish.start)?;
-   Ok(ChannelSidebar {
-      width: width.start,
-      column: column.start,
-      column_site,
-      publish: publish.start,
-      rail,
-      gate,
+   let (gate, inlined) = match inlined_publish(ix, publish.start, width.start)? {
+      Some((site, gate)) => (gate, Some(site)),
+      None => (covered(ix, publish.start)?, None),
+   };
+   Ok(SidebarSites {
+      sidebar: ChannelSidebar {
+         width: width.start,
+         column: column.start,
+         column_site,
+         publish: publish.start,
+         rail,
+         gate,
+      },
+      inlined,
    })
+}
+
+fn width_callers<'ix>(
+   ix: &Index<'_>,
+   width: &Func<'ix>,
+) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
+   width
+      .callers()
+      .filter(|func| func.size() <= SMALL)
+      .into_iter()
+      .partition(|func| stack_call(ix, &func.flat_steps(), width.start).is_some())
+}
+
+fn inlined_publish(
+   ix: &Index<'_>,
+   publish: usize,
+   width: usize,
+) -> Found<Option<(usize, HandleGate)>> {
+   let (load, _) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let Some(render) = ix.function(load) else {
+      return Ok(None);
+   };
+   let calls = render.calls();
+   if calls.contains(&publish) || !calls.contains(&width) {
+      return Ok(None);
+   }
+   let steps = render.steps();
+   let sites = steps
+      .iter()
+      .filter(|step| step.op == Op::Call(width))
+      .map(|step| step.at)
+      .collect::<Vec<_>>();
+   let site = one("sidebar width call in the workspace", &sites)?;
+   let published = stack_call(ix, &steps, width)
+      .ok_or_else(|| format!("{render:?} reads the width at {site:#x} but never publishes it"))?;
+   let gate = field_gate(ix, &steps, published)
+      .ok_or_else(|| format!("no sidebar handle flag is tested after {published:#x}"))??;
+   Ok(Some((site, HandleGate::Field(gate))))
 }
 
 fn straight(func: &Func<'_>) -> bool {
@@ -123,21 +185,27 @@ fn straight(func: &Func<'_>) -> bool {
          .any(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
 }
 
-fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool {
-   let steps = func.flat_steps();
-   let mut past_width = false;
+fn stack_call(ix: &Index<'_>, steps: &[Step], width: usize) -> Option<usize> {
+   const CALLS: usize = 3;
+   let args = [2, 3].map(|index| ix.isa.arg(index));
+   let mut past_width = 0;
    let mut passes = None;
-   flow::walk(ix.isa, &steps, |_, step, regs| {
+   flow::walk(ix.isa, steps, |_, step, regs| {
       let Op::Call(callee) = step.op else {
          return;
       };
       if callee == width {
-         past_width = true;
-      } else if past_width && passes.is_none() {
-         passes = Some(matches!(regs[usize::from(arg)], Val::Stack(_)));
+         past_width = 1;
+      } else if (1..=CALLS).contains(&past_width) && passes.is_none() {
+         past_width += 1;
+         let stacked = args
+            .into_iter()
+            .flatten()
+            .any(|arg| matches!(regs[usize::from(arg)], Val::Stack(_)));
+         passes = stacked.then_some(step.at);
       }
    });
-   passes == Some(true)
+   passes
 }
 
 fn covered(ix: &Index<'_>, publish: usize) -> Found<HandleGate> {
