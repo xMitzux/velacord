@@ -270,9 +270,9 @@ fn heard_status(status: String) {
    });
 }
 
-async fn current_status() -> String {
+async fn current_status() -> Option<String> {
    if let Some(known) = STATE.with_borrow(|state| state.status.clone()) {
-      return known;
+      return Some(known);
    }
    let fetched = match get(SETTINGS_PATH.to_owned()).await {
       Ok(response) if (200..300).contains(&response.status) => {
@@ -280,18 +280,19 @@ async fn current_status() -> String {
             .and_then(|body| body.get("settings"))
             .and_then(|proto| proto.text())
             .and_then(|proto| status_in(&proto))
-            .flatten()
       },
       _ => None,
    };
-   let status = fetched.unwrap_or_else(|| "online".to_owned());
+   let status = fetched?.unwrap_or_else(|| "online".to_owned());
    STATE.with_borrow_mut(|state| state.status = Some(status.clone()));
-   status
+   Some(status)
 }
 
 async fn joined() {
    let wanted = target().as_str();
-   let current = current_status().await;
+   let Some(current) = current_status().await else {
+      return;
+   };
    if current == wanted || current == "invisible" {
       return;
    }
@@ -309,7 +310,9 @@ async fn left() {
       return;
    };
    remember_saved(None);
-   let current = current_status().await;
+   let Some(current) = current_status().await else {
+      return;
+   };
    if current == saved || current != target().as_str() {
       return;
    }
@@ -350,7 +353,8 @@ struct StatusWhileActive;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Switches your status to Do Not Disturb (or another status you pick) while you are in voice and switches it back when you leave",
-   version: "1.0.0",
+   warning: "Changes your Discord status by itself when you join or leave voice",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -384,11 +388,10 @@ impl Plugin for StatusWhileActive {
                .get("user_settings_proto")
                .and_then(|proto| proto.text())
                .and_then(|proto| status_in(&proto))
-               .flatten()
-               .unwrap_or_else(|| "online".to_owned());
+               .map(|found| found.unwrap_or_else(|| "online".to_owned()));
             let voice = current_user().and_then(|me| own_voice_in_ready(&json, me));
             STATE.with_borrow_mut(|state| {
-               state.status = Some(status);
+               state.status = status;
                state.expected = None;
                state.voice = Some(voice);
             });
