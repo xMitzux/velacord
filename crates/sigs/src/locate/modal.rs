@@ -791,30 +791,9 @@ fn on_mouse_down(
    let [first, event, phase, hitbox] = [0, 1, 2, 3].map(|index| isa.arg(index));
    let (first, event, phase, hitbox) = (first?, event?, phase?, hitbox?);
    let steps = func.flat_steps();
-   let lea = steps
-      .iter()
-      .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
-   let Op::Addr { target: vtable, .. } = steps[lea].op else {
-      return None;
-   };
-   let mut listeners = None;
-   flow::follow(isa, &steps, first, |step, holds| {
-      if let Op::Offset { base, offset, .. } = step.op
-         && holds(base)
-         && listeners.is_none()
-      {
-         listeners = usize::try_from(offset)
-            .ok()
-            .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size);
-      }
-   });
-   let listener_push = steps[lea + 1..].iter().find_map(|step| {
-      match step.op {
-         Op::Call(target) => Some(target),
-         Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
-         _ => None,
-      }
-   })?;
+   let (vtable, listeners, listener_push) =
+      shared_push(ix, func, &steps, [first, phase], interactivity_size)
+         .or_else(|| inlined_push(ix, &steps, first, interactivity_size))?;
    if !ix.image.is_code(listener_push) {
       return None;
    }
@@ -862,18 +841,31 @@ fn on_mouse_down(
    if !reads_button || !ix.image.is_code(hitbox_is_hovered) {
       return None;
    }
-   let after = &wrapper[at + 1..wrapper.len().min(at + 5)];
+   let after = &wrapper[at + 1..wrapper.len().min(at + 7)];
    let branch = after
       .iter()
       .position(|step| matches!(step.op, Op::Branch(_)))?;
-   let propagate_event = after[branch + 1..].iter().find_map(|step| {
+   let cleared = |index: usize, value: Value| {
+      match value {
+         Value::Imm(imm) => imm == 0,
+         Value::Reg(reg) => {
+            isa.zero() == Some(reg)
+               || after[branch + 1..index]
+                  .iter()
+                  .rev()
+                  .find(|step| step.writes & 1 << reg != 0)
+                  .is_some_and(|step| matches!(step.op, Op::Imm { value: 0, .. }))
+         },
+      }
+   };
+   let propagate_event = after.iter().enumerate().skip(branch + 1).find_map(|(index, step)| {
       match step.op {
          Op::Store {
             value,
             offset,
             size: 1,
             ..
-         } if value == Value::Imm(0) || Some(value) == isa.zero().map(Value::Reg) => {
+         } if cleared(index, value) => {
             usize::try_from(offset)
                .ok()
                .filter(|&offset| offset < 0x10000)
@@ -882,11 +874,74 @@ fn on_mouse_down(
       }
    })?;
    Some(Dismiss {
-      mouse_down_listeners: listeners?,
+      mouse_down_listeners: listeners,
       listener_push,
       hitbox_is_hovered,
       propagate_event,
    })
+}
+
+fn shared_push(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   steps: &[Step],
+   [first, phase]: [Reg; 2],
+   interactivity_size: usize,
+) -> Option<(usize, usize, usize)> {
+   let lea = steps
+      .iter()
+      .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
+   let Op::Addr { target: vtable, .. } = steps[lea].op else {
+      return None;
+   };
+   let mut listeners = None;
+   flow::follow(ix.isa, steps, first, |step, holds| {
+      if let Op::Offset { base, offset, .. } = step.op
+         && holds(base)
+         && listeners.is_none()
+      {
+         listeners = usize::try_from(offset)
+            .ok()
+            .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size);
+      }
+   });
+   let push = steps[lea + 1..].iter().find_map(|step| {
+      match step.op {
+         Op::Call(target) => Some(target),
+         Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
+         _ => None,
+      }
+   })?;
+   Some((vtable, listeners?, push))
+}
+
+fn inlined_push(
+   ix: &Index<'_>,
+   steps: &[Step],
+   first: Reg,
+   interactivity_size: usize,
+) -> Option<(usize, usize, usize)> {
+   let holds = super::selectable::holders(ix.isa, steps, first);
+   let (at, vec, grow) = steps.windows(2).enumerate().find_map(|(at, pair)| {
+      let (Op::Offset { reg, base, offset }, Op::Call(grow)) = (pair[0].op, pair[1].op) else {
+         return None;
+      };
+      let vec = usize::try_from(offset)
+         .ok()
+         .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size)?;
+      let counted = steps[..at].iter().zip(&holds).any(|(step, mask)| {
+         matches!(step.op, Op::Load { base, offset: len, size: 8, .. }
+            if mask & 1 << base != 0 && len == offset + 16)
+      });
+      (reg == first && holds[at] & 1 << base != 0 && counted).then_some((at, vec, grow))
+   })?;
+   let vtable = steps[..at].iter().rev().find_map(|step| {
+      match step.op {
+         Op::Addr { target, .. } => Some(target),
+         _ => None,
+      }
+   })?;
+   Some((vtable, vec, super::scroll::pair_push(ix, grow).ok()?))
 }
 
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {

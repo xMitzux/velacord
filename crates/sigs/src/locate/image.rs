@@ -131,6 +131,12 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    let style_box = match box_votes[..] {
       [(offset, _)] => offset,
       [(offset, count), (_, next), ..] if count > 2 * next => offset,
+      [(offset, count), (_, next), ..]
+         if count > next
+            && super::svg::svg_builders(ix).is_ok_and(|svg| svg.style_box == offset) =>
+      {
+         offset
+      },
       _ => return Err(format!("Img style box votes: {box_votes:x?}")),
    };
    Ok(ImgBuilders {

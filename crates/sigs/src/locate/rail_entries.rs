@@ -22,6 +22,7 @@ const HEAD_INSNS: usize = 96;
 const CASE_INSNS: usize = 14;
 const MOST_CASES: usize = 40;
 const SCAN_INSNS: usize = 16;
+const BEFORE_INSNS: usize = 8;
 const MOST_CALLEE_BYTES: usize = 0x1_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -227,11 +228,21 @@ fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {
             if insn.mnemonic() != Mnemonic::Mov || offset != guilds || !gpr64(base) {
                continue;
             }
+            let held = insn.op0_register();
             let window = &insns[at + 1..insns.len().min(at + 1 + SCAN_INSNS)];
-            let loads_len = window.iter().any(|insn| {
-               memory_at(insn, 1)
-                  .is_some_and(|(held, index, _, offset)| held == base && index == Register::None && offset == guilds + 8)
-            });
+            let reads_len = |insn: &Instruction, base: Option<Register>| {
+               memory_at(insn, 1).is_some_and(|(held, index, _, offset)| {
+                  gpr64(held)
+                     && base.is_none_or(|base| held == base)
+                     && index == Register::None
+                     && offset == guilds + 8
+               })
+            };
+            let loads_len = window.iter().any(|insn| reads_len(insn, Some(base)))
+               || base != Register::RBP
+                  && insns[at.saturating_sub(BEFORE_INSNS)..at].iter().any(|insn| {
+                     insn.mnemonic() == Mnemonic::Mov && reads_len(insn, None)
+                  });
             if !loads_len {
                continue;
             }
@@ -239,8 +250,17 @@ fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {
                if insn.mnemonic() != Mnemonic::Cmp || insn.op_kind(1) != OpKind::Register {
                   return None;
                }
-               let (_, index, _, offset) = memory_at(insn, 0)?;
-               (index == Register::None && gpr64(insn.op1_register()) && offset >= 0x10)
+               let (guild, index, _, offset) = memory_at(insn, 0)?;
+               let element = window.iter().any(|load| {
+                  load.mnemonic() == Mnemonic::Mov
+                     && load.op0_register() == guild
+                     && memory_at(load, 1)
+                        .is_some_and(|(list, at, ..)| list == held || at == held)
+               });
+               (element
+                  && index == Register::None
+                  && gpr64(insn.op1_register())
+                  && offset >= 0x10)
                   .then_some(offset)
             }));
          }
