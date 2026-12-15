@@ -225,8 +225,12 @@ fn text_of(cell: Option<&Cell>) -> Option<String> {
 }
 
 async fn load_blocked() {
-   let Ok(rows) = sql("SELECT CAST(v AS TEXT) FROM relationships".to_owned(), Vec::new()).await else {
-      return;
+   let rows = match sql("SELECT CAST(v AS TEXT) FROM relationships".to_owned(), Vec::new()).await {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Warn, &format!("reading blocked people: {err}"));
+         return;
+      },
    };
    let blocked = rows
       .rows
@@ -246,8 +250,12 @@ async fn purge(users: Vec<u64>) {
    let query = format!(
       "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN ({marks})"
    );
-   let Ok(rows) = sql(query, users.iter().map(u64::to_string).collect()).await else {
-      return;
+   let rows = match sql(query, users.iter().map(u64::to_string).collect()).await {
+      Ok(rows) => rows,
+      Err(err) => {
+         write(Level::Warn, &format!("removing hidden messages: {err}"));
+         return;
+      },
    };
    for row in rows.rows {
       let Some(key) = text_of(row.first()) else {
@@ -362,7 +370,7 @@ struct ClientSideBlock;
    settings: Options,
    tags: Hook,
    description: "Hides almost everything from a person on your side only, without blocking or ignoring them",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -418,8 +426,10 @@ impl Plugin for ClientSideBlock {
             if hides(payload.author().or_else(|| author_of(&json)), payload.guild()) {
                return Verdict::Drop;
             }
-            if soften_reply(&json) {
-               let _ = set_raw_json(payload, &json.to_text());
+            if soften_reply(&json)
+               && let Err(err) = set_raw_json(payload, &json.to_text())
+            {
+               write(Level::Warn, &format!("a reply was not hidden: {err:?}"));
             }
             Verdict::Keep
          },

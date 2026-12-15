@@ -49,7 +49,8 @@ struct CustomIdle;
    settings: Options,
    grants: [gateway_send],
    description: "Keeps you online when you step away instead of letting Discord set you idle",
-   version: "1.0.0",
+   warning: "Others see you as online even when you are away",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

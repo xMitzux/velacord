@@ -314,7 +314,8 @@ struct VisibilityLog;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Keeps a log of when you were online, idle, on do not disturb or invisible, with daily totals, shown with /visibility",
-   version: "1.0.1",
+   warning: "Saves when you were online, idle or invisible, on this PC",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for VisibilityLog {

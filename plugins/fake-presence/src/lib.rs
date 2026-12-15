@@ -671,7 +671,8 @@ struct FakePresence;
    platform: "desktop",
    grants: [gateway_send, discord_write, rewrite],
    description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also auto-clear activities (games / Spotify / custom status) so nothing leaks.",
-   version: "1.1.0",
+   warning: "Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -356,7 +356,8 @@ struct FakeActivity;
    platform: "desktop",
    grants: [gateway_send],
    description: "Shows others an activity you pick, like playing a game or watching something, next to your real ones",
-   version: "1.0.0",
+   warning: "Shows others an activity you are not really doing",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

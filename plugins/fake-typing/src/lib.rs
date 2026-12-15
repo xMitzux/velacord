@@ -269,13 +269,33 @@ async fn targets() -> Result<Vec<u64>, String> {
    }
 }
 
-async fn send_typing(channel: u64) -> bool {
+enum Typing {
+   Shown,
+   Failed,
+   TooFast(u32),
+}
+
+async fn send_typing(channel: u64) -> Typing {
    let request = Write {
       method: WriteMethod::Post,
       path: format!("/channels/{channel}/typing"),
       body: None,
    };
-   matches!(send(request).await, Ok(response) if (200..300).contains(&response.status))
+   match send(request).await {
+      Ok(response) if (200..300).contains(&response.status) => Typing::Shown,
+      Ok(response) if response.status == 429 => {
+         let wait = Json::parse(&response.body)
+            .and_then(|body| body.get("retry_after")?.number())
+            .unwrap_or(5.0);
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped"
+         )]
+         Typing::TooFast((wait * 1000.0).clamp(1000.0, 60_000.0) as u32)
+      },
+      _ => Typing::Failed,
+   }
 }
 
 fn shortcut_text() -> String {
@@ -662,8 +682,13 @@ async fn typing_loop(round: u64) {
          if index > 0 {
             sleep(GAP_MS).await;
          }
-         if !send_typing(*channel).await {
-            failed += 1;
+         match send_typing(*channel).await {
+            Typing::Shown => {},
+            Typing::Failed => failed += 1,
+            Typing::TooFast(wait) => {
+               sleep(wait).await;
+               break;
+            },
          }
       }
       if first && failed > 0 {
@@ -687,7 +712,8 @@ struct FakeTyping;
    tags: Hook,
    grants: [discord_write],
    description: "Toggle (default Ctrl+F11) to make others see you as permanently typing in chosen channels. Choose between current channel, a custom list, or every open DM. Refreshes every N seconds so the typing indicator never disappears. Pure prank — no message is ever sent.",
-   version: "1.0.1",
+   warning: "While it is on, your account keeps sending typing signals to the chats you picked",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

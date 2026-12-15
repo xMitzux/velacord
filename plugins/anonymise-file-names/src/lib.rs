@@ -14,6 +14,10 @@ use velacord::plugin::{
    discord_write::intercept_requests,
    entities::Body,
    host::now,
+   log::{
+      Level,
+      write,
+   },
 };
 use velacord_sdk::Api;
 
@@ -191,7 +195,9 @@ fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) {
          continue;
       }
       let new = anonymise(&filename, options, rng);
-      let _ = attachment.set_filename(&new);
+      if let Err(err) = attachment.set_filename(&new) {
+         write(Level::Warn, &format!("a file kept its real name: {err:?}"));
+      }
    }
 }
 
@@ -215,7 +221,9 @@ fn rename_message_attachments(body: &Body) {
             continue;
          }
          if attachment.set_filename(name).is_ok() {
-            let _ = attachment.clear_title();
+            if let Err(err) = attachment.clear_title() {
+            write(Level::Warn, &format!("a file kept its title: {err:?}"));
+         }
          }
       }
    }
@@ -228,7 +236,7 @@ struct AnonymiseFileNames;
    settings: Options,
    grants: [discord_write],
    description: "Anonymises filenames of uploaded attachments while keeping their extensions",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "Velacord",
    enabled: false,
 )]

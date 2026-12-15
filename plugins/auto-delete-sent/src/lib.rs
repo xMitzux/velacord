@@ -423,7 +423,8 @@ struct AutoDeleteSent;
    tags: Hook,
    grants: [gateway, discord_write],
    description: "Auto-deletes your messages X seconds after sending. Toggle it per channel via the chat bar button or the right-click menu. Nothing runs by default; you pick each channel/DM yourself. A skip keyword (default !keep) keeps individual messages from being deleted.",
-   version: "1.0.1",
+   warning: "Permanently deletes messages you send in the chats where you turn it on. Deleted messages can't be brought back",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

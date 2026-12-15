@@ -266,7 +266,7 @@ struct ServerPrivacy;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a /serverprivacy command that lists every server with whether its members can message you, see your activity or join it",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ServerPrivacy {

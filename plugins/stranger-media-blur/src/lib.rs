@@ -200,7 +200,9 @@ fn hide(message: &Message, links: bool) {
    for attachment in message.attachments() {
       let flags = attachment.flags();
       if is_media(&attachment) && !flags.contains(AttachmentFlags::IS_SPOILER) {
-         let _ = attachment.set_flags(flags | AttachmentFlags::IS_SPOILER);
+         if let Err(err) = attachment.set_flags(flags | AttachmentFlags::IS_SPOILER) {
+            write(Level::Warn, &format!("stranger-media-blur: hiding a picture: {err:?}"));
+         }
       }
    }
    if links {
@@ -299,7 +301,7 @@ struct StrangerMediaBlur;
    settings: Options,
    tags: Hook,
    description: "Hides pictures and videos in direct messages from people who aren't your friends behind a spoiler until you click them",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

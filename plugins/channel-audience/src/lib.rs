@@ -342,7 +342,7 @@ struct ChannelAudience;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a Who can see this row to channels that shows which roles and people can read it before you post",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

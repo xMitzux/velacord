@@ -153,7 +153,7 @@ struct StrangerSilence;
    grants: [rewrite],
    settings: Options,
    description: "Stops direct messages from people who aren't your friends from sending you notifications, while the messages still arrive",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -181,7 +181,9 @@ impl Plugin for StrangerSilence {
 
    fn rewrite(tag: u32, payload: &Payload) -> Verdict {
       if tag == MESSAGES && silence(payload) && let Some(message) = payload.message() {
-         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
+            write(Level::Warn, &format!("stranger-silence: making a message quiet: {err:?}"));
+         }
       }
       Verdict::Keep
    }

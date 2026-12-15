@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
    let mut out = Vec::with_capacity(text.len() * 3 / 4);
    let mut buffer = 0u32;
@@ -77,27 +75,6 @@ pub fn message(bytes: &[u8], wanted: u64) -> Option<&[u8]> {
       Field::Bytes(body) if number == wanted => Some(body),
       _ => None,
    })
-}
-
-pub fn number(bytes: &[u8], wanted: u64) -> Option<u64> {
-   fields(bytes)?.into_iter().rev().find_map(|(number, field)| match field {
-      Field::Number(value) if number == wanted => Some(value),
-      _ => None,
-   })
-}
-
-pub fn wrapped_number(bytes: &[u8], wanted: u64) -> Option<u64> {
-   let inner = message(bytes, wanted)?;
-   Some(number(inner, 1).unwrap_or(0))
-}
-
-pub fn wrapped_bool(bytes: &[u8], wanted: u64) -> Option<bool> {
-   wrapped_number(bytes, wanted).map(|value| value != 0)
-}
-
-pub fn wrapped_text(bytes: &[u8], wanted: u64) -> Option<String> {
-   let inner = message(bytes, wanted)?;
-   Some(message(inner, 1).map(|text| String::from_utf8_lossy(text).into_owned()).unwrap_or_default())
 }
 
 pub fn id_list(bytes: &[u8], wanted: u64) -> Vec<u64> {

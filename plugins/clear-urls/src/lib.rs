@@ -10,6 +10,10 @@ use velacord::plugin::{
       Payload,
       Subscription,
    },
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
@@ -384,7 +388,7 @@ struct ClearUrls;
 #[velacord_sdk::plugin(
    grants: [rewrite, messages],
    description: "Removes tracking parameters from links you send and receive",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "Velacord",
 )]
 impl Plugin for ClearUrls {
@@ -408,8 +412,10 @@ impl Plugin for ClearUrls {
    fn rewrite(_tag: u32, payload: &Payload) -> rewrite_handler::Verdict {
       if let Some(content) = payload.content().filter(|content| may_track(content)) {
          let cleaned = clean_links(&content);
-         if cleaned != content {
-            let _ = set_content(payload, &cleaned);
+         if cleaned != content
+            && let Err(err) = set_content(payload, &cleaned)
+         {
+            write(Level::Warn, &format!("a link was not cleaned: {err:?}"));
          }
       }
       rewrite_handler::Verdict::Keep

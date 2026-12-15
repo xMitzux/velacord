@@ -256,7 +256,7 @@ struct StrangerDms;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Adds a /strangerdms command that lists your open direct messages with people who aren't your friends, with account age and shared servers",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for StrangerDms {

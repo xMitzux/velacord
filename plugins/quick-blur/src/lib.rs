@@ -600,8 +600,8 @@ struct QuickBlur;
    tags: Hook,
    platform: "desktop",
    grants: [messages],
-   description: "Toggle Privacy Mode with a single hotkey, then click exactly the messages you want blurred. Click again to unblur, Esc when done. Your picks are remembered. Alternatively blur whole categories automatically. Useful for screenshots, screen sharing and streaming.",
-   version: "1.0.0",
+   description: "Toggle Privacy Mode with a single hotkey, then click exactly the messages you want blurred. Click again to unblur, Esc when done. Your picks are remembered. Alternatively blur all avatars and message texts automatically. Useful for screenshots, screen sharing and streaming.",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for QuickBlur {

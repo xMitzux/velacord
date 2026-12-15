@@ -349,7 +349,7 @@ struct PrivacySettings;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a /privacysettings command that shows in one place who can add you, message you, find you and see your activity and linked accounts",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for PrivacySettings {

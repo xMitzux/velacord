@@ -80,7 +80,7 @@ struct Options {
    #[setting(
       key = "servers",
       title = "Lurk in these servers",
-      description = "In these servers you can read everything, but nothing you do leaves a trace",
+      description = "In these servers typing, messages, reactions and voice joins are stopped",
       default = "",
       ids = "servers"
    )]
@@ -245,8 +245,8 @@ struct LurkMode;
    tags: Hook,
    grants: [gateway, discord_write, messages],
    settings: Options,
-   description: "Lets you read the servers you pick without leaving a trace: no typing, no messages, reactions or voice joins by accident",
-   version: "1.0.0",
+   description: "Lets you read the servers you pick without giving yourself away by accident: stops typing, messages, reactions and voice joins there. You still show up in the member list",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

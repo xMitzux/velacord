@@ -598,7 +598,7 @@ struct ProfilePrivacyCheck;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Checks your bio, name, custom status and linked accounts for personal details like your age, birthday, phone number or address",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

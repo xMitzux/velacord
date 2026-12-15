@@ -332,7 +332,7 @@ struct OldMessageCheck;
    grants: [discord_read, navigation],
    settings: Options,
    description: "Adds a /checkmymessages command that finds your own older messages in a server or chat that contain an email, phone number, bank account or words you mark as private",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for OldMessageCheck {

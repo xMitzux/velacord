@@ -673,7 +673,7 @@ struct LeakAudit;
 #[velacord_sdk::plugin(
    grants: [gateway, gateway_send, discord_read],
    description: "Shows exactly what your Discord client is broadcasting about you right now — status, platform (desktop/mobile/web), activities, custom status, voice and streaming state — plus who can see it. A live mirror of your own footprint so you know how visible you are. Purely read-only, nothing leaves your machine.",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for LeakAudit {

@@ -153,7 +153,8 @@ fn has_map_link(lower: &str) -> bool {
       || lower.contains("goo.gl/maps/")
       || lower.contains("maps.google.");
    let apple = lower.contains("maps.apple.com/") && (pinned("ll=") || pinned("q=") || pinned("address=") || pinned("/place"));
-   let osm = (lower.contains("openstreetmap.org/") || lower.contains("osm.org/")) && (pinned("mlat=") || pinned("#map=") || pinned("/node/") || pinned("/way/"));
+   let osm = (lower.contains("openstreetmap.org/") || lower.contains("osm.org/"))
+      && ["mlat=", "#map=", "/node/", "/way/"].into_iter().any(pinned);
    let others = lower.contains("bing.com/maps") && (pinned("cp=") || pinned("where1="))
       || lower.contains("waze.com/ul") && pinned("ll=")
       || lower.contains("here.com/") && pinned("map=")
@@ -217,7 +218,7 @@ struct LocationGuard;
    grants: [messages],
    settings: Options,
    description: "Holds back a message for a second look when it gives away an exact place, like GPS coordinates, a map pin link or a what3words address",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

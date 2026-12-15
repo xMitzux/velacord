@@ -436,8 +436,9 @@ struct InvisibleChat;
    settings: Options,
    grants: [],
    description: "Hides a password protected secret inside a normal looking message, and reveals ones sent to you",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "The hiding is simple and not strong encryption, and anyone with this plugin can open messages hidden with the default password. Your saved passwords are kept as plain text on this PC, so never use a real one",
    enabled: false,
 )]
 impl Plugin for InvisibleChat {

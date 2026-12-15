@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    json::Value,
    log::{
@@ -45,16 +43,6 @@ pub async fn user_name(user: u64) -> Option<String> {
       "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
        json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
       vec![format!("{user:020}")],
-   )
-   .await;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
-pub async fn server_name(guild: u64) -> Option<String> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
    )
    .await;
    cell_text(row.first()).or_else(|| cell_text(row.get(1)))

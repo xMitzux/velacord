@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
    let mut out = Vec::with_capacity(text.len() * 3 / 4);
    let mut buffer = 0u32;
