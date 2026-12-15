@@ -195,115 +195,245 @@ pub(crate) fn anchored<'ix>(
    Ok((func, site, hit))
 }
 
-#[expect(clippy::too_many_lines, reason = "one block per builder")]
-pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
-   let (page, anchor, hit) = anchored(ix, b"set-devmodeDeveloper Mode")?;
-   let steps = page.steps();
-   let calls = page.calls_at();
-   let gap_loads = |at: usize| {
+struct Toggle {
+   new:       usize,
+   label:     usize,
+   on_change: usize,
+   into_div:  usize,
+   child_div: usize,
+}
+
+fn real_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
+   const LARGE: usize = 0x40;
+   let steps = func.steps();
+   let mut regs = vec![[Val::Unknown; 32]; steps.len()];
+   flow::walk(ix.isa, &steps, |at, _, held| regs[at] = *held);
+   let copiers = super::copies(ix, &steps, &regs)
+      .into_iter()
+      .filter(|copy| copy.len >= LARGE)
+      .filter_map(|copy| match steps[copy.step].op {
+         Op::Call(callee) => Some(callee),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   func
+      .calls_at()
+      .into_iter()
+      .filter(|&(_, callee)| {
+         ix.function(callee).is_some_and(|func| func.size() > GLUE)
+            && !ix.is_block_copy(callee)
+            && !copiers.contains(&callee)
+      })
+      .collect()
+}
+
+fn string_slot(ix: &Index<'_>, setter: usize) -> Option<isize> {
+   let slot = |func: &Func<'_>| {
+      let steps = func.flat_steps();
+      let frame = super::message::frame(ix, &steps);
+      steps.iter().enumerate().find_map(|(at, step)| {
+         let (reg, base, offset) = match (step.op, step.native) {
+            (Op::Load { reg, base, offset, size: 1 }, _) => (reg, base, offset),
+            (_, Native::Arm64(Insn::Writeback { rt, rn, imm, load: true })) => (rt, rn, imm),
+            _ => return None,
+         };
+         let none = steps[at + 1..]
+            .iter()
+            .take(5)
+            .any(|next| next.op == (Op::Cmp { reg, value: 0xFF }));
+         (none && offset > 0 && !frame.contains(&base)).then_some(offset)
+      })
+   };
+   let func = ix.func(setter).ok()?;
+   slot(&func).or_else(|| {
+      func
+         .calls()
+         .into_iter()
+         .find_map(|callee| slot(&ix.func(callee).ok()?))
+   })
+}
+
+fn toggle(ix: &Index<'_>) -> Found<Toggle> {
+   let (row, anchor, hit) = anchored(ix, b"a11y-hide-compact-avatars")?;
+   let steps = row.steps();
+   let calls = row.calls_at();
+   let names = |at: usize| {
       let previous = calls
          .iter()
          .map(|&(site, _)| site)
          .take_while(|&site| site < at)
          .last()
-         .unwrap_or(page.start);
+         .unwrap_or(row.start);
       steps
          .iter()
-         .filter(move |step| (previous..at).contains(&step.at))
+         .filter(|step| (previous..at).contains(&step.at))
          .filter_map(|step| pick_addr(step.op))
+         .any(|target| (hit + 1..hit + BLOB).contains(&target))
    };
-   let split = calls.partition_point(|&(site, _)| site < anchor);
-   let (before, after) = calls.split_at(split);
-
-   let (new_at, caller_loc) = before
-      .iter()
-      .enumerate()
-      .rev()
-      .find_map(|(at, &(site, _))| {
-         gap_loads(site)
-            .find(|&target| ix.location_at(target).is_some())
-            .map(|loc| (at, loc))
-      })
-      .ok_or("div_new Location not found")?;
-   let [(_, div_new), (_, div_flex), (_, div_flex_col), ..] = before[new_at..] else {
-      return Err("Developer Mode row has no flex column before it".to_owned());
-   };
-
-   let &[(_, switch_new), ref rest @ ..] = after else {
-      return Err("Developer Mode row makes no calls".to_owned());
+   let after = real_calls(ix, &row)
+      .into_iter()
+      .filter(|&(site, _)| site > anchor)
+      .collect::<Vec<_>>();
+   let Some((&(_, new), rest)) = after.split_first() else {
+      return Err("the avatar switch row makes no calls".to_owned());
    };
    let setters = rest
       .iter()
-      .filter(|&&(site, callee)| {
-         ix.function(callee).is_some_and(|func| func.size() > GLUE)
-            && !ix.is_block_copy(callee)
-            && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
-      })
+      .filter(|&&(site, _)| !names(site))
       .map(|&(_, callee)| callee)
-      .collect::<Vec<usize>>();
-   let [
-      switch_label,
-      switch_desc,
-      switch_on_change,
-      switch_into_div,
-      ..,
-   ] = setters[..]
-   else {
-      return Err(format!("{} Developer Mode row setters", setters.len()));
+      .collect::<Vec<_>>();
+   let stores = setters
+      .iter()
+      .position(|&callee| super::gpui_layout::handler_store(ix, callee).is_some())
+      .ok_or("the avatar switch row sets no handler")?;
+   let &[on_change, into_div, child_div, ..] = &setters[stores..] else {
+      return Err("the avatar switch row no longer ends in a Div child".to_owned());
    };
-   let alloc_or_oom = *ix
-      .func(switch_on_change)?
-      .calls()
-      .first()
-      .ok_or("alloc_or_oom not found in Switch::on_change")?;
+   let label = *setters[..stores]
+      .iter()
+      .find(|&&callee| string_slot(ix, callee).is_some())
+      .ok_or("the avatar switch row sets no label")?;
+   Ok(Toggle {
+      new,
+      label,
+      on_change,
+      into_div,
+      child_div,
+   })
+}
+
+fn switch_description(ix: &Index<'_>, toggle: &Toggle) -> Found<usize> {
+   let label = string_slot(ix, toggle.label).ok_or("Switch::label writes no string")?;
+   let (row, anchor, _) = anchored(ix, b"dp-persistent-codes")?;
+   let calls = real_calls(ix, &row)
+      .into_iter()
+      .filter(|&(site, _)| site > anchor)
+      .map(|(_, callee)| callee)
+      .collect::<Vec<_>>();
+   let at = |wanted: usize, what: &str| {
+      calls
+         .iter()
+         .position(|&callee| callee == wanted)
+         .ok_or_else(|| format!("the persistent codes switch has no {what}"))
+   };
+   at(toggle.new, "constructor")?;
+   let first = at(toggle.label, "label")? + 1;
+   let mut found = calls[first..]
+      .iter()
+      .copied()
+      .take_while(|&callee| super::gpui_layout::handler_store(ix, callee).is_none())
+      .filter(|&callee| string_slot(ix, callee).is_some_and(|slot| slot == label + 24))
+      .collect::<Vec<_>>();
+   found.dedup();
+   crate::one("Switch::description", &found)
+}
+
+fn allocator(ix: &Index<'_>, on_change: usize) -> Found<usize> {
+   const SMALL: usize = 0x80;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let steps = ix.func(on_change)?.flat_steps();
+   let mut called = None;
+   flow::walk(ix.isa, &steps, |_, step, regs| {
+      if called.is_none()
+         && let Op::Call(callee) = step.op
+         && let (Val::Imm(left), Val::Imm(right)) =
+            (regs[usize::from(first)], regs[usize::from(second)])
+         && (left == 8) != (right == 8)
+         && left.max(right) < 0x100
+      {
+         called = Some((callee, left == 8));
+      }
+   });
+   let (callee, whole) = called.ok_or("Switch::on_change allocates nothing")?;
+   if whole {
+      return Ok(callee);
+   }
+   ix.func(callee)?
+      .callers()
+      .filter(|func| func.size() < SMALL)
+      .iter()
+      .find(|func| {
+         let calls = func.calls();
+         let Some(at) = calls.iter().position(|&call| call == callee) else {
+            return false;
+         };
+         if at > 1 || calls.len() != at + 2 {
+            return false;
+         }
+         let mut held = [None; 32];
+         held[usize::from(first)] = Some(first);
+         held[usize::from(second)] = Some(second);
+         for step in func.steps() {
+            if step.op == Op::Call(callee) {
+               return held[usize::from(first)] == Some(second)
+                  && held[usize::from(second)] == Some(first);
+            }
+            let before = held;
+            for (reg, value) in held.iter_mut().enumerate() {
+               if step.writes & 1 << reg != 0 {
+                  *value = None;
+               }
+            }
+            if let Op::Move { dst, src } = step.op {
+               held[usize::from(dst)] = before[usize::from(src)];
+            }
+         }
+         false
+      })
+      .map(|func| func.start)
+      .ok_or_else(|| format!("no function allocates (align, size) through {callee:#x}"))
+}
+
+#[expect(clippy::too_many_lines, reason = "one block per builder")]
+pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
+   let toggle = toggle(ix)?;
+   let switch_desc = switch_description(ix, &toggle)?;
+   let alloc_or_oom = allocator(ix, toggle.on_change)?;
 
    let (logs, anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
+   let steps = logs.steps();
    let after_btn = logs
       .calls_at()
       .into_iter()
       .filter(|&(site, _)| site > anchor)
-      .map(|(_, callee)| callee)
-      .collect::<Vec<usize>>();
-   let button_new = *after_btn.first().ok_or("Button::new not found")?;
-   let opens_row = |callee: usize| {
+      .collect::<Vec<(usize, usize)>>();
+   let button_new = after_btn.first().ok_or("Button::new not found")?.1;
+   let opens_row = |callee: usize, div_new: usize, div_flex: usize| {
       ix.func(callee).is_ok_and(|func| {
          let inner = func.calls();
-         inner.first() == Some(&div_new) && inner.iter().take(4).any(|&call| call == div_flex)
+         inner.first() == Some(&div_new)
+            && inner.iter().take(4).any(|&call| call == div_flex)
+            && inner[1..].contains(&div_new)
       })
    };
-   let row_at = after_btn
-      .iter()
-      .skip(1)
-      .position(|&callee| opens_row(callee))
-      .ok_or("ActionRow no longer calls div_new and flex first")?
-      + 1;
-   let action_row = after_btn[row_at];
-   let alloc = ix.func(alloc_or_oom)?;
-   let alloc_calls = alloc.calls();
-   let allocates = |callee: usize| {
-      callee == alloc_or_oom
-         || ix
-            .func(callee)
-            .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
-   };
-   let button_on_click = *after_btn[1..row_at]
-      .iter()
-      .find(|&&callee| {
-         ix.func(callee).is_ok_and(|func| {
-            func
-               .flat_steps()
-               .iter()
-               .filter_map(|step| {
-                  match step.op {
-                     Op::Call(target) => Some(target),
-                     _ => None,
-                  }
-               })
-               .take(3)
-               .any(allocates)
-         })
+   let (column_at, caller_loc, [div_new, div_flex, div_flex_col, action_row]) = after_btn
+      .windows(4)
+      .enumerate()
+      .find_map(|(at, calls)| {
+         let &[(before, _), (site, div_new), (_, div_flex), (_, div_flex_col)] = calls else {
+            return None;
+         };
+         let loc = steps
+            .iter()
+            .filter(|step| (before..site).contains(&step.at))
+            .filter_map(|step| pick_addr(step.op))
+            .filter(|&target| ix.location_at(target).is_some())
+            .last()?;
+         let &(_, row) = after_btn[at + 4..]
+            .iter()
+            .find(|&&(_, callee)| opens_row(callee, div_new, div_flex))?;
+         Some((at + 1, loc, [div_new, div_flex, div_flex_col, row]))
       })
-      .ok_or("Button::on_click not found before ActionRow")?;
+      .ok_or("no flex column leads to an ActionRow that calls div_new and flex first")?;
+   let mut handlers = after_btn[1..column_at]
+      .iter()
+      .map(|&(_, callee)| callee)
+      .filter(|&callee| super::gpui_layout::handler_store(ix, callee).is_some())
+      .collect::<Vec<_>>();
+   handlers.dedup();
+   let button_on_click = crate::one("Button::on_click", &handlers)?;
    let island = |callee: usize| {
       if ix.isa == Isa::Aarch64
          && let Ok(func) = ix.func(callee)
@@ -353,6 +483,12 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       return Err("ActionRow's text column moved".to_owned());
    }
    let div_child_div = row[second - 1];
+   if toggle.child_div != div_child_div {
+      return Err("the avatar switch is not added with div_child_div".to_owned());
+   }
+   if !ix.func(toggle.into_div)?.calls().contains(&div_new) {
+      return Err("Switch::into_div builds no Div".to_owned());
+   }
    let text_block = row[second - 4];
    let last_child = row
       .iter()
@@ -439,14 +575,14 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       div_push_any,
       str_into_any,
       text_block,
-      switch_new,
-      switch_into_div,
+      switch_new: toggle.new,
+      switch_into_div: toggle.into_div,
       button_new,
       action_row,
       alloc_or_oom,
-      switch_label,
+      switch_label: toggle.label,
       switch_desc,
-      switch_on_change,
+      switch_on_change: toggle.on_change,
       button_on_click,
    })
 }
