@@ -326,7 +326,7 @@ struct PowerAudit;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Lists the servers where your account has strong rights, like admin or ban, so you know what a stolen account could do",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for PowerAudit {

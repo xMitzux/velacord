@@ -192,7 +192,7 @@ struct MyServerProfiles;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a /myprofiles command that shows the nickname, avatar and roles you have in each server, so you see how you appear everywhere",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for MyServerProfiles {

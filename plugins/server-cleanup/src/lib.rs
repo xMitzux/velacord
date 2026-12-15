@@ -213,7 +213,7 @@ struct ServerCleanup;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Adds /servercleanup, which lists your servers by when you last read anything there, so you can spot the ones you no longer use",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ServerCleanup {

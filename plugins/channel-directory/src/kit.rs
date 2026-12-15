@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    types::Icon,
    ui::{
@@ -7,7 +5,6 @@ use crate::velacord::plugin::{
       Badge,
       Button,
       ButtonStyle,
-      Card,
       Component,
       Input,
       InputStyle,
@@ -110,21 +107,6 @@ pub fn badge(value: &str, color: u32) -> Option<Node> {
    })
    .ok()
    .or_else(|| tinted(value, TextStyle::Label, color))
-}
-
-pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
-   Node::create_card(0, &Card {
-      title:  title.map(str::to_owned),
-      accent,
-   })
-   .ok()
-   .or_else(|| {
-      let fallback = column(0, Space::Sm)?;
-      if let Some(title) = title {
-         add(&fallback, text(title, TextStyle::Heading));
-      }
-      Some(fallback)
-   })
 }
 
 pub fn stat(label: &str, value: &str, hint: Option<&str>, accent: Option<u32>) -> Option<Node> {

@@ -336,7 +336,7 @@ struct ServerStaff;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a Server team row to the server menu that shows the owner, admins and moderators, so you know who to ask for help",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

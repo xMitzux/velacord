@@ -294,7 +294,7 @@ struct MemberInsights;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a Member insights row that shows when people joined a server, its newest members and its boosters",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

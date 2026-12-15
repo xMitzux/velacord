@@ -403,8 +403,9 @@ struct NewGuildSettings;
    settings: Options,
    grants: [gateway, discord_write],
    description: "Automatically applies mute and notification settings when joining new servers",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Velacord",
+   warning: "When you join a server, changes that server's notification settings on your Discord account by itself",
    enabled: false,
 )]
 impl Plugin for NewGuildSettings {

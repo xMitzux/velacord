@@ -542,7 +542,8 @@ struct ServerActivity;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a Server activity row to the server menu that shows the busiest channels, people and hours, counted while Discord is open",
-   version: "1.0.0",
+   warning: "Saves how many messages people write in your servers on this PC, not the text",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

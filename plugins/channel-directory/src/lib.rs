@@ -455,7 +455,7 @@ struct ChannelDirectory;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a Channel directory row that lists every channel of a server with its type, topic and age",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

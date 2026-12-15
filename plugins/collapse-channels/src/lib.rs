@@ -163,7 +163,7 @@ struct CollapseChannels;
    settings: Options,
    grants: [],
    description: "Collapses the channel list to the server rail and brings it back, from a header button or a shortcut",
-   version: "0.2.2",
+   version: "0.2.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -185,7 +185,9 @@ impl Plugin for CollapseChannels {
          OptionsKey::Remember => {
             let collapsed = COLLAPSED.with_borrow(Option::is_some);
             let stored = if collapsed && options.remember { "true" } else { "false" };
-            let _ = storage::set(STORED, stored);
+            if let Err(err) = storage::set(STORED, stored) {
+               write(Level::Warn, &format!("saving {STORED}: {}", err.name()));
+            }
          },
       }
    }

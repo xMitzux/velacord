@@ -265,7 +265,7 @@ struct StickerInventory;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a Sticker inventory row that shows a server's sticker slots and every sticker with a preview",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

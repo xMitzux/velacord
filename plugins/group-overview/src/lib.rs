@@ -274,7 +274,7 @@ struct GroupOverview;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Adds a /groups command that lists your group chats with who owns them and how many members aren't your friends",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for GroupOverview {

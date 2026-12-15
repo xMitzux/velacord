@@ -244,7 +244,7 @@ struct MediaStats;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a /mediastats command that counts the pictures, videos, GIFs and files in the chat you have open and who shares the most",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for MediaStats {

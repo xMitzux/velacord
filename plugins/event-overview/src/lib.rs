@@ -232,7 +232,7 @@ struct EventOverview;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds /events, which lists the upcoming and live events of all your servers in one place, soonest first",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for EventOverview {

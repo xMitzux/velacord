@@ -114,7 +114,7 @@ struct ServerTooltipDetails;
    grants: [gateway],
    settings: Options,
    description: "Adds when you joined a server, its boost level and your nickname there to the server's tooltip in the server list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

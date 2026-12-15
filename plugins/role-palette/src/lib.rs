@@ -272,7 +272,7 @@ struct RolePalette;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds a Role colors row that shows every role of a server in its color with the hex code, ready to copy",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

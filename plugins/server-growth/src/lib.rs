@@ -368,7 +368,8 @@ struct ServerGrowth;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Saves the member count of your servers once a day and shows which ones grow or shrink",
-   version: "1.0.1",
+   warning: "Saves the member count of your servers every day on this PC",
+   version: "1.0.2",
    author: "Velacord",
    enabled: true,
 )]

@@ -1,28 +1,17 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use crate::{
-   shared::{
-      flag,
-      snowflake,
-      word,
-   },
+   shared::snowflake,
    velacord::plugin::json::Value,
 };
 
 pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const VIEW_CHANNEL: u64 = 1 << 10;
-pub const SEND_MESSAGES: u64 = 1 << 11;
 
 #[derive(Clone)]
 pub struct Role {
    pub id:          u64,
-   pub name:        String,
-   pub color:       u32,
-   pub position:    i64,
    pub permissions: u64,
-   pub managed:     bool,
 }
 
 #[derive(Clone)]
@@ -44,16 +33,6 @@ fn bits(value: Option<Value>) -> u64 {
       .unwrap_or(0)
 }
 
-pub fn role_color(role: &Value) -> u32 {
-   let plain = role.get("color").and_then(|color| color.unsigned()).unwrap_or(0);
-   let primary = role
-      .get("colors")
-      .and_then(|colors| colors.get("primary_color"))
-      .and_then(|color| color.unsigned())
-      .unwrap_or(0);
-   u32::try_from(if plain != 0 { plain } else { primary }).unwrap_or(0) & 0x00FF_FFFF
-}
-
 pub fn roles_of(guild: &Value) -> Vec<Role> {
    guild
       .get("roles")
@@ -63,11 +42,7 @@ pub fn roles_of(guild: &Value) -> Vec<Role> {
       .filter_map(|role| {
          Some(Role {
             id:          snowflake(role.get("id"))?,
-            name:        word(&role, "name").unwrap_or_else(|| "Unnamed role".to_owned()),
-            color:       role_color(&role),
-            position:    role.get("position").and_then(|position| position.integer()).unwrap_or(0),
             permissions: bits(role.get("permissions")),
-            managed:     flag(&role, "managed"),
          })
       })
       .collect()

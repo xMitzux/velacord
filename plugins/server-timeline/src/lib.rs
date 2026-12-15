@@ -283,7 +283,7 @@ struct ServerTimeline;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a /servertimeline command that lists your servers by the day you joined them",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ServerTimeline {

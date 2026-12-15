@@ -1,14 +1,5 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
-   host::{
-      local_offset,
-      now,
-   },
-   json::{
-      Kind,
-      Value,
-   },
+   host::local_offset,
    log::{
       Level,
       write,
@@ -22,11 +13,7 @@ use crate::velacord::plugin::{
 pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 pub const DAY_MS: u64 = 86_400_000;
 pub const LIST_CAP: usize = 200;
-
-pub const RED: u32 = 0x00F2_3F43;
 pub const YELLOW: u32 = 0x00F0_B232;
-pub const GREEN: u32 = 0x0057_F287;
-pub const BLUE: u32 = 0x005B_8DEF;
 pub const VIOLET: u32 = 0x007C_5CF6;
 pub const GREY: u32 = 0x0094_9BA4;
 
@@ -107,19 +94,6 @@ pub fn date(at: u64) -> String {
    format!("{day} {} {year}", month_name(month))
 }
 
-pub fn time(at: u64) -> String {
-   let ms = shifted(at).rem_euclid(86_400_000);
-   format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
-}
-
-pub fn stamp(at: u64) -> String {
-   format!("{}, {}", date(at), time(at))
-}
-
-pub fn created_on(id: u64) -> String {
-   date(created_ms(id))
-}
-
 pub fn iso_ms(text: &str) -> Option<u64> {
    let year: i64 = text.get(0..4)?.parse().ok()?;
    let month: i64 = text.get(5..7)?.parse().ok()?;
@@ -168,44 +142,8 @@ pub fn span_words(ms: u64) -> String {
    }
 }
 
-pub fn age_of(at: u64) -> String {
-   span_words(now().saturating_sub(at))
-}
-
-pub fn shorten(text: &str, most: usize) -> String {
-   let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-   match flat.char_indices().nth(most) {
-      Some((cut, _)) => format!("{}…", flat[..cut].trim_end()),
-      None => flat,
-   }
-}
-
 pub fn more_line(hidden: usize) -> String {
    format!("and {hidden} more")
-}
-
-pub fn snowflake(value: Option<Value>) -> Option<u64> {
-   let value = value?;
-   match value.kind() {
-      Kind::Text => value.text()?.trim().parse().ok(),
-      _ => value.unsigned(),
-   }
-   .filter(|id| *id != 0)
-}
-
-pub fn word(value: &Value, key: &str) -> Option<String> {
-   value
-      .get(key)
-      .and_then(|field| field.text())
-      .filter(|text| !text.trim().is_empty())
-}
-
-pub fn number(value: &Value, key: &str) -> Option<u64> {
-   value.get(key).and_then(|field| field.unsigned())
-}
-
-pub fn flag(value: &Value, key: &str) -> bool {
-   value.get(key).and_then(|field| field.boolean()).unwrap_or(false)
 }
 
 pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
@@ -233,16 +171,6 @@ pub async fn first_row(query: &str, args: Vec<String>) -> Vec<Cell> {
    rows(query, args).await.into_iter().next().unwrap_or_default()
 }
 
-pub async fn user_name(user: u64) -> Option<String> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k = ? LIMIT 1",
-      vec![format!("{user:020}")],
-   )
-   .await;
-   cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
 pub async fn server_name(guild: u64) -> Option<String> {
    let row = first_row(
       "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
@@ -251,20 +179,4 @@ pub async fn server_name(guild: u64) -> Option<String> {
    )
    .await;
    cell_text(row.first()).or_else(|| cell_text(row.get(1)))
-}
-
-pub fn id_list(text: &str) -> Vec<u64> {
-   let Some(list) = Value::parse(text) else {
-      return Vec::new();
-   };
-   list
-      .items()
-      .into_iter()
-      .filter_map(|item| {
-         match item.kind() {
-            Kind::Object => snowflake(item.get("id")),
-            _ => snowflake(Some(item)),
-         }
-      })
-      .collect()
 }

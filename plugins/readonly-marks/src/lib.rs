@@ -254,7 +254,7 @@ struct ReadonlyMarks;
    platform: "desktop",
    grants: [gateway],
    description: "Marks channels in the channel list where you can read but not write, so you know before you start typing",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

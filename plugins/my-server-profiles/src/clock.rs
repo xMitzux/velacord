@@ -1,11 +1,5 @@
-#![allow(dead_code)]
+use crate::velacord::plugin::host::local_offset;
 
-use crate::velacord::plugin::host::{
-   local_offset,
-   now,
-};
-
-pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
 const MONTHS: [&str; 12] = [
    "January",
@@ -21,10 +15,6 @@ const MONTHS: [&str; 12] = [
    "November",
    "December",
 ];
-
-pub const fn snowflake_ms(id: u64) -> u64 {
-   (id >> 22) + DISCORD_EPOCH_MS
-}
 
 fn shifted(at: u64) -> i64 {
    let offset = local_offset(at).unwrap_or(0);
@@ -58,52 +48,6 @@ fn civil(days: i64) -> (i64, usize, i64) {
 pub fn date(at: u64) -> String {
    let (year, month, day_of_month) = civil(day_number(at));
    format!("{day_of_month} {} {year}", MONTHS[month % 12])
-}
-
-pub fn time(at: u64) -> String {
-   let ms = shifted(at).rem_euclid(DAY_MS);
-   format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
-}
-
-pub fn full(at: u64) -> String {
-   format!("{}, {}", date(at), time(at))
-}
-
-pub fn short(at: u64) -> String {
-   if day_number(at) == day_number(now()) {
-      format!("Today, {}", time(at))
-   } else {
-      full(at)
-   }
-}
-
-pub fn span(ms: u64) -> String {
-   let plural = |count: u64, word: &str| {
-      if count == 1 {
-         format!("1 {word}")
-      } else {
-         format!("{count} {word}s")
-      }
-   };
-   let minutes = ms / 60_000;
-   if minutes < 1 {
-      return plural(ms / 1000, "second");
-   }
-   if minutes < 60 {
-      return plural(minutes, "minute");
-   }
-   let hours = minutes / 60;
-   if hours < 48 {
-      return plural(hours, "hour");
-   }
-   let days = hours / 24;
-   if days < 60 {
-      return plural(days, "day");
-   }
-   if days < 730 {
-      return plural(days / 30, "month");
-   }
-   plural(days / 365, "year")
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -145,16 +89,4 @@ pub fn iso_ms(text: &str) -> Option<u64> {
    let days = days_from_civil(year, month, day);
    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset_minutes * 60;
    u64::try_from(seconds * 1000 + millis).ok()
-}
-
-pub fn day_key(at: u64) -> i64 {
-   day_number(at)
-}
-
-pub fn ago(at: u64) -> String {
-   let current = now();
-   if at >= current {
-      return "just now".to_owned();
-   }
-   format!("{} ago", span(current - at))
 }

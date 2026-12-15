@@ -432,7 +432,8 @@ struct SoundboardCloner;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Copies soundboard sounds from one server into another server you manage",
-   version: "1.0.0",
+   warning: "Downloads the sound you copy from Discord and uploads it to the server you pick. No other service is contacted",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SoundboardCloner {

@@ -206,7 +206,7 @@ struct ServerRules;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a Server rules row to the server menu that shows the rules you agreed to when joining, any time you need them",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

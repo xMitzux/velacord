@@ -329,7 +329,7 @@ struct EmojiInventory;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    description: "Adds an Emoji inventory row that shows a server's emoji slots, who added each emoji and lets you copy their codes",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

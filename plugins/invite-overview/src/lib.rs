@@ -314,7 +314,7 @@ struct InviteOverview;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Adds an Invite overview row to the server menu that lists every invite with its uses, creator and expiry",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
