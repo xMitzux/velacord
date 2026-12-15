@@ -2011,6 +2011,125 @@ pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       .one("client_access::enforced")
 }
 
+#[cfg(desktop_locators)]
+pub fn access_enforced_patches(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+   match access_enforced(ix) {
+      Ok(func) => {
+         let answer: &[u8] = match ix.isa {
+            Isa::X86_64 { .. } => &X86_RETURN_FALSE,
+            _ => &RETURN_FALSE,
+         };
+         answer
+            .chunks(4)
+            .enumerate()
+            .map(|(at, code)| CodePatch::at(ix, func.start + at * 4, code))
+            .collect()
+      },
+      Err(why) => inlined_enforced(ix).map_err(|inlined| format!("{why}; {inlined}")),
+   }
+}
+
+#[cfg(desktop_locators)]
+fn inlined_enforced(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
+   let source = ix.source("ops-surfaces/src/client_access.rs");
+   let readers = ix
+      .literal(b"-phoenix-app-access")
+      .and(&source)
+      .into_iter()
+      .collect::<Vec<_>>();
+   let mut funcs = source
+      .into_iter()
+      .chain(readers.iter().flat_map(Func::flat_callers))
+      .collect::<Vec<_>>();
+   funcs.sort_unstable_by_key(|func| func.start);
+   funcs.dedup_by_key(|func| func.start);
+   let mut sites = Vec::new();
+   for func in &funcs {
+      let steps = func.flat_steps();
+      for (at, step) in steps.iter().enumerate() {
+         if flow::calls(step)
+            && let Some((flag, patch)) = opens_unenforced(ix, &steps[at + 1..])
+         {
+            sites.push((flag, func.start, patch?));
+         }
+      }
+   }
+   let gates = sites
+      .iter()
+      .filter(|(_, func, _)| {
+         ix.func(*func).is_ok_and(|func| {
+            let calls = func.calls();
+            readers.iter().any(|reader| calls.contains(&reader.start))
+         })
+      })
+      .count();
+   match sites[..] {
+      [(flag, ..), ..] if gates >= 2 && sites.iter().all(|&(other, ..)| other == flag) => {
+         Ok(sites.into_iter().map(|(.., patch)| patch).collect())
+      },
+      _ => {
+         Err(format!(
+            "client_access is inlined in {} places, {gates} before reading the experiment",
+            sites.len()
+         ))
+      },
+   }
+}
+
+#[cfg(desktop_locators)]
+fn opens_unenforced(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<CodePatch>)> {
+   use iced_x86::Mnemonic;
+   const WINDOW: usize = 4;
+   const NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
+   let ret = ix.isa.ret();
+   let after = &after[..after.len().min(WINDOW)];
+   let at = after.iter().position(|step| {
+      matches!(
+         step.op,
+         Op::CmpMem { base, size: 1, value: 0, .. } | Op::Load { base, size: 1, .. } if base == ret
+      )
+   })?;
+   if after[..at]
+      .iter()
+      .any(|step| flow::calls(step) || step.writes & 1 << ret != 0)
+   {
+      return None;
+   }
+   let branch = after.get(at + 1)?;
+   let patch = |code: &[u8]| CodePatch::at(ix, branch.at, code);
+   match (after[at].op, branch.native) {
+      (Op::CmpMem { offset, .. }, Native::X86(Mnemonic::Jne)) => {
+         let code: &[u8] = if branch.len == 2 { &[0xEB] } else { &[0x90, 0xE9] };
+         Some((offset, patch(code)))
+      },
+      (
+         Op::Load { reg, offset, .. },
+         Native::Arm64(
+            Insn::Tbz {
+               rt,
+               bit: 0,
+               nonzero,
+               target,
+            }
+            | Insn::Cbz {
+               rt,
+               nonzero,
+               target,
+               ..
+            },
+         ),
+      ) if rt == reg => {
+         let code = if nonzero {
+            arm64_b(branch.at, target).map(u32::to_le_bytes)
+         } else {
+            Ok(NOP)
+         };
+         Some((offset, code.and_then(|code| patch(&code))))
+      },
+      _ => None,
+   }
+}
+
 fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
    const STUB: usize = 3;
    let steps = steps
