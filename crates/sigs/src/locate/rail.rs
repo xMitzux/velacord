@@ -12,7 +12,13 @@ use crate::{
       Value,
       flow,
    },
-   locate::x86_frame,
+   locate::{
+      selectable::{
+         accesses,
+         holders,
+      },
+      x86_frame,
+   },
    one,
 };
 
@@ -20,7 +26,7 @@ pub const HOME: &[u8] = b"rail-home";
 pub const FOLDER: &[u8] = b"rail-folder";
 pub const LIST: &[u8] = b"rail-list";
 const LIST_SOURCE: &str = "virtual_list/state.rs";
-const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=3;
+const ENTRY_HEAD: usize = 64;
 const fn ctrl_tail(isa: Isa) -> isize {
    if matches!(isa, Isa::Aarch64) { 9 } else { 17 }
 }
@@ -45,14 +51,80 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
          "Home is drawn by {home:#x} and folders by {folder:#x}"
       ));
    }
-   let callers = ix.func(home)?.callers().len();
-   if !ENTRY_CALLERS.contains(&callers) {
+   if ix.func(home)?.callers().is_empty() {
+      return Err(format!("nothing draws the server list entries {home:#x}"));
+   }
+   if !indexes_entries(ix, home)? {
       return Err(format!(
-         "the server list entries have {callers} callers, not {ENTRY_CALLERS:?}"
+         "{home:#x} never looks an index up in the server list's entries"
       ));
    }
    crate::locate::entry_hookable(ix, home)?;
    Ok(home)
+}
+
+fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
+   let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
+   let index = ix.isa.slot_arg(1).ok_or("no register for the index")?;
+   let head = ix.func(func)?.head(ENTRY_HEAD);
+   let this = holders(ix.isa, &head, this);
+   let index = holders(ix.isa, &head, index);
+   let holds = |mask: u32, reg: Reg| mask & 1 << reg != 0;
+   let mut fields = Vec::new();
+   let mut lengths = Vec::new();
+   for (at, step) in head.iter().enumerate() {
+      let mut loaded = Vec::new();
+      match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if holds(this[at], base) => loaded.push((reg, offset)),
+         Op::LoadPair {
+            regs: [first, second],
+            base,
+            offset,
+            size: 8,
+         } if holds(this[at], base) => loaded.extend([(first, offset), (second, offset + 8)]),
+         _ => {},
+      }
+      for &(reg, offset) in &loaded {
+         fields.push(offset);
+         let checked = until_written(&head[at + 1..], reg)
+            .iter()
+            .zip(&index[at + 1..])
+            .any(|(next, &mask)| {
+               (0..32).any(|other| holds(mask, other) && compares(ix, next, reg, other))
+            });
+         if checked {
+            lengths.push(offset);
+         }
+      }
+      if matches!(step.native, Native::X86(iced_x86::Mnemonic::Cmp)) {
+         lengths.extend(
+            accesses(ix, step)
+               .into_iter()
+               .filter(|access| {
+                  access.size == 8
+                     && holds(this[at], access.base)
+                     && compared_register(ix, step).is_some_and(|reg| holds(index[at], reg))
+               })
+               .map(|access| access.offset),
+         );
+      }
+   }
+   Ok(lengths.iter().any(|length| fields.contains(&(length - 8))))
+}
+
+fn compared_register(ix: &Index<'_>, step: &Step) -> Option<Reg> {
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = iced_x86::Decoder::with_ip(64, code, step.at as u64, iced_x86::DecoderOptions::NONE)
+      .decode();
+   [insn.op0_register(), insn.op1_register()]
+      .into_iter()
+      .find(|register| register.is_gpr64())
+      .and_then(|register| Reg::try_from(register.number()).ok())
 }
 
 pub fn list(ix: &Index<'_>) -> Found<List> {
