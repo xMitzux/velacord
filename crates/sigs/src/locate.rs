@@ -2045,7 +2045,7 @@ fn inlined_enforced(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    funcs.dedup_by_key(|func| func.start);
    let mut sites = Vec::new();
    for func in &funcs {
-      let steps = func.flat_steps();
+      let steps = func.steps();
       for (at, step) in steps.iter().enumerate() {
          if flow::calls(step)
             && let Some((flag, patch)) = opens_unenforced(ix, &steps[at + 1..])
@@ -2091,7 +2091,11 @@ fn opens_unenforced(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<Code
    })?;
    if after[..at]
       .iter()
-      .any(|step| flow::calls(step) || step.writes & 1 << ret != 0)
+      .any(|step| {
+         flow::calls(step)
+            || step.writes & 1 << ret != 0
+            || matches!(step.op, Op::Branch(_) | Op::Jump(_))
+      })
    {
       return None;
    }
