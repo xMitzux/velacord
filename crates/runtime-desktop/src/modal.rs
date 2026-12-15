@@ -71,6 +71,7 @@ use phoenix_sigs::{
          ModalLayout,
       },
       scale_fade::ScaleFadeLayout,
+      scroll::VecPush,
       settings,
    },
 };
@@ -437,6 +438,7 @@ static OVERLAY_ARGS: AtomicUsize = AtomicUsize::new(5);
 static OVERLAY_SCOPE: OnceLock<phoenix_sigs::locate::modal::Scope> = OnceLock::new();
 
 type VecPushAnyFn = unsafe extern "C" fn(*mut RawVecAny, *mut RawAnyElement);
+type GrowFn = unsafe extern "C" fn(*mut c_void);
 
 type ModalNewFn = unsafe extern "C" fn(*mut RawModal, *const SharedString) -> *mut RawModal;
 type ModalIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawModal) -> *mut RawAnyElement;
@@ -515,7 +517,7 @@ struct ScaleFadeSymbols {
 }
 
 struct ModalSymbols {
-   vec_push_any:        VecPushAnyFn,
+   vec_push_any:        VecPush,
    modal_new:           ModalNewFn,
    modal_into_any:      ModalIntoAnyFn,
    modal_child_div:     ModalChildDivFn,
@@ -525,7 +527,7 @@ struct ModalSymbols {
 }
 
 struct DismissSymbols {
-   push:                 ListenerPushFn,
+   push:                 VecPush,
    is_hovered:           IsHoveredFn,
    interactivity:        usize,
    mouse_down_listeners: usize,
@@ -1348,12 +1350,49 @@ pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
    (!boxed.is_null()).then_some(boxed)
 }
 
+#[repr(C)]
+struct RawVec<T> {
+   cap: usize,
+   ptr: *mut T,
+   len: usize,
+}
+
+unsafe fn grow_push<T>(vec: *mut c_void, grow: usize, value: T) {
+   let list = vec.cast::<RawVec<T>>();
+   unsafe {
+      let RawVec { cap, len, .. } = list.read_unaligned();
+      if len == cap {
+         std::mem::transmute::<usize, GrowFn>(grow)(vec);
+      }
+      let RawVec { ptr, .. } = list.read_unaligned();
+      ptr.add(len).write(value);
+      (&raw mut (*list).len).write_unaligned(len + 1);
+   }
+}
+
+pub unsafe fn push_listener(
+   push: VecPush,
+   listeners: *mut c_void,
+   data: *mut u8,
+   vtbl: &'static RcFnVtbl,
+) {
+   unsafe {
+      match push {
+         VecPush::Call(push) => {
+            std::mem::transmute::<usize, ListenerPushFn>(push)(listeners, data, vtbl);
+         },
+         VecPush::Grow(grow) => grow_push(listeners, grow, (data, ptr::from_ref(vtbl))),
+      }
+   }
+}
+
 pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
    let (Some(sym), Some(interactivity)) = (DISMISS_SYM.get(), interactivity(div)) else {
       return false;
    };
    unsafe {
-      (sym.push)(
+      push_listener(
+         sym.push,
          interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
          data,
          vtbl,
@@ -1968,7 +2007,7 @@ pub(crate) fn block_mouse(div: &mut RawDiv) -> bool {
 fn set_dismiss(found: &Dismiss, interactivity: usize) {
    let _ = DISMISS_SYM.set(unsafe {
       DismissSymbols {
-         push: std::mem::transmute::<usize, ListenerPushFn>(found.listener_push),
+         push: found.listener_push,
          is_hovered: std::mem::transmute::<usize, IsHoveredFn>(found.hitbox_is_hovered),
          interactivity,
          mouse_down_listeners: found.mouse_down_listeners,
@@ -2023,7 +2062,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       let div_id = sret_wrap(found.div_id)?;
       Ok(unsafe {
          ModalSymbols {
-            vec_push_any:        std::mem::transmute::<usize, VecPushAnyFn>(found.vec_push_any),
+            vec_push_any:        found.vec_push_any,
             modal_new:           std::mem::transmute::<usize, ModalNewFn>(modal_new),
             modal_into_any:      std::mem::transmute::<usize, ModalIntoAnyFn>(modal_into_any),
             modal_child_div:     std::mem::transmute::<usize, ModalChildDivFn>(modal_child_div),
@@ -2144,7 +2183,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    install_transitions(ix);
    crate::notices::enable(ANIMATION_FRAME.get().is_some());
    log::info!(
-      "desktop modal: hooked Workspace::render_overlays @ {:#x} (push={:#x}) {:x?}",
+      "desktop modal: hooked Workspace::render_overlays @ {:#x} (push={:x?}) {:x?}",
       found.overlay_render,
       found.vec_push_any,
       found.layout,
@@ -2550,7 +2589,12 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
    gpui::write_any(div, any.as_mut_ptr());
    unsafe {
       let mut any = any.assume_init();
-      (msym.vec_push_any)(sret, &raw mut any);
+      match msym.vec_push_any {
+         VecPush::Call(push) => {
+            std::mem::transmute::<usize, VecPushAnyFn>(push)(sret, &raw mut any);
+         },
+         VecPush::Grow(grow) => grow_push(sret.cast::<c_void>(), grow, any),
+      }
    }
 }
 

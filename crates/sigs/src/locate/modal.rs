@@ -34,6 +34,7 @@ use crate::{
       clear_winner,
       entry_hookable,
       gpui_layout::DivLayout,
+      scroll::VecPush,
       stack_arity,
    },
    one,
@@ -46,7 +47,7 @@ pub struct Modal {
    pub overlay_render:      usize,
    pub overlay_args:        usize,
    pub overlay_scope:       Option<Scope>,
-   pub vec_push_any:        usize,
+   pub vec_push_any:        VecPush,
    pub modal_new:           usize,
    pub modal_into_any:      usize,
    pub modal_child_div:     usize,
@@ -75,7 +76,7 @@ pub struct Scope {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Dismiss {
    pub mouse_down_listeners: usize,
-   pub listener_push:        usize,
+   pub listener_push:        VecPush,
    pub hitbox_is_hovered:    usize,
    pub propagate_event:      usize,
 }
@@ -210,7 +211,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
    let modal_new = modal_new(ix)?;
    let (modal_into_any, size) = into_any(ix, super::hosted_type(ix, "modal::Modal"), "Modal")?;
    let (button_into_any, _) = into_any(ix, ix.text(BUTTON_TYPE), "Button")?;
-   let most_called = |what: &str, found: &[(usize, usize, usize)]| {
+   let most_called = |what: &str, found: &[(usize, VecPush, usize)]| {
       let counts = found
          .iter()
          .enumerate()
@@ -455,7 +456,26 @@ fn modal_new(ix: &Index<'_>) -> Found<usize> {
          );
       }
    }
-   clear_winner("Modal::new", ranked, 4)
+   let modal_new = clear_winner("Modal::new", ranked, 4)?;
+   if !takes_shared_title(ix, modal_new)? {
+      return Err(format!("Modal::new {modal_new:#x} takes no SharedString title"));
+   }
+   Ok(modal_new)
+}
+
+fn takes_shared_title(ix: &Index<'_>, modal_new: usize) -> Found<bool> {
+   let Some(title) = ix.isa.slot_arg(0) else {
+      return Ok(false);
+   };
+   let steps = ix.func(modal_new)?.flat_steps();
+   let titles = super::selectable::holders(ix.isa, &steps, title);
+   Ok(steps
+      .iter()
+      .zip(&titles)
+      .take_while(|(step, _)| !matches!(step.op, Op::Call(_)))
+      .any(|(step, mask)| {
+         matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if mask & 1 << base != 0)
+      }))
 }
 
 fn copies(isa: Isa, steps: &[Step], size: usize) -> bool {
@@ -498,7 +518,11 @@ fn into_any(ix: &Index<'_>, names: Vec<usize>, label: &str) -> Found<(usize, usi
    Ok((func, size))
 }
 
-fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, usize, usize)> {
+fn pushers(
+   ix: &Index<'_>,
+   element_into_any: usize,
+   size: usize,
+) -> Vec<(usize, VecPush, usize)> {
    let (Some(vec_arg), Some(element_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Vec::new();
    };
@@ -509,11 +533,14 @@ fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, 
    {
       entries.push(target);
    }
-   entries
+   let callers = entries
       .iter()
       .filter_map(|&entry| ix.func(entry).ok())
       .flat_map(|entry| entry.flat_callers())
       .filter(|func| func.size() <= 0x180)
+      .collect::<Vec<_>>();
+   let shared = callers
+      .iter()
       .filter_map(|func| {
          let steps = func.flat_steps();
          if !copies(ix.isa, &steps, size) {
@@ -546,13 +573,66 @@ fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, 
                      _ => None,
                   }
                });
-            push = vec.map(|vec| (func.start, target, vec));
+            push = vec.map(|vec| (func.start, VecPush::Call(target), vec));
          });
          push
       })
+      .collect::<BTreeSet<_>>();
+   if !shared.is_empty() {
+      return shared.into_iter().collect();
+   }
+   callers
+      .iter()
+      .filter_map(|func| inlined_pusher(ix, func, &entries, size))
       .collect::<BTreeSet<_>>()
       .into_iter()
       .collect()
+}
+
+fn inlined_pusher(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   entries: &[usize],
+   size: usize,
+) -> Option<(usize, VecPush, usize)> {
+   const ELEMENT: u64 = 32;
+   let (vec_arg, element_arg) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
+   let steps = func.flat_steps();
+   if !copies(ix.isa, &steps, size) {
+      return None;
+   }
+   let elements = super::selectable::holders(ix.isa, &steps, ix.isa.slot_arg(1)?);
+   let calls = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(target) => Some((at, target)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let &[(converted, into_any), (grown, grow), ..] = &calls[..] else {
+      return None;
+   };
+   if !entries.contains(&into_any) || elements[converted] & 1 << element_arg == 0 {
+      return None;
+   }
+   let Op::Offset { reg, base, offset } = steps[grown - 1].op else {
+      return None;
+   };
+   let len = steps[converted..grown].iter().any(|step| {
+      matches!(step.op, Op::Load { base, offset: at, size: 8, .. }
+         if at == offset + 16 && base != ix.isa.sp())
+   });
+   let vec = usize::try_from(offset)
+      .ok()
+      .filter(|vec| (1..0x100).contains(vec))?;
+   (reg == vec_arg
+      && base != ix.isa.sp()
+      && len
+      && super::scroll::grows_elements(ix, grow, vec_arg, ELEMENT))
+   .then_some((func.start, VecPush::Grow(grow), vec))
 }
 
 pub fn div_id(ix: &Index<'_>) -> Found<usize> {
@@ -794,9 +874,6 @@ fn on_mouse_down(
    let (vtable, listeners, listener_push) =
       shared_push(ix, func, &steps, [first, phase], interactivity_size)
          .or_else(|| inlined_push(ix, &steps, first, interactivity_size))?;
-   if !ix.image.is_code(listener_push) {
-      return None;
-   }
 
    let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
    let wrapper = if outlined { wrapper.flat_steps() } else { wrapper.steps() };
@@ -887,7 +964,7 @@ fn shared_push(
    steps: &[Step],
    [first, phase]: [Reg; 2],
    interactivity_size: usize,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, VecPush)> {
    let lea = steps
       .iter()
       .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
@@ -912,7 +989,9 @@ fn shared_push(
          _ => None,
       }
    })?;
-   Some((vtable, listeners?, push))
+   ix.image
+      .is_code(push)
+      .then_some((vtable, listeners?, VecPush::Call(push)))
 }
 
 fn inlined_push(
@@ -920,7 +999,7 @@ fn inlined_push(
    steps: &[Step],
    first: Reg,
    interactivity_size: usize,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, VecPush)> {
    let holds = super::selectable::holders(ix.isa, steps, first);
    let (at, vec, grow) = steps.windows(2).enumerate().find_map(|(at, pair)| {
       let (Op::Offset { reg, base, offset }, Op::Call(grow)) = (pair[0].op, pair[1].op) else {
@@ -941,7 +1020,7 @@ fn inlined_push(
          _ => None,
       }
    })?;
-   Some((vtable, vec, super::scroll::pair_push(ix, grow).ok()?))
+   Some((vtable, vec, super::scroll::pair_push(ix, grow)?))
 }
 
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {

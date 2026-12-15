@@ -93,7 +93,7 @@ struct Hooked {
    original:  usize,
    layer:     usize,
    source:    SourceFn,
-   folder_id: FolderIdFn,
+   folder_id: Option<FolderIdFn>,
    id:        IdLayout,
    image:     u16,
    gap:       usize,
@@ -128,7 +128,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let (source, folder_id) = unsafe {
       (
          std::mem::transmute::<usize, SourceFn>(found.source),
-         std::mem::transmute::<usize, FolderIdFn>(found.folder_id),
+         found
+            .folder_id
+            .map(|folder_id| std::mem::transmute::<usize, FolderIdFn>(folder_id)),
       )
    };
    let Some(original) =
@@ -174,7 +176,10 @@ pub fn remove(id: u64) {
 
 impl Hooked {
    fn key(&self, folder: u64) -> Option<u64> {
-      let id = unsafe { (self.folder_id)(FOLDER.as_ptr(), FOLDER.len(), folder) };
+      let Some(folder_id) = self.folder_id else {
+         return Some(folder);
+      };
+      let id = unsafe { folder_id(FOLDER.as_ptr(), FOLDER.len(), folder) };
       let at = &self.id;
       if *id.0.get(at.tag_at)? != at.tag {
          return None;

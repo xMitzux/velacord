@@ -44,20 +44,18 @@ pub struct ScrollHandle {
    pub scroll_offset: usize,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MouseMove {
-   pub listeners:      usize,
-   pub push:           usize,
-   pub position:       usize,
-   pub pressed_button: usize,
-   pub left:           Option<u8>,
-   pub hitbox_bounds:  usize,
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum VecPush {
+   Call(usize),
+   Grow(usize),
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct InlinedMove {
+pub struct MouseMove {
    pub listeners:      usize,
-   pub grow:           usize,
+   pub push:           VecPush,
    pub position:       usize,
    pub pressed_button: usize,
    pub left:           Option<u8>,
@@ -433,7 +431,7 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    drags.sort_unstable();
    drags.dedup();
    if drags.is_empty() {
-      return inlined_moves(ix);
+      return inlined_move(ix);
    }
    let [(listeners, (hitbox_bounds, position, pressed_button))] = drags[..] else {
       return Err(format!("on_drag_move wrappers disagree: {drags:x?}"));
@@ -468,7 +466,7 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    }
    Ok(MouseMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
-      push,
+      push: VecPush::Call(push),
       position,
       pressed_button,
       left,
@@ -476,20 +474,7 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    })
 }
 
-fn inlined_moves(ix: &Index<'_>) -> Found<MouseMove> {
-   let moves = inlined_move(ix)?;
-   let push = pair_push(ix, moves.grow).map_err(|err| format!("{err}: {moves:x?}"))?;
-   Ok(MouseMove {
-      listeners: moves.listeners,
-      push,
-      position: moves.position,
-      pressed_button: moves.pressed_button,
-      left: moves.left,
-      hitbox_bounds: moves.hitbox_bounds,
-   })
-}
-
-pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
+fn inlined_move(ix: &Index<'_>) -> Found<MouseMove> {
    const HEAD: usize = 48;
    const CALL_SLOT: usize = 5;
    let vec = arg(ix, 0)?;
@@ -569,9 +554,10 @@ pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
       .collect::<Vec<usize>>();
    wrappers.sort_unstable();
    wrappers.dedup();
-   Ok(InlinedMove {
+   Ok(MouseMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
-      grow,
+      push: pair_push(ix, grow)
+         .ok_or_else(|| format!("{grow:#x} grows no list of pointer pairs"))?,
       position,
       pressed_button,
       left: left_button(ix, &wrappers, pressed_button)?,
@@ -579,11 +565,13 @@ pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
    })
 }
 
-pub(crate) fn pair_push(ix: &Index<'_>, grow: usize) -> Found<usize> {
+pub(crate) fn pair_push(ix: &Index<'_>, grow: usize) -> Option<VecPush> {
    const HEAD: usize = 24;
-   let vec = arg(ix, 0)?;
+   const PAIR: u64 = 16;
+   let vec = ix.isa.arg(0)?;
    let shared = ix
-      .func(grow)?
+      .func(grow)
+      .ok()?
       .callers()
       .filter(|func| func.size() <= SHORT && pushes_pair(ix, func, grow))
       .iter()
@@ -605,17 +593,18 @@ pub(crate) fn pair_push(ix: &Index<'_>, grow: usize) -> Found<usize> {
          })
          .filter(|func| {
             func.size() <= SHORT
-               && matches!(func.calls()[..], [other] if grows_pairs(ix, other, vec)
+               && matches!(func.calls()[..], [other] if grows_elements(ix, other, vec, PAIR)
                   && pushes_pair(ix, func, other))
          })
          .iter()
          .map(|func| func.start)
          .min()
       })
-      .ok_or_else(|| format!("no function pushes a pointer pair through {grow:#x}"))
+      .map(VecPush::Call)
+      .or_else(|| grows_elements(ix, grow, vec, PAIR).then_some(VecPush::Grow(grow)))
 }
 
-fn grows_pairs(ix: &Index<'_>, grow: usize, vec: Reg) -> bool {
+pub(super) fn grows_elements(ix: &Index<'_>, grow: usize, vec: Reg, element: u64) -> bool {
    const HEAD: usize = 40;
    let Some(func) = ix.func(grow).ok().filter(|func| func.size() <= SHORT) else {
       return false;
@@ -626,11 +615,12 @@ fn grows_pairs(ix: &Index<'_>, grow: usize, vec: Reg) -> bool {
       matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if mask & 1 << base != 0)
    });
    let sets = |wanted: u64| {
-      head
-         .iter()
-         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == wanted))
+      head.iter().any(|step| {
+         matches!(step.op, Op::Imm { value, .. } | Op::Store { value: Value::Imm(value), .. }
+            if value == wanted)
+      })
    };
-   reads_capacity && sets(8) && sets(16)
+   reads_capacity && sets(8) && sets(element)
 }
 
 fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
