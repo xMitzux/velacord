@@ -767,7 +767,7 @@ fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> 
    None
 }
 pub fn client_new(ix: &Index<'_>) -> Found<usize> {
-   ix.literal(b"Client::new must run on a tokio runtime")
+   ix.spelled(b"Client::new must run on a tokio runtime")
       .one("Client::new")
       .map(|func| func.start)
 }

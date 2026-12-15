@@ -632,6 +632,39 @@ impl<'img> Index<'img> {
       self.funcs(sites)
    }
 
+   #[must_use]
+   pub fn spelled(&self, needle: &[u8]) -> Funcs<'_> {
+      let loaded = self.literal(needle);
+      let (words, _) = needle.as_chunks::<8>();
+      if !loaded.is_empty()
+         || matches!(self.isa, Isa::Aarch64 | Isa::Thumb2)
+         || words.len() < 2
+      {
+         return loaded;
+      }
+      let mut sites = Vec::new();
+      for segment in self
+         .image
+         .segments
+         .iter()
+         .filter(|segment| segment.executable)
+      {
+         sites.extend(immediates(&segment.bytes, &words[0]).map(|at| segment.addr + at));
+      }
+      let mut spelled = self.funcs(sites);
+      spelled.list.retain(|func| {
+         self
+            .image
+            .read(func.start, func.size())
+            .is_some_and(|code| {
+               words
+                  .iter()
+                  .all(|word| immediates(code, word).next().is_some())
+            })
+      });
+      spelled
+   }
+
    pub fn strs(&self) -> &[StrSlot] {
       self.strs.get_or_init(|| {
          let width = self.image.pointer_width;
@@ -796,6 +829,12 @@ impl<'img> Index<'img> {
    clippy::needless_collect,
    reason = "every chunk spawns before the first join"
 )]
+fn immediates<'a>(code: &'a [u8], word: &'a [u8; 8]) -> impl Iterator<Item = usize> + 'a {
+   memchr::memmem::find_iter(code, word).filter(|&at| {
+      at >= 2 && matches!(code[at - 2..at], [0x48 | 0x49, 0xB8..=0xBF])
+   })
+}
+
 fn across<T: Send>(
    functions: &[(usize, usize)],
    work: impl Fn(&[(usize, usize)]) -> T + Sync,
