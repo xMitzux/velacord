@@ -54,6 +54,16 @@ pub struct MouseMove {
    pub hitbox_bounds:  usize,
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InlinedMove {
+   pub listeners:      usize,
+   pub grow:           usize,
+   pub position:       usize,
+   pub pressed_button: usize,
+   pub left:           Option<u8>,
+   pub hitbox_bounds:  usize,
+}
+
 fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
    ix.isa
       .arg(index)
@@ -467,6 +477,19 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
 }
 
 fn inlined_moves(ix: &Index<'_>) -> Found<MouseMove> {
+   let moves = inlined_move(ix)?;
+   let push = pair_push(ix, moves.grow).map_err(|err| format!("{err}: {moves:x?}"))?;
+   Ok(MouseMove {
+      listeners: moves.listeners,
+      push,
+      position: moves.position,
+      pressed_button: moves.pressed_button,
+      left: moves.left,
+      hitbox_bounds: moves.hitbox_bounds,
+   })
+}
+
+pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
    const HEAD: usize = 48;
    const CALL_SLOT: usize = 5;
    let vec = arg(ix, 0)?;
@@ -547,9 +570,9 @@ fn inlined_moves(ix: &Index<'_>) -> Found<MouseMove> {
       .collect::<Vec<usize>>();
    wrappers.sort_unstable();
    wrappers.dedup();
-   Ok(MouseMove {
+   Ok(InlinedMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
-      push: pair_push(ix, grow)?,
+      grow,
       position,
       pressed_button,
       left: left_button(ix, &wrappers, pressed_button)?,
@@ -558,13 +581,57 @@ fn inlined_moves(ix: &Index<'_>) -> Found<MouseMove> {
 }
 
 pub(crate) fn pair_push(ix: &Index<'_>, grow: usize) -> Found<usize> {
-   ix.func(grow)?
+   const HEAD: usize = 24;
+   let vec = arg(ix, 0)?;
+   let shared = ix
+      .func(grow)?
       .callers()
       .filter(|func| func.size() <= SHORT && pushes_pair(ix, func, grow))
       .iter()
       .map(|func| func.start)
-      .min()
+      .min();
+   shared
+      .or_else(|| {
+         ix.heads(HEAD, |head| {
+            let grows = head.iter().find_map(|step| {
+               match step.op {
+                  Op::Call(grow) => Some(grow),
+                  _ => None,
+               }
+            });
+            grows.is_some()
+               && head.iter().any(|step| {
+                  matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if base != ix.isa.sp())
+               })
+         })
+         .filter(|func| {
+            func.size() <= SHORT
+               && matches!(func.calls()[..], [other] if grows_pairs(ix, other, vec)
+                  && pushes_pair(ix, func, other))
+         })
+         .iter()
+         .map(|func| func.start)
+         .min()
+      })
       .ok_or_else(|| format!("no function pushes a pointer pair through {grow:#x}"))
+}
+
+fn grows_pairs(ix: &Index<'_>, grow: usize, vec: Reg) -> bool {
+   const HEAD: usize = 40;
+   let Some(func) = ix.func(grow).ok().filter(|func| func.size() <= SHORT) else {
+      return false;
+   };
+   let head = func.head(HEAD);
+   let holds = holders(ix.isa, &head, vec);
+   let reads_capacity = head.iter().zip(&holds).any(|(step, mask)| {
+      matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if mask & 1 << base != 0)
+   });
+   let sets = |wanted: u64| {
+      head
+         .iter()
+         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == wanted))
+   };
+   reads_capacity && sets(8) && sets(16)
 }
 
 fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
@@ -582,9 +649,23 @@ fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
    let frame = super::message::frame(ix, &steps);
    let branches = steps
       .iter()
-      .filter(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
-      .count();
-   if func.calls() != [grow] || branches != 1 {
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Branch(target) | Op::Jump(target) => Some((at, target)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let called = steps.iter().position(|step| step.op == Op::Call(grow));
+   let (&[(full, target)], Some(called)) = (branches.as_slice(), called) else {
+      return false;
+   };
+   let resumes = steps[called + 1..]
+      .iter()
+      .take(2)
+      .any(|step| step.at == target);
+   if func.calls() != [grow] || full > called || !resumes {
       return false;
    }
    let [vecs, datas, vtables] = [vec, data, vtable].map(|entry| holders(ix.isa, &steps, entry));
