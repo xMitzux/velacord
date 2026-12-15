@@ -438,6 +438,10 @@ fn allocator(ix: &Index<'_>, on_change: usize) -> Found<usize> {
                   && held[usize::from(second)] == Some(first);
             }
             let before = held;
+            if matches!(step.op, Op::Call(_)) {
+               held[usize::from(first)] = None;
+               held[usize::from(second)] = None;
+            }
             for (reg, value) in held.iter_mut().enumerate() {
                if step.writes & 1 << reg != 0 {
                   *value = None;
