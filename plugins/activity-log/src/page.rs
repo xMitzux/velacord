@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 
 use crate::{
@@ -21,10 +19,6 @@ struct Page {
 
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-}
-
-pub fn open(title: &str, root_tag: u32) -> bool {
-   open_with(title, root_tag, None)
 }
 
 pub fn open_with(title: &str, root_tag: u32, top: Option<Node>) -> bool {
@@ -69,10 +63,6 @@ pub fn fill(fresh: Option<Node>) {
       page.body.insert(&fresh, None);
       page.content = Some(fresh);
    });
-}
-
-pub fn is_open() -> bool {
-   PAGE.with_borrow(Option::is_some)
 }
 
 pub fn close() {

@@ -230,8 +230,9 @@ struct MusicPresence;
    settings: Options,
    grants: [http, presence],
    description: "Shows the song you're scrobbling on Last.fm as a listening activity on your profile",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Every 30 seconds sends your Last.fm username and API key to Last.fm to ask what you are listening to, and shows that song on your Discord profile",
    platform: "desktop",
    enabled: false,
 )]

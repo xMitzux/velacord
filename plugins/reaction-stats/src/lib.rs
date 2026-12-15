@@ -543,8 +543,9 @@ struct ReactionStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts who reacts to your messages and with which emoji, with a stats page, a /reactionstats command and a line on their profile",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
+   warning: "Saves who reacted to your messages and with which emoji on this PC",
    enabled: false,
 )]
 impl Plugin for ReactionStats {

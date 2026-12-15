@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::{
       Cell as Flag,
@@ -75,14 +73,6 @@ impl Presence {
       !self.status.is_empty() && self.status != "offline" && self.status != "invisible"
    }
 
-   pub fn game(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == PLAYING)
-   }
-
-   pub fn listening(&self) -> Option<&Act> {
-      self.acts.iter().find(|act| act.kind == LISTENING)
-   }
-
    pub fn has(&self, act: &Act) -> bool {
       self.acts.iter().any(|known| known.same(act))
    }
@@ -119,10 +109,6 @@ impl Seen {
          })
          .unwrap_or_default()
    }
-
-   pub fn known_before(&self) -> bool {
-      self.before.is_some() || SEEDED.get()
-   }
 }
 
 thread_local! {
@@ -135,10 +121,6 @@ thread_local! {
 }
 
 const KEPT_LIMIT: usize = 5000;
-
-pub fn also_follow(users: HashSet<u64>) {
-   EXTRA.set(users);
-}
 
 fn followed(user: u64) -> bool {
    !FRIENDS_LOADED.get()
@@ -341,28 +323,4 @@ pub async fn load_friends() {
 
 pub fn is_friend(user: u64) -> bool {
    FRIENDS.with_borrow(|friends| friends.contains(&user))
-}
-
-pub fn friends() -> Vec<u64> {
-   FRIENDS.with_borrow(|friends| friends.iter().copied().collect())
-}
-
-pub fn friends_loaded() -> bool {
-   FRIENDS_LOADED.get()
-}
-
-pub fn of(user: u64) -> Option<Presence> {
-   PRESENCES.with_borrow(|known| known.get(&user).cloned())
-}
-
-pub fn everyone() -> Vec<(u64, Presence)> {
-   PRESENCES.with_borrow(|known| known.iter().map(|(user, presence)| (*user, presence.clone())).collect())
-}
-
-pub fn mine() -> Option<Presence> {
-   MINE.with_borrow(Clone::clone)
-}
-
-pub fn seeded() -> bool {
-   SEEDED.get()
 }

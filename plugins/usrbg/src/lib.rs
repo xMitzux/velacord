@@ -235,7 +235,8 @@ struct Usrbg;
    tags: Hook,
    grants: [http],
    description: "Shows free profile banners from USRBG in a Banner tab on profiles",
-   version: "1.1.0",
+   warning: "When you open the Banner tab, loads the banner list and that person's banner from USRBG, which can see whose banner you look at",
+   version: "1.1.1",
    author: "Velacord",
 )]
 impl Plugin for Usrbg {

@@ -584,8 +584,9 @@ struct OnlinePatterns;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds an Online times tab to your friends' profiles showing at which hours they are usually online",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves on this PC at which times your friends were online, for the last 28 days",
    enabled: false,
 )]
 impl Plugin for OnlinePatterns {

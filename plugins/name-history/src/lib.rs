@@ -236,8 +236,9 @@ struct NameHistory;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Remembers the names people used before and shows them on their profile",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves the names of people you come across on this PC",
 )]
 impl Plugin for NameHistory {
    async fn init() -> Result<(), String> {

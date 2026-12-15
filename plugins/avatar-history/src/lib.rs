@@ -418,7 +418,8 @@ struct AvatarHistory;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Remembers the avatars people used before and shows them from the Past avatars row when you right-click someone",
-   version: "1.1.0",
+   warning: "Saves the user ID and avatar ID of up to 20,000 people you come across on this PC",
+   version: "1.1.1",
    author: "Velacord",
 )]
 impl Plugin for AvatarHistory {

@@ -365,8 +365,9 @@ struct ProfileSets;
    settings: Options,
    grants: [discord_write, http],
    description: "Saves your display name, bio, pronouns, accent color and avatar as sets you can switch between with /profileset",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Downloads your avatar from Discord when you save a set and changes your real Discord profile when you switch. The sets stay on your PC",
 )]
 impl Plugin for ProfileSets {
    async fn init() -> Result<(), String> {

@@ -515,8 +515,9 @@ struct PlatformIndicators;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Shows every device someone is online from (desktop, mobile, web, console), not just Discord's phone icon",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
+   warning: "Downloads its device icons from velacord.dev, which sees your IP address. No IDs or names are sent",
    enabled: false,
    tags: Hook,
    settings: Options,

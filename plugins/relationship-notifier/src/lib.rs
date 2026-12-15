@@ -426,7 +426,9 @@ fn save_snapshot() {
          return;
       }
       let snap = snapshot();
-      let _ = storage::set(&format!("snapshot:{me}"), &snap.to_json());
+      if let Err(err) = storage::set(&format!("snapshot:{me}"), &snap.to_json()) {
+         write(Level::Warn, &format!("relationship-notifier: lists not saved: {}", err.name()));
+      }
    });
 }
 
@@ -438,7 +440,9 @@ fn history(me: &str) -> Vec<Entry> {
 }
 
 fn save_history(me: &str, entries: &Vec<Entry>) {
-   let _ = storage::set(&format!("history:{me}"), &entries.to_json());
+   if let Err(err) = storage::set(&format!("history:{me}"), &entries.to_json()) {
+      write(Level::Warn, &format!("relationship-notifier: history not saved: {}", err.name()));
+   }
 }
 
 fn when(at: u64) -> String {
@@ -857,8 +861,9 @@ struct RelationshipNotifier;
    tags: Hook,
    grants: [gateway, discord_read, discord_write],
    description: "Notifies you when you lose a friend, a friend request, a server or a group",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
+   warning: "Saves your friends, servers and groups on this PC to notice when one is gone, even after a restart",
    min_velacord: "0.6.3",
 )]
 impl Plugin for RelationshipNotifier {

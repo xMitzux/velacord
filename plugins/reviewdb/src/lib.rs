@@ -271,7 +271,9 @@ fn token() -> String {
 
 fn set_storage_token(token: &str) {
    let json = token.to_json();
-   let _ = storage::set("token", &json);
+   if let Err(err) = storage::set("token", &json) {
+      write(Level::Warn, &format!("reviewdb: login not saved: {}", err.name()));
+   }
 }
 
 fn settings_flag(key: &str) -> bool {
@@ -593,7 +595,7 @@ fn card_node(title: Option<&str>, accent: Option<u32>) -> Result<Node, String> {
       accent,
    })
    .or_else(|_| {
-      let fallback = column(Space::Sm, Align::Stretch);
+      let fallback = column(Space::Sm, Align::Stretch)?;
       if let Some(title) = title {
          fallback.insert(&text_node(title, TextStyle::Heading, next_tag())?, None);
       }
@@ -609,26 +611,24 @@ fn badge_node(value: &str, color: u32) -> Result<Node, String> {
    .or_else(|_| text_color(value, TextStyle::Label, color, next_tag()))
 }
 
-fn wrap_row(gap: Space) -> Node {
+fn wrap_row(gap: Space) -> Result<Node, String> {
    let tag = next_tag();
    let stack = Stack {
       gap,
       align: Align::Center,
       wrap: true,
    };
-   Node::create(tag, &Component::Row(stack)).unwrap_or_else(|_| row(gap, Align::Center))
+   Node::create(tag, &Component::Row(stack)).or_else(|_| row(gap, Align::Center))
 }
 
-fn row(gap: Space, align: Align) -> Node {
+fn row(gap: Space, align: Align) -> Result<Node, String> {
    let tag = next_tag();
-   Node::create(tag, &Component::Row(stack(gap, align)))
-      .unwrap_or_else(|_| Node::create(0, &Component::Row(stack(gap, align))).unwrap())
+   Node::create(tag, &Component::Row(stack(gap, align))).map_err(|err| err.name().to_owned())
 }
 
-fn column(gap: Space, align: Align) -> Node {
+fn column(gap: Space, align: Align) -> Result<Node, String> {
    let tag = next_tag();
-   Node::create(tag, &Component::Column(stack(gap, align)))
-      .unwrap_or_else(|_| Node::create(0, &Component::Column(stack(gap, align))).unwrap())
+   Node::create(tag, &Component::Column(stack(gap, align))).map_err(|err| err.name().to_owned())
 }
 
 fn ensure_ui(user: u64) -> Result<(), String> {
@@ -637,7 +637,7 @@ fn ensure_ui(user: u64) -> Result<(), String> {
    if !need {
       return Ok(());
    }
-   let root = column(Space::Md, Align::Stretch);
+   let root = column(Space::Md, Align::Stretch)?;
    let loading = text_node("Loading…", TextStyle::Muted, next_tag())?;
    root.insert(&loading, None);
    let mounted = TAB
@@ -702,7 +702,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
 
       let mut push = |node: Node| new_children.push(node);
 
-      let header = column(Space::Xs, Align::Stretch);
+      let header = column(Space::Xs, Align::Stretch)?;
       header.insert(&text_node("User reviews", TextStyle::Heading, next_tag())?, None);
       let mut summary = if count == 1 { "1 review".to_owned() } else { format!("{count} reviews") };
       if let Some(rating) = rating {
@@ -748,13 +748,13 @@ fn build_nodes(user: u64) -> Result<(), String> {
          .map_err(|err| err.name().to_owned())?;
          let composer = card_node(Some("Write a review"), None)?;
          composer.insert(&input, None);
-         let send_row = row(Space::Sm, Align::Center);
+         let send_row = row(Space::Sm, Align::Center)?;
          send_row.insert(&button_node("Send", ButtonStyle::Primary, false, input_tag)?, None);
          composer.insert(&send_row, None);
          push(composer);
       } else {
          let tag = register(Action::Login(user));
-         let login_row = row(Space::Sm, Align::Center);
+         let login_row = row(Space::Sm, Align::Center)?;
          login_row.insert(
             &button_node("Log in to ReviewDB with Discord", ButtonStyle::Primary, false, tag)?,
             None,
@@ -782,7 +782,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
          {
             avatar_bit.push(avatar);
          }
-         let title_col = column(Space::None, Align::Start);
+         let title_col = column(Space::None, Align::Start)?;
          if let Ok(title) = text_node(&review.sender.username, TextStyle::Label, next_tag()) {
             title_col.insert(&title, None);
          }
@@ -792,7 +792,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
          {
             title_col.insert(&sub, None);
          }
-         let row_top = row(Space::Sm, Align::Center);
+         let row_top = row(Space::Sm, Align::Center)?;
          for avatar in &avatar_bit {
             row_top.insert(avatar, None);
          }
@@ -806,7 +806,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
             .filter_map(|badge| badge.icon.as_ref().map(|_| badge.name.clone()))
             .collect::<Vec<_>>();
          if !badge_names.is_empty() {
-            let chips = wrap_row(Space::Xs);
+            let chips = wrap_row(Space::Xs)?;
             for badge_name in &badge_names {
                if let Ok(chip) = badge_node(badge_name, BLUE) {
                   chips.insert(&chip, None);
@@ -829,7 +829,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
          let unknown = voted.is_none();
          let vote = voted.as_ref().and_then(|votes| votes.get(&review.id).copied());
          if can_vote(review) {
-            let set = wrap_row(Space::Sm);
+            let set = wrap_row(Space::Sm)?;
             let up_tag = register(Action::Vote(user, review.clone(), true));
             let down_tag = register(Action::Vote(user, review.clone(), false));
             let up_active = vote == Some(true);
@@ -886,7 +886,7 @@ fn build_nodes(user: u64) -> Result<(), String> {
          }
       }
       if !pager_buttons.is_empty() {
-         let row_pager = row(Space::Sm, Align::Center);
+         let row_pager = row(Space::Sm, Align::Center)?;
          for button in &pager_buttons {
             row_pager.insert(button, None);
          }
@@ -1305,7 +1305,9 @@ async fn check_inbox() {
    if let Some(last_review_id) = reply.last_review_id
       && last_review_id > last
    {
-      let _ = storage::set("lastReviewId", &last_review_id.to_json());
+      if let Err(err) = storage::set("lastReviewId", &last_review_id.to_json()) {
+         write(Level::Warn, &format!("reviewdb: last review not saved: {}", err.name()));
+      }
       if last != 0 {
          toast("You have new reviews on your profile");
       }
@@ -1335,8 +1337,9 @@ struct ReviewDb;
 #[velacord_sdk::plugin(
    grants: [discord_write, http],
    description: "Adds a ReviewDB tab to user profiles",
-   version: "0.3.1",
+   version: "0.3.2",
    author: "Velacord",
+   warning: "Sends the ID of the person whose reviews you open to ReviewDB (manti.vendicated.dev). Once you log in, ReviewDB knows your Discord account and gets your login with every request, including one at each start to look for new reviews. Pictures in reviews load from the sites the reviewers linked",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {

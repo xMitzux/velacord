@@ -243,8 +243,9 @@ struct LastSeen;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Shows on someone's profile when they were last online, learned while Discord is open",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Saves on this PC when people you come across were last online",
    enabled: false,
 )]
 impl Plugin for LastSeen {

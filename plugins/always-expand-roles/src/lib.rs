@@ -22,7 +22,7 @@ struct AlwaysExpandRoles;
    platform: "desktop",
    grants: [],
    description: "Always expands the role list in profile popouts (Desktop)",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -34,7 +34,7 @@ impl Plugin for AlwaysExpandRoles {
             write(
                Level::Warn,
                &format!(
-                  "profile popouts cannot expand their roles on this build of Phoenix: {}",
+                  "profile popouts cannot expand their roles on this Discord build: {}",
                   err.name()
                ),
             )

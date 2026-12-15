@@ -261,7 +261,8 @@ struct StatusHistory;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Remembers your friends' earlier custom statuses and shows them on their profile and with /statushistory",
-   version: "1.0.0",
+   warning: "Saves your friends' custom statuses on this PC",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

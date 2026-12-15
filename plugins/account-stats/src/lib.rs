@@ -511,7 +511,8 @@ struct AccountStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Shows your account's age, servers, friends, requests and DMs, and how they changed over the last 7 and 30 days",
-   version: "1.1.1",
+   warning: "Saves one snapshot of these numbers per day on this PC",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for AccountStats {

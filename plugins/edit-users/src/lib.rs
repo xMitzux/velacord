@@ -308,7 +308,7 @@ struct EditUsers;
    tags: Hook,
    grants: [rewrite, discord_write],
    description: "Lets you give people a nickname that only you can see",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -375,8 +375,10 @@ impl Plugin for EditUsers {
          },
          _ => false,
       };
-      if changed {
-         let _ = set_raw_json(payload, &json.to_text());
+      if changed
+         && let Err(err) = set_raw_json(payload, &json.to_text())
+      {
+         write(Level::Warn, &format!("edit-users: a name was not changed: {err:?}"));
       }
       Verdict::Keep
    }

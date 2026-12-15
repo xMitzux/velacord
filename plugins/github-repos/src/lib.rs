@@ -359,7 +359,8 @@ struct GithubRepos;
 #[velacord_sdk::plugin(
    grants: [discord_read, http],
    description: "Adds a GitHub tab to profiles that shows the public repositories of a linked GitHub account",
-   version: "1.1.1",
+   warning: "Sends the GitHub name or ID linked on someone's profile to api.github.com when you open the GitHub tab there",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]

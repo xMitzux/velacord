@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::{
    kit,
    velacord::plugin::ui::{
@@ -16,10 +14,7 @@ use crate::{
 
 pub const VIOLET: u32 = 0x7C_5CF6;
 pub const GREEN: u32 = 0x57_F287;
-pub const RED: u32 = 0xED_4245;
 pub const BLUE: u32 = 0x5B_8DEF;
-pub const GOLD: u32 = 0xF6_C453;
-
 pub struct Page {
    _mounted: Mounted,
    body:     Node,
@@ -48,11 +43,6 @@ impl Page {
    }
 }
 
-pub fn heading(parent: &Node, title: &str) {
-   kit::add(parent, kit::divider());
-   kit::add(parent, kit::text(title, TextStyle::Heading));
-}
-
 pub fn muted(parent: &Node, value: &str) {
    kit::add(parent, kit::text(value, TextStyle::Muted));
 }
@@ -67,17 +57,6 @@ pub fn entry(parent: &Node, label: &str, detail: &str) {
    };
    kit::add(&line, kit::text(label, TextStyle::Label));
    kit::add(&line, kit::text(detail, TextStyle::Muted));
-   parent.insert(&line, None);
-}
-
-pub fn buttons(parent: &Node, list: &[(u32, &str, ButtonStyle)]) {
-   let Some(line) = kit::row(0, Space::Sm) else {
-      return;
-   };
-   for &(tag, label, style) in list {
-      kit::add(&line, kit::button(tag, label, style));
-   }
-   kit::add(parent, kit::divider());
    parent.insert(&line, None);
 }
 
@@ -140,14 +119,6 @@ pub async fn confirm(title: &str, message: &str, yes: &str) -> bool {
    )
    .await;
    picked == Some(0)
-}
-
-pub fn times(count: u64) -> String {
-   if count == 1 {
-      "1 time".to_owned()
-   } else {
-      format!("{count} times")
-   }
 }
 
 pub fn plural(count: u64, one: &str, many: &str) -> String {

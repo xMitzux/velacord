@@ -885,8 +885,9 @@ struct EmojiStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts the emojis you use in messages and reactions and shows your favorites",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
+   warning: "Counts your emojis on this PC. It keeps no messages",
 )]
 impl Plugin for EmojiStats {
    async fn init() -> Result<(), String> {

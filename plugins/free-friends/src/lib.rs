@@ -182,7 +182,7 @@ struct FreeFriends;
 #[velacord_sdk::plugin(
    grants: [gateway, navigation],
    description: "Shows which friends are online and probably free to talk, not playing, not in voice and not on do not disturb, with /free",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

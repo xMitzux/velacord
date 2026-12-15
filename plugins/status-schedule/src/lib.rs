@@ -495,7 +495,8 @@ struct StatusSchedule;
    settings: Options,
    grants: [discord_write],
    description: "Sets your status on a schedule, like Do not disturb from 23:00 to 07:00, and sets it back afterwards",
-   version: "1.0.0",
+   warning: "Changes your Discord status by itself at the times you set",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

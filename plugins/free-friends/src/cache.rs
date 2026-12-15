@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::{
    cell::RefCell,
    collections::{
@@ -20,23 +18,12 @@ use crate::velacord::plugin::{
    },
 };
 
-pub const DM: i64 = 1;
-pub const GROUP_DM: i64 = 3;
 pub const FRIEND: i64 = 1;
 const NAME_LIMIT: usize = 3000;
-
-#[derive(Clone, Default)]
-pub struct ChannelInfo {
-   pub kind:  Option<i64>,
-   pub name:  Option<String>,
-   pub guild: Option<u64>,
-   pub limit: u64,
-}
 
 thread_local! {
    static USERS: RefCell<HashMap<u64, String>> = RefCell::default();
    static SERVERS: RefCell<HashMap<u64, String>> = RefCell::default();
-   static CHANNELS: RefCell<HashMap<u64, ChannelInfo>> = RefCell::default();
 }
 
 pub fn cell_text(cell: Option<&Cell>) -> Option<String> {
@@ -110,65 +97,6 @@ pub async fn user_name(user: u64) -> String {
    }
 }
 
-pub async fn server_name(guild: u64) -> Option<String> {
-   if let Some(name) = SERVERS.with_borrow(|servers| servers.get(&guild).cloned()) {
-      return Some(name);
-   }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.properties.name'), \
-       json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}")],
-   )
-   .await;
-   let name = cell_text(row.first()).or_else(|| cell_text(row.get(1)))?;
-   SERVERS.with_borrow_mut(|servers| remember(servers, guild, name.clone()));
-   Some(name)
-}
-
-pub async fn channel_info(channel: u64) -> ChannelInfo {
-   if let Some(info) = CHANNELS.with_borrow(|channels| channels.get(&channel).cloned()) {
-      return info;
-   }
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.name'), \
-       json_extract(CAST(v AS TEXT), '$.guild_id'), json_extract(CAST(v AS TEXT), '$.user_limit') \
-       FROM channels WHERE k LIKE ? LIMIT 1",
-      vec![format!("%:{channel:020}")],
-   )
-   .await;
-   let info = ChannelInfo {
-      kind:  cell_text(row.first()).and_then(|kind| kind.parse().ok()),
-      name:  cell_text(row.get(1)),
-      guild: cell_text(row.get(2)).and_then(|guild| guild.parse().ok()),
-      limit: cell_text(row.get(3)).and_then(|limit| limit.parse().ok()).unwrap_or(0),
-   };
-   if info.kind.is_some() {
-      CHANNELS.with_borrow_mut(|channels| remember(channels, channel, info.clone()));
-   }
-   info
-}
-
-pub fn forget_channel(channel: u64) {
-   CHANNELS.with_borrow_mut(|channels| channels.remove(&channel));
-}
-
-pub async fn place_label(channel: u64, guild: Option<u64>) -> String {
-   let info = channel_info(channel).await;
-   let guild = guild.or(info.guild);
-   match (info.name, guild) {
-      (Some(name), Some(guild)) => match server_name(guild).await {
-         Some(server) => format!("{name} \u{b7} {server}"),
-         None => name,
-      },
-      (Some(name), None) => name,
-      (None, Some(guild)) => match server_name(guild).await {
-         Some(server) => format!("a channel in {server}"),
-         None => "a channel".to_owned(),
-      },
-      (None, None) => "a private call".to_owned(),
-   }
-}
-
 pub async fn friends() -> Option<HashSet<u64>> {
    let found = sql(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships".to_owned(),
@@ -192,18 +120,6 @@ pub async fn friends() -> Option<HashSet<u64>> {
    )
 }
 
-pub async fn my_roles(guild: u64, me: u64) -> HashSet<u64> {
-   let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k = ? LIMIT 1",
-      vec![format!("{guild:020}:{me:020}")],
-   )
-   .await;
-   cell_text(row.first())
-      .and_then(|text| Value::parse(&text))
-      .map(|roles| roles.items().iter().filter_map(Value::unsigned).collect())
-      .unwrap_or_default()
-}
-
 pub fn id(json: &Value, key: &str) -> Option<u64> {
    json.get(key)?.unsigned()
 }
@@ -217,19 +133,4 @@ pub fn text(json: &Value, key: &str) -> Option<String> {
 
 pub fn truthy(json: &Value, key: &str) -> bool {
    json.get(key).and_then(|value| value.boolean()).unwrap_or(false)
-}
-
-pub fn plural(count: u64, one: &str, many: &str) -> String {
-   if count == 1 {
-      format!("1 {one}")
-   } else {
-      format!("{count} {many}")
-   }
-}
-
-pub fn id_list(text: &str) -> HashSet<u64> {
-   text
-      .split(|letter: char| letter == ',' || letter.is_whitespace())
-      .filter_map(|part| part.trim().parse().ok())
-      .collect()
 }

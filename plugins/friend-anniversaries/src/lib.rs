@@ -370,7 +370,7 @@ struct FriendAnniversaries;
    grants: [discord_read],
    settings: Options,
    description: "Reminds you when a friendship has another birthday and shows how long you have been friends with everyone with /friendships",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

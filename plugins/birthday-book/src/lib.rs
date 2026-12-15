@@ -576,7 +576,7 @@ struct BirthdayBook;
    grants: [gateway],
    settings: Options,
    description: "Remembers your friends' birthdays on your device with /birthday, reminds you on the day and shows them on their profile",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -200,8 +200,9 @@ struct LocalTimePresence;
    settings: Options,
    grants: [presence],
    description: "Shows your local time as an activity on your profile, so friends abroad know when it's late for you",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
+   warning: "Shows your local time on your Discord profile, so others can tell your time zone",
    platform: "desktop",
    enabled: false,
 )]
