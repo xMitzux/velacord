@@ -357,12 +357,29 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
    let steps = func.steps();
    let outs = holders(ix.isa, &steps, out);
    let callers = holders(ix.isa, &steps, caller);
+   let regs = super::regs_of(ix, &steps);
    let mut stored = Vec::new();
    let mut dangling = Vec::new();
    let mut zeroed = Vec::new();
    let mut text = None;
-   for ((step, outs), callers) in steps.iter().zip(outs).zip(callers) {
+   let mut moved = Vec::new();
+   let mut words = Vec::new();
+   for (((step, outs), callers), regs) in steps.iter().zip(outs).zip(callers).zip(&regs) {
       let into_out = |base: Reg| outs & 1 << base != 0;
+      if let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && into_out(base)
+      {
+         match regs[usize::from(value)] {
+            Val::Imm(0) => zeroed.push(offset),
+            Val::Imm(8) => dangling.push(offset),
+            _ => words.push(offset),
+         }
+      }
       match step.op {
          Op::Store {
             value: Value::Reg(value),
@@ -391,10 +408,26 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
                   .filter(|&(base, _)| into_out(base))
                   .map(|(_, offset)| offset),
             );
+            moved.extend(
+               accesses(ix, step)
+                  .into_iter()
+                  .filter(|access| access.write && access.size == 16 && into_out(access.base))
+                  .map(|access| access.offset),
+            );
          },
          _ => {},
       }
    }
+   let text = text.or_else(|| {
+      let strings = moved
+         .into_iter()
+         .filter(|at| words.contains(&(at + 16)))
+         .collect::<Vec<isize>>();
+      match strings[..] {
+         [only] => Some(only),
+         _ => None,
+      }
+   });
    stored.sort_unstable();
    let (&[key, caller], &[pointer]) = (stored.as_slice(), dangling.as_slice()) else {
       return None;
@@ -706,8 +739,23 @@ fn scope_stores(
    );
    let (mut frame, mut stores) = (Vec::new(), Vec::new());
    let mut loaded = Vec::<(Register, isize)>::new();
+   let mut words = 0_u32;
    let mut factory = InstructionInfoFactory::new();
    flow::walk(ix.isa, &steps, |index, step, regs| {
+      let cloned = words;
+      words &= !step.writes;
+      if let Op::Load {
+         reg,
+         base,
+         offset: 0 | 8 | 16,
+         size: 8,
+      } = step.op
+         && handles[index] & 1 << base != 0
+      {
+         words |= 1 << reg;
+      } else if matches!(step.op, Op::Call(_)) {
+         words &= !ix.isa.caller_saved();
+      }
       let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
          return;
       };
@@ -761,7 +809,17 @@ fn scope_stores(
          return;
       }
       let size = insn.memory_size().size();
-      let field = stored(&insn, keys[index]);
+      let field = match (stored(&insn, keys[index]), step.op) {
+         (
+            Field::Other,
+            Op::Store {
+               value: Value::Reg(value),
+               size: 8,
+               ..
+            },
+         ) if cloned & 1 << value != 0 => Field::Handle,
+         (field, _) => field,
+      };
       if into_scope && let Ok(at) = usize::try_from(insn.memory_displacement64() as i64) {
          let copied = (moves && insn.op1_kind() == OpKind::Register)
             .then(|| {
@@ -884,7 +942,13 @@ fn handle_fields(fields: &[ScopeField], shape: Handle) -> Option<(Vec<usize>, Op
       .filter(|field| field.kind == Field::Other)
       .count();
    match shape {
-      Handle::Pair => (others == 2).then(|| (of(Field::Other), None)),
+      Handle::Pair => {
+         let mut words = of(Field::Handle);
+         let cloned = words.len();
+         words.extend(of(Field::Other));
+         words.sort_unstable();
+         (words.len() == 2 && cloned + others == 2).then_some((words, None))
+      },
       Handle::Triple => {
          let set = fields
             .iter()
