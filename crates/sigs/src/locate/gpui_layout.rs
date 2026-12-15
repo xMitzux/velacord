@@ -183,10 +183,26 @@ fn stored_result(
 }
 
 pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
-   const VTABLE: usize = 6;
    const COPY: usize = 12;
    let steps = ix.func(setter).ok()?.flat_steps();
    let regs = regs_of(ix, &steps);
+   let (field, vtable) = stored_handler(ix, &steps, &regs)?;
+   let copy = copies(ix, &steps, &regs)
+      .into_iter()
+      .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
+   Some((usize::try_from(field).ok()?, copy.len))
+}
+
+pub(crate) fn inline_handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
+   let steps = ix.func(setter).ok()?.flat_steps();
+   let regs = regs_of(ix, &steps);
+   let (field, _) = stored_handler(ix, &steps, &regs)?;
+   let size = super::channel::inline_move(ix, &steps, ix.isa.slot_arg(0)?)?;
+   Some((usize::try_from(field).ok()?, size))
+}
+
+fn stored_handler(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Option<(isize, usize)> {
+   const VTABLE: usize = 6;
    let pair = || {
       steps.iter().enumerate().find_map(|(at, step)| {
          let Op::StorePair {
@@ -202,7 +218,7 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
             .then_some((field, at))
       })
    };
-   let (field, vtable) = steps.iter().enumerate().find_map(|(at, step)| {
+   let single = steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Store {
          value: Value::Reg(_),
          base,
@@ -226,12 +242,8 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
             && matches!(regs[next][usize::from(value)], Val::Addr(_)))
       })?;
       Some((field, vtable))
-   })
-   .or_else(pair)?;
-   let copy = copies(ix, &steps, &regs)
-      .into_iter()
-      .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
-   Some((usize::try_from(field).ok()?, copy.len))
+   });
+   single.or_else(pair)
 }
 
 fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {

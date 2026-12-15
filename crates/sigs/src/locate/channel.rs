@@ -560,7 +560,7 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes
 }
 
-fn inline_move(ix: &Index<'_>, steps: &[Step], src: Reg) -> Option<usize> {
+pub(crate) fn inline_move(ix: &Index<'_>, steps: &[Step], src: Reg) -> Option<usize> {
    let body = &steps[..steps.iter().position(|step| step.op == Op::Ret)?];
    let from = holders(ix.isa, body, src);
    let to = holders(ix.isa, body, ix.isa.slot()?);
