@@ -1266,7 +1266,16 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          settings::settings_section(ix)
-            .map(|section| format!("{:#x} (page +{:#x})", section.func, section.page_offset))
+            .map(|section| {
+               let args = match section.args {
+                  settings::SectionArgs::Direct => "",
+                  settings::SectionArgs::Captured => ", captured arguments",
+               };
+               format!(
+                  "{:#x} (page +{:#x}{args})",
+                  section.func, section.page_offset
+               )
+            })
       },
    },
    #[cfg(desktop_locators)]

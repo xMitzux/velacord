@@ -196,19 +196,18 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
    pub func:        usize,
    pub page_offset: usize,
+   pub args:        SectionArgs,
 }
 
-pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
-   const HEAD: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SectionArgs {
+   Direct,
+   Captured,
+}
 
-   let func = ix
-      .literal(b"privacy-loading")
-      .and(&ix.literal(b"notifications-loading"))
-      .one("settings page loading ids load")?;
-   let this = ix.isa.slot_arg(0).ok_or("no self register")?;
-   let steps = func.flat_steps();
+fn active_page(ix: &Index<'_>, steps: &[Step], this: Reg) -> Option<usize> {
    let mut page_offset = None;
-   flow::follow(ix.isa, &steps[..steps.len().min(HEAD)], this, |step, holds| {
+   flow::follow(ix.isa, steps, this, |step, holds| {
       match step.op {
          Op::Load {
             base,
@@ -227,10 +226,80 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
          _ => {},
       }
    });
-   let page_offset = page_offset.ok_or("settings section active page load not found")?;
+   page_offset
+}
+
+fn word_loads(ix: &Index<'_>, steps: &[Step], from: Reg) -> Vec<(isize, usize, Reg)> {
+   let mut loads = Vec::new();
+   let mut at = 0;
+   flow::follow(ix.isa, steps, from, |step, holds| {
+      at += 1;
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+      {
+         loads.push((offset, at, reg));
+      }
+   });
+   loads
+}
+
+fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+   const WORD: isize = size_of::<usize>() as isize;
+
+   let fields = word_loads(ix, steps, ix.isa.slot_arg(1)?);
+   let field = |index: isize| {
+      fields
+         .iter()
+         .find(|&&(offset, ..)| offset == index * WORD)
+         .map(|&(_, at, reg)| (at, reg))
+   };
+   let [(state, this), _, _, (shown, window), (context, cx)] =
+      [field(0)?, field(1)?, field(2)?, field(3)?, field(4)?];
+   let (_, at, app) = word_loads(ix, &steps[context..], cx)
+      .into_iter()
+      .find(|&(offset, ..)| offset == 0)?;
+   let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let passed = |from: usize, reg: Reg, arg: Reg| {
+      let mut calls = Vec::new();
+      let mut at = from;
+      flow::follow(ix.isa, &steps[from..], reg, |step, holds| {
+         if matches!(step.op, Op::Call(_)) && holds(arg) {
+            calls.push(at);
+         }
+         at += 1;
+      });
+      calls
+   };
+   let apps = passed(context + at, app, second);
+   passed(shown, window, first)
+      .iter()
+      .any(|call| apps.contains(call))
+      .then(|| active_page(ix, &steps[state..], this))?
+}
+
+pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
+   const HEAD: usize = 96;
+
+   let func = ix
+      .literal(b"privacy-loading")
+      .and(&ix.literal(b"notifications-loading"))
+      .one("settings page loading ids load")?;
+   let this = ix.isa.slot_arg(0).ok_or("no self register")?;
+   let steps = func.flat_steps();
+   let head = &steps[..steps.len().min(HEAD)];
+   let (page_offset, args) = active_page(ix, head, this)
+      .map(|page| (page, SectionArgs::Direct))
+      .or_else(|| captured_page(ix, head).map(|page| (page, SectionArgs::Captured)))
+      .ok_or("settings section active page load not found")?;
    Ok(Section {
       func: func.start,
       page_offset,
+      args,
    })
 }
 
