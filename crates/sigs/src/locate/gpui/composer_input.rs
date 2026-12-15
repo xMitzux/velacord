@@ -347,17 +347,6 @@ fn draws_editor(
       return false;
    };
    let body = steps(ix, render);
-   let mut saved = Vec::new();
-   let mut homes = Vec::new();
-   trace(ix, &body[..body.len().min(95)], |step, regs| {
-      if let Op::Move { dst, src } = step.op
-         && regs.get(src) == Expr::Arg(pane)
-         && ix.isa.caller_saved() & (1 << dst) == 0
-      {
-         saved.push(Expr::Arg(dst).offset(offset));
-         homes.push(dst);
-      }
-   });
    let frame = |base: Reg| {
       base == ix.isa.sp()
          || match ix.isa {
@@ -367,6 +356,30 @@ fn draws_editor(
             Isa::X86_64 { .. } => base == 5,
          }
    };
+   let mut saved = Vec::new();
+   let mut homes = Vec::new();
+   let mut direct_slots = Vec::new();
+   trace(ix, &body[..body.len().min(95)], |step, regs| {
+      if let Op::Store {
+         base,
+         offset,
+         size: 8,
+         value: Value::Reg(reg),
+      } = step.op
+         && reg == pane
+         && regs.get(reg) == Expr::Arg(pane)
+         && frame(base)
+      {
+         direct_slots.push((base, offset));
+      }
+      if let Op::Move { dst, src } = step.op
+         && regs.get(src) == Expr::Arg(pane)
+         && ix.isa.caller_saved() & (1 << dst) == 0
+      {
+         saved.push(Expr::Arg(dst).offset(offset));
+         homes.push(dst);
+      }
+   });
    let slots = body
       .iter()
       .filter_map(|step| {
@@ -381,6 +394,16 @@ fn draws_editor(
          }
       })
       .collect::<Vec<_>>();
+   let still_pane = |slot: (Reg, isize), at: usize| {
+      direct_slots.contains(&slot)
+         && body[..at]
+            .iter()
+            .filter(|step| {
+               matches!(step.op, Op::Store { base, offset, .. } if (base, offset) == slot)
+            })
+            .count()
+            == 1
+   };
    body.iter().enumerate().any(|(at, step)| {
       if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
          && !matches!(step.op, Op::Imm { value, .. } if value == editor as u64)
@@ -400,7 +423,9 @@ fn draws_editor(
                         base,
                         offset: slot,
                         size: 8,
-                     } if reg == pane && slots.contains(&(base, slot)) => {
+                     } if reg == pane
+                        && (slots.contains(&(base, slot)) || still_pane((base, slot), at)) =>
+                     {
                         Some(Expr::Arg(pane).offset(offset))
                      },
                      _ => None,
