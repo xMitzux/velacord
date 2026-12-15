@@ -456,10 +456,12 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
       .collect::<Vec<_>>();
    let (on_click, button_size) = one("members toolbar click handler", &handlers)?;
    let toolbar_arg = ix.isa.slot_arg(0).ok_or("no toolbar argument register")?;
-   let toolbar_size = one(
-      "members toolbar append copy",
-      &copies_from(ix, &ix.func(append)?.flat_steps(), toolbar_arg),
-   )?;
+   let appends = ix.func(append)?.flat_steps();
+   let mut toolbar_sizes = copies_from(ix, &appends, toolbar_arg);
+   if toolbar_sizes.is_empty() {
+      toolbar_sizes.extend(inline_move(ix, &appends, toolbar_arg));
+   }
+   let toolbar_size = one("members toolbar append copy", &toolbar_sizes)?;
    if on_click + 16 > button_size {
       return Err(format!(
          "the toolbar button click handler +{on_click:#x} sits past its {button_size:#x} bytes"
@@ -545,7 +547,8 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
          }
       };
       let size = match (step.op, step.native) {
-         (Op::Call(_) | Op::Jump(_), _) if holds(from) => imm(len),
+         (Op::Jump(_), _) if holds(from) => imm(len),
+         _ if flow::calls(step) && holds(from) => imm(len),
          (_, Native::X86(Mnemonic::Movsb)) if holds(6) => imm(1),
          (_, Native::X86(Mnemonic::Movsq)) if holds(6) => imm(1).map(|words| words * 8),
          _ => None,
@@ -555,6 +558,56 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes.sort_unstable();
    sizes.dedup();
    sizes
+}
+
+fn inline_move(ix: &Index<'_>, steps: &[Step], src: Reg) -> Option<usize> {
+   let body = &steps[..steps.iter().position(|step| step.op == Op::Ret)?];
+   let from = holders(ix.isa, body, src);
+   let to = holders(ix.isa, body, ix.isa.slot()?);
+   let mut read = Vec::new();
+   let mut written = Vec::new();
+   for (index, step) in body.iter().enumerate() {
+      let (base, offset, size, store) = match step.op {
+         Op::Load {
+            base, offset, size, ..
+         }
+         | Op::VecLoad {
+            base, offset, size, ..
+         } => (base, offset, usize::from(size), false),
+         Op::LoadPair {
+            base, offset, size, ..
+         }
+         | Op::VecLoadPair {
+            base, offset, size, ..
+         } => (base, offset, 2 * usize::from(size), false),
+         Op::Store {
+            base, offset, size, ..
+         }
+         | Op::VecStore {
+            base, offset, size, ..
+         } => (base, offset, usize::from(size), true),
+         Op::StorePair {
+            base, offset, size, ..
+         }
+         | Op::VecStorePair {
+            base, offset, size, ..
+         } => (base, offset, 2 * usize::from(size), true),
+         _ => continue,
+      };
+      let (held, spans) = if store {
+         (to[index], &mut written)
+      } else {
+         (from[index], &mut read)
+      };
+      if held & 1 << base != 0 {
+         spans.push((usize::try_from(offset).ok()?, size));
+      }
+   }
+   written.sort_unstable();
+   let end = written.iter().try_fold(0, |end, span| {
+      (span.0 == end && read.contains(span)).then_some(end + span.1)
+   })?;
+   (end > 0).then_some(end)
 }
 
 fn flat_calls(func: &Func<'_>) -> Vec<(usize, usize)> {
