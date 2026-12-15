@@ -773,10 +773,20 @@ pub fn client_new(ix: &Index<'_>) -> Found<usize> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Clear {
+   Direct(usize),
+   Handler {
+      get:     Callee,
+      set_at:  usize,
+      call_at: usize,
+   },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuiltinRun {
    pub execute:     Callee,
    pub runner:      Callee,
-   pub clear:       usize,
+   pub clear:       Clear,
    pub result_size: usize,
    pub ok_tag:      Option<u64>,
 }
@@ -858,7 +868,7 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    let (result_size, wrapped) = result_layout(ix, execute)?;
    let mut runners = Vec::new();
    for caller in ix.funcs(ix.call_sites(resolver.start)).iter() {
-      if let Some(clear) = clears(&caller.flat_steps(), resolver.start) {
+      if let Some(clear) = clears(ix, &caller.flat_steps(), resolver.start) {
          runners.push((Callee::of(ix, caller), clear));
       }
    }
@@ -873,7 +883,9 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
       ));
    }
    at_most(ix, runner.func, 6, "runner")?;
-   at_most(ix, *clear, 3, "draft clear")?;
+   if let Clear::Direct(clear) = *clear {
+      at_most(ix, clear, 3, "draft clear")?;
+   }
    Ok(BuiltinRun {
       execute,
       runner: *runner,
@@ -883,38 +895,119 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    })
 }
 
-fn clears(steps: &[Step], resolver: usize) -> Option<usize> {
+fn clears(ix: &Index<'_>, steps: &[Step], resolver: usize) -> Option<Clear> {
    const NEAR: usize = 6;
    let after = steps
       .iter()
       .position(|step| step.op == Op::Call(resolver))?;
-   let steps = &steps[after..];
+   let regs = crate::locate::regs_of(ix, steps);
    let compares = |at: usize, value: u64| {
       steps[at..]
          .iter()
          .take(NEAR)
          .position(|step| matches!(step.op, Op::Cmp { value: seen, .. } if seen == value))
+         .map(|from| at + from)
    };
-   let pickers = steps
-      .iter()
-      .position(|step| matches!(step.op, Op::Cmp { value: PICKERS, .. }))?;
-   let found = steps
-      .iter()
-      .enumerate()
-      .skip(pickers)
-      .filter_map(|(at, step)| {
-         let Op::Call(clear) = step.op else {
-            return None;
-         };
-         let leave = at + 1 + compares(at + 1, LEAVE)?;
-         compares(leave + 1, SCHEDULE)?;
-         Some(clear)
+   let pickers = after
+      + steps[after..]
+         .iter()
+         .position(|step| matches!(step.op, Op::Cmp { value: PICKERS, .. }))?;
+   let mut found = (pickers..steps.len())
+      .filter(|&at| matches!(steps[at].op, Op::Cmp { value: LEAVE, .. }))
+      .filter(|&leave| compares(leave + 1, SCHEDULE).is_some())
+      .filter_map(|leave| {
+         let from = leave.saturating_sub(NEAR).max(pickers);
+         (from..leave)
+            .find_map(|at| {
+               match steps[at].op {
+                  Op::Call(clear) if !dispatches(ix, clear) => Some(Clear::Direct(clear)),
+                  _ => None,
+               }
+            })
+            .or_else(|| clear_handler(ix, steps, &regs, pickers, leave))
       })
       .collect::<Vec<_>>();
+   found.dedup();
    match found.as_slice() {
       [clear] => Some(*clear),
       _ => None,
    }
+}
+
+fn dispatches(ix: &Index<'_>, func: usize) -> bool {
+   const JUMP: usize = 4;
+   ix.function(func)
+      .is_none_or(|func| func.size() <= JUMP && func.calls().is_empty())
+}
+
+fn clear_handler(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[crate::index::flow::Regs],
+   pickers: usize,
+   leave: usize,
+) -> Option<Clear> {
+   const BLOCK: usize = 20;
+   const LARGEST: isize = 0x80;
+   let slot = |at: usize, base: Reg, offset: isize| {
+      match regs[at][usize::from(base)] {
+         crate::index::flow::Val::Stack(slot) => Some(slot + offset),
+         _ => None,
+      }
+   };
+   let (at, get) = (leave.saturating_sub(BLOCK).max(pickers)..leave)
+      .rev()
+      .find_map(|at| {
+         match steps[at].op {
+            Op::Call(get) if !dispatches(ix, get) => Some((at, get)),
+            _ => None,
+         }
+      })?;
+   let get = Callee::of(ix, &ix.func(get).ok()?);
+   let crate::index::flow::Val::Stack(out) = regs[at][usize::from(get.slot(ix).ok()?)] else {
+      return None;
+   };
+   let within = |at: usize, base: Reg, offset: isize| {
+      slot(at, base, offset)
+         .map(|slot| slot - out)
+         .filter(|offset| (0..LARGEST).contains(offset))
+   };
+   let (mut set_at, mut call_at) = (None, None);
+   for at in at + 1..leave {
+      let read = match steps[at].op {
+         Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value: 0,
+         } => {
+            set_at = set_at.or(within(at, base, offset));
+            continue;
+         },
+         Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } => within(at, base, offset),
+         Op::Other => {
+            crate::locate::x86_memory(ix, &steps[at])
+               .filter(|&(.., size)| size == 8)
+               .and_then(|(base, offset, _)| within(at, base, offset))
+         },
+         _ => None,
+      };
+      match (read, set_at) {
+         (Some(read), None) if matches!(steps.get(at + 1)?.op, Op::Branch(_)) => set_at = Some(read),
+         (Some(read), Some(_)) => call_at = call_at.or(Some(read)),
+         _ => {},
+      }
+   }
+   Some(Clear::Handler {
+      get,
+      set_at: usize::try_from(set_at?).ok()?,
+      call_at: usize::try_from(call_at?).ok()?,
+   })
 }
 
 fn result_layout(ix: &Index<'_>, execute: Callee) -> Found<(usize, bool)> {
