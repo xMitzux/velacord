@@ -2,6 +2,13 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Global Badges 0.8.3
+
+- The "Velacord User badge" setting is now off by default. Before, installing the plugin sent your Discord ID to velacord.dev without asking. That was a mistake.
+- Turning the setting off deletes your ID on velacord.dev.
+- While the setting is on, your ID is sent at start and then every 12 hours. Before, it was sent every minute because the time was never saved.
+- velacord.dev no longer stores IDs sent by older versions of the plugin.
+
 ## Beta, Update 9
 
 ### Safer
