@@ -499,6 +499,23 @@ struct VectorMove {
    len:    usize,
 }
 
+fn vector_moves(image: &Image<'_>, step: &Step) -> Vec<VectorMove> {
+   let Some(first) = vector_move(image, step) else {
+      return Vec::new();
+   };
+   match step.native {
+      Native::Arm64(Insn::Other(word)) if word & 0xFF80_0000 == 0xAD00_0000 => {
+         let second = VectorMove {
+            vreg: ((word >> 10) & 31) as usize,
+            offset: first.offset + 16,
+            ..first
+         };
+         vec![first, second]
+      },
+      _ => vec![first],
+   }
+}
+
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_possible_wrap,
@@ -566,7 +583,8 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
             _ if word & 0xFFC0_0000 == 0x3DC0_0000 => (true, scaled, 16),
             _ if word & 0xFFE0_0C00 == 0x3C80_0000 => (false, unscaled, 16),
             _ if word & 0xFFE0_0C00 == 0x3CC0_0000 => (true, unscaled, 16),
-            _ if word & 0xFFC0_0000 == 0xAD00_0000 => (false, pair, 32),
+            _ if word & 0xFFC0_0000 == 0xAD00_0000 => (false, pair, 16),
+            _ if word & 0xFFC0_0000 == 0xAD40_0000 => (true, pair, 16),
             _ => return None,
          };
          Some(VectorMove {
@@ -611,6 +629,7 @@ fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
 fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    const RCX: Reg = 1;
    const RSI: Reg = 6;
+   const HEADER_CHUNK: usize = 16;
    let isa = ix.isa;
    let (Some(req), Some(len), Some(method_arg), Some(url_arg)) =
       (isa.arg(1), isa.arg(2), isa.slot_arg(1), isa.slot_arg(2))
@@ -626,8 +645,10 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    walk.set(req, Some(Held::Field(0)));
    walk.set(isa.sp(), Some(Held::Frame(0)));
    let mut last_call = None;
+   let mut header_chunks = HashSet::new();
    let mut method_url = None;
    let mut dispatches = Vec::new();
+   let mut compared = HashMap::new();
    for (at, step) in steps.iter().enumerate() {
       let copies_headers = |from: Reg, count: Reg, unit: u64| {
          walk.reg(from) == Some(Held::Field(0))
@@ -647,6 +668,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       }
       if flow::calls(step) {
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
+         header_chunks.clear();
          if !flow::probes_stack(isa, steps, at) {
             walk.call(isa);
          }
@@ -661,8 +683,32 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
             }
          }));
       }
-      if let Some(moved) = vector_move(ix.image, step) {
+      for moved in vector_moves(ix.image, step) {
+         if moved.load
+            && moved.len == HEADER_CHUNK
+            && let Some(Held::Field(at)) = walk
+               .reg(moved.base)
+               .and_then(|held| held.offset(moved.offset))
+            && at < HEADER_MAP_SIZE
+            && at.is_multiple_of(HEADER_CHUNK)
+         {
+            header_chunks.insert(at);
+         }
          walk.vector(moved);
+      }
+      if header_chunks.len() == HEADER_MAP_SIZE / HEADER_CHUNK
+         && method_url.is_none()
+         && matches!(last_call, Some((Some(_), Some(_))))
+      {
+         method_url = Some(last_call);
+      }
+      if let Op::Cmp { reg, value } = step.op
+         && let Some(Held::Less(at, by)) = walk.reg(reg)
+      {
+         compared
+            .entry((at, by))
+            .or_insert_with(HashSet::new)
+            .insert(value);
       }
       let niche = walk.niche(ix.image, step);
       walk.step(isa, step);
@@ -676,6 +722,14 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
          "the request call takes {method_url:x?}, not a method and URL"
       ));
    };
+   if dispatches.is_empty() {
+      dispatches.extend(
+         compared
+            .iter()
+            .filter(|(_, values)| values.len() >= 2)
+            .map(|(&tag, _)| tag),
+      );
+   }
    dispatches.sort_unstable();
    dispatches.dedup();
    let [(body, empty_tag)] = dispatches[..] else {
