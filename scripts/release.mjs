@@ -13,6 +13,7 @@ const usage = `Usage: node scripts/release.mjs [options]
   --launcher <file>   phoenix-inject.exe from the release build (${join(target, "release", "phoenix-inject.exe")})
   --plugins <dir>     built plugins with index.json (${join(repo, "web", "plugins")})
   --macos <dir>       folder with libphoenix-macos-arm64.dylib and/or libphoenix-macos-x86_64.dylib
+  --linux <dir>       folder with libphoenix-linux-x86_64.so and/or libphoenix-linux-aarch64.so
   --out <dir>         where dist goes (${join(repo, "dist")})
   --site <dir>        velacord-site checkout, its public/_assets is replaced with the new files
   --tag <tag>         release tag of the binaries (the loader version)
@@ -28,7 +29,7 @@ for (let at = 0; at < args.length; at++) {
       process.exit(0);
    }
    const name = flag.replace(/^--/, "");
-   if (!["loader", "launcher", "plugins", "macos", "out", "site", "tag", "key"].includes(name) || args[at + 1] === undefined) {
+   if (!["loader", "launcher", "plugins", "macos", "linux", "out", "site", "tag", "key"].includes(name) || args[at + 1] === undefined) {
       console.error(`Unknown or incomplete option ${flag}\n\n${usage}`);
       process.exit(1);
    }
@@ -111,7 +112,6 @@ const binaries = new Map([
    ["phoenix-windows-x86_64.dll", dll],
    ["velacord-windows-x86_64.exe", exe],
 ]);
-const macScript = join(repo, "scripts", "velacord-macos.sh");
 let macos = false;
 if (options.macos) {
    for (const arch of ["arm64", "x86_64"]) {
@@ -126,6 +126,21 @@ if (options.macos) {
       macos = true;
    }
    if (!macos) fail(`${options.macos} holds no libphoenix-macos-*.dylib`);
+}
+let linux = false;
+if (options.linux) {
+   for (const arch of ["x86_64", "aarch64"]) {
+      const name = `libphoenix-linux-${arch}.so`;
+      const file = join(options.linux, name);
+      if (!existsSync(file)) continue;
+      const bytes = readFileSync(file);
+      if (!bytes.subarray(0, 5).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2]))) fail(`${file} is not a 64-bit ELF library`);
+      const version = marker(bytes, file);
+      if (version !== loader) fail(`${name} is ${version}, the Windows loader is ${loader}; build both from the same commit`);
+      binaries.set(name, bytes);
+      linux = true;
+   }
+   if (!linux) fail(`${options.linux} holds no libphoenix-linux-*.so`);
 }
 for (const [name, bytes] of binaries) {
    if (bytes.length > LIMIT) fail(`${name} is ${bytes.length} bytes, over the ${LIMIT} byte download limit`);
@@ -163,17 +178,19 @@ writeFileSync(join(site, "plugins", "index.json"), JSON.stringify(listed, null, 
 
 const launcher_crcs = { "velacord-windows-x86_64.exe": crc32(exe) };
 sha256["velacord-windows-x86_64.exe"] = sha(exe);
-if (macos) {
-   const script = need(macScript, "velacord-macos.sh");
-   copyFileSync(macScript, join(site, "plugins", "velacord-macos.sh"));
-   launcher_crcs["velacord-macos.sh"] = crc32(script);
-   sha256["velacord-macos.sh"] = sha(script);
+const scripts = [...(macos ? ["velacord-macos.sh"] : []), ...(linux ? ["velacord-linux.sh", "install-discord.sh"] : [])];
+for (const name of scripts) {
+   const script = need(join(repo, "scripts", name), name);
+   if (script.includes(13)) fail(`${name} has Windows line endings, no shell would run it`);
+   writeFileSync(join(site, "plugins", name), script);
+   launcher_crcs[name] = crc32(script);
+   sha256[name] = sha(script);
 }
 
 const loader_crcs = {};
 for (const [name, bytes] of binaries) {
    writeFileSync(join(out, "binaries", name), bytes);
-   if (name.endsWith(".dll") || name.endsWith(".dylib")) loader_crcs[name] = crc32(bytes);
+   if (/\.(?:dll|dylib|so)$/.test(name)) loader_crcs[name] = crc32(bytes);
    sha256[name] = sha(bytes);
 }
 writeFileSync(join(out, "binaries", "SHA256SUMS.txt"), [...binaries].map(([name, bytes]) => `${sha(bytes)}  ${name}\n`).join(""));
