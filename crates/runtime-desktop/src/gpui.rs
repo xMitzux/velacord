@@ -641,7 +641,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),
          Action::RefreshCatalog => {
-            update::fetch_catalog();
+            update::refresh_catalog();
             phoenix_runtime::repos::fetch_all(true);
          },
          Action::AddRepository => open_add_repository(),
@@ -761,6 +761,7 @@ fn announce_install(
       Ok(installed) => {
          log::info!("velacord settings: {installed}");
          phoenix_ui_desktop::toast(&installed.to_string());
+         crate::settings::refresh();
       },
       Err(phoenix_runtime::Error::Declined { .. }) => {},
       Err(err) => {

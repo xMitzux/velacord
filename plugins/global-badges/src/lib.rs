@@ -924,7 +924,7 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.5", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
+#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.6", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();
@@ -982,6 +982,8 @@ impl Plugin for GlobalBadges {
             redraw(current_user());
             if !options.velacord_user {
                say_goodbye().await;
+            } else if let Some(me) = current_user() {
+               say_hello(me.to_string()).await;
             }
          },
          _ => {},

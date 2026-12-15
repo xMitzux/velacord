@@ -1565,6 +1565,7 @@ impl Platform for Desktop {
    fn plugins_changed(&self) {
       looks::follow_theme_plugins();
       backdrop::check_soon();
+      settings::refresh();
    }
 
    fn backdrop_changed(&self) {

@@ -9,6 +9,9 @@ All notable changes to Velacord. Versions are named after their build date.
 - Every new Discord version is now checked automatically, and an update only goes out after that check has passed.
 
 ### Fixed
+- A plugin you install or turn on now shows up right away. Before, the plugin page kept showing the old state until something else refreshed it, for example a check for updates.
+- If the plugin list does not load the first time, Velacord tries again by itself. The Refresh button now really loads the list again.
+- **Global Badges:** if you turn on your own Velacord badge, velacord.dev knows right away instead of up to a minute later. The badge is still off until you turn it on.
 - **VolumeBooster:** the volume you set for a person stays where you put it. Before, the slider jumped back when you opened the menu again and the person could suddenly be far too loud.
 - **VolumeBooster:** the slider in the menu shows the real percentage and simply goes further. It now goes up to 300% by default, and up to 1000% if you change it in the plugin's settings. 300% is really three times as loud, before it was louder than it said.
 - **VolumeBooster** now remembers boosted volumes after a restart, and a quieter volume always wins over a remembered louder one.

@@ -570,7 +570,7 @@ fn dispatch(req: &Request) -> Reply {
       },
       ("GET", "/catalog") => catalog_state(),
       ("POST", "/catalog/refresh") => {
-         update::fetch_catalog();
+         update::refresh_catalog();
          ok_json(&Done::Started)
       },
       ("POST", "/catalog/install") => catalog_install(body),

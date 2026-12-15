@@ -18,6 +18,7 @@ use std::{
       PoisonError,
    },
    thread,
+   time::Duration,
 };
 
 use crate::{
@@ -376,6 +377,12 @@ pub enum Catalog {
    Failed(String),
 }
 
+const CATALOG_WAITS: [Duration; 3] = [
+   Duration::from_secs(2),
+   Duration::from_secs(5),
+   Duration::from_secs(15),
+];
+
 static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
 static FOUND: Mutex<Option<Update>> = Mutex::new(None);
 static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
@@ -483,6 +490,36 @@ pub fn catalog() -> Catalog {
       .clone()
 }
 
+pub fn refresh_catalog() {
+   {
+      let mut catalog = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
+      if matches!(*catalog, Catalog::Loaded(_)) {
+         *catalog = Catalog::Unfetched;
+      }
+   }
+   fetch_catalog();
+}
+
+fn load_catalog() -> Result<Vec<Listed>, String> {
+   crate::fetch::get(&format!("{}plugins/index.json", assets()))
+      .map_err(|err| err.to_string())
+      .and_then(|body| serde_json::from_slice(&body).map_err(|err| err.to_string()))
+}
+
+fn with_retries<T>(
+   waits: &[Duration],
+   mut load: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+   let mut result = load();
+   for wait in waits {
+      let Err(err) = &result else { break };
+      log::info!("plugin list: {err}, trying again");
+      thread::sleep(*wait);
+      result = load();
+   }
+   result
+}
+
 pub fn fetch_catalog() {
    {
       let mut catalog = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
@@ -492,11 +529,7 @@ pub fn fetch_catalog() {
       *catalog = Catalog::Loading;
    }
    thread::spawn(|| {
-      let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
-         .map_err(|err| err.to_string())
-         .and_then(|body| {
-            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
-         });
+      let fetched = with_retries(&CATALOG_WAITS, load_catalog);
       *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
          Ok(listed) => Catalog::Loaded(listed),
          Err(err) => {
@@ -811,6 +844,7 @@ pub fn check_and_notify() {
 }
 
 pub fn check_now() {
+   fetch_catalog();
    if test_build() {
       crate::toast("This is a test build, so updates are off");
       return;
@@ -1259,6 +1293,28 @@ mod tests {
    };
 
    use super::*;
+
+   #[test]
+   fn the_plugin_list_is_tried_again_until_it_loads() {
+      let waits = [Duration::ZERO; 3];
+      let mut tries = 0;
+      let loaded = with_retries(&waits, || {
+         tries += 1;
+         if tries < 3 {
+            Err("offline".to_owned())
+         } else {
+            Ok(tries)
+         }
+      });
+      assert_eq!(loaded, Ok(3));
+      let mut failed = 0;
+      let result: Result<(), String> = with_retries(&waits, || {
+         failed += 1;
+         Err("offline".to_owned())
+      });
+      assert!(result.is_err());
+      assert_eq!(failed, 4);
+   }
 
    #[test]
    fn reads_the_loaders_kept_for_dropped_discord_builds() {
