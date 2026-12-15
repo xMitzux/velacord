@@ -231,19 +231,24 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
 
    let loads = |steps: &[Step], message: Reg| {
       let mut loads = Vec::new();
-      flow::follow(ix.isa, &without_restores(ix.isa, steps), message, |step, holds| {
-         if let Op::Load {
-            base,
-            offset,
-            size: 8,
-            ..
-         } = step.op
-            && holds(base)
-            && ID.contains(&offset)
-         {
-            loads.push(offset);
-         }
-      });
+      flow::follow(
+         ix.isa,
+         &without_restores(ix.isa, steps),
+         message,
+         |step, holds| {
+            if let Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            } = step.op
+               && holds(base)
+               && ID.contains(&offset)
+            {
+               loads.push(offset);
+            }
+         },
+      );
       loads
    };
    let block = &flat[..flat.len().min(BLOCK)];
@@ -251,9 +256,11 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let mut entry = func.start;
    let mut config = (0, config);
    let mut message_id = match edited {
-      Some(id) => loads(block, message)
-         .into_iter()
-         .find(|&offset| offset == id),
+      Some(id) => {
+         loads(block, message)
+            .into_iter()
+            .find(|&offset| offset == id)
+      },
       None => loads(head, message).first().copied(),
    };
    if message_id.is_none()
@@ -327,22 +334,26 @@ fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Cap
       .iter()
       .position(|step| step.op == Op::Call(inner.start))?;
    let parked = |reg: Reg| {
-      code[..call].iter().zip(&regs).enumerate().find_map(|(at, (step, regs))| {
-         let Op::Store {
-            value: Value::Reg(value),
-            base,
-            offset,
-            size: 8,
-         } = step.op
-         else {
-            return None;
-         };
-         let untouched = code[..at].iter().all(|step| step.writes & 1 << reg == 0);
-         match regs[usize::from(base)] {
-            flow::Val::Stack(slot) if value == reg && untouched => Some(slot + offset),
-            _ => None,
-         }
-      })
+      code[..call]
+         .iter()
+         .zip(&regs)
+         .enumerate()
+         .find_map(|(at, (step, regs))| {
+            let Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } = step.op
+            else {
+               return None;
+            };
+            let untouched = code[..at].iter().all(|step| step.writes & 1 << reg == 0);
+            match regs[usize::from(base)] {
+               flow::Val::Stack(slot) if value == reg && untouched => Some(slot + offset),
+               _ => None,
+            }
+         })
    };
    let (message, config) = (parked(first)?, parked(second)?);
    let slot = message.min(config);

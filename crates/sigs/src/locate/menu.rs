@@ -80,7 +80,12 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
       let known = ix
          .text(KNOWN_SUBMENU)
          .into_iter()
-         .flat_map(|key| ix.flat_loaders(key..key + 1).iter().copied().collect::<Vec<_>>())
+         .flat_map(|key| {
+            ix.flat_loaders(key..key + 1)
+               .iter()
+               .copied()
+               .collect::<Vec<_>>()
+         })
          .flat_map(|menu| menu.calls())
          .collect::<Vec<_>>();
       let mut named = found
@@ -585,7 +590,10 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
          _ => {},
       }
    });
-   let boxed = message.is_none().then(|| boxed_message(ix, &steps, head.len(), input)).flatten();
+   let boxed = message
+      .is_none()
+      .then(|| boxed_message(ix, &steps, head.len(), input))
+      .flatten();
    if let Some((field, copied, _)) = boxed {
       message = Some(field);
       cloned = Some(copied);
@@ -841,9 +849,13 @@ fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
    };
    let rest = (len - 8) as u64;
    ix.heads(HEAD, |head| {
-      head
-         .iter()
-         .any(|step| step.op == Op::Imm { reg: bytes, value: rest })
+      head.iter().any(|step| {
+         step.op
+            == Op::Imm {
+               reg:   bytes,
+               value: rest,
+            }
+      })
    })
    .iter()
    .filter(|func| func.size() <= PUSH_MAX)
@@ -861,9 +873,9 @@ fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
       else {
          return false;
       };
-      let tag = steps[..reserve].iter().any(|step| {
-         matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == item)
-      });
+      let tag = steps[..reserve]
+         .iter()
+         .any(|step| matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == item));
       let absent = code[..reserve].iter().any(|insn| {
          insn.mnemonic() == Mnemonic::Cmp
             && insn.op1_kind() == OpKind::Immediate8to64
@@ -875,7 +887,12 @@ fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
             && insn.immediate(2) == len as u64
       });
       let tagged = steps[reserve..copy].iter().any(|step| {
-         matches!(step.op, Op::Store { value: Value::Reg(_), offset: -8, size: 8, .. })
+         matches!(step.op, Op::Store {
+            value: Value::Reg(_),
+            offset: -8,
+            size: 8,
+            ..
+         })
       });
       matches!(made[..], [made] if made.step == copy && made.len == len - 8)
          && tag
@@ -1126,7 +1143,13 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
          .iter()
          .take(3)
          .take_while(|step| step.writes & 1 << reg == 0 && !flow::calls(step))
-         .position(|step| step.op == Op::Move { dst: second, src: reg })
+         .position(|step| {
+            step.op
+               == Op::Move {
+                  dst: second,
+                  src: reg,
+               }
+         })
          .is_some_and(|moved| passed_on(at + 1 + moved))
    };
    let mut found = None;

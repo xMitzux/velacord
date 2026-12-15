@@ -2089,21 +2089,22 @@ fn opens_unenforced(ix: &Index<'_>, after: &[Step]) -> Option<(isize, Found<Code
          Op::CmpMem { base, size: 1, value: 0, .. } | Op::Load { base, size: 1, .. } if base == ret
       )
    })?;
-   if after[..at]
-      .iter()
-      .any(|step| {
-         flow::calls(step)
-            || step.writes & 1 << ret != 0
-            || matches!(step.op, Op::Branch(_) | Op::Jump(_))
-      })
-   {
+   if after[..at].iter().any(|step| {
+      flow::calls(step)
+         || step.writes & 1 << ret != 0
+         || matches!(step.op, Op::Branch(_) | Op::Jump(_))
+   }) {
       return None;
    }
    let branch = after.get(at + 1)?;
    let patch = |code: &[u8]| CodePatch::at(ix, branch.at, code);
    match (after[at].op, branch.native) {
       (Op::CmpMem { offset, .. }, Native::X86(Mnemonic::Jne)) => {
-         let code: &[u8] = if branch.len == 2 { &[0xEB] } else { &[0x90, 0xE9] };
+         let code: &[u8] = if branch.len == 2 {
+            &[0xEB]
+         } else {
+            &[0x90, 0xE9]
+         };
          Some((offset, patch(code)))
       },
       (

@@ -73,16 +73,26 @@ fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
    let steps = func.steps();
    let touched = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Load { base, offset, size: 8, .. } | Op::Offset { base, offset, .. } => Some((base, offset)),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            }
+            | Op::Offset { base, offset, .. } => Some((base, offset)),
+            _ => None,
+         }
       })
       .collect::<BTreeSet<_>>();
    steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Atomic { base, offset, .. } => Some((base, offset)),
-         _ => None,
+      .filter_map(|step| {
+         match step.op {
+            Op::Atomic { base, offset, .. } => Some((base, offset)),
+            _ => None,
+         }
       })
       .filter(|&(base, lock)| {
          (LEAST_STATE..MOST_STATE).contains(&lock) && touched.contains(&(base, lock + 8))

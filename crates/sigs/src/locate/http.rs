@@ -1324,9 +1324,8 @@ pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequ
    }
    Ok(PluginRequests {
       extras:           RequestExtras::of(http.request)?,
-      context:          tokio_context(ix).or_else(|why| {
-         inlined_tokio_context(ix).map_err(|inlined| format!("{why}; {inlined}"))
-      })?,
+      context:          tokio_context(ix)
+         .or_else(|why| inlined_tokio_context(ix).map_err(|inlined| format!("{why}; {inlined}")))?,
       response_drop:    response_drop(ix)?,
       transport_vtable: transport_arc(ix, http)?,
       error_built_in:   transport_error(ix)?,
@@ -1350,8 +1349,7 @@ fn inlined_tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
          let regs = regs_of(ix, &steps);
          func.size() <= MOST
             && steps.iter().zip(&regs).any(|(step, regs)| {
-               step.op == Op::Call(setter.start)
-                  && arg_offset(regs[usize::from(passed)]) == Some(0)
+               step.op == Op::Call(setter.start) && arg_offset(regs[usize::from(passed)]) == Some(0)
             })
       })
       .one("try_set_current")?;

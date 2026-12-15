@@ -336,11 +336,12 @@ fn name_site(
          }
          let direct = source(at).filter(|&(_, users)| alone || users == builders.len());
          let passed = direct.map(|found| (child, found)).or_else(|| {
-            (1..4).find_map(|index| {
-               let arg = isa.arg(index)?;
-               Some((arg, made(at, arg)?))
-            })
-            .filter(|&(_, (_, users))| alone || users == builders.len())
+            (1..4)
+               .find_map(|index| {
+                  let arg = isa.arg(index)?;
+                  Some((arg, made(at, arg)?))
+               })
+               .filter(|&(_, (_, users))| alone || users == builders.len())
          });
          let Some((entry, (producer, users))) = passed else {
             continue;
@@ -932,31 +933,35 @@ fn pushed_leaf(ix: &Index<'_>, func: &Func<'_>) -> Option<([usize; 2], u64)> {
    let Val::Stack(leaf) = regs[push][usize::from(leaf_arg)] else {
       return None;
    };
-   let tag = steps[..push].iter().zip(&regs).rev().find_map(|(step, regs)| {
-      let (value, base, offset) = match step.op {
-         Op::Store {
-            value,
-            base,
-            offset,
-            size: 4,
-         } => (value, base, offset),
-         _ => {
-            let (base, offset, size) = clears(ix, step)?;
-            (size == 4).then_some((Value::Imm(0), base, offset))?
-         },
-      };
-      let Val::Stack(slot) = regs[usize::from(base)] else {
-         return None;
-      };
-      if slot + offset != leaf {
-         return None;
-      }
-      if ix.isa.is_zero(value) {
-         Some(0)
-      } else {
-         flow::imm_of(value, regs)
-      }
-   })?;
+   let tag = steps[..push]
+      .iter()
+      .zip(&regs)
+      .rev()
+      .find_map(|(step, regs)| {
+         let (value, base, offset) = match step.op {
+            Op::Store {
+               value,
+               base,
+               offset,
+               size: 4,
+            } => (value, base, offset),
+            _ => {
+               let (base, offset, size) = clears(ix, step)?;
+               (size == 4).then_some((Value::Imm(0), base, offset))?
+            },
+         };
+         let Val::Stack(slot) = regs[usize::from(base)] else {
+            return None;
+         };
+         if slot + offset != leaf {
+            return None;
+         }
+         if ix.isa.is_zero(value) {
+            Some(0)
+         } else {
+            flow::imm_of(value, regs)
+         }
+      })?;
    Some(([unique, children], tag))
 }
 
@@ -1174,7 +1179,10 @@ fn calls_in(steps: &[Step]) -> Vec<(usize, usize)> {
 fn thread_local(ix: &Index<'_>, getter: usize) -> Option<usize> {
    const GETTER_MAX: usize = 0x10;
    let arg = ix.isa.arg(0)?;
-   let getter = ix.func(getter).ok().filter(|func| func.size() <= GETTER_MAX)?;
+   let getter = ix
+      .func(getter)
+      .ok()
+      .filter(|func| func.size() <= GETTER_MAX)?;
    let mut slots = getter.flat_steps().into_iter().filter_map(|step| {
       match step.op {
          Op::Addr { reg, target } => Some((reg, target)),
@@ -1281,9 +1289,9 @@ fn scales(ix: &Index<'_>, func: &Func<'_>, callees: [usize; 3], keys: [usize; 2]
       .iter()
       .filter(|insn| insn.mnemonic() == Mnemonic::Mulss)
       .count();
-   let uses_kept = code[calls[1].0..calls[2].0].iter().any(|insn| {
-      insn.mnemonic() == Mnemonic::Mulss && (is_kept(insn, 0) || is_kept(insn, 1))
-   });
+   let uses_kept = code[calls[1].0..calls[2].0]
+      .iter()
+      .any(|insn| insn.mnemonic() == Mnemonic::Mulss && (is_kept(insn, 0) || is_kept(insn, 1)));
    products == 2
       && uses_kept
       && entry
