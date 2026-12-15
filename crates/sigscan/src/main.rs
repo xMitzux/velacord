@@ -90,6 +90,17 @@ fn main() -> misstep::Result<()> {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          check(image, &ix, family, parsed.machine(), macho)
       },
+      Some("only") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         let wanted = args[2..].join(" ");
+         for locator in locate::LOCATORS.iter().filter(|locator| locator.name.contains(&wanted)) {
+            match (locator.run)(&ix) {
+               Ok(detail) => println!("ok    {:<20} {detail}", locator.name),
+               Err(why) => println!("MISS  {:<20} {why}", locator.name),
+            }
+         }
+         Ok(())
+      },
       Some("ops") => {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          let at = addr(2)?;

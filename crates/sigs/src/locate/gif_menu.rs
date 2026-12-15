@@ -33,6 +33,7 @@ pub const ENTRY_CAP: usize = 0x100;
 pub const ICON_CAP: usize = 0x20;
 
 const COPY_LINK: &[u8] = b"gif-picker-copy-link";
+const FAVORITE: &[u8] = b"gif-picker-favorite";
 const RESULT_MENU: &[u8] = b"gif-result-menu";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -140,7 +141,19 @@ fn stores_into(steps: &[Step], regs: &[Regs], range: Range<usize>, base: isize) 
 
 pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
    let [out, first, second, _] = args(ix)?;
-   let (id, build) = loaded_once(ix, COPY_LINK, "GIF picker menu builder")?;
+   let (id, build) = loaded_once(ix, COPY_LINK, "GIF picker menu builder").or_else(|_| {
+      let full = ix.literal(COPY_LINK).and(&ix.literal(FAVORITE));
+      let build = full.one("GIF picker menu builder")?.start;
+      ix.text(COPY_LINK)
+         .into_iter()
+         .find(|&hit| {
+            ix.loads_of(hit..hit + 1)
+               .into_iter()
+               .any(|(site, _)| ix.function(site).is_some_and(|func| func.start == build))
+         })
+         .map(|id| (id, build))
+         .ok_or_else(|| "GIF picker menu builder loads no Copy Link id".to_owned())
+   })?;
    let steps = seeded_steps(ix, ix.func(build)?.flat_steps(), &[(out, 0)]);
    let regs = regs_of(ix, &steps);
    let calls = calls(&steps);

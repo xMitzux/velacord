@@ -234,6 +234,12 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Push {
+   Call(usize),
+   Inline { grow: usize },
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SidebarRows {
    pub sidebar:       usize,
@@ -241,7 +247,7 @@ pub struct SidebarRows {
    pub selected:      usize,
    pub selected_via:  Option<usize>,
    pub selected_call: usize,
-   pub push:          usize,
+   pub push:          Push,
    pub entry_size:    usize,
    pub row:           usize,
    pub click_vtable:  usize,
@@ -256,6 +262,7 @@ pub struct SidebarGroup {
    pub kind:      usize,
    pub separator: u32,
    pub icons:     [u16; 5],
+   pub list_at:   Option<isize>,
 }
 
 pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
@@ -283,10 +290,18 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
       })
       .ok_or("sidebar category constructor not found")?;
 
+   let inline = match rows.push {
+      Push::Call(_) => Vec::new(),
+      Push::Inline { grow } => inline_pushes(ix, &sidebar, &steps, grow, rows.entry_size),
+   };
+   let list_at = match rows.push {
+      Push::Call(_) => None,
+      Push::Inline { .. } => Some(list_from_heading(ix, &sidebar, &steps, heading, &inline)?),
+   };
    let entry_arg = ix.isa.arg(1).ok_or("sidebar push has no entry argument")?;
    let mut stores = HashMap::new();
    let mut separator = None;
-   flow::walk(ix.isa, &steps[..at], |_, step, regs| {
+   flow::walk(ix.isa, &steps[..at], |index, step, regs| {
       match step.op {
          Op::Store {
             value,
@@ -298,11 +313,21 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
                stores.insert(base + offset, flow::imm_of(value, regs));
             }
          },
-         Op::Call(target) if sidebar.through_outlined(target) == Some(rows.push) => {
+         Op::Call(target)
+            if matches!(rows.push, Push::Call(push) if sidebar.through_outlined(target) == Some(push)) =>
+         {
             separator = match regs[usize::from(entry_arg)] {
                Val::Stack(slot) => stores.get(&slot).copied().flatten(),
                _ => None,
             };
+         },
+         Op::Call(_) => {
+            if let Some(push) = inline.iter().find(|push| push.at == index) {
+               separator = push
+                  .entries
+                  .iter()
+                  .find_map(|entry| stores.get(entry).copied().flatten());
+            }
          },
          _ => {},
       }
@@ -324,7 +349,44 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
          "Download",
       ]
       .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
+      list_at,
    })
+}
+
+fn list_from_heading(
+   ix: &Index<'_>,
+   sidebar: &Func<'_>,
+   steps: &[Step],
+   heading: usize,
+   inline: &[InlinePush],
+) -> Found<isize> {
+   const NEAR: usize = 16;
+   let slot = ix.isa.slot().ok_or("no return slot register")?;
+   let regs = crate::locate::regs_of(ix, steps);
+   let mut found = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      if !matches!(step.op, Op::Call(target) if sidebar.through_outlined(target) == Some(heading)) {
+         continue;
+      }
+      let Val::Stack(out) = regs[at][usize::from(slot)] else {
+         return Err(format!("the category at {:#x} is built off the stack", step.at));
+      };
+      let push = inline
+         .iter()
+         .find(|push| push.at > at && push.at - at <= NEAR && push.entries.contains(&out))
+         .ok_or_else(|| format!("the category at {:#x} is not pushed next", step.at))?;
+      let reloads = (at + 1..push.at).any(|at| {
+         matches!(steps[at].op, Op::Load { base, offset, size: 8, .. }
+            if regs[at][usize::from(base)] == Val::Stack(push.list + LIST_LEN - offset))
+      });
+      if !reloads {
+         return Err(format!("the sidebar keeps its length across {:#x}", step.at));
+      }
+      found.push(push.list - out);
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("sidebar list from its categories", &found)
 }
 
 fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize)> {
@@ -400,19 +462,98 @@ fn sidebar_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, Vec<Step>, usiz
       .ok_or_else(|| last.unwrap_or_else(|| "us-logout load matched 0 times".into()))
 }
 
+const LARGEST_ENTRY: usize = 0x200;
+const LIST_LEN: isize = 16;
+
+struct InlinePush {
+   at:      usize,
+   list:    isize,
+   entries: Vec<isize>,
+}
+
+fn inline_pushes(
+   ix: &Index<'_>,
+   sidebar: &Func<'_>,
+   steps: &[Step],
+   grow: usize,
+   entry_size: usize,
+) -> Vec<InlinePush> {
+   const NEAR: usize = 48;
+   let Some(first) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let regs = crate::locate::regs_of(ix, steps);
+   let copies = crate::locate::copies(ix, steps, &regs);
+   let slot = |at: usize, reg: Reg| {
+      match regs[at][usize::from(reg)] {
+         Val::Stack(slot) => Some(slot),
+         _ => None,
+      }
+   };
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| {
+         matches!(step.op, Op::Call(target) if sidebar.through_outlined(target) == Some(grow))
+      })
+      .filter_map(|(at, _)| {
+         let list = slot(at, first)?;
+         let near = at + 1..steps.len().min(at + NEAR);
+         near.clone().find(|&at| {
+            matches!(steps[at].op, Op::Store { base, offset, size: 8, .. }
+               if slot(at, base) == Some(list + LIST_LEN - offset))
+         })?;
+         let entries = copies
+            .iter()
+            .filter(|copy| near.contains(&copy.step) && copy.len == entry_size)
+            .filter_map(|copy| {
+               match copy.src {
+                  Val::Stack(entry) => Some(entry),
+                  _ => None,
+               }
+            })
+            .chain(near.clone().filter_map(|at| {
+               match steps[at].op {
+                  Op::VecLoad { base, offset, .. } => Some(slot(at, base)? + offset),
+                  _ => None,
+               }
+            }))
+            .collect();
+         Some(InlinePush { at, list, entries })
+      })
+      .collect()
+}
+
 pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
    let (sidebar, steps, row, push) = sidebar_render(ix)?;
    let entry_size = ix
       .func(push)?
       .steps()
       .iter()
-      .find_map(|step| {
+      .filter_map(|step| {
          match step.op {
-            Op::Imm { value, .. } if value != u64::MAX - 1 => usize::try_from(value).ok(),
+            Op::Imm { value, .. }
+            | Op::Store {
+               value: Value::Imm(value),
+               ..
+            } => usize::try_from(value).ok().filter(|&size| size <= LARGEST_ENTRY),
             _ => None,
          }
       })
+      .max()
       .ok_or("sidebar entry push copies no fixed size")?;
+   let counts = ix
+      .func(push)?
+      .flat_steps()
+      .iter()
+      .any(|step| matches!(step.op, Op::Store { offset: LIST_LEN, size: 8, .. }));
+   let push = if counts {
+      Push::Call(push)
+   } else if inline_pushes(ix, &sidebar, &steps, push, entry_size).is_empty() {
+      return Err(format!("sidebar entry push {push:#x} adds nothing to its list"));
+   } else {
+      Push::Inline { grow: push }
+   };
    let row_steps = ix.func(row)?.flat_steps();
    let reach = if ix.isa == crate::index::Isa::Aarch64 && ix.image.function_starts.is_none() {
       6
@@ -439,7 +580,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
       .ok_or("Log Out's row stores no click vtable")?;
    if click_offset < 8 || click_offset + 8 > entry_size {
       return Err(format!(
-         "Log Out's click at {click_offset:#x} is outside its row"
+         "Log Out's click at {click_offset:#x} is outside its {entry_size:#x} byte row"
       ));
    }
    let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
@@ -470,6 +611,21 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
          })
       })
       .collect::<Vec<_>>();
+   let selected = if selected.len() > 1 {
+      selected
+         .into_iter()
+         .filter(|&(target, ..)| {
+            ix.func(target).is_ok_and(|func| {
+               func
+                  .flat_steps()
+                  .iter()
+                  .all(|step| !matches!(step.op, Op::Addr { .. } | Op::Global { .. } | Op::Call(_)))
+            })
+         })
+         .collect()
+   } else {
+      selected
+   };
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
    Ok(SidebarRows {
       sidebar: sidebar.start,

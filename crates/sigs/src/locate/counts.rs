@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::{
    Found,
    index::{
@@ -227,26 +229,13 @@ const TAB_WORDS: u8 = 0b1_1111;
 pub const TALLIES: usize = 2;
 
 pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
-   let near = ix
-      .literal(PENDING_TAB)
-      .iter()
-      .flat_map(Func::calls)
-      .collect::<Vec<_>>();
-   let reached = near
-      .iter()
-      .filter_map(|&callee| ix.func(callee).ok())
-      .flat_map(|func| func.calls())
-      .chain(near.iter().copied())
-      .filter_map(|callee| ix.func(callee).ok())
-      .collect::<Vec<_>>();
-   let tallies_by = |sorts: fn(&Func<'_>) -> bool| {
-      let mut sorting = reached
+   const DEPTH: usize = 4;
+   let tallies_by = |level: &[Func<'_>], sorts: fn(&Func<'_>) -> bool| {
+      let sorting = level
          .iter()
          .filter(|func| sorts(func))
          .map(|func| (func.start, filled_words(ix, func)))
          .collect::<Vec<_>>();
-      sorting.sort_unstable();
-      sorting.dedup();
       let widest = if sorting.iter().any(|&(_, words)| words == u8::MAX) {
          u8::MAX
       } else {
@@ -258,10 +247,34 @@ pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
          .map(|(callee, _)| callee)
          .collect::<Vec<_>>()
    };
-   let mut tallies = tallies_by(sorts_relationships);
-   if tallies.is_empty() {
-      tallies = tallies_by(switches_relationships);
+   let mut level = ix
+      .literal(PENDING_TAB)
+      .iter()
+      .chain(ix.literal(b"friends-button-mounted").iter())
+      .chain(ix.module("title_bar_ui.rs").iter())
+      .chain(ix.module("nav/friends.rs").iter())
+      .copied()
+      .collect::<Vec<_>>();
+   let mut seen = level.iter().map(|func| func.start).collect::<HashSet<_>>();
+   let mut tallies = Vec::new();
+   for _ in 0..DEPTH {
+      level = level
+         .iter()
+         .flat_map(Func::calls)
+         .filter(|&callee| seen.insert(callee))
+         .collect::<Vec<_>>()
+         .into_iter()
+         .filter_map(|callee| ix.func(callee).ok())
+         .collect();
+      tallies = tallies_by(&level, sorts_relationships);
+      if tallies.is_empty() {
+         tallies = tallies_by(&level, switches_relationships);
+      }
+      if !tallies.is_empty() {
+         break;
+      }
    }
+   tallies.sort_unstable();
    if tallies.len() > TALLIES {
       return Err(format!(
          "relationship counts matched {} times",

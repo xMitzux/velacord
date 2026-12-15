@@ -20,6 +20,7 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
       Value,
       flow::{
          self,
@@ -102,12 +103,10 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
             let Val::Spilled { slot, bias: 0 } = copy.dest else {
                return None;
             };
-            let Val::Stack(src) = regs[copy.step][6] else {
+            let Val::Stack(src) = copy.src else {
                return None;
             };
-            (saved_out.contains(&slot)
-               && matches!(steps[copy.step].native, Native::X86(Mnemonic::Movsb)))
-            .then_some((copy.len, src))
+            saved_out.contains(&slot).then_some((copy.len, src))
          })
          .collect(),
       "autocomplete return copy",
@@ -201,11 +200,22 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    let field = |i: usize, base: Reg, offset: isize| {
       usize::try_from(arg_offset(regs[i][usize::from(base)])?.checked_add(offset)?).ok()
    };
+   let loads = |before: &[Step], at: usize| {
+      before.iter().enumerate().any(|(j, step)| {
+         matches!(step.op,
+         Op::Load {base, offset, size: 8, ..} if field(j, base, offset) == Some(at))
+      })
+   };
    let mut trigger_field = None;
+   let mut compared: Option<usize> = None;
    let mut query = None;
    for (i, step) in steps.iter().enumerate().skip(1) {
       if trigger_field.is_some() && query.is_none() && flow::calls(step) {
-         query = field(i, prev, 0);
+         query = field(i, prev, 0).or_else(|| {
+            let len = compared?;
+            let ptr = len.checked_sub(8)?;
+            loads(&steps[..i], ptr).then_some(ptr.checked_sub(8)?)
+         });
          query?;
       } else if matches!(step.native, Native::X86(Mnemonic::Cmp | Mnemonic::Imul)) {
          let code = ix.image.read(step.at, usize::from(step.len))?;
@@ -214,15 +224,19 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
             && ins.op0_kind() == OpKind::Memory
             && ins.memory_index() == Register::None
             && ins.op1_kind() == OpKind::Register
-            && ins.op1_register().is_gpr32()
-            && ins.op1_register().number() == usize::from(trigger)
             && query.is_none()
          {
-            trigger_field = field(
+            let read = field(
                i,
                Reg::try_from(ins.memory_base().number()).ok()?,
                isize::try_from(ins.memory_displacement64().cast_signed()).ok()?,
             );
+            let with = ins.op1_register();
+            if with.is_gpr32() && with.number() == usize::from(trigger) {
+               trigger_field = read;
+            } else if with.is_gpr64() && trigger_field.is_some() {
+               compared = read;
+            }
          } else if ins.mnemonic() == Mnemonic::Imul
             && query.is_some()
             && ins.op_count() == 3
@@ -234,10 +248,7 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
             };
             let len = usize::try_from(arg_offset(Val::Stack(slot))?).ok()?;
             let ptr = len.checked_sub(8)?;
-            if !steps[..i].iter().enumerate().any(|(j, step)| {
-               matches!(step.op,
-               Op::Load {base, offset, size: 8, ..} if field(j, base, offset) == Some(ptr))
-            }) {
+            if !loads(&steps[..i], ptr) {
                return None;
             }
             return Some((
@@ -393,13 +404,40 @@ fn first_arg(ix: &Index<'_>) -> Option<Register> {
    GPR.get(usize::from(ix.isa.arg(0)?)).copied()
 }
 
-fn passed(ix: &Index<'_>, start: usize, arg: Register) -> Option<Vec<(isize, usize)>> {
+struct Passed {
+   at:      isize,
+   target:  usize,
+   guarded: bool,
+}
+
+fn guard(
+   code: &[Instruction],
+   index: usize,
+   regs: &HashMap<Register, isize>,
+) -> Option<(isize, usize)> {
+   let cmp = code.get(index.checked_sub(1)?)?;
+   let base = cmp.memory_base();
+   let skipped = compares_niche(cmp, base, cmp.memory_displacement64());
+   let field = isize::try_from(cmp.memory_displacement64().cast_signed()).ok()?;
+   let at = regs.get(&base)?.checked_add(field)?;
+   let target = target_of(&code[index])?;
+   let forward = code[index + 1..]
+      .iter()
+      .any(|insn| insn.ip() == target as u64);
+   (skipped && forward && code[index].mnemonic() == Mnemonic::Je).then_some((at, target))
+}
+
+fn passed(ix: &Index<'_>, start: usize, arg: Register) -> Option<Vec<Passed>> {
    let code = code_of(ix, start, MAX_DROP)?;
    let end = start + ix.function(start)?.size();
    let mut regs = HashMap::from([(arg, 0isize)]);
    let mut slots = HashMap::<(Register, u64), isize>::new();
    let mut out = Vec::new();
-   for insn in &code {
+   let mut open = None::<(isize, usize)>;
+   for (index, insn) in code.iter().enumerate() {
+      if open.is_some_and(|(_, until)| insn.ip() == until as u64) {
+         open = None;
+      }
       let full = |reg: Register| reg.full_register();
       let dst = (insn.op_count() > 0 && insn.op0_kind() == OpKind::Register)
          .then(|| full(insn.op0_register()));
@@ -413,9 +451,18 @@ fn passed(ix: &Index<'_>, start: usize, arg: Register) -> Option<Vec<(isize, usi
                return None;
             }
             if let Some(&at) = regs.get(&arg) {
-               out.push((at, target));
+               let guarded = match open {
+                  Some((field, _)) if field == at => true,
+                  Some(_) => return None,
+                  None => false,
+               };
+               out.push(Passed {
+                  at,
+                  target,
+                  guarded,
+               });
             }
-            if insn.mnemonic() == Mnemonic::Jmp {
+            if insn.mnemonic() == Mnemonic::Jmp && open.is_none() {
                return Some(out);
             }
             for reg in VOLATILE {
@@ -438,6 +485,8 @@ fn passed(ix: &Index<'_>, start: usize, arg: Register) -> Option<Vec<(isize, usi
                None => slots.remove(&key),
             };
          },
+         Mnemonic::Cmp if insn.op0_kind() == OpKind::Memory => {},
+         Mnemonic::Je if open.is_none() => open = Some(guard(&code, index, &regs)?),
          _ if insn.op0_kind() == OpKind::Memory => {
             if simple_mem {
                slots.remove(&(insn.memory_base(), insn.memory_displacement64()));
@@ -557,23 +606,31 @@ struct Dropped {
 }
 
 fn item_layout(ix: &Index<'_>, drop: usize, arg: Register, size: usize) -> Option<Dropped> {
+   const NESTED_TAG: usize = size_of::<u64>();
    let calls = passed(ix, drop, arg)?;
    let mut strings = Vec::new();
    let mut options = Vec::new();
    let mut nested = Vec::new();
    let mut string = None;
    let mut same = |found: usize| *string.get_or_insert(found) == found;
-   for &(_, target) in &calls {
-      if let Some(inner) = option_drop(ix, target, arg).or_else(|| nested_drop(ix, target, arg)) {
-         if !same(inner) {
-            return None;
-         }
+   for call in &calls {
+      let inner = if call.guarded {
+         Some(call.target)
+      } else {
+         option_drop(ix, call.target, arg).or_else(|| nested_drop(ix, call.target, arg))
+      };
+      if inner.is_some_and(|inner| !same(inner)) {
+         return None;
       }
    }
    let string = string?;
-   for (at, target) in calls {
-      let at = usize::try_from(at).ok()?;
-      if target == string {
+   let mut guarded = Vec::new();
+   for call in calls {
+      let at = usize::try_from(call.at).ok()?;
+      let target = call.target;
+      if target == string && call.guarded {
+         guarded.push(at);
+      } else if target == string {
          strings.push(at);
       } else if option_drop(ix, target, arg) == Some(string) {
          options.push(at);
@@ -581,6 +638,15 @@ fn item_layout(ix: &Index<'_>, drop: usize, arg: Register, size: usize) -> Optio
          nested.push(at);
       } else {
          return None;
+      }
+   }
+   guarded.sort_unstable();
+   for at in guarded {
+      let follows = strings.iter().chain(&options).any(|&known| known + STRING == at);
+      if follows {
+         options.push(at);
+      } else {
+         nested.push(at.checked_sub(NESTED_TAG)?);
       }
    }
    if strings.len() != 2 || options.is_empty() || nested.len() > 1 {
@@ -613,12 +679,20 @@ fn item_drop(ix: &Index<'_>, build: &Func<'_>, arg: Register, size: usize) -> Fo
       let mut next = Vec::new();
       for func in layer.iter().filter_map(|&at| ix.function(at)) {
          if let Some(code) = code_of(ix, func.start, MAX_DROP) {
-            let lea = code.iter().any(|insn| {
-               insn.mnemonic() == Mnemonic::Lea
-                  && insn.memory_index() == Register::None
-                  && usize::try_from(insn.memory_displacement64()).ok() == Some(size)
+            let steps_over = code.iter().any(|insn| {
+               match insn.mnemonic() {
+                  Mnemonic::Lea => {
+                     insn.memory_index() == Register::None
+                        && usize::try_from(insn.memory_displacement64()).ok() == Some(size)
+                  },
+                  Mnemonic::Add => {
+                     insn.op1_kind() == OpKind::Immediate32to64
+                        && usize::try_from(insn.immediate(1)).ok() == Some(size)
+                  },
+                  _ => false,
+               }
             });
-            if lea {
+            if steps_over {
                strided.extend(
                   code
                      .iter()

@@ -1,59 +1,40 @@
+use std::collections::BTreeSet;
+
 use crate::{
    Found,
    index::{
       Func,
-      Funcs,
       Index,
       Isa,
-      op::{
-         Native,
-         Op,
-      },
+      op::Native,
    },
+   one,
 };
 
 pub fn play(ix: &Index<'_>) -> Found<usize> {
+   const FILE: &[u8] = b"\x07sounds/\xC0\x04.mp3\0";
    let notify = ix
       .literal(b"notification sound: playing")
       .one("notification sound")?;
-   let notify = if ix.outlined(notify.start, 12).is_some() {
-      notify.callers().one("notification sound's caller")?
-   } else {
-      notify
-   };
-   let mut found = Vec::new();
-   for callee in notify.calls() {
-      let Ok(thunk) = ix.func(callee) else {
-         continue;
-      };
-      if let Some(inner) = through_thunk(ix, &thunk)
-         && !found.contains(&inner)
-      {
-         found.push(inner);
-      }
-   }
-   for step in notify.steps() {
-      let Op::Call(target) = step.op else {
-         continue;
-      };
-      let Some(Op::Jump(inner)) = ix.outlined(target, 12).and_then(|stub| Some(stub.last()?.op))
-      else {
-         continue;
-      };
-      if !found.contains(&inner) && plays(ix, inner, target, Func::callers) {
-         found.push(inner);
-      }
-   }
-   match found[..] {
-      [inner] => Ok(inner),
-      [] => Err(format!("{notify:?} passes no volume to a sound player")),
-      _ => {
-         Err(format!(
-            "{notify:?} passes a volume to {} sound players",
-            found.len()
-         ))
-      },
-   }
+   let near = [notify.start]
+      .into_iter()
+      .chain(notify.calls())
+      .chain(notify.callers().iter().map(|caller| caller.start))
+      .filter_map(|at| ix.func(at).ok())
+      .flat_map(|func| func.calls())
+      .collect::<BTreeSet<_>>();
+   let players = ix
+      .funcs(
+         ix.text(FILE)
+            .into_iter()
+            .flat_map(|file| ix.loads_of(file..file + 1))
+            .map(|(site, _)| site),
+      )
+      .iter()
+      .filter(|func| near.contains(&func.start) && volume(ix, func) == Volume::Saved)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   one("sound player that keeps its volume", &players)
 }
 
 const fn volume_register(isa: Isa) -> u8 {
@@ -68,48 +49,6 @@ enum Volume {
    Untouched,
    Saved,
    Clobbered,
-}
-
-fn through_thunk(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
-   const MOST: usize = 0x80;
-   if thunk.size() > MOST || volume(ix, thunk) != Volume::Untouched {
-      return None;
-   }
-   let calls = thunk
-      .flat_steps()
-      .into_iter()
-      .filter_map(|step| {
-         if let Op::Call(callee) = step.op {
-            Some(callee)
-         } else {
-            None
-         }
-      })
-      .collect::<Vec<_>>();
-   let [inner] = calls[..] else {
-      return None;
-   };
-   plays(ix, inner, thunk.start, Func::flat_callers).then_some(inner)
-}
-
-fn plays<'ix>(
-   ix: &'ix Index<'ix>,
-   player: usize,
-   caller: usize,
-   callers: impl Fn(&Func<'ix>) -> Funcs<'ix>,
-) -> bool {
-   let Ok(player) = ix.func(player) else {
-      return false;
-   };
-   if volume(ix, &player) != Volume::Saved {
-      return false;
-   }
-   let callers = callers(&player);
-   let callers = callers.iter().collect::<Vec<_>>();
-   let [first, second] = callers[..] else {
-      return false;
-   };
-   first.start == caller || second.start == caller
 }
 
 const HEAD: usize = 64;

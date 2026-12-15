@@ -197,7 +197,7 @@ impl fmt::Display for Staff {
 pub fn staff(ix: &Index<'_>) -> Found<Staff> {
    let mut headers = HashMap::new();
    let mut votes = BTreeMap::<isize, Vec<Func<'_>>>::new();
-   for func in ix.source("ops/experiments.rs") {
+   for func in ix.module("ops/experiments.rs") {
       let steps = func.steps();
       for tag in pairs(ix, &steps, &reads(ix, &steps), &mut headers) {
          votes.entry(tag).or_default().push(func);

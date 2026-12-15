@@ -156,10 +156,22 @@ fn args(ix: &Index<'_>, render: &crate::index::Func<'_>) -> Found<usize> {
    let Some(&(_, (store, reg))) = slots.last() else {
       return Err("the caller passes no stack argument".to_owned());
    };
-   let loaded = steps[from..store]
-      .iter()
-      .rposition(|step| step.writes & 1 << reg != 0)
-      .map(|write| steps[from + write].op);
+   let writes = |range: &[Step]| {
+      range
+         .iter()
+         .filter(|step| step.writes & 1 << reg != 0 && step.op != Op::Other)
+         .map(|step| step.op)
+         .collect::<Vec<_>>()
+   };
+   let loaded = match writes(&steps[from..store])[..] {
+      [.., last] => Some(last),
+      [] => {
+         match writes(&steps[..from])[..] {
+            [only] => Some(only),
+            _ => None,
+         }
+      },
+   };
    match loaded {
       Some(Op::Load {
          offset: 0,

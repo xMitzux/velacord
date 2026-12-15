@@ -1288,7 +1288,10 @@ pub const LOCATORS: &[Locator] = &[
                   (None, _) => Err(err),
                }
             })?,
-            hookable(ix, rows.push)?
+            match rows.push {
+               settings::Push::Call(push) => hookable(ix, push)?,
+               settings::Push::Inline { .. } => "rows put in by hand".to_owned(),
+            }
          ))
       },
    },

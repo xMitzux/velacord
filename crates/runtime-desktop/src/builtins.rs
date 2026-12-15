@@ -42,6 +42,7 @@ use phoenix_sigs::locate::commands::{
    BuiltinCode,
    BuiltinLookup,
    BuiltinRun,
+   Clear,
    BuiltinSections,
    BuiltinTable,
    CHOICE_INTEGER,
@@ -76,6 +77,69 @@ type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
 type RunnerFn = unsafe extern "C" fn(Word, Word, *const u8, usize, Word, Word) -> Word;
 type ClearFn = unsafe extern "C" fn(Word, Word, Word) -> Word;
+type HandlersFn = unsafe extern "C" fn(*mut usize, usize) -> Word;
+
+const HANDLER_WORDS: usize = 64;
+
+#[derive(Clone, Copy)]
+enum ClearDraft {
+   Direct(ClearFn),
+   Handler {
+      get:     HandlersFn,
+      set_at:  usize,
+      call_at: usize,
+   },
+}
+
+impl ClearDraft {
+   fn of(clear: Clear) -> Result<Self, String> {
+      match clear {
+         Clear::Direct(func) => {
+            Ok(Self::Direct(unsafe { std::mem::transmute::<usize, ClearFn>(func) }))
+         },
+         Clear::Handler {
+            get,
+            set_at,
+            call_at,
+         } => {
+            let fits = |at: usize| at.is_multiple_of(WORD) && at / WORD < HANDLER_WORDS;
+            if !fits(set_at) || !fits(call_at) {
+               return Err(format!("the draft handler sits at {set_at:#x} and {call_at:#x}"));
+            }
+            let func = if get.slot_x8 {
+               crate::sret_wrap(get.func).map_err(|err| err.to_string())?
+            } else {
+               get.func
+            };
+            Ok(Self::Handler {
+               get: unsafe { std::mem::transmute::<usize, HandlersFn>(func) },
+               set_at: set_at / WORD,
+               call_at: call_at / WORD,
+            })
+         },
+      }
+   }
+
+   unsafe fn run(self, ui: Word, draft: Word, cx: Word) {
+      match self {
+         Self::Direct(clear) => {
+            unsafe { clear(ui, draft, cx) };
+         },
+         Self::Handler {
+            get,
+            set_at,
+            call_at,
+         } => {
+            let mut handlers = [0_usize; HANDLER_WORDS];
+            unsafe { get(handlers.as_mut_ptr(), *(cx.assume_init() as *const usize)) };
+            if handlers[set_at] != 0 && handlers[call_at] != 0 {
+               let clear = unsafe { std::mem::transmute::<usize, ClearFn>(handlers[call_at]) };
+               unsafe { clear(ui, draft, cx) };
+            }
+         },
+      }
+   }
+}
 type NameFn = unsafe fn(*const u8) -> Pair;
 type TypedFn = unsafe fn(*mut u8) -> Pair;
 type ListFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word, Word) -> *mut u8;
@@ -161,7 +225,7 @@ struct State {
    layout:   Option<OptionLayout>,
    sections: Option<BuiltinSections>,
    convert:  ConvertFn,
-   clear:    ClearFn,
+   clear:    ClearDraft,
    ok_tag:   Option<usize>,
    shrug:    String,
 }
@@ -224,6 +288,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       Ok(convert) => convert,
       Err(err) => return off(&err),
    };
+   let clear = match ClearDraft::of(run.clear) {
+      Ok(clear) => clear,
+      Err(err) => return off(&err),
+   };
    if let Err(why) = fits(&table, &code, &run, layout.as_ref(), choices.as_ref()) {
       return off(&why);
    }
@@ -247,7 +315,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = STATE.set(State {
       table,
       code,
-      clear: unsafe { std::mem::transmute::<usize, ClearFn>(run.clear) },
+      clear,
       choices,
       layout,
       sections,
@@ -1630,7 +1698,7 @@ unsafe extern "C" fn runner(
    if CLEAR.replace(false)
       && let Some(state) = STATE.get()
    {
-      unsafe { (state.clear)(ui, draft, cx) };
+      unsafe { state.clear.run(ui, draft, cx) };
    }
    ran
 }
@@ -2104,7 +2172,7 @@ mod tests {
       let run = BuiltinRun {
          execute:     callee,
          runner:      callee,
-         clear:       0,
+         clear:       Clear::Direct(0),
          result_size: 0x38,
          ok_tag:      None,
       };
