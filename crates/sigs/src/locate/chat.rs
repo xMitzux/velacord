@@ -223,7 +223,10 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
       case = Some(target);
    }
    let block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
-   let ret = block.iter().take(8).position(|step| step.op == Op::Ret)?;
+   let ret = block
+      .iter()
+      .take(8)
+      .position(|step| matches!(step.op, Op::Ret | Op::Jump(_)))?;
    let regs = crate::locate::regs_of(ix, &block[..=ret]);
    let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) = (regs[ret][0], regs[ret][2]) else {
       return None;
