@@ -75,7 +75,8 @@ struct AnimalPics;
    grants: [http],
    settings: Options,
    description: "Adds /cat, /dog and /fox, which send a random cute animal picture",
-   version: "1.0.0",
+   warning: "Asks thecatapi.com, dog.ceo or randomfox.ca for a picture each time you use /cat, /dog or /fox",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for AnimalPics {

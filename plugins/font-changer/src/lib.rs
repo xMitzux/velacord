@@ -123,7 +123,11 @@ async fn search(slot: &str, query: &str) {
          font.clone()
       },
    };
-   let _ = storage::set(slot, &quoted(&font));
+   if let Err(err) = storage::set(slot, &quoted(&font)) {
+      write(Level::Warn, &format!("saving {slot}: {}", err.name()));
+      toast("Could not save the font");
+      return;
+   }
    show_fonts();
 }
 
@@ -205,7 +209,7 @@ struct FontChanger;
    platform: ["android", "desktop"],
    grants: [],
    description: "Change Discord's fonts on desktop or import a font on Android",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "Velacord",
 )]
 impl Plugin for FontChanger {

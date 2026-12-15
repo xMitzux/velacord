@@ -137,7 +137,7 @@ struct Uwuify;
    grants: [messages],
    settings: Options,
    description: "Turns text into cute uwu speak with /uwu, and can uwuify everything you send if you switch it on",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for Uwuify {

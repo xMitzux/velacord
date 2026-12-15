@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn protected(word: &str) -> bool {
    word.contains("://")
       || word.starts_with('<')

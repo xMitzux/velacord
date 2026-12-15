@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::velacord::plugin::{
    http::{
       FetchError,
@@ -67,25 +65,4 @@ pub async fn get_json(url: &str) -> Result<Value, Failure> {
       write(Level::Warn, &format!("fetching {url}: not json"));
       Failure::Broken
    })
-}
-
-pub fn encode(text: &str) -> String {
-   text
-      .bytes()
-      .map(|byte| {
-         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            char::from(byte).to_string()
-         } else {
-            format!("%{byte:02X}")
-         }
-      })
-      .collect()
-}
-
-pub fn field(value: &Value, key: &str) -> Option<String> {
-   value
-      .get(key)?
-      .text()
-      .map(|text| text.trim().to_owned())
-      .filter(|text| !text.is_empty())
 }

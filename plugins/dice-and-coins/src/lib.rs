@@ -194,7 +194,7 @@ struct DiceAndCoins;
    grants: [],
    settings: Options,
    description: "Adds /roll, /flip, /choose and /8ball for dice, coin flips, random picks and fortune answers in any chat",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for DiceAndCoins {

@@ -240,7 +240,8 @@ fn remember(theme: &Theme, css: &str) {
       storage::set(ACTIVE_NAME, &theme.name.to_json()),
       storage::set(ACTIVE_ID, &theme.id.to_json()),
    ];
-   if saved.iter().any(Result::is_err) {
+   if let Some(err) = saved.into_iter().find_map(Result::err) {
+      write(Level::Warn, &format!("theme-library: saving the theme: {}", err.name()));
       toast("The theme is on, but it couldn't be saved for next time");
    }
 }
@@ -543,7 +544,8 @@ struct ThemeLibrary;
    platform: "desktop",
    grants: [http],
    description: "Lets you browse community themes and turn one on with a click, also with /themes",
-   version: "1.1.1",
+   warning: "When you open it, loads the theme list and pictures from an outside theme website. Using a theme downloads it from there and can load parts of it from other websites",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for ThemeLibrary {

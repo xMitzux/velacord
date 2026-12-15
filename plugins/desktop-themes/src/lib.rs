@@ -123,8 +123,8 @@ struct DesktopThemes;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Live .theme.css themes on Desktop Phoenix",
-   version: "0.2.0",
+   description: "Colors Discord with a built-in theme or your own .theme.css file (Desktop)",
+   version: "0.2.1",
    author: "Velacord",
 )]
 impl Plugin for DesktopThemes {

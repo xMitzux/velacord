@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub fn protected(word: &str) -> bool {
    word.contains("://")
       || word.starts_with('<')
@@ -79,9 +77,5 @@ impl Dice {
 
    pub fn below(&mut self, limit: u64) -> u64 {
       if limit == 0 { 0 } else { self.next() % limit }
-   }
-
-   pub fn chance(&mut self, one_in: u64) -> bool {
-      self.below(one_in) == 0
    }
 }

@@ -285,7 +285,7 @@ struct TextEffects;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Adds /fx for fun text effects like mOcKiNg case, clapping, upside down, zalgo, emoji letters and Morse code",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for TextEffects {

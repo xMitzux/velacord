@@ -492,7 +492,8 @@ struct SpotifyControls;
    tags: Hook,
    grants: [discord_read, http],
    description: "Shows what you are playing on Spotify above your account panel, with buttons to control it",
-   version: "1.0.1",
+   warning: "Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for SpotifyControls {

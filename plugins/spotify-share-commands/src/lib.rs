@@ -164,7 +164,8 @@ struct SpotifyShareCommands;
    grants: [discord_read, http],
    tags: Hook,
    description: "Shares the Spotify song, album or artist you are listening to with /track, /album and /artist",
-   version: "1.0.0",
+   warning: "Asks Spotify what you are playing when you use a command, through the Spotify account connected to Discord",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SpotifyShareCommands {

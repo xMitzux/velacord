@@ -14,6 +14,10 @@ use velacord::plugin::{
    entities::Body,
    host::current_user,
    json::Value,
+   log::{
+      Level,
+      write,
+   },
    storage,
    ui::notify,
 };
@@ -137,7 +141,9 @@ fn announce(quests: &[Value], me: u64) {
          new.push(entry);
       }
    }
-   let _ = storage::set(&key, &current.to_json());
+   if let Err(err) = storage::set(&key, &current.to_json()) {
+      write(Level::Warn, &format!("questify: known quests not saved: {}", err.name()));
+   }
    if first || !Options::load().notify {
       return;
    }
@@ -150,7 +156,7 @@ struct Questify;
    settings: Options,
    grants: [discord_write],
    description: "Notifies you of new and finished quests and hides the ones you don't want for good",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]

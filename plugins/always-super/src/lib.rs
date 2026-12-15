@@ -258,7 +258,9 @@ fn warn_once() {
       return;
    }
    toast("Always super needs Nitro: Discord sends super reactions only from Nitro accounts");
-   let _ = storage::set(&key, "true");
+   if let Err(err) = storage::set(&key, "true") {
+      write(Level::Warn, &format!("saving {key}: {}", err.name()));
+   }
 }
 
 fn super_path(path: &str) -> String {
@@ -300,7 +302,7 @@ struct AlwaysSuper;
    settings: Options,
    grants: [discord_write, gateway],
    description: "Sends every reaction you add as a super reaction",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

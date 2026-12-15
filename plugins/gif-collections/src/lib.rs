@@ -531,7 +531,8 @@ struct GifCollections;
 #[velacord_sdk::plugin(
    grants: [discord_write, http],
    description: "Lets you sort GIFs into your own named collections and send them from the GIF picker",
-   version: "1.1.1",
+   warning: "Opening your collections can load the GIFs straight from the site they are on, like Tenor or Giphy",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
    platform: "desktop",

@@ -277,7 +277,8 @@ struct SongLink;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Opens a song link from Spotify, Apple Music, YouTube Music and more on the music service you use",
-   version: "1.1.0",
+   warning: "Sends the song link to song.link when you click the menu row, and opens the music service you pick in your browser",
+   version: "1.1.1",
    author: "Velacord",
 )]
 impl Plugin for SongLink {
