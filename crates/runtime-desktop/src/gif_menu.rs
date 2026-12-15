@@ -43,7 +43,7 @@ use crate::{
    },
 };
 
-type BuildFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type BuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 type CloneFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 type ItemNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const SharedString) -> *mut u8;
 type WithIconFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
@@ -176,10 +176,10 @@ pub fn removed(action: u64) {
    ACTIVE.store(!rows.is_empty(), Ordering::Release);
 }
 
-unsafe extern "C" fn build(out: *mut u8, url: *const u8) -> *mut u8 {
+unsafe extern "C" fn build(out: *mut u8, url: *const u8, app: usize) -> *mut u8 {
    let wanted = ACTIVE.load(Ordering::Acquire) && !url.is_null() && !out.is_null();
    let url_text = wanted.then(|| unsafe { text_at(url) }).flatten();
-   let ret = unsafe { BUILD.wait()(out, url) };
+   let ret = unsafe { BUILD.wait()(out, url, app) };
    if let (Some(url), Some(menu)) = (url_text, MENU.get()) {
       let _ = std::panic::catch_unwind(|| append(menu, out, &url));
    }
