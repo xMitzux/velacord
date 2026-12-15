@@ -3,6 +3,7 @@ use iced_x86::{
    DecoderOptions,
    Instruction,
    Mnemonic,
+   OpKind,
    Register,
 };
 
@@ -11,6 +12,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
    },
 };
 
@@ -25,6 +27,10 @@ pub struct VoiceVolume {
    pub keys_to_slider:    usize,
    pub keys_to_volume:    usize,
    pub dragged_to_volume: usize,
+   pub picked_to_volume:  usize,
+   pub keep_user:         usize,
+   pub kept_user:         usize,
+   pub kept_volume:       usize,
    pub user_volume:       usize,
    pub stream_volume:     usize,
    pub set_volume:        usize,
@@ -113,6 +119,7 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
       .find(|&(site, _)| site > dragged_to_volume)
       .map(|(_, callee)| callee)
       .ok_or("the slider drag stores no volume")?;
+   let picked = picked(ix, to_volume, set_volume, [drag.start, keys_func.start])?;
    let volumes_of = ix
       .function(set_volume)
       .and_then(|func| func.calls_at().first().map(|&(_, callee)| callee))
@@ -124,11 +131,123 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
       keys_to_slider,
       keys_to_volume,
       dragged_to_volume,
+      picked_to_volume: picked.to_volume,
+      keep_user: picked.keep,
+      kept_user: picked.user,
+      kept_volume: picked.volume,
       user_volume,
       stream_volume,
       set_volume,
       volumes_of,
    })
+}
+
+struct Picked {
+   to_volume: usize,
+   keep:      usize,
+   user:      usize,
+   volume:    usize,
+}
+
+fn picked(ix: &Index<'_>, to_volume: usize, set_volume: usize, known: [usize; 2]) -> Found<Picked> {
+   let found = ix
+      .call_sites(to_volume)
+      .into_iter()
+      .filter_map(|site| {
+         let func = ix.function(site)?;
+         let sets = func.calls_at().into_iter().any(|(at, callee)| at > site && callee == set_volume);
+         (!known.contains(&func.start) && sets).then_some((site, func))
+      })
+      .collect::<Vec<_>>();
+   let (site, func) = match &found[..] {
+      [one] => one,
+      _ => return Err(format!("{} volume menu sliders", found.len())),
+   };
+   let code = decode(ix, *site, func.end);
+   let set = code
+      .iter()
+      .position(|insn| insn.is_call_near() && insn.near_branch_target() == set_volume as u64)
+      .ok_or("the volume menu slider sets no stream volume")?;
+   let third = if win64(ix) { Register::R8 } else { Register::RDX };
+   let user = code[..set]
+      .iter()
+      .rev()
+      .find(|insn| insn.mnemonic() == Mnemonic::Mov && insn.op0_register() == third)
+      .filter(|insn| insn.op1_kind() == OpKind::Memory)
+      .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
+      .ok_or("the volume menu slider names no user")?;
+   let keeps = (0..code.len())
+      .filter_map(|at| {
+         let load = &code[at];
+         if load.mnemonic() != Mnemonic::Mov
+            || load.op1_kind() != OpKind::Memory
+            || (load.memory_base(), load.memory_displacement64()) != user
+            || load.op0_register() == third
+         {
+            return None;
+         }
+         let rest = &code[at + 1..];
+         let call = rest.iter().position(|insn| insn.is_call_near())?;
+         let stores = &rest[..call];
+         let kept = stores.iter().find(|insn| {
+            insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_kind() == OpKind::Memory
+               && insn.op1_register() == load.op0_register()
+         })?;
+         let volume = stores.iter().find(|insn| {
+            matches!(insn.mnemonic(), Mnemonic::Movss | Mnemonic::Movd)
+               && insn.op0_kind() == OpKind::Memory
+               && insn.memory_base() == kept.memory_base()
+         })?;
+         Some((rest[call].ip() as usize, kept, volume))
+      })
+      .collect::<Vec<_>>();
+   let (keep, kept, volume) = match &keeps[..] {
+      [one] => *one,
+      _ => return Err(format!("the volume menu slider keeps {} user volumes", keeps.len())),
+   };
+   let change = change_at(&code, keep, win64(ix)).ok_or("the kept user volume is not passed on")?;
+   let offset = |insn: &Instruction| {
+      let start = if kept.memory_base() == change.0 { change.1 } else { 0 };
+      usize::try_from(insn.memory_displacement64().wrapping_sub(start)).ok().filter(|&at| at < 0x40)
+   };
+   Ok(Picked {
+      to_volume: *site,
+      keep,
+      user: offset(kept).ok_or("the kept user is outside of the change")?,
+      volume: offset(volume).ok_or("the kept volume is outside of the change")?,
+   })
+}
+
+fn win64(ix: &Index<'_>) -> bool {
+   matches!(ix.isa, Isa::X86_64 { win64: true })
+}
+
+fn change_at(code: &[Instruction], keep: usize, win64: bool) -> Option<(Register, u64)> {
+   let call = code.iter().position(|insn| insn.ip() as usize == keep)?;
+   let before = &code[..call];
+   let passed = if win64 {
+      before
+         .iter()
+         .rev()
+         .take(12)
+         .find(|insn| {
+            insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_kind() == OpKind::Memory
+               && insn.memory_base() == Register::RSP
+               && insn.memory_displacement64() == 0x20
+         })?
+         .op1_register()
+   } else {
+      Register::R8
+   };
+   before
+      .iter()
+      .rev()
+      .take(24)
+      .find(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == passed)
+      .filter(|_| passed != Register::None)
+      .map(|insn| (insn.memory_base(), insn.memory_displacement64()))
 }
 
 fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
