@@ -1854,14 +1854,17 @@ fn choice_number(ix: &Index<'_>, choices: &BuiltinChoices) -> Found<u64> {
       false
    });
    match found[..] {
-      [(_, 1)] => Ok(CHOICE_INTEGER + 1),
-      [(func, highest)] => {
+      [] => Err("no choice value serializer".to_owned()),
+      [(_, highest), ref rest @ ..] if rest.iter().any(|&(_, other)| other != highest) => {
+         Err(format!("choice value serializers disagree: {found:x?}"))
+      },
+      [(_, 1), ..] => Ok(CHOICE_INTEGER + 1),
+      [(func, highest), ..] => {
          Err(format!(
             "choice values in {func:#x} have {} niche variants",
             highest + 1
          ))
       },
-      _ => Err(format!("{} choice value serializers", found.len())),
    }
 }
 
