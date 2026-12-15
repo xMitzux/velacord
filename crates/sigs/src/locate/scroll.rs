@@ -422,6 +422,9 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
       .collect::<Vec<(isize, (usize, usize, usize))>>();
    drags.sort_unstable();
    drags.dedup();
+   if drags.is_empty() {
+      return inlined_moves(ix);
+   }
    let [(listeners, (hitbox_bounds, position, pressed_button))] = drags[..] else {
       return Err(format!("on_drag_move wrappers disagree: {drags:x?}"));
    };
@@ -461,6 +464,210 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
       left,
       hitbox_bounds,
    })
+}
+
+fn inlined_moves(ix: &Index<'_>) -> Found<MouseMove> {
+   const HEAD: usize = 48;
+   const CALL_SLOT: usize = 5;
+   let vec = arg(ix, 0)?;
+   let grows = |steps: &[Step]| {
+      steps.windows(2).enumerate().find_map(|(at, pair)| {
+         let (
+            Op::Offset {
+               reg,
+               base,
+               offset: listeners,
+            },
+            Op::Call(grow),
+         ) = (pair[0].op, pair[1].op)
+         else {
+            return None;
+         };
+         (reg == vec
+            && base != vec
+            && LISTENERS.contains(&listeners)
+            && steps[..at].iter().any(|step| {
+               matches!(step.op, Op::Load { base: from, offset, size: 8, .. }
+                  if from == base && offset == listeners + 16)
+            }))
+         .then_some((listeners, grow))
+      })
+   };
+   let width = ix.image.pointer_width;
+   let mut drags = Vec::new();
+   let mut others = Vec::new();
+   for func in ix
+      .heads(HEAD, |head| {
+         head
+            .iter()
+            .any(|step| matches!(step.op, Op::Addr { .. }))
+            && grows(head).is_some()
+      })
+      .iter()
+   {
+      let head = func.head(HEAD);
+      let Some((listeners, grow)) = grows(&head) else {
+         continue;
+      };
+      let wrappers = head.iter().filter_map(|step| {
+         let Op::Addr { target, .. } = step.op else {
+            return None;
+         };
+         let wrapper = ix
+            .image
+            .read_usize(target + CALL_SLOT * width)
+            .filter(|&wrapper| ix.image.is_code(wrapper))?;
+         ix.func(wrapper).ok()
+      });
+      for wrapper in wrappers {
+         match drag_wrapper(ix, &wrapper) {
+            Some(layout) => drags.push((listeners, grow, layout, wrapper.start)),
+            None => others.push((listeners, wrapper.start)),
+         }
+      }
+   }
+   let mut layouts = drags
+      .iter()
+      .map(|&(listeners, grow, layout, _)| (listeners, grow, layout))
+      .collect::<Vec<_>>();
+   layouts.sort_unstable();
+   layouts.dedup();
+   let [(listeners, grow, (hitbox_bounds, position, pressed_button))] = layouts[..] else {
+      return Err(format!("inlined on_drag_move wrappers disagree: {layouts:x?}"));
+   };
+   let mut wrappers = drags
+      .into_iter()
+      .map(|(.., wrapper)| wrapper)
+      .chain(
+         others
+            .into_iter()
+            .filter(|&(field, _)| field == listeners)
+            .map(|(_, wrapper)| wrapper),
+      )
+      .collect::<Vec<usize>>();
+   wrappers.sort_unstable();
+   wrappers.dedup();
+   Ok(MouseMove {
+      listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
+      push: pair_push(ix, grow)?,
+      position,
+      pressed_button,
+      left: left_button(ix, &wrappers, pressed_button)?,
+      hitbox_bounds,
+   })
+}
+
+pub(crate) fn pair_push(ix: &Index<'_>, grow: usize) -> Found<usize> {
+   ix.func(grow)?
+      .callers()
+      .filter(|func| func.size() <= SHORT && pushes_pair(ix, func, grow))
+      .iter()
+      .map(|func| func.start)
+      .min()
+      .ok_or_else(|| format!("no function pushes a pointer pair through {grow:#x}"))
+}
+
+fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   let (Some(vec), Some(data), Some(vtable)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2)) else {
+      return false;
+   };
+   let steps = func.steps();
+   let frame = super::message::frame(ix, &steps);
+   let branches = steps
+      .iter()
+      .filter(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
+      .count();
+   if func.calls() != [grow] || branches != 1 {
+      return false;
+   }
+   let [vecs, datas, vtables] = [vec, data, vtable].map(|entry| holders(ix.isa, &steps, entry));
+   let (mut buffer, mut count, mut scaled) = (0_u32, 0_u32, 0_u32);
+   let mut seen = [false; 3];
+   for (at, step) in steps.iter().enumerate() {
+      let Some(insn) = ix
+         .image
+         .read(step.at, usize::from(step.len))
+         .map(|code| Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode())
+      else {
+         return false;
+      };
+      let writes = insn.op_count() > 0
+         && insn.op0_kind() == OpKind::Memory
+         && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push);
+      let base = insn.memory_base();
+      if writes && !(base.is_gpr64() && frame.contains(&u8::try_from(base.number()).unwrap_or(0))) {
+         let held = |masks: &[u32]| {
+            insn.op1_kind() == OpKind::Register
+               && insn.op1_register().is_gpr64()
+               && masks[at] & 1 << insn.op1_register().number() != 0
+         };
+         let pair = base.is_gpr64()
+            && insn.memory_index().is_gpr64()
+            && insn.memory_index_scale() == 1
+            && [
+               (base, insn.memory_index()),
+               (insn.memory_index(), base),
+            ]
+            .into_iter()
+            .any(|(pointer, index)| {
+               buffer & 1 << pointer.number() != 0 && scaled & 1 << index.number() != 0
+            });
+         match insn.memory_displacement64() {
+            0 if pair && !seen[0] && held(&datas) => seen[0] = true,
+            8 if pair && !seen[1] && held(&vtables) => seen[1] = true,
+            16 if !seen[2]
+               && insn.memory_index() == Register::None
+               && base.is_gpr64()
+               && vecs[at] & 1 << base.number() != 0 =>
+            {
+               seen[2] = true;
+            },
+            _ => return false,
+         }
+      }
+      let (counted, shifted) = match step.op {
+         Op::Move { src, .. } => (count & 1 << src != 0, scaled & 1 << src != 0),
+         _ => (false, false),
+      };
+      let grown = insn.op0_kind() == OpKind::Register
+         && insn.op0_register().is_gpr64()
+         && insn.mnemonic() == Mnemonic::Shl
+         && insn.op1_kind() == OpKind::Immediate8
+         && insn.immediate8() == 4
+         && count & 1 << insn.op0_register().number() != 0;
+      for held in [&mut buffer, &mut count, &mut scaled] {
+         *held &= !step.writes;
+         if matches!(step.op, Op::Call(_)) {
+            *held &= !ix.isa.caller_saved();
+         }
+      }
+      match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if vecs[at] & 1 << base != 0 => {
+            match offset {
+               8 => buffer |= 1 << reg,
+               16 => count |= 1 << reg,
+               _ => {},
+            }
+         },
+         Op::Move { dst, .. } if counted => count |= 1 << dst,
+         Op::Move { dst, .. } if shifted => scaled |= 1 << dst,
+         _ if grown => scaled |= 1 << insn.op0_register().number(),
+         _ => {},
+      }
+   }
+   seen == [true; 3]
 }
 
 fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usize)> {
