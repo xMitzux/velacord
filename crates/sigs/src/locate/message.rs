@@ -54,8 +54,9 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    let (mut row, mut message, mut inlined) = (None, None, None);
    for helper in helpers.iter() {
       let steps = helper.flat_steps();
-      let id = formatted(ix, &steps, &templates)
-         .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
+      let Some(id) = formatted(ix, &steps, &templates) else {
+         continue;
+      };
       match (rc_deref(ix, &steps), row) {
          (Some(path), None) => {
             row = Some((id, path));
@@ -214,10 +215,11 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
       loaders
          .filter(|func| {
-            func
-               .callers()
+            let callers = func.callers();
+            callers
                .iter()
-               .all(|caller| !starts.contains(&caller.start))
+               .chain(callers.callers().iter())
+               .all(|caller| caller.start == func.start || !starts.contains(&caller.start))
          })
          .one("message body builder")?
    };
