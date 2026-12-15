@@ -1847,6 +1847,8 @@ impl http::Host for Guest {
    }
 }
 
+const STAY: &str = "x-velacord-no-redirect";
+
 impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
    async fn fetch(
       accessor: &Accessor<T, Self>,
@@ -1865,15 +1867,23 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          http::Method::Patch => "PATCH",
          http::Method::Delete => "DELETE",
       };
+      let mut headers = request.headers;
+      let given = headers.len();
+      headers.retain(|(name, _)| !name.eq_ignore_ascii_case(STAY));
+      let stay = headers.len() != given;
       let fetch = crate::fetch::Request {
-         url:     request.url,
-         method:  method.to_owned(),
-         headers: request.headers,
+         url: request.url,
+         method: method.to_owned(),
+         headers,
          body:    request.body,
          follow_redirects: false,
       };
       let sent = off_thread(&plugin, move || {
-         crate::fetch::send_within(fetch, |url| permissions.fetch(url))
+         if stay {
+            crate::fetch::send(&fetch)
+         } else {
+            crate::fetch::send_within(fetch, |url| permissions.fetch(url))
+         }
       })
          .await
          .ok_or_else(|| http::FetchError::Network("no thread".to_owned()))?;
