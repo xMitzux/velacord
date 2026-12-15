@@ -578,7 +578,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .filter_map(|pair| (pair[0].1 == with_icon).then_some(pair[1].1));
    let vec_push = most_common(after_icon, 3)
       .filter(|&callee| ix.func(callee).is_ok_and(|push| copies_item(ix, &push)))
-      .or_else(|| inlined_push(ix, &steps, &regs, with_icon))
+      .or_else(|| inlined_push(ix, &steps, &regs, Some(with_icon), 3).map(|(push, _)| push))
       .ok_or("Vec<MenuItem>::push not found")?;
    let push = ix.func(vec_push)?;
    let push_steps = push.flat_steps();
@@ -704,31 +704,31 @@ fn inlined_push(
    ix: &Index<'_>,
    steps: &[Step],
    regs: &[Regs],
-   with_icon: usize,
-) -> Option<usize> {
+   after: Option<usize>,
+   least: usize,
+) -> Option<(usize, usize)> {
    const PUSH_MAX: usize = 0x80;
    let calls = call_steps(steps);
    let copied = copies(ix, steps, regs);
-   let grown = calls.windows(3).filter_map(|trio| {
-      let [(_, icon), (_, grow), (copy, _)] = [trio[0], trio[1], trio[2]];
-      let copy = copied
-         .iter()
-         .find(|made| made.step == copy && made.len >= ITEM_MIN)?;
-      (icon == with_icon && !matches!(copy.dest, Val::Stack(_))).then_some((grow, copy.len))
-   });
-   let grown = grown.collect::<Vec<_>>();
-   let grow = most_common(grown.iter().map(|&(grow, _)| grow), 3)?;
-   let mut lens = grown
-      .iter()
-      .filter(|&&(callee, _)| callee == grow)
-      .map(|&(_, len)| len)
+   let grown = calls
+      .windows(2)
+      .enumerate()
+      .filter_map(|(index, pair)| {
+         let [(_, grow), (copy, _)] = [pair[0], pair[1]];
+         let copy = copied
+            .iter()
+            .find(|made| made.step == copy && made.len >= ITEM_MIN)?;
+         let before = index.checked_sub(1).map(|index| calls[index].1);
+         (after.is_none_or(|after| before == Some(after)) && !matches!(copy.dest, Val::Stack(_)))
+            .then_some((grow, copy.len))
+      })
+      .filter(|&(grow, len)| grows(ix, grow, len))
       .collect::<Vec<_>>();
-   lens.sort_unstable();
-   lens.dedup();
-   let &[len] = &lens[..] else {
-      return None;
-   };
-   let pushes = ix
+   let grow = most_common(grown.iter().map(|&(grow, _)| grow), least)?;
+   let len = grown
+      .iter()
+      .find_map(|&(callee, len)| (callee == grow).then_some(len))?;
+   let mut pushes = ix
       .func(grow)
       .ok()?
       .callers()
@@ -738,17 +738,97 @@ fn inlined_push(
          let steps = func.steps();
          let made = copies(ix, &steps, &regs_of(ix, &steps));
          let calls = call_steps(&steps);
-         matches!(made[..], [copy] if copy.len == len)
+         matches!(made[..], [copy] if copy.len == len && !matches!(copy.src, Val::Stack(_)))
             && calls.first().is_some_and(|&(at, callee)| callee == grow && at < made[0].step)
             && calls.iter().all(|&(at, callee)| callee == grow || at == made[0].step)
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
+   if pushes.is_empty() {
+      pushes = optional_pushes(ix, len);
+   }
    let &first = pushes.first()?;
    pushes
       .iter()
       .all(|&push| super::rows::same_code(ix, first, push))
-      .then_some(first)
+      .then_some((first, len))
+}
+
+#[cfg(desktop_locators)]
+fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
+   use iced_x86::{
+      Mnemonic,
+      OpKind,
+   };
+   const HEAD: usize = 40;
+   const PUSH_MAX: usize = 0xA0;
+   let (Some(item), Some(bytes)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
+      return Vec::new();
+   };
+   let rest = (len - 8) as u64;
+   ix.heads(HEAD, |head| {
+      head
+         .iter()
+         .any(|step| step.op == Op::Imm { reg: bytes, value: rest })
+   })
+   .iter()
+   .filter(|func| func.size() <= PUSH_MAX)
+   .filter(|func| {
+      let steps = func.steps();
+      let calls = call_steps(&steps);
+      let [(reserve, _), (copy, _)] = calls[..] else {
+         return false;
+      };
+      let made = copies(ix, &steps, &regs_of(ix, &steps));
+      let Some(code) = steps
+         .iter()
+         .map(|step| super::rows::decode(ix, step))
+         .collect::<Option<Vec<_>>>()
+      else {
+         return false;
+      };
+      let tag = steps[..reserve].iter().any(|step| {
+         matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == item)
+      });
+      let absent = code[..reserve].iter().any(|insn| {
+         insn.mnemonic() == Mnemonic::Cmp
+            && insn.op1_kind() == OpKind::Immediate8to64
+            && insn.immediate(1).cast_signed() == -2
+      });
+      let strides = code[reserve..copy].iter().any(|insn| {
+         insn.mnemonic() == Mnemonic::Imul
+            && insn.op_count() == 3
+            && insn.immediate(2) == len as u64
+      });
+      let tagged = steps[reserve..copy].iter().any(|step| {
+         matches!(step.op, Op::Store { value: Value::Reg(_), offset: -8, size: 8, .. })
+      });
+      matches!(made[..], [made] if made.step == copy && made.len == len - 8)
+         && tag
+         && absent
+         && strides
+         && tagged
+   })
+   .map(|func| func.start)
+   .collect()
+}
+
+#[cfg(desktop_locators)]
+fn grows(ix: &Index<'_>, func: usize, len: usize) -> bool {
+   const GROW_MAX: usize = 0x80;
+   ix.func(func).is_ok_and(|func| {
+      func.size() <= GROW_MAX
+         && func.steps().iter().any(|step| {
+            match step.op {
+               Op::Imm { value, .. }
+               | Op::Store {
+                  value: Value::Imm(value),
+                  ..
+               } => usize::try_from(value).is_ok_and(|value| value == len),
+               _ => false,
+            }
+         })
+   })
 }
 
 #[cfg(desktop_locators)]
@@ -1214,13 +1294,19 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
    for callee in func.calls() {
       *counts.entry(callee).or_default() += 1;
    }
-   let push = counts
-      .iter()
-      .filter(|&(_, &count)| count >= 8)
-      .max_by_key(|&(_, &count)| count)
-      .map(|(&push, _)| push)
+   let build_steps = func.flat_steps();
+   let inlined = inlined_push(ix, &build_steps, &regs_of(ix, &build_steps), None, 8);
+   let push = inlined
+      .map(|(push, _)| push)
+      .or_else(|| {
+         counts
+            .iter()
+            .filter(|&(_, &count)| count >= 8)
+            .max_by_key(|&(_, &count)| count)
+            .map(|(&push, _)| push)
+      })
       .ok_or("the server menu pushes no rows")?;
-   let size = ix
+   let copied = ix
       .func(push)?
       .head(MENU_HEAD)
       .iter()
@@ -1230,10 +1316,13 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
             _ => None,
          }
          .filter(|size| (0x100..=layout::SCRATCH_CAP).contains(size))
-      })
+      });
+   let size = inlined
+      .map(|(_, size)| size)
+      .or(copied)
       .ok_or("the server menu's push copies no item size")?;
    let rows = menu_rows(ix, build, size)?;
-   let new = item_new(ix, &func.flat_steps(), b"privacy")?;
+   let new = item_new(ix, &build_steps, b"privacy")?;
    let text = ix
       .func(new)?
       .head(16)
