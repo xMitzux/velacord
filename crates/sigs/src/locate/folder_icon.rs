@@ -25,6 +25,7 @@ pub const FOLDER: &[u8] = b"folder";
 const MAX_SOURCE: isize = 0x40;
 const GRID_SITES: usize = 2;
 const WORD_COUNT: isize = 8;
+const ZERO: Reg = 31;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
@@ -531,6 +532,13 @@ fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<IdLayout> {
    let mut named = Vec::new();
    flow::walk(isa, &steps, |index, step, regs| {
       let val = |reg: Reg| regs[usize::from(reg)];
+      let stored = |reg: Reg| {
+         if isa == Isa::Aarch64 && reg == ZERO {
+            Val::Imm(0)
+         } else {
+            val(reg)
+         }
+      };
       match step.op {
          Op::Store {
             value,
@@ -541,7 +549,7 @@ fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<IdLayout> {
             if let Val::Stack(at) = val(base) {
                let (value, reg) = match value {
                   Value::Imm(value) => (Val::Imm(value), None),
-                  Value::Reg(reg) => (val(reg), Some(reg)),
+                  Value::Reg(reg) => (stored(reg), Some(reg)),
                };
                stores.push(StackStore {
                   index,
@@ -550,6 +558,25 @@ fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<IdLayout> {
                   value,
                   reg,
                });
+            }
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               let halves = [offset, offset + isize::from(size)];
+               for (reg, offset) in values.into_iter().zip(halves) {
+                  stores.push(StackStore {
+                     index,
+                     at: at + offset,
+                     size,
+                     value: stored(reg),
+                     reg: Some(reg),
+                  });
+               }
             }
          },
          Op::Load {
