@@ -103,7 +103,8 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
          let steps = func.steps();
          let lock = locks[steps.iter().find_map(touches)?];
          let pushes = steps.iter().any(|step| {
-            matches!(step.op, Op::Store { offset, size: 8, .. } if offset == lock + OBSERVERS_LEN)
+            matches!(step.op, Op::Store { base, offset, size: 8, .. }
+               if base != ix.isa.sp() && offset == lock + OBSERVERS_LEN)
          });
          (pushes && vtables_passed(ix, &func) >= MIN_OBSERVERS).then_some((func.start, lock))
       })
