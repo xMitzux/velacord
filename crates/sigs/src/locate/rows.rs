@@ -129,10 +129,14 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
       member_row_in(ix, func, &anchors, env_arg, id_arg)
    })
-   .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+   .or_else(|err| {
+      name_builder(ix, &anchors, false)
+         .or_else(|_| name_builder(ix, &anchors, true))
+         .map_err(|other| format!("{err}; {other}"))
+   })
 }
 
-fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
+fn name_builder(ix: &Index<'_>, anchors: &[usize], keyed: bool) -> Found<MemberRow> {
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
    let formatters = loaders(ix, anchors);
    let starts = formatters.iter().map(|func| func.start).collect::<Vec<_>>();
@@ -145,7 +149,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
    rows.dedup_by_key(|func| func.start);
    let mut builders = rows
       .iter()
-      .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
+      .flat_map(|row| handed_id(ix, row, anchors, &starts, first, keyed))
       .collect::<Vec<_>>();
    builders.sort_unstable();
    let counts = builders
@@ -253,7 +257,12 @@ fn handed_id(
    anchors: &[usize],
    formatters: &[usize],
    first: Reg,
+   keyed: bool,
 ) -> Vec<usize> {
+   const KEY_REACH: usize = 96;
+   let Some(second) = ix.isa.arg(1) else {
+      return Vec::new();
+   };
    let code = Code::new(ix, row.flat_steps());
    let uses = code
       .steps
@@ -277,6 +286,12 @@ fn handed_id(
          code.stack(at, base, offset)
       })
       .collect::<Vec<_>>();
+   let keys = uses
+      .iter()
+      .filter(|_| keyed)
+      .flat_map(|&used| used.saturating_sub(KEY_REACH)..used)
+      .filter_map(|at| hashed_slot(&code, at, first, second));
+   let ids = ids.into_iter().chain(keys).collect::<Vec<_>>();
    let mut called = code
       .steps
       .iter()
@@ -293,6 +308,25 @@ fn handed_id(
    called.sort_unstable();
    called.dedup();
    called
+}
+
+fn hashed_slot(code: &Code, at: usize, first: Reg, second: Reg) -> Option<isize> {
+   let (reg, base, offset) = load(&code.steps[at])?;
+   let slot = code.stack(at, base, offset)?;
+   let end = code.steps.len().min(at + CALL_REACH);
+   let call = (at + 1..end).find(|&next| callee(&code.steps[next]).is_some())?;
+   if code.regs[call][usize::from(second)] == (Val::Spilled { slot, bias: 0 }) {
+      return Some(slot);
+   }
+   let key = (at + 1..call)
+      .take_while(|&next| next == at + 1 || code.steps[next - 1].writes & 1 << reg == 0)
+      .find_map(|next| {
+         let (value, base, offset) = store(&code.steps[next])?;
+         (value == reg)
+            .then(|| code.stack(next, base, offset))
+            .flatten()
+      })?;
+   (key != slot && code.stack(call, first, 0) == Some(key)).then_some(slot)
 }
 
 fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
