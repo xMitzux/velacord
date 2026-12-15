@@ -590,6 +590,10 @@ fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
             pieces.push((root, from, offset - at, offset, size));
          }
       };
+      let source = |base: Reg, offset: isize| {
+         let (root, by) = derived.get(&base).copied().unwrap_or((base, 0));
+         (root, offset + by)
+      };
       match step.op {
          Op::Move { dst, src } => {
             derived.insert(dst, derived.get(&src).copied().unwrap_or((src, 0)));
@@ -606,7 +610,8 @@ fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
             offset,
             size: 8,
          } => {
-            loaded.insert((false, reg), (base, offset, 8));
+            let (from, at) = source(base, offset);
+            loaded.insert((false, reg), (from, at, 8));
          },
          Op::VecLoad {
             reg,
@@ -614,7 +619,8 @@ fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
             offset,
             size,
          } => {
-            loaded.insert((true, reg), (base, offset, size));
+            let (from, at) = source(base, offset);
+            loaded.insert((true, reg), (from, at, size));
          },
          Op::VecLoadPair {
             regs: [first, second],
@@ -622,8 +628,9 @@ fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
             offset,
             size,
          } => {
-            loaded.insert((true, first), (base, offset, size));
-            loaded.insert((true, second), (base, offset + isize::from(size), size));
+            let (from, at) = source(base, offset);
+            loaded.insert((true, first), (from, at, size));
+            loaded.insert((true, second), (from, at + isize::from(size), size));
          },
          Op::Store {
             value: Value::Reg(value),
