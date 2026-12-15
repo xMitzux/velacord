@@ -120,8 +120,8 @@ fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
 
 fn compared_register(ix: &Index<'_>, step: &Step) -> Option<Reg> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
-   let insn = iced_x86::Decoder::with_ip(64, code, step.at as u64, iced_x86::DecoderOptions::NONE)
-      .decode();
+   let insn =
+      iced_x86::Decoder::with_ip(64, code, step.at as u64, iced_x86::DecoderOptions::NONE).decode();
    [insn.op0_register(), insn.op1_register()]
       .into_iter()
       .find(|register| register.is_gpr64())

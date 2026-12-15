@@ -354,52 +354,52 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
    let callers = ix.func(ctor)?.flat_callers();
    let search = |most: usize, whole: bool| {
       let mut found = callers
-      .iter()
-      .filter_map(|func| {
-         let end = if whole {
-            func.end
-         } else {
-            func
-               .steps()
+         .iter()
+         .filter_map(|func| {
+            let end = if whole {
+               func.end
+            } else {
+               func
+                  .steps()
+                  .iter()
+                  .find(|step| step.op == Op::Ret)
+                  .map_or(func.end, |ret| ret.at + usize::from(ret.len))
+            };
+            if end - func.start > most {
+               return None;
+            }
+            let mut steps = func.flat_steps();
+            truncate_at_ret(&mut steps);
+            let head = &steps[..steps.len().min(HEAD)];
+            let keeps_window = head
                .iter()
-               .find(|step| step.op == Op::Ret)
-               .map_or(func.end, |ret| ret.at + usize::from(ret.len))
-         };
-         if end - func.start > most {
-            return None;
-         }
-         let mut steps = func.flat_steps();
-         truncate_at_ret(&mut steps);
-         let head = &steps[..steps.len().min(HEAD)];
-         let keeps_window = head
-            .iter()
-            .any(|step| matches!(step.op, Op::Move { src, .. } if src == window));
-         if !keeps_window || !bumps(ix, head, app) || reads_third(&steps) {
-            return None;
-         }
-         let calls = steps
-            .iter()
-            .filter_map(|step| {
-               match step.op {
-                  Op::Call(target) => Some(target),
-                  Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
-                  _ => None,
-               }
-            })
-            .collect::<Vec<_>>();
-         let at = calls
-            .iter()
-            .position(|&callee| callee == ctor || callee == inner)?;
-         let entity_downgrade = calls[at.checked_sub(1)?];
-         Some((calls.len(), CxNew {
-            func: func.start,
-            entity_clone: calls[at.checked_sub(3)?],
-            entity_downgrade,
-            weak_drop: *calls.get(at + 1)?,
-            weak_ptr: weak_offset(ix, entity_downgrade)?,
-         }))
-      })
-      .collect::<Vec<_>>();
+               .any(|step| matches!(step.op, Op::Move { src, .. } if src == window));
+            if !keeps_window || !bumps(ix, head, app) || reads_third(&steps) {
+               return None;
+            }
+            let calls = steps
+               .iter()
+               .filter_map(|step| {
+                  match step.op {
+                     Op::Call(target) => Some(target),
+                     Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
+                     _ => None,
+                  }
+               })
+               .collect::<Vec<_>>();
+            let at = calls
+               .iter()
+               .position(|&callee| callee == ctor || callee == inner)?;
+            let entity_downgrade = calls[at.checked_sub(1)?];
+            Some((calls.len(), CxNew {
+               func: func.start,
+               entity_clone: calls[at.checked_sub(3)?],
+               entity_downgrade,
+               weak_drop: *calls.get(at + 1)?,
+               weak_ptr: weak_offset(ix, entity_downgrade)?,
+            }))
+         })
+         .collect::<Vec<_>>();
       found.sort_unstable_by_key(|&(calls, found)| (calls, found.func));
       found.first().map(|&(_, found)| found)
    };
@@ -514,7 +514,12 @@ fn pick_text_get(
 ) -> Found<(usize, SetValue)> {
    let ranked = text_getters(ix, rich);
    match clear_winner("FieldState text_get", ranked.iter().copied(), 2) {
-      Ok(text_get) => Ok((text_get, pick_set_value(ix, rich, text_get, entity_map_get)?)),
+      Ok(text_get) => {
+         Ok((
+            text_get,
+            pick_set_value(ix, rich, text_get, entity_map_get)?,
+         ))
+      },
       Err(err) => {
          let set = ranked
             .into_iter()
@@ -607,7 +612,11 @@ fn pick_set_value(
    let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
       let most = if flat { 0x60 } else { 0x20 };
       let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
-      let steps = if flat { func.flat_steps() } else { func.steps() };
+      let steps = if flat {
+         func.flat_steps()
+      } else {
+         func.steps()
+      };
       let target = steps.iter().find_map(|step| {
          match step.op {
             Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
@@ -620,8 +629,7 @@ fn pick_set_value(
       let (steps, target) = tail(drop, true)?;
       steps.iter().any(releases).then_some(target)
    };
-   let outlined_drop =
-      |drop: usize| releasing(drop).or_else(|| releasing(tail(drop, false)?.1));
+   let outlined_drop = |drop: usize| releasing(drop).or_else(|| releasing(tail(drop, false)?.1));
    let mut found = Vec::new();
    for func in rich {
       let calls = func.calls();
@@ -699,27 +707,32 @@ fn value_arg(ix: &Index<'_>, func: &Func<'_>) -> Option<ValueArg> {
 
    let reads_string = |cx: Reg| {
       let (mut data, mut len, mut app) = (false, false, false);
-      track_args(ix, steps, [ix.isa.arg(1)?, cx], |step, [values, contexts]| {
-         match step.op {
-            Op::Load {
-               base,
-               offset,
-               size: 8,
-               ..
-            } if holds(values, base) => {
-               data |= offset == 8;
-               len |= offset == 16;
-            },
-            Op::LoadPair {
-               base,
-               offset: 8,
-               size: 8,
-               ..
-            } if holds(values, base) => (data, len) = (true, true),
-            _ => {},
-         }
-         app |= app_read(contexts, step);
-      });
+      track_args(
+         ix,
+         steps,
+         [ix.isa.arg(1)?, cx],
+         |step, [values, contexts]| {
+            match step.op {
+               Op::Load {
+                  base,
+                  offset,
+                  size: 8,
+                  ..
+               } if holds(values, base) => {
+                  data |= offset == 8;
+                  len |= offset == 16;
+               },
+               Op::LoadPair {
+                  base,
+                  offset: 8,
+                  size: 8,
+                  ..
+               } if holds(values, base) => (data, len) = (true, true),
+               _ => {},
+            }
+            app |= app_read(contexts, step);
+         },
+      );
       Some(data && len && app)
    };
    if reads_string(ix.isa.arg(3)?)? {

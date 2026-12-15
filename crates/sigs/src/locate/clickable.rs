@@ -67,8 +67,7 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
                .map_err(|called| format!("{plain}; {called}"))
          })
          .or_else(|plain| {
-            element_placement(ix, &into_any, Copy::Simd)
-               .map_err(|simd| format!("{plain}; {simd}"))
+            element_placement(ix, &into_any, Copy::Simd).map_err(|simd| format!("{plain}; {simd}"))
          })
          .map_err(|later| format!("{err}, and {later}"))
    })?;
@@ -553,9 +552,7 @@ fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
       let block = (root, from, distance);
       let end = offset + isize::from(size);
       run = match run {
-         Some((held, start, until)) if held == block && offset == until => {
-            Some((held, start, end))
-         },
+         Some((held, start, until)) if held == block && offset == until => Some((held, start, end)),
          _ => Some((block, offset, end)),
       };
       if let Some((_, start, until)) = run
@@ -565,7 +562,10 @@ fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
       }
    }
    let (start, end) = best?;
-   Some((usize::try_from(start).ok()?, usize::try_from(end - start).ok()?))
+   Some((
+      usize::try_from(start).ok()?,
+      usize::try_from(end - start).ok()?,
+   ))
 }
 
 fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {

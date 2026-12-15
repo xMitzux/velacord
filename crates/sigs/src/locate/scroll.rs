@@ -521,10 +521,7 @@ pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
    let mut others = Vec::new();
    for func in ix
       .heads(HEAD, |head| {
-         head
-            .iter()
-            .any(|step| matches!(step.op, Op::Addr { .. }))
-            && grows(head).is_some()
+         head.iter().any(|step| matches!(step.op, Op::Addr { .. })) && grows(head).is_some()
       })
       .iter()
    {
@@ -556,7 +553,9 @@ pub fn inlined_move(ix: &Index<'_>) -> Found<InlinedMove> {
    layouts.sort_unstable();
    layouts.dedup();
    let [(listeners, grow, (hitbox_bounds, position, pressed_button))] = layouts[..] else {
-      return Err(format!("inlined on_drag_move wrappers disagree: {layouts:x?}"));
+      return Err(format!(
+         "inlined on_drag_move wrappers disagree: {layouts:x?}"
+      ));
    };
    let mut wrappers = drags
       .into_iter()
@@ -681,7 +680,10 @@ fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
       };
       let writes = insn.op_count() > 0
          && insn.op0_kind() == OpKind::Memory
-         && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push);
+         && !matches!(
+            insn.mnemonic(),
+            Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push
+         );
       let base = insn.memory_base();
       if writes && !(base.is_gpr64() && frame.contains(&u8::try_from(base.number()).unwrap_or(0))) {
          let held = |masks: &[u32]| {
@@ -692,14 +694,11 @@ fn pushes_pair(ix: &Index<'_>, func: &Func<'_>, grow: usize) -> bool {
          let pair = base.is_gpr64()
             && insn.memory_index().is_gpr64()
             && insn.memory_index_scale() == 1
-            && [
-               (base, insn.memory_index()),
-               (insn.memory_index(), base),
-            ]
-            .into_iter()
-            .any(|(pointer, index)| {
-               buffer & 1 << pointer.number() != 0 && scaled & 1 << index.number() != 0
-            });
+            && [(base, insn.memory_index()), (insn.memory_index(), base)]
+               .into_iter()
+               .any(|(pointer, index)| {
+                  buffer & 1 << pointer.number() != 0 && scaled & 1 << index.number() != 0
+               });
          match insn.memory_displacement64() {
             0 if pair && !seen[0] && held(&datas) => seen[0] = true,
             8 if pair && !seen[1] && held(&vtables) => seen[1] = true,

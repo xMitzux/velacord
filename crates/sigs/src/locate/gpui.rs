@@ -74,12 +74,24 @@ pub fn hover_style(
       .func(gpui.div_style_mut)?
       .steps()
       .windows(2)
-      .find_map(|pair| match (pair[0].op, pair[1].op) {
-         (
-            Op::Load { reg, base, offset, size: 8 },
-            Op::Load { reg: 0, base: inter, offset: field, size: 8 },
-         ) if base == arg0 && offset == div && reg == inter => Some(field),
-         _ => None,
+      .find_map(|pair| {
+         match (pair[0].op, pair[1].op) {
+            (
+               Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 8,
+               },
+               Op::Load {
+                  reg: 0,
+                  base: inter,
+                  offset: field,
+                  size: 8,
+               },
+            ) if base == arg0 && offset == div && reg == inter => Some(field),
+            _ => None,
+         }
       })
       .ok_or("Div::style_mut no longer reads the base style box")?;
    let mut slots: Vec<_> = ix
@@ -114,22 +126,46 @@ pub fn hover_style(
 }
 
 fn hover_cursor_test(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Option<usize> {
-   use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+   };
 
    let [hover, test, present, base, absent_cursor, absent] = steps else {
       return None;
    };
-   let Op::Load { reg: hover_reg, base: inter, offset: slot, size: 8 } = hover.op else {
+   let Op::Load {
+      reg: hover_reg,
+      base: inter,
+      offset: slot,
+      size: 8,
+   } = hover.op
+   else {
       return None;
    };
-   let Op::Load { reg, base: owner, offset, size: 8 } = base.op else {
+   let Op::Load {
+      reg,
+      base: owner,
+      offset,
+      size: 8,
+   } = base.op
+   else {
       return None;
    };
-   if offset != style || owner != inter || slot == style
+   if offset != style
+      || owner != inter
+      || slot == style
       || !matches!(test.native, Native::X86(Mnemonic::Test))
       || !matches!(present.native, Native::X86(Mnemonic::Jne))
       || present.op != Op::Branch(absent.at + usize::from(absent.len))
-      || absent_cursor.op != (Op::CmpMem { base: reg, offset: cursor, size: 1, value: 0xff })
+      || absent_cursor.op
+         != (Op::CmpMem {
+            base:   reg,
+            offset: cursor,
+            size:   1,
+            value:  0xFF,
+         })
       || !matches!(absent.native, Native::X86(Mnemonic::Je))
    {
       return None;
@@ -143,7 +179,12 @@ fn hover_cursor_test(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize
 
 fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
    let [size, align, copy_len] = [0, 1, 2].map(|arg| ix.isa.arg(arg));
-   let args = |reg: Option<Reg>, value| Op::Imm { reg: reg.unwrap_or(u8::MAX), value };
+   let args = |reg: Option<Reg>, value| {
+      Op::Imm {
+         reg: reg.unwrap_or(u8::MAX),
+         value,
+      }
+   };
    let steps = ix.func(ctor)?.steps();
    let found: Vec<_> = steps
       .windows(3)
@@ -156,7 +197,9 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
             return None;
          }
          let next = &steps[at + 3..steps.len().min(at + 17)];
-         let init = next.iter().position(|step| matches!(step.op, Op::Call(_)))?;
+         let init = next
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)))?;
          let Op::Call(default) = next[init].op else {
             return None;
          };
@@ -166,13 +209,20 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
          if Some(reg) != size {
             return None;
          }
-         let source = Op::Offset { reg: align?, base, offset };
+         let source = Op::Offset {
+            reg: align?,
+            base,
+            offset,
+         };
          let copy = next[init + 1..].iter().position(|step| {
-            matches!(step.op, Op::Call(_)) || matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
+            matches!(step.op, Op::Call(_))
+               || matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
          })?;
          let setup = &next[init + 1..init + 1 + copy];
          (setup.iter().any(|step| step.op == source)
-            && setup.iter().any(|step| step.op == args(copy_len, bytes as u64)))
+            && setup
+               .iter()
+               .any(|step| step.op == args(copy_len, bytes as u64)))
          .then_some(default)
       })
       .collect();
@@ -210,9 +260,11 @@ fn real_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
    let copiers = super::copies(ix, &steps, &regs)
       .into_iter()
       .filter(|copy| copy.len >= LARGE)
-      .filter_map(|copy| match steps[copy.step].op {
-         Op::Call(callee) => Some(callee),
-         _ => None,
+      .filter_map(|copy| {
+         match steps[copy.step].op {
+            Op::Call(callee) => Some(callee),
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
    func
@@ -232,8 +284,24 @@ fn string_slot(ix: &Index<'_>, setter: usize) -> Option<isize> {
       let frame = super::message::frame(ix, &steps);
       steps.iter().enumerate().find_map(|(at, step)| {
          let (reg, base, offset) = match (step.op, step.native) {
-            (Op::Load { reg, base, offset, size: 1 }, _) => (reg, base, offset),
-            (_, Native::Arm64(Insn::Writeback { rt, rn, imm, load: true })) => (rt, rn, imm),
+            (
+               Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 1,
+               },
+               _,
+            ) => (reg, base, offset),
+            (
+               _,
+               Native::Arm64(Insn::Writeback {
+                  rt,
+                  rn,
+                  imm,
+                  load: true,
+               }),
+            ) => (rt, rn, imm),
             _ => return None,
          };
          let none = steps[at + 1..]
@@ -411,7 +479,13 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .windows(4)
       .enumerate()
       .find_map(|(at, calls)| {
-         let &[(before, _), (site, div_new), (_, div_flex), (_, div_flex_col)] = calls else {
+         let &[
+            (before, _),
+            (site, div_new),
+            (_, div_flex),
+            (_, div_flex_col),
+         ] = calls
+         else {
             return None;
          };
          let loc = steps
@@ -834,9 +908,7 @@ pub fn keystroke_dispatch(ix: &Index<'_>) -> Found<KeystrokeDispatch> {
    let (dispatch, drop_event) = match (ix.isa, ix.image.format) {
       (Isa::X86_64 { win64: true }, Format::Pe) => windows_keystroke_dispatch(ix),
       (Isa::X86_64 { win64: false }, Format::Elf) => linux_keystroke_dispatch(ix),
-      (Isa::X86_64 { win64: false } | Isa::Aarch64, Format::MachO) => {
-         macos_keystroke_dispatch(ix)
-      },
+      (Isa::X86_64 { win64: false } | Isa::Aarch64, Format::MachO) => macos_keystroke_dispatch(ix),
       _ => Err("GPUI shortcuts have no locator for this platform".to_owned()),
    }?;
    Ok(KeystrokeDispatch {
@@ -888,10 +960,11 @@ fn windows_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
             || bytes[19..25] != [0x89, 0x8D, 0x40, 0x01, 0, 0]
             || bytes[29..36] != [0x0F, 0x11, 0x85, 0x10, 0x01, 0, 0]
             || bytes[40..47] != [0x48, 0x89, 0x8D, 0x20, 0x01, 0, 0]
-            || bytes[65..84] != [
-               0x66, 0xC7, 0x85, 0x48, 0x01, 0, 0, 0, 0,
-               0xC7, 0x85, 0x08, 0x01, 0, 0, 7, 0, 0, 0,
-            ]
+            || bytes[65..84]
+               != [
+                  0x66, 0xC7, 0x85, 0x48, 0x01, 0, 0, 0, 0, 0xC7, 0x85, 0x08, 0x01, 0, 0, 7, 0, 0,
+                  0,
+               ]
          {
             return false;
          }
@@ -913,23 +986,31 @@ fn linux_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
             continue;
          };
          for (offset, bytes) in code.windows(102).enumerate() {
-            if bytes[..23] != [
-               0x0F, 0xB6, 0x4C, 0x24, 0x4C, 0x88, 0x8C, 0x24, 0x8C, 0, 0, 0,
-               0x8B, 0x4C, 0x24, 0x48, 0x89, 0x8C, 0x24, 0x88, 0, 0, 0,
-            ] || bytes[67..96] != [
-               0x66, 0xC7, 0x84, 0x24, 0x90, 0, 0, 0, 0, 0,
-               0xC7, 0x44, 0x24, 0x50, 7, 0, 0, 0,
-               0x48, 0x8D, 0x74, 0x24, 0x50, 0x4C, 0x89, 0xF7, 0x4C, 0x89, 0xFA,
-            ] {
+            if bytes[..23]
+               != [
+                  0x0F, 0xB6, 0x4C, 0x24, 0x4C, 0x88, 0x8C, 0x24, 0x8C, 0, 0, 0, 0x8B, 0x4C, 0x24,
+                  0x48, 0x89, 0x8C, 0x24, 0x88, 0, 0, 0,
+               ]
+               || bytes[67..96]
+                  != [
+                     0x66, 0xC7, 0x84, 0x24, 0x90, 0, 0, 0, 0, 0, 0xC7, 0x44, 0x24, 0x50, 7, 0, 0,
+                     0, 0x48, 0x8D, 0x74, 0x24, 0x50, 0x4C, 0x89, 0xF7, 0x4C, 0x89, 0xFA,
+                  ]
+            {
                continue;
             }
             let site = caller.start + offset + 96;
-            let Some((_, dispatch)) = caller.calls_at().into_iter().find(|&(at, _)| at == site) else {
+            let Some((_, dispatch)) = caller.calls_at().into_iter().find(|&(at, _)| at == site)
+            else {
                continue;
             };
-            let Ok(dispatch) = ix.func(dispatch) else { continue; };
+            let Ok(dispatch) = ix.func(dispatch) else {
+               continue;
+            };
             for drop_event in dispatch.calls() {
-               if ix.image.read(drop_event, 8) == Some(&[0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7, 0xB9]) {
+               if ix.image.read(drop_event, 8)
+                  == Some(&[0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7, 0xB9])
+               {
                   matches.push((dispatch.start, drop_event));
                }
             }
@@ -940,7 +1021,12 @@ fn linux_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
    matches.dedup();
    match matches.as_slice() {
       [found] => Ok(*found),
-      _ => Err(format!("Linux key dispatch matched {} times", matches.len())),
+      _ => {
+         Err(format!(
+            "Linux key dispatch matched {} times",
+            matches.len()
+         ))
+      },
    }
 }
 
@@ -954,7 +1040,9 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
             continue;
          };
          for (site, dispatch) in caller.calls_at() {
-            let Some(offset) = site.checked_sub(caller.start) else { continue };
+            let Some(offset) = site.checked_sub(caller.start) else {
+               continue;
+            };
             let constructs_key = if arm64 {
                macos_arm64_key_input(code, offset)
             } else {
@@ -963,13 +1051,19 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
             if !constructs_key {
                continue;
             }
-            let Ok(dispatch) = ix.func(dispatch) else { continue };
+            let Ok(dispatch) = ix.func(dispatch) else {
+               continue;
+            };
             for drop_event in dispatch.calls() {
                let signature: &[u8] = if arm64 {
-                  &[0x08, 0x00, 0x40, 0xB9, 0x09, 0x1D, 0x00, 0x51, 0xAA, 0x01, 0x80, 0x52,
-                    0x1F, 0x19, 0x00, 0x71]
+                  &[
+                     0x08, 0x00, 0x40, 0xB9, 0x09, 0x1D, 0x00, 0x51, 0xAA, 0x01, 0x80, 0x52, 0x1F,
+                     0x19, 0x00, 0x71,
+                  ]
                } else {
-                  &[0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7]
+                  &[
+                     0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7,
+                  ]
                };
                if ix.image.read(drop_event, signature.len()) == Some(signature) {
                   found.push((dispatch.start, drop_event));
@@ -988,30 +1082,52 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
 
 fn macos_arm64_key_input(code: &[u8], call: usize) -> bool {
    const WORDS: [u32; 15] = [
-      0xB814_83A9, 0x3940_F3E9, 0x3814_C3A9, 0x3DC0_2EE0, 0x3C80_82C0,
-      0xF940_93E9, 0x3DC0_1BE0, 0x3C82_82C0, 0xA932_A3A9, 0x7815_03BF,
-      0x5280_00E8, 0xB811_03A8, 0xD103_C3A1, 0xAA14_03E0, 0xAA15_03E2,
+      0xB814_83A9,
+      0x3940_F3E9,
+      0x3814_C3A9,
+      0x3DC0_2EE0,
+      0x3C80_82C0,
+      0xF940_93E9,
+      0x3DC0_1BE0,
+      0x3C82_82C0,
+      0xA932_A3A9,
+      0x7815_03BF,
+      0x5280_00E8,
+      0xB811_03A8,
+      0xD103_C3A1,
+      0xAA14_03E0,
+      0xAA15_03E2,
    ];
-   call.checked_sub(WORDS.len() * 4)
+   call
+      .checked_sub(WORDS.len() * 4)
       .and_then(|start| code.get(start..call))
       .is_some_and(|bytes| {
-         bytes.as_chunks::<4>().0.iter().zip(WORDS).all(|(bytes, word)| *bytes == word.to_le_bytes())
+         bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(WORDS)
+            .all(|(bytes, word)| *bytes == word.to_le_bytes())
       })
 }
 
 fn macos_x64_key_input(code: &[u8], call: usize) -> bool {
    const FLAGS_TAG_ARGS: &[u8] = &[
-      0x66, 0xC7, 0x85, 0x20, 0xFF, 0xFF, 0xFF, 0, 0,
-      0xC7, 0x85, 0xE0, 0xFE, 0xFF, 0xFF, 7, 0, 0, 0,
-      0x48, 0x8D, 0xB5, 0xE0, 0xFE, 0xFF, 0xFF, 0x4C, 0x89, 0xF7, 0x4C, 0x89, 0xFA,
+      0x66, 0xC7, 0x85, 0x20, 0xFF, 0xFF, 0xFF, 0, 0, 0xC7, 0x85, 0xE0, 0xFE, 0xFF, 0xFF, 7, 0, 0,
+      0, 0x48, 0x8D, 0xB5, 0xE0, 0xFE, 0xFF, 0xFF, 0x4C, 0x89, 0xF7, 0x4C, 0x89, 0xFA,
    ];
-   const MODIFIERS: &[u8] = &[0x0F, 0xB6, 0x4D, 0xBC, 0x88, 0x8D, 0x1C, 0xFF, 0xFF, 0xFF,
-      0x8B, 0x4D, 0xB8, 0x89, 0x8D, 0x18, 0xFF, 0xFF, 0xFF];
-   call.checked_sub(128)
+   const MODIFIERS: &[u8] = &[
+      0x0F, 0xB6, 0x4D, 0xBC, 0x88, 0x8D, 0x1C, 0xFF, 0xFF, 0xFF, 0x8B, 0x4D, 0xB8, 0x89, 0x8D,
+      0x18, 0xFF, 0xFF, 0xFF,
+   ];
+   call
+      .checked_sub(128)
       .and_then(|start| code.get(start..call))
       .is_some_and(|bytes| {
          bytes.ends_with(FLAGS_TAG_ARGS)
-            && bytes.windows(MODIFIERS.len()).any(|window| window == MODIFIERS)
+            && bytes
+               .windows(MODIFIERS.len())
+               .any(|window| window == MODIFIERS)
       })
 }
 
@@ -1251,7 +1367,9 @@ fn entry_arg(isa: Isa, expr: Expr) -> Option<usize> {
    match expr {
       Expr::Arg(reg) => regs.position(|arg| arg == reg),
       Expr::Field(base, 0, 8) => {
-         let Expr::Stack(offset) = *base else { return None };
+         let Expr::Stack(offset) = *base else {
+            return None;
+         };
          let first = match isa {
             Isa::X86_64 { win64: true } => 0x28,
             Isa::X86_64 { win64: false } => 8,
@@ -1297,7 +1415,8 @@ pub(super) fn argument_spill(
          && let Expr::Stack(base) = regs.get(frame)
       {
          found = unique(
-            regs.spills
+            regs
+               .spills
                .iter()
                .filter(|&(_, value)| *value == Expr::Arg(incoming))
                .filter_map(|(&slot, _)| usize::try_from(slot.checked_sub(base)?).ok()),
@@ -1352,7 +1471,8 @@ pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) 
    let steps = render.flat_steps();
    let steps = &steps[..steps.len().min(160)];
    let slots = [3, 2].into_iter().filter(|&slot| {
-      let (Some(window_in), Some(context_in)) = (slot_expr(ix.isa, slot), slot_expr(ix.isa, slot + 1))
+      let (Some(window_in), Some(context_in)) =
+         (slot_expr(ix.isa, slot), slot_expr(ix.isa, slot + 1))
       else {
          return false;
       };
