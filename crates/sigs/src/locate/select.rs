@@ -6,18 +6,23 @@ use crate::{
       Func,
       Index,
       Op,
+      Step,
    },
    locate::{
+      Copied,
       copies,
       gpui::anchored,
       gpui_layout::handler_store,
       regs_of,
+      settings::Push,
    },
 };
 
 const ANCHOR: &[u8] = b"devtools-krisp-model-override";
 const OPTIONS: usize = 3;
 const BLOB: usize = 0x400;
+const LEN: isize = 0x10;
+const OPTION_LEAST: usize = 0x40;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Select {
@@ -26,7 +31,7 @@ pub struct Select {
    pub value:       usize,
    pub into_any:    usize,
    pub option_new:  usize,
-   pub option_push: usize,
+   pub option_push: Push,
    pub size:        usize,
    pub option_size: usize,
    pub on_change:   usize,
@@ -109,16 +114,26 @@ pub fn select(ix: &Index<'_>) -> Found<Select> {
    for pair in before.windows(2) {
       *pairs.entry((pair[0].1, pair[1].1)).or_default() += 1;
    }
+   let flat = page.flat_steps();
+   let page_regs = regs_of(ix, &flat);
+   let page_copies = copies(ix, &flat, &page_regs);
    let found = pairs
       .into_iter()
       .filter(|&(_, count)| count >= OPTIONS)
       .filter_map(|((option_new, option_push), _)| {
          let steps = ix.func(option_push).ok()?.flat_steps();
+         let counts = steps
+            .iter()
+            .any(|step| matches!(step.op, Op::Store { offset: LEN, size: 8, .. }));
+         if !counts {
+            let size = pushed_inline(&flat, &page_copies, option_push)?;
+            return Some((option_new, Push::Inline { grow: option_push }, size));
+         }
          let regs = regs_of(ix, &steps);
          let [copy] = copies(ix, &steps, &regs)[..] else {
             return None;
          };
-         Some((option_new, option_push, copy.len))
+         (copy.len >= OPTION_LEAST).then_some((option_new, Push::Call(option_push), copy.len))
       })
       .collect::<Vec<_>>();
    let &[(option_new, option_push, option_size)] = &found[..] else {
@@ -136,6 +151,33 @@ pub fn select(ix: &Index<'_>) -> Found<Select> {
       option_size,
       on_change,
    })
+}
+
+fn pushed_inline(steps: &[Step], copies: &[Copied], grow: usize) -> Option<usize> {
+   const REACH: usize = 12;
+   let sizes = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| step.op == Op::Call(grow))
+      .map(|(at, _)| {
+         let copy = copies
+            .iter()
+            .find(|copy| (at + 1..=at + REACH).contains(&copy.step))?;
+         if steps[at + 1..copy.step]
+            .iter()
+            .any(|step| matches!(step.op, Op::Call(_)))
+         {
+            return None;
+         }
+         let counted = steps[copy.step + 1..]
+            .iter()
+            .take(REACH)
+            .any(|step| matches!(step.op, Op::Store { size: 8, .. }));
+         (counted && copy.len >= OPTION_LEAST).then_some(copy.len)
+      })
+      .collect::<Option<Vec<_>>>()?;
+   let &size = sizes.first()?;
+   (sizes.len() >= OPTIONS && sizes.iter().all(|&other| other == size)).then_some(size)
 }
 
 fn moves(ix: &Index<'_>, page: &Func<'_>, size: usize) -> Vec<usize> {

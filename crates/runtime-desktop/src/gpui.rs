@@ -30,6 +30,7 @@ use phoenix_sigs::{
          TextLine,
       },
       select,
+      settings::Push,
       svg::{
          SvgBuilders,
          svg_builders,
@@ -1935,7 +1936,8 @@ struct SelectSymbols {
    value:       SelectMoveFn,
    into_any:    SelectIntoAnyFn,
    option_new:  OptionNewFn,
-   option_push: OptionPushFn,
+   option_push: OptionPush,
+   option_size: usize,
    on_change:   usize,
 }
 
@@ -1949,6 +1951,32 @@ type SelectIntoAnyFn =
 type OptionNewFn =
    unsafe extern "C" fn(*mut RawSelect, *const u8, usize, *mut SharedString) -> *mut RawSelect;
 type OptionPushFn = unsafe extern "C" fn(*mut RawVec, *mut RawSelect);
+type OptionGrowFn = unsafe extern "C" fn(*mut RawVec);
+
+enum OptionPush {
+   Call(OptionPushFn),
+   Inline(OptionGrowFn),
+}
+
+impl SelectSymbols {
+   unsafe fn push(&self, options: &mut RawVec, option: &mut RawSelect) {
+      match self.option_push {
+         OptionPush::Call(push) => unsafe { push(options, option) },
+         OptionPush::Inline(grow) => unsafe {
+            let len = options[2];
+            if len == options[0] {
+               grow(options);
+            }
+            ptr::copy_nonoverlapping(
+               ptr::from_mut(option).cast::<u8>(),
+               (options[1] as *mut u8).add(len * self.option_size),
+               self.option_size,
+            );
+            options[2] = len + 1;
+         },
+      }
+   }
+}
 
 static SELECT: OnceLock<SelectSymbols> = OnceLock::new();
 
@@ -1981,7 +2009,15 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
          value:       std::mem::transmute::<usize, SelectMoveFn>(found.value),
          into_any:    std::mem::transmute::<usize, SelectIntoAnyFn>(found.into_any),
          option_new:  std::mem::transmute::<usize, OptionNewFn>(found.option_new),
-         option_push: std::mem::transmute::<usize, OptionPushFn>(found.option_push),
+         option_push: match found.option_push {
+            Push::Call(push) => {
+               OptionPush::Call(std::mem::transmute::<usize, OptionPushFn>(push))
+            },
+            Push::Inline { grow } => {
+               OptionPush::Inline(std::mem::transmute::<usize, OptionGrowFn>(grow))
+            },
+         },
+         option_size: found.option_size,
          on_change:   found.on_change,
       }
    };
@@ -2007,7 +2043,7 @@ pub fn native_select(
       let mut option = RawSelect::zeroed();
       unsafe {
          (sel.option_new)(&raw mut option, value.as_ptr(), value.len(), &raw mut label);
-         (sel.option_push)(&raw mut options, &raw mut option);
+         sel.push(&mut options, &mut option);
       }
    }
    let mut value: RawVec = match chosen {
