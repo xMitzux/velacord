@@ -1344,9 +1344,9 @@ fn inlined_tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
    );
    let setter = ix.literal(ENTER_DEPTH).one("tokio's set_current")?;
    let enters = setter
-      .callers()
+      .flat_callers()
       .filter(|func| {
-         let steps = seeded_steps(ix, func.steps(), &[(handle, 0)]);
+         let steps = seeded_steps(ix, func.flat_steps(), &[(handle, 0)]);
          let regs = regs_of(ix, &steps);
          func.size() <= MOST
             && steps.iter().zip(&regs).any(|(step, regs)| {
@@ -1358,16 +1358,22 @@ fn inlined_tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
    let mut found = enters
       .loads()
       .into_iter()
-      .filter(|&destructor| ix.image.is_function(destructor))
+      .filter(|&destructor| {
+         ix.image.is_function(destructor)
+            || ix
+               .image
+               .read_usize(destructor)
+               .is_some_and(|function| ix.image.is_function(function))
+      })
       .flat_map(|destructor| ix.loaders(destructor..destructor + 1))
       .filter(|func| {
-         let steps = seeded_steps(ix, func.steps(), &[(sret, 0)]);
+         let steps = seeded_steps(ix, func.flat_steps(), &[(sret, 0)]);
          let regs = regs_of(ix, &steps);
          let stores = |at: isize, size: u8, value: u64| {
             steps.iter().zip(&regs).any(|(step, regs)| {
                matches!(step.op, Op::Store { value: stored, base, offset, size: width }
                   if width == size
-                     && flow::imm_of(stored, regs) == Some(value)
+                     && (flow::imm_of(stored, regs) == Some(value) || value == 0 && ix.isa.is_zero(stored))
                      && arg_offset(regs[usize::from(base)]).is_some_and(|into| into + offset == at))
             })
          };
