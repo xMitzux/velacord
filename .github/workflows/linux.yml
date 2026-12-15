@@ -1,0 +1,61 @@
+name: Linux loader
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Loader version, the same one the Windows build carries
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      VELACORD_VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the version
+        run: |
+          case "$VELACORD_VERSION" in
+            *[!A-Za-z0-9.-]* | "" | *-pre.*)
+              echo "version must look like 2026.12.13.1200-abcdef012, got '$VELACORD_VERSION'" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Install the build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils build-essential ca-certificates clang cmake curl git libclang-dev pkg-config
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Build
+        run: sh scripts/build-linux.sh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velacord-linux-${{ matrix.arch }}
+          path: out/libphoenix-linux-${{ matrix.arch }}.so
+          if-no-files-found: error
