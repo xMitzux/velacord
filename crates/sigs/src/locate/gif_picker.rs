@@ -30,6 +30,7 @@ pub struct GifPicker {
 }
 
 const SHARED: usize = 1000;
+const WRAPPER: usize = 3;
 
 fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    const RSI: Reg = 6;
@@ -199,7 +200,7 @@ fn imported(ix: &Index<'_>, mut target: usize) -> bool {
 
 fn copies(ix: &Index<'_>, target: usize, regs: &flow::Regs) -> bool {
    let held = |index: usize| ix.isa.arg(index).map(|reg| regs[usize::from(reg)]);
-   imported(ix, target)
+   (imported(ix, target) || (ix.isa != Isa::Aarch64 && ix.call_sites(target).len() >= SHARED))
       && matches!(held(0), Some(Val::Stack(_)))
       && matches!(held(1), Some(Val::Stack(_)))
       && matches!(held(2), Some(Val::Imm(_)))
@@ -224,7 +225,8 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
             return false;
          };
          other.callers().iter().any(|caller| {
-            caller
+            caller.start == render.start
+               || caller
                .callers()
                .iter()
                .any(|grand| grand.start == render.start)
@@ -236,7 +238,7 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
       .into_iter()
       .filter_map(|callee| Some((callee, hot_calls(&ix.function(callee)?))))
       .filter(|&(_, hot)| hot > 0)
-      .partition(|&(_, hot)| hot <= 2);
+      .partition(|&(_, hot)| hot <= WRAPPER);
    let children = children
       .into_iter()
       .map(|(callee, _)| callee)
@@ -298,7 +300,11 @@ pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
       .literal(b"gif-search")
       .filter(|func| search_bar(ix, func).is_ok())
       .one("GIF picker render")
-      .or_else(|_| ix.literal(b"gif-search").one("GIF picker render"))?;
+      .or_else(|_| {
+         ix.literal(b"gif-search")
+            .and(&ix.literal(b"FAVORITE_GIF_CATEGORIES_EMPTY_CATEGORY"))
+            .one("GIF picker render")
+      })?;
    let (search_bar, steps) = search_bar(ix, &render)?;
    let header_row = if steps {
       Some(header_row(ix, &render, search_bar)?)
