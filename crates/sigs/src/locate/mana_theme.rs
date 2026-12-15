@@ -300,6 +300,57 @@ fn locate_set_global(ix: &Index<'_>, type_ids: &[TypeIdAt]) -> Found<(usize, usi
    one("App::set_global::<ManaTheme>", &found)
 }
 
+fn last_token(isa: Isa, steps: &[Step]) -> Option<usize> {
+   let mut offsets = steps
+      .iter()
+      .filter_map(|step| {
+         let Op::Offset { base, offset, .. } = step.op else {
+            return None;
+         };
+         let offset = usize::try_from(offset).ok()?;
+         (base != isa.sp() && (4..0x10_000).contains(&offset) && offset.is_multiple_of(4))
+            .then_some(offset)
+      })
+      .collect::<Vec<_>>();
+   offsets.sort_unstable();
+   offsets.dedup();
+   let last = *offsets.last().filter(|&&last| last >= 0x400)?;
+   (offsets.len() * 4 + 0x20 >= last).then_some(last)
+}
+
+fn writes_through(ix: &Index<'_>, lookup: &Func<'_>) -> bool {
+   lookup.callers().iter().any(|caller| {
+      let steps = caller.steps();
+      steps
+         .iter()
+         .enumerate()
+         .filter(|(_, step)| step.op == Op::Call(lookup.start))
+         .any(|(at, _)| {
+            let mut slots = vec![ix.isa.ret()];
+            for step in steps[at + 1..].iter().take(8) {
+               match step.op {
+                  Op::Call(_) => return false,
+                  Op::Move { dst, src } if slots.contains(&src) => slots.push(dst),
+                  Op::Store {
+                     base,
+                     offset: 0,
+                     size: 4,
+                     ..
+                  } if slots.contains(&base) => return true,
+                  Op::Move { dst: reg, .. }
+                  | Op::Imm { reg, .. }
+                  | Op::Addr { reg, .. }
+                  | Op::Offset { reg, .. }
+                  | Op::Load { reg, .. }
+                  | Op::LoadIndexed { reg, .. } => slots.retain(|&slot| slot != reg),
+                  _ => {},
+               }
+            }
+            false
+         })
+   })
+}
+
 fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    const TOKENS: [&[u8]; 3] = [
       b"background-base-lowest",
@@ -307,81 +358,63 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       b"text-default",
    ];
 
-   let exact_loaders = |needle: &[u8]| -> Vec<usize> {
-      let mut starts = Vec::new();
-      for hit in ix.text(needle) {
-         starts.extend(ix.loaders(hit..hit + 1).into_iter().map(|func| func.start));
-      }
-      starts.sort_unstable();
-      starts.dedup();
-      starts
-   };
+   let mut starts = TOKENS
+      .iter()
+      .flat_map(|token| ix.text(token))
+      .flat_map(|hit| {
+         ix.loaders(hit..hit + 1)
+            .into_iter()
+            .map(|func| func.start)
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
 
-   let mut common = exact_loaders(TOKENS[0]);
-   for token in &TOKENS[1..] {
-      let next = exact_loaders(token);
-      common.retain(|start| next.binary_search(start).is_ok());
+   let lookups = starts
+      .into_iter()
+      .filter_map(|start| ix.func(start).ok())
+      .filter(|func| last_token(ix.isa, &func.flat_steps()).is_some())
+      .collect::<Vec<_>>();
+   let writers = lookups
+      .iter()
+      .filter(|func| writes_through(ix, func))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if let [start] = writers[..] {
+      return Ok(start);
    }
 
-   let mut scored: Vec<(usize, usize)> = common
-      .into_iter()
-      .filter_map(|start| {
-         let func = ix.func(start).ok()?;
+   let mut scored = lookups
+      .iter()
+      .map(|func| {
          let u32_loads = func
             .steps()
             .iter()
             .filter(|step| matches!(step.op, Op::Load { size: 4, .. }))
             .count();
-         Some((u32_loads, start))
+         (u32_loads, func.start)
       })
-      .collect();
+      .collect::<Vec<_>>();
    scored.sort_unstable();
 
-   match scored.as_slice() {
-      [(0, start)] => Ok(*start),
-      [(lo, start), (hi, _)] if lo < hi => Ok(*start),
+   match scored[..] {
+      [(0, start)] => Ok(start),
+      [(0, start), (hi, _)] if hi > 0 => Ok(start),
       _ => {
-         let addrs: Vec<usize> = scored.into_iter().map(|(_, s)| s).collect();
          Err(format!(
-            "SemanticColors::get_mut could not be distinguished among {addrs:#x?}"
+            "SemanticColors::get_mut could not be distinguished among {:#x?}, written through \
+             {writers:#x?}",
+            scored.iter().map(|&(_, start)| start).collect::<Vec<_>>()
          ))
       },
    }
 }
 
 fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
-   let arg0 = ix
-      .isa
-      .arg(0)
-      .ok_or_else(|| "ISA has no arg0 register".to_owned())?;
-   let func = ix.func(get_mut)?;
-   let steps = func.flat_steps();
-
-   let mut self_regs = vec![arg0];
-   for step in steps.iter().take(20) {
-      if let Op::Move { dst, src } = step.op
-         && src == arg0
-         && !self_regs.contains(&dst)
-      {
-         self_regs.push(dst);
-      }
-   }
-
-   let max_off = steps
-      .iter()
-      .filter_map(|step| {
-         let Op::Offset { base, offset, .. } = step.op else {
-            return None;
-         };
-         let off = usize::try_from(offset).ok()?;
-         (self_regs.contains(&base) && (4..0x10_000).contains(&off) && off.is_multiple_of(4))
-            .then_some(off)
-      })
-      .max()
-      .filter(|&off| off >= 0x400)
+   let last = last_token(ix.isa, &ix.func(get_mut)?.flat_steps())
       .ok_or_else(|| format!("SemanticColors max token offset not found in {get_mut:#x}"))?;
-
-   Ok((max_off + 4).next_multiple_of(8))
+   Ok((last + 4).next_multiple_of(8))
 }
 
 fn collect_self_regs(
