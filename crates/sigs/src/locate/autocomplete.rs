@@ -102,12 +102,10 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
             let Val::Spilled { slot, bias: 0 } = copy.dest else {
                return None;
             };
-            let Val::Stack(src) = regs[copy.step][6] else {
+            let Val::Stack(src) = copy.src else {
                return None;
             };
-            (saved_out.contains(&slot)
-               && matches!(steps[copy.step].native, Native::X86(Mnemonic::Movsb)))
-            .then_some((copy.len, src))
+            saved_out.contains(&slot).then_some((copy.len, src))
          })
          .collect(),
       "autocomplete return copy",
