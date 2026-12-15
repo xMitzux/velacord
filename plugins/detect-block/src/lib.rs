@@ -68,7 +68,7 @@ async fn report(user: u64) {
    }
    match check(user).await {
       Verdict::Blocked => toast("It looks like they blocked you"),
-      Verdict::NotBlocked => toast("They have not blocked you"),
+      Verdict::NotBlocked => toast("It doesn't look like they blocked you"),
       Verdict::Unknown(problem) => toast(problem),
    }
 }
@@ -78,7 +78,7 @@ struct DetectBlock;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Adds a row to someone's menu that checks whether they have blocked you",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for DetectBlock {
