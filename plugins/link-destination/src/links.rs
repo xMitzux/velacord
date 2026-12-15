@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
    pub start: usize,
@@ -82,43 +80,6 @@ pub fn is_under(host: &str, domain: &str) -> bool {
 pub fn under_any(host: &str, domains: &[&str]) -> bool {
    domains.iter().any(|domain| is_under(host, domain))
 }
-
-pub fn is_ip_host(host: &str) -> bool {
-   host.contains(':') || (host.split('.').count() == 4 && host.split('.').all(|part| part.parse::<u8>().is_ok()))
-}
-
-pub const SHORTENERS: &[&str] = &[
-   "bit.ly",
-   "bitly.com",
-   "tinyurl.com",
-   "t.co",
-   "goo.gl",
-   "ow.ly",
-   "is.gd",
-   "v.gd",
-   "buff.ly",
-   "cutt.ly",
-   "rebrand.ly",
-   "shorturl.at",
-   "rb.gy",
-   "t.ly",
-   "tiny.cc",
-   "s.id",
-   "lnkd.in",
-   "shorte.st",
-   "adf.ly",
-   "linktr.ee",
-   "bl.ink",
-   "short.io",
-   "qrco.de",
-   "tr.ee",
-   "surl.li",
-   "clck.ru",
-   "u.to",
-   "x.gd",
-   "urlz.fr",
-   "1url.cz",
-];
 
 pub const GRABBERS: &[&str] = &[
    "grabify.link",
