@@ -2053,7 +2053,7 @@ pub fn native_select(
          unsafe { ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
          [text.len(), buf as usize, text.len()]
       },
-      None => [1 << 63, 0, 0],
+      None => [usize::MAX, 0, 0],
    };
    let mut a = RawSelect::zeroed();
    let mut b = RawSelect::zeroed();

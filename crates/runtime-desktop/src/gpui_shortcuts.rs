@@ -51,7 +51,7 @@ pub fn ready() -> bool {
 }
 
 pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]) -> bool {
-   const NONE: usize = 1 << 63;
+   const NONE: usize = usize::MAX;
    let (Some(&original), Some(layout)) = (ORIGINAL.get(), KEY_DOWN.get()) else {
       return false;
    };

@@ -16,7 +16,7 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::locate::gpui::KeyDown;
 
-const NO_TEXT: usize = 1 << 63;
+const NO_TEXT: usize = usize::MAX;
 const MOST_KEY_BYTES: usize = 32;
 const MOST_TEXT_BYTES: usize = 64;
 
