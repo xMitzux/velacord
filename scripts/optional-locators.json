@@ -4,7 +4,8 @@
     "favorite poster",
     "gif item",
     "avatar viewer",
-    "favorite media"
+    "favorite media",
+    "mention colors"
   ],
   "macos-x86_64": [
     "hitbox behavior",
@@ -19,7 +20,13 @@
     "autocomplete",
     "avatar viewer",
     "server list entries",
-    "scroll handle"
+    "scroll handle",
+    "mention colors",
+    "composer mention",
+    "member header",
+    "voice name",
+    "reaction pill",
+    "role menu"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -29,7 +36,14 @@
     "avatar viewer",
     "server list entries",
     "native modal",
-    "user volume"
+    "user volume",
+    "mention colors",
+    "composer mention",
+    "member header",
+    "mention avatar",
+    "voice name",
+    "reaction pill",
+    "role menu"
   ],
   "linux-x86_64": [
     "header tooltip",
@@ -43,6 +57,11 @@
     "autocomplete",
     "avatar viewer",
     "server list entries",
-    "video HTTP source check"
+    "video HTTP source check",
+    "mention colors",
+    "mention avatar",
+    "voice name",
+    "reaction pill",
+    "role menu"
   ]
 }

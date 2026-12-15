@@ -35,8 +35,10 @@ All notable changes to Velacord. Versions are named after their build date.
 - **VoiceSpy** only sees servers you share with someone, not every server.
 - Several other descriptions promised more than the plugin does and were corrected.
 
-### Not working on the new Discord yet
-- Colored mention text in chat and colors in the message box, plugin commands in some places, AvatarViewer in full size, and favorites for media. They work again on Discord 2.0.101321 and will follow in a later update.
+### Not working on Discord 2.0.101652 yet
+- **Everywhere:** colored mention text in chat, some plugin commands, AvatarViewer, and favorites for media.
+- **macOS:** the Mac version was checked against the new Discord file, but not on a real Mac. These are missing there: role colors in the member list headers and in the message box, voice name colors, WhoReacted, BetterRoleContext, and FakeLive. On Macs with Apple chips, VolumeBooster and mention avatars are missing too.
+- If something else is broken for you, please tell us on our Discord.
 
 ### Improved
 - **VolumeBooster** now also works on Intel Macs.
