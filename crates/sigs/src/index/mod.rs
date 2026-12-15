@@ -729,9 +729,23 @@ impl<'img> Index<'img> {
 
    #[must_use]
    pub fn source(&self, suffix: &str) -> Funcs<'_> {
+      let file = self.located(|location| location.ends_with(self, suffix));
+      if file.is_empty() {
+         self.located(|location| location.is_under(self, suffix))
+      } else {
+         file
+      }
+   }
+
+   #[must_use]
+   pub fn module(&self, suffix: &str) -> Funcs<'_> {
+      self.located(|location| location.ends_with(self, suffix) || location.is_under(self, suffix))
+   }
+
+   fn located(&self, wanted: impl Fn(&Location) -> bool) -> Funcs<'_> {
       let sites = self
          .locations()
-         .filter(|location| location.ends_with(self, suffix))
+         .filter(wanted)
          .flat_map(|location| {
             self
                .loads_of(location.file.slot..location.file.slot + 1)
@@ -818,12 +832,27 @@ pub struct Location {
 impl Location {
    fn ends_with(&self, ix: &Index<'_>, suffix: &str) -> bool {
       let file = ix.str_of(self.file).as_bytes();
-      file.len() >= suffix.len()
-         && file[file.len() - suffix.len()..]
-            .iter()
-            .zip(suffix.as_bytes())
-            .all(|(&have, &want)| have == want || (want == b'/' && have == b'\\'))
+      file.len() >= suffix.len() && same_path(&file[file.len() - suffix.len()..], suffix)
    }
+
+   fn is_under(&self, ix: &Index<'_>, file: &str) -> bool {
+      let Some(module) = file.strip_suffix(".rs") else {
+         return false;
+      };
+      let folder = format!("{module}/");
+      ix.str_of(self.file)
+         .as_bytes()
+         .windows(folder.len())
+         .any(|part| same_path(part, &folder))
+   }
+}
+
+fn same_path(have: &[u8], want: &str) -> bool {
+   have.len() == want.len()
+      && have
+         .iter()
+         .zip(want.as_bytes())
+         .all(|(&have, &want)| have == want || (want == b'/' && have == b'\\'))
 }
 
 #[derive(Clone, Copy)]
