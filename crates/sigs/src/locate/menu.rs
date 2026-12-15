@@ -51,11 +51,14 @@ pub struct SubmenuLayout {
 }
 
 const HEAD: usize = 40;
+#[cfg(desktop_locators)]
+const ITEM_MIN: usize = 0x100;
+const KNOWN_SUBMENU: &[u8] = b"DESKTOP_ADD_TO_FRIEND_GROUP";
 
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    let sp = ix.isa.sp();
    let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
-   let mut found = ix
+   let found = ix
       .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
       .iter()
       .filter_map(|func| {
@@ -67,11 +70,31 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
                }
             })
          })
+         .map(|layout| (layout, func.start))
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   match found.as_slice() {
+   let mut layouts = found.iter().map(|&(layout, _)| layout).collect::<Vec<_>>();
+   layouts.sort_unstable();
+   layouts.dedup();
+   if layouts.len() > 1 {
+      let known = ix
+         .text(KNOWN_SUBMENU)
+         .into_iter()
+         .flat_map(|key| ix.flat_loaders(key..key + 1).iter().copied().collect::<Vec<_>>())
+         .flat_map(|menu| menu.calls())
+         .collect::<Vec<_>>();
+      let mut named = found
+         .iter()
+         .filter(|(_, func)| known.contains(func))
+         .map(|&(layout, _)| layout)
+         .collect::<Vec<_>>();
+      named.sort_unstable();
+      named.dedup();
+      if !named.is_empty() {
+         layouts = named;
+      }
+   }
+   match layouts.as_slice() {
       [layout] => Ok(*layout),
       [] => Err("no MenuItem::submenu constructor".to_owned()),
       layouts => {
@@ -501,6 +524,11 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
          _ => {},
       }
    });
+   let boxed = message.is_none().then(|| boxed_message(ix, &steps, head.len(), input)).flatten();
+   if let Some((field, copied, _)) = boxed {
+      message = Some(field);
+      cloned = Some(copied);
+   }
    let message = message.ok_or("MessageContextMenu message field not found")?;
    let channel_id_offset = loaded
       .iter()
@@ -513,7 +541,11 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .ok_or("MessageContextMenu id loads not found")?;
 
    let cloned = cloned.ok_or("MessageContextMenu message clone not found")?;
-   let message_channel_offset = message_channel_offset(ix, &steps[cloned + 1..])
+   let message_channel_offset = message_channel_offset(
+      ix,
+      &steps[cloned + 1..],
+      boxed.map_or(ix.isa.ret(), |(.., held)| held),
+   )
       .ok_or("MessageContextMenu channel_id offset not found")?;
 
    let regs = regs_of(ix, &steps);
@@ -532,7 +564,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
                size: 2,
                ..
             } if stored == value)
-         })
+         }) || stores_half(ix, &func, value)
       })
    };
    let icon_calls = calls.iter().filter_map(|&(at, callee)| {
@@ -544,11 +576,15 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let after_icon = calls
       .windows(2)
       .filter_map(|pair| (pair[0].1 == with_icon).then_some(pair[1].1));
-   let vec_push = most_common(after_icon, 3).ok_or("Vec<MenuItem>::push not found")?;
+   let vec_push = most_common(after_icon, 3)
+      .filter(|&callee| ix.func(callee).is_ok_and(|push| copies_item(ix, &push)))
+      .or_else(|| inlined_push(ix, &steps, &regs, with_icon))
+      .ok_or("Vec<MenuItem>::push not found")?;
    let push = ix.func(vec_push)?;
    let push_steps = push.flat_steps();
    let size = copies(ix, &push_steps, &regs_of(ix, &push_steps))
-      .first()
+      .iter()
+      .find(|copy| copy.len >= ITEM_MIN)
       .map(|copy| copy.len)
       .ok_or("Vec<MenuItem>::push copy not found")?;
 
@@ -635,6 +671,87 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
 }
 
 #[cfg(desktop_locators)]
+fn stores_half(ix: &Index<'_>, func: &Func<'_>, value: Reg) -> bool {
+   const REACH: usize = 24;
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return false;
+   }
+   func
+      .flat_steps()
+      .iter()
+      .take(REACH)
+      .take_while(|step| !flow::calls(step) && step.writes & 1 << value == 0)
+      .filter_map(|step| super::rows::decode(ix, step))
+      .any(|insn| {
+         insn.mnemonic() == iced_x86::Mnemonic::Mov
+            && insn.op0_kind() == iced_x86::OpKind::Memory
+            && insn.op1_kind() == iced_x86::OpKind::Register
+            && insn.op1_register().size() == 2
+            && Reg::try_from(insn.op1_register().number()).ok() == Some(value)
+      })
+}
+
+#[cfg(desktop_locators)]
+fn copies_item(ix: &Index<'_>, push: &Func<'_>) -> bool {
+   let steps = push.flat_steps();
+   copies(ix, &steps, &regs_of(ix, &steps))
+      .iter()
+      .any(|copy| copy.len >= ITEM_MIN)
+}
+
+#[cfg(desktop_locators)]
+fn inlined_push(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[Regs],
+   with_icon: usize,
+) -> Option<usize> {
+   const PUSH_MAX: usize = 0x80;
+   let calls = call_steps(steps);
+   let copied = copies(ix, steps, regs);
+   let grown = calls.windows(3).filter_map(|trio| {
+      let [(_, icon), (_, grow), (copy, _)] = [trio[0], trio[1], trio[2]];
+      let copy = copied
+         .iter()
+         .find(|made| made.step == copy && made.len >= ITEM_MIN)?;
+      (icon == with_icon && !matches!(copy.dest, Val::Stack(_))).then_some((grow, copy.len))
+   });
+   let grown = grown.collect::<Vec<_>>();
+   let grow = most_common(grown.iter().map(|&(grow, _)| grow), 3)?;
+   let mut lens = grown
+      .iter()
+      .filter(|&&(callee, _)| callee == grow)
+      .map(|&(_, len)| len)
+      .collect::<Vec<_>>();
+   lens.sort_unstable();
+   lens.dedup();
+   let &[len] = &lens[..] else {
+      return None;
+   };
+   let pushes = ix
+      .func(grow)
+      .ok()?
+      .callers()
+      .iter()
+      .filter(|func| func.size() <= PUSH_MAX)
+      .filter(|func| {
+         let steps = func.steps();
+         let made = copies(ix, &steps, &regs_of(ix, &steps));
+         let calls = call_steps(&steps);
+         matches!(made[..], [copy] if copy.len == len)
+            && calls.first().is_some_and(|&(at, callee)| callee == grow && at < made[0].step)
+            && calls.iter().all(|&(at, callee)| callee == grow || at == made[0].step)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let &first = pushes.first()?;
+   pushes
+      .iter()
+      .all(|&push| super::rows::same_code(ix, first, push))
+      .then_some(first)
+}
+
+#[cfg(desktop_locators)]
 fn with_color(
    ix: &Index<'_>,
    build: &Func<'_>,
@@ -688,6 +805,36 @@ fn with_color(
       .collect::<Vec<_>>()[..]
    {
       [only] => Some(only),
+      [] => danger_setter(ix, [with_icon, with_id, vec_push], value),
+      _ => None,
+   }
+}
+
+#[cfg(desktop_locators)]
+fn danger_setter(
+   ix: &Index<'_>,
+   [with_icon, with_id, vec_push]: [usize; 3],
+   value: Reg,
+) -> Option<usize> {
+   const SETTER: usize = 0x80;
+   const LEAST: usize = 2;
+   let mut sites = HashMap::<usize, usize>::new();
+   for caller in ix.func(with_icon).ok()?.callers().iter() {
+      let steps = caller.flat_steps();
+      let regs = regs_of(ix, &steps);
+      for pair in call_steps(&steps).windows(2) {
+         let [(_, icon), (at, setter)] = [pair[0], pair[1]];
+         if icon == with_icon
+            && ![with_icon, with_id, vec_push].contains(&setter)
+            && regs[at][usize::from(value)] == Val::Imm(2)
+            && ix.func(setter).is_ok_and(|func| func.size() <= SETTER)
+         {
+            *sites.entry(setter).or_default() += 1;
+         }
+      }
+   }
+   match sites.into_iter().collect::<Vec<_>>()[..] {
+      [(setter, count)] if count >= LEAST => Some(setter),
       _ => None,
    }
 }
@@ -707,9 +854,65 @@ fn call_steps(steps: &[Step]) -> Vec<(usize, usize)> {
 }
 
 #[cfg(desktop_locators)]
-fn message_channel_offset(ix: &Index<'_>, after: &[Step]) -> Option<isize> {
+fn boxed_message(
+   ix: &Index<'_>,
+   steps: &[Step],
+   head: usize,
+   input: Reg,
+) -> Option<(isize, usize, Reg)> {
+   const CALL: usize = 4;
+   const COPY: usize = 12;
+   let (slot, dest) = (ix.isa.slot()?, ix.isa.arg(0)?);
+   let regs = regs_of(ix, steps);
+   let mut cloned = Vec::new();
+   let mut index = 0;
+   flow::follow(ix.isa, &steps[..head], input, |step, holds| {
+      let at = index;
+      index += 1;
+      let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         return;
+      };
+      if reg != input || !holds(base) || !(0x20..0x400).contains(&offset) {
+         return;
+      }
+      let call = steps[at + 1..]
+         .iter()
+         .take(CALL)
+         .position(flow::calls)
+         .map(|call| at + 1 + call);
+      if let Some(call) = call
+         && let Val::Stack(into) = regs[call][usize::from(slot)]
+      {
+         cloned.push((offset, call, into));
+      }
+   });
+   let copies = copies(ix, steps, &regs);
+   cloned.into_iter().find_map(|(offset, call, into)| {
+      let copy = copies.iter().find(|copy| {
+         (call + 1..call + COPY).contains(&copy.step)
+            && copy.src == Val::Stack(into)
+            && !matches!(copy.dest, Val::Stack(_))
+      })?;
+      let held = steps[call + 1..copy.step].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if dst == dest => Some(src),
+            _ => None,
+         }
+      })?;
+      Some((offset, copy.step, held))
+   })
+}
+
+#[cfg(desktop_locators)]
+fn message_channel_offset(ix: &Index<'_>, after: &[Step], boxed: Reg) -> Option<isize> {
    let mut passed = Vec::new();
-   flow::follow(ix.isa, after, ix.isa.ret(), |step, holds| {
+   flow::follow(ix.isa, after, boxed, |step, holds| {
       if let Op::Call(callee) = step.op {
          passed.extend(holding_args(ix, holds).into_iter().map(|arg| (callee, arg)));
       }
@@ -740,6 +943,14 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
          .take_while(|step| step.writes & 1 << second == 0 || flow::calls(step))
          .any(flow::calls)
    };
+   let handed_on = |at: usize, reg: Reg| {
+      head[at + 1..]
+         .iter()
+         .take(3)
+         .take_while(|step| step.writes & 1 << reg == 0 && !flow::calls(step))
+         .position(|step| step.op == Op::Move { dst: second, src: reg })
+         .is_some_and(|moved| passed_on(at + 1 + moved))
+   };
    let mut found = None;
    let mut deeper = Vec::new();
    let mut index = 0;
@@ -749,11 +960,14 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
       match step.op {
          Op::Offset { reg, base, offset }
             if found.is_none()
-               && reg == second
                && base != ix.isa.sp()
                && holds(base)
                && (0x100..=0x300).contains(&offset)
-               && passed_on(at) =>
+               && (if reg == second {
+                  passed_on(at)
+               } else {
+                  handed_on(at, reg)
+               }) =>
          {
             found = Some(offset);
          },
