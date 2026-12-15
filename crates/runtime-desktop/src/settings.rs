@@ -40,6 +40,7 @@ fn phoenix_page() -> u8 {
 }
 
 const MAX_ENTRY: usize = 0x200;
+const MAX_ROWS: usize = 0x400;
 const MAX_CLOSURE: usize = 0x40;
 
 const SECTION_KEY: &CStr = c"VELACORD_SETTINGS_SECTION";
@@ -126,6 +127,20 @@ impl SelectedCall {
 
 type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 
+type GrowFn = unsafe extern "C" fn(*mut c_void);
+
+struct Grow {
+   grow: GrowFn,
+   size: usize,
+}
+
+#[repr(C)]
+struct List {
+   cap: usize,
+   ptr: *mut u8,
+   len: usize,
+}
+
 type RowFn = unsafe extern "C" fn(
    out: *mut u8,
    id: *const u8,
@@ -172,6 +187,7 @@ struct Group {
    separator: u32,
    icons:     [u16; 5],
    clicks:    [RcFnVtbl; 5],
+   list_at:   Option<isize>,
 }
 
 pub fn has_sidebar_pages() -> bool {
@@ -188,6 +204,7 @@ static MODE: OnceLock<Mode> = OnceLock::new();
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
+static GROW: OnceLock<Grow> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -352,6 +369,7 @@ fn sidebar_group(
       separator: group.separator,
       icons: group.icons,
       clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
+      list_at: group.list_at,
    })
 }
 
@@ -388,8 +406,12 @@ fn install_entry(
       log::warn!("desktop settings: Log Out's click captures {size:#x} bytes");
       return false;
    }
-   let (Some(_), Some(_), Some(row), Some(pages)) = (
-      found(ix.hookable(rows.push)),
+   if let locate::Push::Call(push) = rows.push
+      && found(ix.hookable(push)).is_none()
+   {
+      return false;
+   }
+   let (Some(_), Some(row), Some(pages)) = (
       found(ix.hookable(changed)),
       found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
       found(crate::located::get("locate::settings_page_select", || {
@@ -399,7 +421,16 @@ fn install_entry(
       return false;
    };
    let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
+   if let locate::Push::Inline { grow } = rows.push {
+      let _ = GROW.set(Grow {
+         grow: unsafe { std::mem::transmute::<usize, GrowFn>(grow) },
+         size: rows.entry_size,
+      });
+   }
    let group = sidebar_group(image, ix, &rows, size, align);
+   if group.is_none() && matches!(rows.push, locate::Push::Inline { .. }) {
+      return false;
+   }
    let _ = ROWS.set(Rows {
       row: unsafe { std::mem::transmute::<usize, RowFn>(row) },
       click_vtable: rows.click_vtable,
@@ -420,19 +451,21 @@ fn install_entry(
    };
    let _ = ORIG_PAGE_CHANGED.set(orig);
    hook_select(image, ix, pages.select);
-   let Some(orig) = (unsafe {
-      crate::hook::<PushFn>(
-         image,
-         rows.push,
-         push_detour as *const () as usize,
-         "desktop settings: sidebar push hook failed",
-      )
-   }) else {
-      return false;
-   };
-   let _ = ORIG_PUSH.set(orig);
+   if let locate::Push::Call(push) = rows.push {
+      let Some(orig) = (unsafe {
+         crate::hook::<PushFn>(
+            image,
+            push,
+            push_detour as *const () as usize,
+            "desktop settings: sidebar push hook failed",
+         )
+      }) else {
+         return false;
+      };
+      let _ = ORIG_PUSH.set(orig);
+   }
    log::info!(
-      "desktop settings: hooked sidebar push @ {:#x}, page changes @ {changed:#x}",
+      "desktop settings: sidebar rows through {:x?}, page changes @ {changed:#x}",
       rows.push
    );
    if !hook_unselect(image, ix, &rows) {
@@ -762,10 +795,34 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
       if heading as usize == group.after {
          AFTER_EXPERIENCE.set(true);
       } else if AFTER_EXPERIENCE.replace(false) {
-         NEXT_CATEGORY.set(out);
+         if let (Some(list_at), Some(rows)) = (group.list_at, ROWS.get()) {
+            let list = out.wrapping_offset(list_at).cast::<c_void>();
+            let _ = std::panic::catch_unwind(|| push_velacord(push_inline, list, rows));
+         } else {
+            NEXT_CATEGORY.set(out);
+         }
       }
    }
    result
+}
+
+unsafe extern "C" fn push_inline(list: *mut c_void, entry: *mut u8) {
+   let Some(grow) = GROW.get() else {
+      return;
+   };
+   let rows = list.cast::<List>();
+   unsafe {
+      let len = (*rows).len;
+      if len > (*rows).cap || len > MAX_ROWS {
+         log::warn!("desktop settings: the sidebar list reads {len} rows, adding none");
+         return;
+      }
+      if len == (*rows).cap {
+         (grow.grow)(list);
+      }
+      ptr::copy_nonoverlapping(entry, (*rows).ptr.add(len * grow.size), grow.size);
+      (*rows).len = len + 1;
+   }
 }
 
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
