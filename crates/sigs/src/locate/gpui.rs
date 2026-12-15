@@ -1544,8 +1544,8 @@ fn finishes_update(ix: &Index<'_>, finish: usize, app: &Expr, depth: isize) -> b
 }
 
 fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
-   let fields = super::fields::text_fields(ix)?;
-   let steps = ix.func(fields.entity_map_get)?.flat_steps();
+   let (app_entities, entity_map_get) = super::fields::entity_map(ix)?;
+   let steps = ix.func(entity_map_get)?.flat_steps();
    let arg = |i| ix.isa.arg(i).map(Expr::Arg).ok_or("EntityMap ABI");
    let map = arg(0)?;
    let (generation, idx) = (arg(1)?, arg(2)?);
@@ -1569,7 +1569,7 @@ fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
             && generation.checked_add(4).is_some_and(|end| end <= stride)
          {
             candidates.push(EntitySlots {
-               app_entities: fields.layout.app_entities,
+               app_entities,
                ptr,
                len,
                stride,

@@ -112,17 +112,9 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       return Err("cx.new single/multiline helpers disagree".to_owned());
    }
 
-   let mut rich = ix
-      .text(RICH_TEXT_STATE)
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
-      .collect::<Vec<Func<'_>>>();
-   rich.sort_unstable_by_key(|func| func.start);
-   rich.dedup_by_key(|func| func.start);
-   let text_get = pick_text_get(ix, &rich)?;
-   let (app_entities, entity_map_get) =
-      entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
-   let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
+   let rich = rich_text_users(ix);
+   let (app_entities, entity_map_get) = entity_map(ix)?;
+   let (text_get, set_value) = pick_text_get(ix, &rich, entity_map_get)?;
    let set_value_arg = value_arg(ix, &ix.func(set_value.func)?).ok_or_else(|| {
       format!(
          "FieldState::set_value {:#x} takes none of (field, &String, window, cx), (field, \
@@ -492,7 +484,54 @@ fn weak_offset(ix: &Index<'_>, entity_downgrade: usize) -> Option<usize> {
    })
 }
 
-fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
+fn rich_text_users<'ix>(ix: &'ix Index<'ix>) -> Vec<Func<'ix>> {
+   let mut rich = ix
+      .text(RICH_TEXT_STATE)
+      .into_iter()
+      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
+      .collect::<Vec<Func<'_>>>();
+   rich.sort_unstable_by_key(|func| func.start);
+   rich.dedup_by_key(|func| func.start);
+   rich
+}
+
+pub(crate) fn entity_map(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let mut maps = text_getters(ix, &rich_text_users(ix))
+      .into_iter()
+      .filter_map(|(_, func)| entity_map_call(ix, func))
+      .collect::<Vec<_>>();
+   maps.sort_unstable();
+   maps.dedup();
+   only(maps, "App entity map")
+}
+
+fn pick_text_get(
+   ix: &Index<'_>,
+   rich: &[Func<'_>],
+   entity_map_get: usize,
+) -> Found<(usize, SetValue)> {
+   let ranked = text_getters(ix, rich);
+   match clear_winner("FieldState text_get", ranked.iter().copied(), 2) {
+      Ok(text_get) => Ok((text_get, pick_set_value(ix, rich, text_get, entity_map_get)?)),
+      Err(err) => {
+         let set = ranked
+            .into_iter()
+            .filter_map(|(_, text_get)| {
+               Some((
+                  text_get,
+                  pick_set_value(ix, rich, text_get, entity_map_get).ok()?,
+               ))
+            })
+            .collect::<Vec<_>>();
+         match set[..] {
+            [found] => Ok(found),
+            _ => Err(format!("{err}, {} of them back a set_value", set.len())),
+         }
+      },
+   }
+}
+
+fn text_getters(ix: &Index<'_>, rich: &[Func<'_>]) -> Vec<(usize, usize)> {
    let members = rich
       .iter()
       .map(|func| func.start)
@@ -510,11 +549,11 @@ fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
          }
       }
    }
-   let ranked = caller_counts
+   caller_counts
       .into_iter()
       .filter(|&(_, count)| count >= 3)
-      .map(|(func, count)| (count, func));
-   clear_winner("FieldState text_get", ranked, 2)
+      .map(|(func, count)| (count, func))
+      .collect()
 }
 
 fn entity_map_call(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
