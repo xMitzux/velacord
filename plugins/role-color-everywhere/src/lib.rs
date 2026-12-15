@@ -28,6 +28,7 @@ use velacord::plugin::{
    },
    ui::{
       Decorator,
+      Piece,
       Rendered,
       current_place,
       decorate,
@@ -137,10 +138,22 @@ fn role_color(role: &Value) -> u32 {
       .unwrap_or(0)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Found {
    color: Option<u32>,
+   extra: Vec<u32>,
    role:  bool,
+}
+
+fn role_extra(role: &Value) -> Vec<u32> {
+   let Some(colors) = role.get("colors") else {
+      return Vec::new();
+   };
+   ["secondary_color", "tertiary_color"]
+      .iter()
+      .filter_map(|key| colors.get(key).and_then(|color| color.unsigned()))
+      .filter_map(|color| u32::try_from(color).ok())
+      .collect()
 }
 
 async fn all_roles() -> HashMap<u64, u32> {
@@ -171,16 +184,19 @@ async fn load(guild: u64, id: u64) -> Found {
       let color = role_color(role);
       return Found {
          color: (color != 0).then_some(color),
+         extra: Vec::new(),
          role:  true,
       };
    }
+   let (color, extra) = member_color(guild, id, &roles).await.unzip();
    Found {
-      color: member_color(guild, id, &roles).await,
-      role:  false,
+      color,
+      extra: extra.unwrap_or_default(),
+      role: false,
    }
 }
 
-async fn member_color(guild: u64, user: u64, roles: &[Value]) -> Option<u32> {
+async fn member_color(guild: u64, user: u64, roles: &[Value]) -> Option<(u32, Vec<u32>)> {
    let member = row("members", format!("{guild:020}:{user:020}")).await?;
    let held = member
       .get("roles")
@@ -201,10 +217,10 @@ async fn member_color(guild: u64, user: u64, roles: &[Value]) -> Option<u32> {
             return None;
          }
          let position = role.get("position").and_then(|position| position.integer()).unwrap_or(0);
-         Some((position, id, color))
+         Some((position, id, color, role))
       })
       .max_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)))
-      .map(|(_, _, color)| color)
+      .map(|(_, _, color, role)| (color, role_extra(role)))
 }
 
 struct RoleColorEverywhere;
@@ -251,13 +267,15 @@ impl Plugin for RoleColorEverywhere {
       if !mentions && !groups {
          return None;
       }
-      let color = STATE.with_borrow_mut(|state| {
+      let (color, extra) = STATE.with_borrow_mut(|state| {
          if let Some(&color) = state.roles.get(&id) {
-            return (groups && color != 0).then_some(color);
+            return (groups && color != 0).then_some((color, Vec::new()));
          }
          let guild = state.guild?;
          match state.colors.get(&(guild, id)) {
-            Some(found) if (if found.role { groups } else { mentions }) => found.color,
+            Some(found) if (if found.role { groups } else { mentions }) => {
+               found.color.map(|color| (color, found.extra.clone()))
+            },
             Some(_) => None,
             None => {
                if state.queued.insert((guild, id)) {
@@ -269,7 +287,16 @@ impl Plugin for RoleColorEverywhere {
          }
       })?;
       Some(Rendered {
-         pieces: Vec::new(),
+         pieces: extra
+            .into_iter()
+            .map(|stop| {
+               Piece {
+                  text:  String::new(),
+                  color: Some(OPAQUE | stop),
+                  icons: Vec::new(),
+               }
+            })
+            .collect(),
          tint:   Some(OPAQUE | color),
       })
    }

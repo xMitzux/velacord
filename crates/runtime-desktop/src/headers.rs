@@ -661,6 +661,32 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
 }
 
 #[cfg(x86_desktop)]
+pub fn append_faces(mut node: *mut c_void, uris: &[&str], size: f32) -> *mut c_void {
+   let Some(nodes) = SYMBOLS.get().map(|symbols| &symbols.nodes) else {
+      return node;
+   };
+   let Some(image) = nodes.image.as_ref() else {
+      return node;
+   };
+   if let Some(fns) = &nodes.text
+      && !uris.is_empty()
+   {
+      node = append_text(node, nodes.child_node, fns, "\u{2009}", None);
+   }
+   for uri in uris {
+      if node.is_null() {
+         break;
+      }
+      let mut leaf = ImageLeaf([0; IMAGE_WORDS]);
+      let leaf = leaf.0.as_mut_ptr().cast::<u8>();
+      unsafe {
+         (image.new)(leaf, uri.as_ptr(), uri.len(), size, size);
+         node = (image.push)(node, leaf);
+      }
+   }
+   node
+}
+
 pub fn append_to_node(
    node: *mut c_void,
    drawn: Vec<RenderedAccessory>,

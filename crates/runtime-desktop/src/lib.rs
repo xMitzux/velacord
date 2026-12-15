@@ -12,6 +12,7 @@ mod brand;
 mod picker;
 #[cfg(x86_desktop)] mod image_zoom;
 #[cfg(x86_desktop)] mod volume_boost;
+#[cfg(x86_desktop)] mod reaction_faces;
 #[cfg(windows)]
 mod call_check;
 mod builtins;
@@ -491,6 +492,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("forward", || forward::install(&ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
+   #[cfg(x86_desktop)]
+   feature("reaction_faces", || reaction_faces::install(&image, &ix));
    feature("super_reactions", || super_reactions::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("titlebar", || titlebar::install(&image, &ix));
@@ -1943,6 +1946,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MentionName => mention_colors::redecorate(id),
       #[cfg(not(x86_desktop))]
       Decoration::MentionName => {},
+      #[cfg(x86_desktop)]
+      Decoration::ReactionFaces => reaction_faces::redecorate(id),
+      #[cfg(not(x86_desktop))]
+      Decoration::ReactionFaces => {},
       Decoration::ProfileSection => {},
       Decoration::MemberName
       | Decoration::AuthorName

@@ -221,6 +221,7 @@ pub enum Decoration {
    ProfileSection,
    MessageContentMarkup,
    MentionName,
+   ReactionFaces,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

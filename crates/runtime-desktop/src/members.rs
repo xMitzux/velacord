@@ -117,6 +117,7 @@ impl Place {
          | Decoration::MessageText
          | Decoration::ServerTooltip
          | Decoration::MentionName
+         | Decoration::ReactionFaces
          | Decoration::ProfileSection => None,
       }
    }

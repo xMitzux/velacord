@@ -4,15 +4,116 @@ use crate::{
 };
 
 const NAME_LEAF: &[u8] = b"voice-user-name-leaf";
+const RUNS_UNCOVERED: &[u8] = b"`TextRun`s do not cover the entire to be shaped text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct VoiceName {
    pub row:        usize,
    pub name_color: usize,
    pub text_color: usize,
+   pub shape:      Option<usize>,
+   pub line:       Option<usize>,
+   pub model:      Option<(usize, usize)>,
+}
+
+const LAYOUT_SLOT: usize = 3;
+const RENDER_SLOT: usize = 4;
+const CALLS_AFTER: usize = 8;
+
+fn name_model(ix: &Index<'_>, row: &crate::index::Func<'_>, site: usize) -> Option<(usize, usize)> {
+   let builders = row
+      .calls_at()
+      .into_iter()
+      .filter(|&(at, _)| at > site)
+      .take(CALLS_AFTER);
+   for (_, builder) in builders {
+      let Ok(builder) = ix.func(builder) else {
+         continue;
+      };
+      for table in builder.loads() {
+         let Some(layout) = ix
+            .image
+            .read_usize(table + LAYOUT_SLOT * size_of::<usize>())
+         else {
+            continue;
+         };
+         let Some(render) = ix
+            .image
+            .read_usize(table + RENDER_SLOT * size_of::<usize>())
+         else {
+            continue;
+         };
+         let (Ok(layout), Ok(render)) = (ix.func(layout), ix.func(render)) else {
+            continue;
+         };
+         let Some(&leaf) = layout.calls().first() else {
+            continue;
+         };
+         let calls = render.calls();
+         if calls.first() != Some(&leaf) {
+            continue;
+         }
+         for window in calls.windows(3) {
+            let [before, _, model] = window else {
+               continue;
+            };
+            if let Ok(model) = ix.func(*model)
+               && model.calls().len() == 4
+               && model.calls().first() == Some(before)
+            {
+               return Some((render.start, model.start));
+            }
+         }
+      }
+   }
+   None
+}
+
+fn shape_text(ix: &Index<'_>) -> Option<usize> {
+   let line = ix.literal(RUNS_UNCOVERED).one("shaped line").ok()?;
+   let shape = line.callers().one("shape text").ok()?;
+   (shape
+      .calls()
+      .iter()
+      .filter(|&&call| call == line.start)
+      .count()
+      >= 2)
+      .then_some(shape.start)
+}
+
+fn shape_line(ix: &Index<'_>, near: usize) -> Option<usize> {
+   let line = ix.literal(RUNS_UNCOVERED).one("shaped line").ok()?;
+   let mut found = Vec::new();
+   for font in line.calls() {
+      let Ok(font) = ix.func(font) else {
+         continue;
+      };
+      for runs in font.callers() {
+         let layouts = runs.callers();
+         if runs.start == line.start
+            || layouts.iter().count() != 2
+            || !layouts
+               .iter()
+               .all(|layout| layout.calls().first() == Some(&runs.start))
+         {
+            continue;
+         }
+         for layout in layouts {
+            let Ok(shape) = layout.callers().one("shape line") else {
+               continue;
+            };
+            if shape.calls().contains(&layout.start) && !found.contains(&shape.start) {
+               found.push(shape.start);
+            }
+         }
+      }
+   }
+   found.into_iter().min_by_key(|shape| shape.abs_diff(near))
 }
 
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
+   let shape = shape_text(ix);
+   let line = shape.and_then(|shape| shape_line(ix, shape));
    let mut found = Vec::new();
    for hit in ix.text(NAME_LEAF) {
       for (site, _) in ix.loads_of(hit..hit + 1) {
@@ -28,9 +129,12 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          let calls = name_color.calls();
          if calls.len() == 3 && calls[0] == calls[1] && calls[2] != calls[0] {
             found.push(VoiceName {
-               row:        row.start,
+               row: row.start,
                name_color: name_color.start,
                text_color: calls[0],
+               shape,
+               line,
+               model: name_model(ix, &row, site),
             });
          }
       }

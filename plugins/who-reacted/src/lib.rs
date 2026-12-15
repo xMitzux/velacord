@@ -38,6 +38,7 @@ use velacord_sdk::Decoration;
 
 const MOST_KINDS: usize = 10;
 const MOST_FACES: usize = 5;
+const PILL_FACES: usize = 3;
 const PAGE: u32 = 100;
 const GAP_MS: u32 = 250;
 const CACHE_LIMIT: usize = 2_000;
@@ -64,6 +65,7 @@ struct Kind {
 
 #[derive(Clone)]
 struct Line {
+   key:   String,
    name:  String,
    image: Option<String>,
    faces: Vec<String>,
@@ -74,6 +76,7 @@ struct Line {
 struct State {
    hooks:     Vec<Subscription>,
    decorator: Option<Decorator>,
+   in_pill:   bool,
    shown:     HashMap<u64, Vec<Line>>,
    queued:    HashSet<u64>,
    waiting:   VecDeque<u64>,
@@ -205,6 +208,7 @@ async fn load(message: u64) {
          let total = kind.count.max(u64::try_from(people.len()).unwrap_or(u64::MAX));
          let shown = people.into_iter().take(MOST_FACES).collect::<Vec<_>>();
          lines.push(Line {
+            key:   kind.key.clone(),
             name:  kind.name.clone(),
             image: kind.image.clone(),
             more:  total.saturating_sub(u64::try_from(shown.len()).unwrap_or(0)),
@@ -281,6 +285,25 @@ fn drawn(lines: &[Line]) -> Option<Rendered> {
    })
 }
 
+fn in_pills(lines: &[Line]) -> Option<Rendered> {
+   let pieces = lines
+      .iter()
+      .map(|line| {
+         Piece {
+            text:  line.key.clone(),
+            color: None,
+            icons: line
+               .faces
+               .iter()
+               .take(PILL_FACES)
+               .map(|url| picture(url))
+               .collect(),
+         }
+      })
+      .collect::<Vec<_>>();
+   (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
+}
+
 fn forget(message: u64) {
    STATE.with_borrow_mut(|state| {
       if state.shown.remove(&message).is_some()
@@ -296,8 +319,8 @@ struct WhoReacted;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read],
    tags: Hook,
-   description: "Shows the avatars of the people who reacted, right under the reactions",
-   version: "1.0.0",
+   description: "Shows the avatars of the people who reacted, right inside each reaction",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -320,11 +343,21 @@ impl Plugin for WhoReacted {
             Err(err) => write(Level::Info, &format!("who-reacted: {event} is not tracked: {err:?}")),
          }
       }
-      let decorator =
-         decorate(Hook::Row.into(), Decoration::MessageContent.name(), 0).map_err(|err| err.name().to_owned())?;
+      let (decorator, in_pill) =
+         match decorate(Hook::Row.into(), Decoration::ReactionFaces.name(), 0) {
+            Ok(decorator) => (decorator, true),
+            Err(_) => {
+               (
+                  decorate(Hook::Row.into(), Decoration::MessageContent.name(), 0)
+                     .map_err(|err| err.name().to_owned())?,
+                  false,
+               )
+            },
+         };
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.decorator = Some(decorator);
+         state.in_pill = in_pill;
       });
       Ok(())
    }
@@ -332,7 +365,11 @@ impl Plugin for WhoReacted {
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       STATE.with_borrow_mut(|state| {
          if let Some(lines) = state.shown.get(&id) {
-            return drawn(lines);
+            return if state.in_pill {
+               in_pills(lines)
+            } else {
+               drawn(lines)
+            };
          }
          if state.queued.insert(id) {
             state.waiting.push_back(id);

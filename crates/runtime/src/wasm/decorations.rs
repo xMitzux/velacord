@@ -31,7 +31,7 @@ struct Registration {
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+static COUNTS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -46,6 +46,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
       Decoration::MentionName => 10,
+      Decoration::ReactionFaces => 11,
    }
 }
 
@@ -62,6 +63,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
       "mention-name" => Decoration::MentionName,
+      "reaction-faces" => Decoration::ReactionFaces,
       _ => return None,
    })
 }
@@ -166,7 +168,7 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
 }
 
 fn attempt(decorator: u64, id: u64) -> Option<Option<Rendered>> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority, decoration) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -174,8 +176,10 @@ fn attempt(decorator: u64, id: u64) -> Option<Option<Rendered>> {
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.decorator.decoration,
          )
       })?;
+   let colors_only = decoration == Decoration::MentionName;
    let Some(session) = session.upgrade() else {
       return Some(None);
    };
@@ -200,7 +204,11 @@ fn attempt(decorator: u64, id: u64) -> Option<Option<Rendered>> {
             icons: piece.icons.into_iter().map(Glyph::from).collect(),
          }
       })
-      .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
+      .filter(|piece| {
+         !piece.text.is_empty()
+            || !piece.icons.is_empty()
+            || (colors_only && rendered.tint.is_some() && piece.color.is_some())
+      })
       .collect::<Vec<_>>();
    Some((!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
       priority,

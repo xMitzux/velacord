@@ -144,6 +144,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       | Decoration::ChannelEnd
       | Decoration::ServerTooltip
       | Decoration::MentionName
+      | Decoration::ReactionFaces
       | Decoration::MessageText => None,
    }
 }

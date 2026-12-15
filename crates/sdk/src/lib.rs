@@ -183,5 +183,6 @@ names! {
       ChannelEnd = "channel-end",
       ServerTooltip = "server-tooltip",
       MentionName = "mention-name",
+      ReactionFaces = "reaction-faces",
    }
 }

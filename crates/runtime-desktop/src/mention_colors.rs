@@ -61,6 +61,7 @@ const MAX_LINKS: usize = 4096;
 #[derive(Clone)]
 struct Look {
    tint:   Option<u32>,
+   stops:  Vec<u32>,
    avatar: Option<std::sync::Arc<str>>,
 }
 
@@ -279,7 +280,18 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
             break;
          }
          let rendered = phoenix_runtime::wasm_decorate(Decoration::MentionName, user);
-         let tint = rendered.iter().find_map(|rendered| rendered.tint);
+         let tinted = rendered.iter().find(|rendered| rendered.tint.is_some());
+         let tint = tinted.and_then(|rendered| rendered.tint);
+         let stops = tinted
+            .map(|rendered| {
+               rendered
+                  .pieces
+                  .iter()
+                  .filter(|piece| piece.text.is_empty() && piece.icons.is_empty())
+                  .filter_map(|piece| piece.color)
+                  .collect()
+            })
+            .unwrap_or_default();
          let avatar = rendered
             .iter()
             .flat_map(|rendered| &rendered.pieces)
@@ -288,7 +300,14 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
          let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
          if matches!(cache.get(&user), Some(Entry::Pending)) {
             changed |= tint.is_some() || avatar.is_some();
-            cache.insert(user, Entry::Ready(Look { tint, avatar }));
+            cache.insert(
+               user,
+               Entry::Ready(Look {
+                  tint,
+                  stops,
+                  avatar,
+               }),
+            );
          }
       }
       SETTLED.notify_all();
@@ -298,11 +317,12 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
    }
 }
 
-pub fn voice_tint(user: u64) -> Option<u32> {
+pub fn voice_style(user: u64) -> Option<(u32, Vec<u32>)> {
    if !active() {
       return None;
    }
-   color_of(user)
+   let look = look_of(user)?;
+   Some((look.tint?, look.stops))
 }
 
 fn color_of(user: u64) -> Option<u32> {

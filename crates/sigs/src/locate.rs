@@ -120,6 +120,8 @@ pub mod voice_slot;
 #[cfg(desktop_locators)]
 pub mod voice_name;
 #[cfg(desktop_locators)]
+pub mod reaction_pill;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
