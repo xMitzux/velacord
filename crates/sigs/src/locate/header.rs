@@ -916,63 +916,82 @@ fn text_push(ix: &Index<'_>, child_node: usize) -> Found<(usize, usize)> {
    Ok((push_child.start, push))
 }
 
-fn leaf_tags(ix: &Index<'_>, func: &Func<'_>) -> Vec<u64> {
-   let steps = func.steps();
+fn pushed_leaf(ix: &Index<'_>, func: &Func<'_>) -> Option<([usize; 2], u64)> {
+   const PUSH_MAX: usize = 0x180;
+   let leaf_arg = ix.isa.arg(1)?;
+   if func.size() > PUSH_MAX {
+      return None;
+   }
+   let mut steps = func.flat_steps();
+   let end = steps.iter().position(|step| step.op == Op::Ret)?;
+   steps.truncate(end);
    let regs = regs_of(ix, &steps);
-   steps
-      .iter()
-      .zip(&regs)
-      .filter_map(|(step, regs)| {
-         let (value, base) = match step.op {
-            Op::Store {
-               value,
-               base,
-               offset: 0,
-               size: 4,
-            } => (value, base),
-            _ => (Value::Imm(0), clears(ix, step).filter(|&(_, offset, size)| offset == 0 && size == 4)?.0),
-         };
-         if !matches!(regs[usize::from(base)], Val::Stack(_)) {
-            return None;
-         }
-         if ix.isa.is_zero(value) {
-            Some(0)
-         } else {
-            flow::imm_of(value, regs)
-         }
-      })
-      .collect()
+   let &[(_, unique), (push, children)] = &calls_in(&steps)[..] else {
+      return None;
+   };
+   let Val::Stack(leaf) = regs[push][usize::from(leaf_arg)] else {
+      return None;
+   };
+   let tag = steps[..push].iter().zip(&regs).rev().find_map(|(step, regs)| {
+      let (value, base, offset) = match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 4,
+         } => (value, base, offset),
+         _ => {
+            let (base, offset, size) = clears(ix, step)?;
+            (size == 4).then_some((Value::Imm(0), base, offset))?
+         },
+      };
+      let Val::Stack(slot) = regs[usize::from(base)] else {
+         return None;
+      };
+      if slot + offset != leaf {
+         return None;
+      }
+      if ix.isa.is_zero(value) {
+         Some(0)
+      } else {
+         flow::imm_of(value, regs)
+      }
+   })?;
+   Some(([unique, children], tag))
 }
 
 fn inlined_text_push(ix: &Index<'_>, child_node: &Func<'_>) -> Found<(usize, usize)> {
-   let calls = child_node.calls();
-   let [_, children] = calls[..] else {
+   let Some((calls, 0)) = pushed_leaf(ix, child_node) else {
       return Err("child_node passes no node kind".to_owned());
    };
-   let tags = leaf_tags(ix, child_node);
-   if tags.is_empty() || tags.iter().any(|&tag| tag != 0) {
-      return Err("child_node tags no child".to_owned());
-   }
    let mut pushes = ix
-      .func(children)?
-      .callers()
+      .func(calls[1])?
+      .flat_callers()
       .iter()
-      .filter(|func| func.calls() == calls)
-      .filter(|func| {
-         let own = leaf_tags(ix, func);
-         own.len() == tags.len() && own.iter().all(|&tag| tag == 1)
-      })
-      .map(|func| (func.start.abs_diff(child_node.start), func.start, func.size()))
+      .filter(|func| pushed_leaf(ix, func) == Some((calls, 1)))
+      .map(|func| (func.start.abs_diff(child_node.start), func.start))
       .collect::<Vec<_>>();
    pushes.sort_unstable();
-   let &(_, push, size) = pushes.first().ok_or("node push_text matched 0 times")?;
-   let same = pushes.iter().all(|&(_, other, bytes)| {
-      bytes == size && (!matches!(ix.isa, Isa::X86_64 { .. }) || rows::same_code(ix, push, other))
-   });
-   if !same {
+   let &(_, push) = pushes.first().ok_or("node push_text matched 0 times")?;
+   let shape = |func: usize| {
+      let func = ix.func(func).ok()?;
+      if ix.isa == Isa::Aarch64 {
+         return Some(vec![None; func.size()]);
+      }
+      let steps = func.flat_steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      Some(
+         steps[..end]
+            .iter()
+            .map(|step| rows::decode(ix, step).map(|insn| insn.mnemonic()))
+            .collect::<Vec<_>>(),
+      )
+   };
+   let first = shape(push);
+   if pushes.iter().any(|&(_, other)| shape(other) != first) {
       return Err("the node push_text copies differ".to_owned());
    }
-   Ok((children, push))
+   Ok((calls[1], push))
 }
 
 pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
