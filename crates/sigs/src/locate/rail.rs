@@ -66,7 +66,8 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
 fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {
    let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
    let index = ix.isa.slot_arg(1).ok_or("no register for the index")?;
-   let head = ix.func(func)?.head(ENTRY_HEAD);
+   let mut head = ix.func(func)?.flat_steps();
+   head.truncate(ENTRY_HEAD);
    let this = holders(ix.isa, &head, this);
    let index = holders(ix.isa, &head, index);
    let holds = |mask: u32, reg: Reg| mask & 1 << reg != 0;
