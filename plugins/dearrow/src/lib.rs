@@ -232,6 +232,10 @@ async fn http_fetch(id: &VideoId) -> Result<Branding, String> {
 }
 
 async fn apply(embeds: &[Embed]) -> bool {
+   let options = Options::load();
+   if !options.titles && !options.thumbnails {
+      return false;
+   }
    let mut changed = false;
    for embed in embeds {
       let Some(url) = embed.url() else {
@@ -275,7 +279,7 @@ async fn rebrand(message: &Message) {
 
 struct Dearrow;
 
-#[velacord_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", version: "0.2.1", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", warning: "Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app", version: "0.3.1", author: "Velacord", enabled: false)]
 impl Plugin for Dearrow {
    async fn init() -> Result<(), String> {
       let all = || {
