@@ -450,6 +450,7 @@ fn save() {
    );
    if let Err(err) = storage::set(STATE_KEY, &json) {
       write(Level::Warn, &format!("saving: {}", err.name()));
+      toast("Hidden Chats couldn't save your changes");
    }
    define_settings();
 }
@@ -1010,7 +1011,9 @@ fn on_message(payload: &Payload) -> Verdict {
       return Verdict::Keep;
    }
    if let Some(message) = payload.message() {
-      let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
+      if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
+         write(Level::Warn, &format!("silencing a protected chat: {err:?}"));
+      }
    }
    if locked() && (private_hidden(channel) || flag(PC_CHECK_MODE, true)) {
       Verdict::Drop
@@ -1141,7 +1144,8 @@ struct HiddenChats;
    platform: "desktop",
    grants: [rewrite, discord_write, navigation],
    description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and a decoy screen.",
-   version: "1.0.0",
+   warning: "Hidden chats aren't encrypted, turning this plugin off shows them again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
