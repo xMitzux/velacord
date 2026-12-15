@@ -5,7 +5,10 @@ use crate::{
       flow::Val,
    },
    locate::{
-      gpui_layout::handler_store,
+      gpui_layout::{
+         handler_store,
+         inline_handler_store,
+      },
       hosted::{
          anchored_calls,
          empty_vec,
@@ -72,9 +75,15 @@ pub fn segmented(ix: &Index<'_>) -> Found<Option<Segmented>> {
       .find(|(_, call)| is_addr(call.args[1], picked))
       .map(|(at, call)| (at, call.callee))
       .ok_or("SegmentedControl::value not found")?;
-   let (on_change, size) = calls[value_at + 1..]
+   let setters = &calls[value_at + 1..];
+   let (on_change, size) = setters
       .iter()
       .find_map(|call| handler_store(ix, call.callee))
+      .or_else(|| {
+         setters
+            .iter()
+            .find_map(|call| inline_handler_store(ix, call.callee))
+      })
       .ok_or("SegmentedControl::on_change not found")?;
    let options = empty_vec(ix, new, OPTION_ALIGN)?;
    let option_size = extent(ix, option_new, 8)?;

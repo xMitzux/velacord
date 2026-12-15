@@ -24,17 +24,19 @@ pub const MEDIA_BADGE: &[u8] = b"guild-folder-media-badge";
 pub const FOLDER: &[u8] = b"folder";
 const MAX_SOURCE: isize = 0x40;
 const GRID_SITES: usize = 2;
+const WORD_COUNT: isize = 8;
+const ZERO: Reg = 31;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
-   pub grid:      usize,
-   pub layer:     usize,
-   pub args:      Option<usize>,
-   pub mask_size: usize,
-   pub layout:    LayerLayout,
-   pub source:    usize,
-   pub folder_id: usize,
-   pub id:        Option<IdLayout>,
+   pub grid:       usize,
+   pub layer:      usize,
+   pub args:       Option<usize>,
+   pub mask_size:  usize,
+   pub layout:     LayerLayout,
+   pub source:     usize,
+   pub folder_id:  Option<usize>,
+   pub id:         Option<IdLayout>,
    pub takes_name: bool,
 }
 
@@ -131,9 +133,7 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       .flat_map(|at| ix.loads_of(at..at + 1))
       .flat_map(|(site, _)| {
          match ix.function(site) {
-            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => {
-               ix.call_sites(stub.start)
-            },
+            Some(stub) if ix.outlined(stub.start, OUTLINED).is_some() => ix.call_sites(stub.start),
             _ => vec![site],
          }
       })
@@ -187,7 +187,18 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       ));
    }
    layout.size = size;
-   let folder_id = folder_id(ix, folders, grid)?;
+   let (folder_id, id) = match folder_id(ix, folders, grid) {
+      Ok(ctor) => {
+         let id = (ix.isa != Isa::Aarch64)
+            .then(|| id_layout(ix, ctor))
+            .transpose()?;
+         (Some(ctor), id)
+      },
+      Err(err) => {
+         let id = inlined_id(ix, folders, grid).map_err(|inlined| format!("{err}, {inlined}"))?;
+         (None, Some(id))
+      },
+   };
    Ok(FolderGrid {
       grid,
       args: crate::locate::stack_arity(ix, &ix.func(grid)?),
@@ -196,9 +207,7 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       layout,
       source: source_from_str(ix, img_new, layout.source)?,
       folder_id,
-      id: (ix.isa != Isa::Aarch64)
-         .then(|| id_layout(ix, folder_id))
-         .transpose()?,
+      id,
       takes_name,
    })
 }
@@ -501,6 +510,192 @@ fn folder_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<usize> {
    ctors.sort_unstable();
    ctors.dedup();
    one("the folder id the grid is named with", &ctors)
+}
+
+struct StackStore {
+   index: usize,
+   at:    isize,
+   size:  u8,
+   value: Val,
+   reg:   Option<Reg>,
+}
+
+fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<IdLayout> {
+   let isa = ix.isa;
+   let (Some(this), Some(id_arg)) = (isa.arg(0), isa.slot_arg(0)) else {
+      return Err("no registers for an element id".to_owned());
+   };
+   let steps = ix.func(folders)?.flat_steps();
+   let mut stores = Vec::new();
+   let mut loads = Vec::new();
+   let mut calls = Vec::new();
+   let mut named = Vec::new();
+   flow::walk(isa, &steps, |index, step, regs| {
+      let val = |reg: Reg| regs[usize::from(reg)];
+      let stored = |reg: Reg| {
+         if isa == Isa::Aarch64 && reg == ZERO {
+            Val::Imm(0)
+         } else {
+            val(reg)
+         }
+      };
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               let (value, reg) = match value {
+                  Value::Imm(value) => (Val::Imm(value), None),
+                  Value::Reg(reg) => (stored(reg), Some(reg)),
+               };
+               stores.push(StackStore {
+                  index,
+                  at: at + offset,
+                  size,
+                  value,
+                  reg,
+               });
+            }
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               let halves = [offset, offset + isize::from(size)];
+               for (reg, offset) in values.into_iter().zip(halves) {
+                  stores.push(StackStore {
+                     index,
+                     at: at + offset,
+                     size,
+                     value: stored(reg),
+                     reg: Some(reg),
+                  });
+               }
+            }
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               loads.push((index, reg, at + offset));
+            }
+         },
+         Op::Call(callee) => {
+            if callee == grid {
+               if let Val::Stack(id) = val(id_arg) {
+                  named.push((index, id));
+               }
+            } else if let Val::Stack(hasher) = val(this) {
+               calls.push((index, callee, hasher));
+            }
+         },
+         _ => {},
+      }
+   });
+   let Some(&(first, id)) = named.first() else {
+      return Err("the grid is named by no id in the frame".to_owned());
+   };
+   if named.iter().any(|&(_, other)| other != id) {
+      return Err(format!("the grids are named by different ids: {named:x?}"));
+   }
+   let last = |at: isize, size: u8| {
+      stores
+         .iter()
+         .rev()
+         .find(|store| store.index < first && store.at == id + at && store.size == size)
+   };
+   let value = |at: isize, size: u8| {
+      let store = last(at, size)?;
+      let Val::Spilled { slot, bias: 0 } = store.value else {
+         return Some(store.value);
+      };
+      stores
+         .iter()
+         .rev()
+         .find(|source| source.index < store.index && source.at == slot && source.size == size)
+         .map(|source| source.value)
+   };
+   let mut names = (8..=ID_BYTES.cast_signed() - 16).step_by(8).filter(|&at| {
+      matches!(value(at, 8), Some(Val::Addr(name))
+         if ix.image.read(name, FOLDER.len()) == Some(FOLDER))
+         && matches!(value(at + 8, 8), Some(Val::Imm(len))
+            if len == FOLDER.len() as u64)
+   });
+   let name = names.next().ok_or("the inlined folder id holds no name")?;
+   let Some(Val::Imm(tag)) = value(0, 1) else {
+      return Err("the inlined folder id has no tag".to_owned());
+   };
+   let mut keys = Vec::new();
+   for at in (8..name).step_by(8) {
+      let Some(StackStore {
+         index,
+         reg: Some(reg),
+         ..
+      }) = last(at, 8)
+      else {
+         continue;
+      };
+      let Some(&(hashed, callee, hasher)) = calls.iter().rev().find(|&&(call, ..)| call < *index)
+      else {
+         continue;
+      };
+      let fresh = |count: isize| {
+         stores
+            .iter()
+            .rev()
+            .find(|store| store.index < hashed && store.at == count)
+            .is_some_and(|store| store.value == Val::Imm(0))
+      };
+      let kept = loads.iter().any(|&(load, into, from)| {
+         (hashed..*index).contains(&load)
+            && into == *reg
+            && fresh(from + WORD_COUNT)
+            && keeps_single_word(ix, callee, from - hasher)
+      });
+      if kept {
+         keys.push(at);
+      }
+   }
+   let key = one("the folder id kept in the inlined ElementId", &keys)?;
+   Ok(IdLayout {
+      tag_at: 0,
+      tag:    u8::try_from(tag).map_err(|_| format!("the folder id's tag is {tag:#x}"))?,
+      key_at: key.unsigned_abs(),
+   })
+}
+
+fn keeps_single_word(ix: &Index<'_>, write: usize, kept: isize) -> bool {
+   let isa = ix.isa;
+   let (Some(this), Some(word)) = (isa.arg(0), isa.arg(1)) else {
+      return false;
+   };
+   let Some(func) = ix.func(write).ok().filter(|func| func.size() <= 0x100) else {
+      return false;
+   };
+   let steps = func.steps();
+   let hashers = crate::locate::selectable::holders(isa, &steps, this);
+   let words = crate::locate::selectable::holders(isa, &steps, word);
+   let keeps = steps
+      .iter()
+      .zip(hashers.iter().zip(&words))
+      .any(|(step, (hasher, word))| {
+         matches!(step.op, Op::Store { value: Value::Reg(value), base, offset, size: 8 }
+         if offset == kept && hasher & 1 << base != 0 && word & 1 << value != 0)
+      });
+   let counts = steps.iter().zip(&hashers).any(|(step, hasher)| {
+      matches!(step.op, Op::Load { base, offset, size: 4, .. }
+         if offset == kept + WORD_COUNT && hasher & 1 << base != 0)
+   });
+   keeps && counts
 }
 
 fn id_layout(ix: &Index<'_>, ctor: usize) -> Found<IdLayout> {

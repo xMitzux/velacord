@@ -55,6 +55,21 @@ type RenderFn = unsafe extern "C" fn(
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
 
+#[repr(C)]
+struct CapturedRender {
+   host_state:  *mut c_void,
+   host_data:   *mut c_void,
+   host_vtable: *const c_void,
+   window:      *mut c_void,
+   cx:          *mut c_void,
+}
+
+type CapturedRenderFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   span: u32,
+   captured: *const CapturedRender,
+) -> *mut RawAnyElement;
+
 type SidebarFn = unsafe extern "C" fn(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -203,6 +218,7 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
+static ORIG_CAPTURED_SECTION: OnceLock<CapturedRenderFn> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static GROW: OnceLock<Grow> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
@@ -222,7 +238,7 @@ static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
 static HEADER_TAKES_PAGE: AtomicBool = AtomicBool::new(false);
 
 pub fn hooked() -> bool {
-   ORIG_SECTION.get().is_some()
+   ORIG_SECTION.get().is_some() || ORIG_CAPTURED_SECTION.get().is_some()
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -316,15 +332,20 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
 
 fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Option<usize> {
    let section = found(section)?;
-   let orig = unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         section.func,
-         section_detour as *const () as usize,
-         "desktop settings: section hook failed",
-      )
-   }?;
-   let _ = ORIG_SECTION.set(orig);
+   const FAILED: &str = "desktop settings: section hook failed";
+   match section.args {
+      locate::SectionArgs::Direct => {
+         let detour = section_detour as *const () as usize;
+         let orig = unsafe { crate::hook_sret::<RenderFn>(image, section.func, detour, FAILED) }?;
+         let _ = ORIG_SECTION.set(orig);
+      },
+      locate::SectionArgs::Captured => {
+         let detour = captured_section_detour as *const () as usize;
+         let orig =
+            unsafe { crate::hook_sret::<CapturedRenderFn>(image, section.func, detour, FAILED) }?;
+         let _ = ORIG_CAPTURED_SECTION.set(orig);
+      },
+   }
    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
    log::info!(
       "desktop settings: hooked section render @ {:#x} (page offset {:#x})",
@@ -934,14 +955,12 @@ pub fn refresh() {
    crate::modal::force_redraw();
 }
 
-unsafe extern "C" fn section_detour(
+unsafe fn show_section(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
-   host_data: *mut c_void,
-   host_vtable: *const c_void,
    window: *mut c_void,
    cx: *mut c_void,
-) -> *mut RawAnyElement {
+) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
@@ -966,10 +985,38 @@ unsafe extern "C" fn section_detour(
       if show {
          let rendered = std::panic::catch_unwind(|| gpui::render_velacord_page(sret, window, app))
             .unwrap_or(false);
-         if rendered {
-            return sret;
-         }
+         return rendered;
       }
+   }
+   false
+}
+
+unsafe extern "C" fn captured_section_detour(
+   sret: *mut RawAnyElement,
+   span: u32,
+   captured: *const CapturedRender,
+) -> *mut RawAnyElement {
+   if let Some(render) = unsafe { captured.as_ref() }
+      && unsafe { show_section(sret, render.host_state, render.window, render.cx) }
+   {
+      return sret;
+   }
+   let Some(orig) = ORIG_CAPTURED_SECTION.get().copied() else {
+      return sret;
+   };
+   unsafe { orig(sret, span, captured) }
+}
+
+unsafe extern "C" fn section_detour(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   host_data: *mut c_void,
+   host_vtable: *const c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut RawAnyElement {
+   if unsafe { show_section(sret, host_state, window, cx) } {
+      return sret;
    }
    let Some(orig) = ORIG_SECTION.get().copied() else {
       return sret;

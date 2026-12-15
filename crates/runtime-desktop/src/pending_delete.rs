@@ -8,9 +8,17 @@ use phoenix_sigs::locate::pending;
 
 type RecordFn = unsafe extern "Rust" fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
 type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
+type NotifyFn = unsafe extern "C" fn(*mut c_void, *mut Event);
+
+const EVENT_WORDS: usize = 0x40;
+
+#[repr(C, align(16))]
+struct Event([u64; EVENT_WORDS]);
 
 static RECORD: OnceLock<RecordFn> = OnceLock::new();
 static REMOVE: OnceLock<RemoveFn> = OnceLock::new();
+static ANNOUNCED: OnceLock<RemoveFn> = OnceLock::new();
+static NOTIFY: OnceLock<(NotifyFn, u64)> = OnceLock::new();
 
 const DELETE: u64 = u64::MAX;
 
@@ -39,6 +47,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          "pending delete removal hook failed",
       )
    };
+   if let Some(copy) = found.announced {
+      let notify = unsafe { std::mem::transmute::<usize, NotifyFn>(copy.notify) };
+      let _ = NOTIFY.set((notify, copy.event));
+      let announced = unsafe {
+         crate::hook::<RemoveFn>(
+            image,
+            copy.remove,
+            announced_detour as *const () as usize,
+            "pending delete announced removal hook failed",
+         )
+      };
+      if let Some(announced) = announced {
+         let _ = ANNOUNCED.set(announced);
+      }
+   }
    if let Some(record) = record {
       let _ = RECORD.set(record);
    }
@@ -84,6 +107,21 @@ unsafe extern "C" fn remove_detour(store: *mut c_void, channel: u64, message: u6
       .get()
       .expect("the detour only runs once REMOVE is set");
    if kept(channel, message) {
+      return;
+   }
+   unsafe { orig(store, channel, message) }
+}
+
+unsafe extern "C" fn announced_detour(store: *mut c_void, channel: u64, message: u64) {
+   let orig = *ANNOUNCED
+      .get()
+      .expect("the detour only runs once ANNOUNCED is set");
+   if kept(channel, message)
+      && let Some(&(notify, tag)) = NOTIFY.get()
+   {
+      let mut event = Event([0; EVENT_WORDS]);
+      event.0[0] = tag;
+      unsafe { notify(store, &raw mut event) };
       return;
    }
    unsafe { orig(store, channel, message) }

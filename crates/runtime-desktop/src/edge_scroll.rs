@@ -34,7 +34,6 @@ use crate::{
 
 type ScrollNewFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
-type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 
 #[derive(Clone, Copy)]
 struct Edges {
@@ -174,10 +173,11 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
          .add(layout.tracked)
          .cast::<usize>()
          .write_unaligned(edge.handle);
-      std::mem::transmute::<usize, PushFn>(edges.moves.push)(
+      crate::modal::push_listener(
+         edges.moves.push,
          interactivity.add(edges.moves.listeners).cast::<c_void>(),
          std::ptr::from_ref(edge).cast_mut().cast::<u8>(),
-         &raw const MOVE_VTBL,
+         &MOVE_VTBL,
       );
    }
 }

@@ -1,6 +1,7 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Op,
       Reg,
@@ -90,10 +91,17 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
       }
       return Err(format!("{} TextBadge::new candidates", news.len()));
    };
-   let background = fills
+   let badge = ix.isa.slot_arg(0).ok_or("no badge argument register")?;
+   let mut background = fills
       .iter()
-      .filter_map(|(steps, regs, end)| filled(ix, steps, regs, *end, layout.colors))
+      .filter_map(|(steps, regs, end)| filled(ix, steps, regs, *end, badge, layout.colors))
       .collect::<Vec<_>>();
+   if background.is_empty() {
+      background = pages
+         .iter()
+         .flat_map(|adder| filled_through(ix, adder, into_any, layout.colors))
+         .collect();
+   }
    let background = crate::only(background, "TextBadge background")?;
    let text_color = layout
       .colors
@@ -275,14 +283,44 @@ fn cleared(ix: &Index<'_>, steps: &[Step], regs: &[Regs], end: usize) -> bool {
    tags >= 2
 }
 
+fn filled_through(
+   ix: &Index<'_>,
+   adder: &Func<'_>,
+   into_any: usize,
+   colors: [usize; 2],
+) -> Vec<usize> {
+   let (Some(badge), Some(child)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+      return Vec::new();
+   };
+   let mut forwards = false;
+   flow::follow(ix.isa, &adder.flat_steps(), child, |step, holds| {
+      forwards |= step.op == Op::Call(into_any) && holds(badge);
+   });
+   if !forwards {
+      return Vec::new();
+   }
+   adder
+      .flat_callers()
+      .iter()
+      .filter_map(|page| {
+         let steps = page.flat_steps();
+         let end = steps
+            .iter()
+            .position(|step| step.op == Op::Call(adder.start))?;
+         filled(ix, &steps, &regs_of(ix, &steps), end, child, colors)
+      })
+      .collect()
+}
+
 fn filled(
    ix: &Index<'_>,
    steps: &[Step],
    regs: &[Regs],
    end: usize,
+   badge: Reg,
    colors: [usize; 2],
 ) -> Option<usize> {
-   let Val::Stack(badge) = regs[end][usize::from(ix.isa.slot_arg(0)?)] else {
+   let Val::Stack(badge) = regs[end][usize::from(badge)] else {
       return None;
    };
    let from = steps[..end].iter().rposition(flow::calls).map_or(0, |at| at + 1);

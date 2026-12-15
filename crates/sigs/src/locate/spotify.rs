@@ -35,14 +35,20 @@ pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
          .iter()
          .position(|step| step.at == site)
          .ok_or_else(|| format!("spotify auto pause call {site:#x} does not decode"))?;
-      let Some(Op::Offset { reg, base, offset }) = at.checked_sub(1).map(|lend| steps[lend].op)
-      else {
-         return Err(format!("spotify auto pause call {site:#x} passes no local's address"));
+      let (reg, base, offset) = match at.checked_sub(1).map(|lend| steps[lend].op) {
+         Some(Op::Offset { reg, base, offset }) => (reg, base, offset),
+         Some(Op::Move { dst, src }) if src == ix.isa.sp() => (dst, src, 0),
+         _ => {
+            return Err(format!(
+               "spotify auto pause call {site:#x} passes no local's address"
+            ));
+         },
       };
-      let kept = steps[at + 1..]
-         .iter()
-         .take(REACH)
-         .any(|step| takes_slot(step.op, base, offset) || outlined_takes(ix, step.op, base, offset));
+      let kept = steps[at + 1..].iter().take(REACH).any(|step| {
+         takes_slot(step.op, base, offset)
+            || offset == 0 && matches!(step.op, Op::Move { src, .. } if src == base)
+            || outlined_takes(ix, step.op, base, offset)
+      });
       if reg != this || !kept {
          return Err(format!("spotify auto pause call {site:#x} gives its argument away"));
       }

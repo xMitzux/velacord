@@ -438,6 +438,10 @@ fn allocator(ix: &Index<'_>, on_change: usize) -> Found<usize> {
                   && held[usize::from(second)] == Some(first);
             }
             let before = held;
+            if matches!(step.op, Op::Call(_)) {
+               held[usize::from(first)] = None;
+               held[usize::from(second)] = None;
+            }
             for (reg, value) in held.iter_mut().enumerate() {
                if step.writes & 1 << reg != 0 {
                   *value = None;
@@ -1031,6 +1035,9 @@ fn linux_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
 }
 
 fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
+   const FRAME: &[u8] = &[
+      0xF4, 0x4F, 0xBE, 0xA9, 0xFD, 0x7B, 0x01, 0xA9, 0xFD, 0x43, 0x00, 0x91,
+   ];
    let arena = b"ArenaClearNeeded::clear called with a different ";
    let arm64 = ix.isa == Isa::Aarch64;
    let mut found = Vec::new();
@@ -1065,7 +1072,9 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
                      0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7,
                   ]
                };
-               if ix.image.read(drop_event, signature.len()) == Some(signature) {
+               let framed = arm64 && ix.image.read(drop_event, FRAME.len()) == Some(FRAME);
+               let opens = drop_event + if framed { FRAME.len() } else { 0 };
+               if ix.image.read(opens, signature.len()) == Some(signature) {
                   found.push((dispatch.start, drop_event));
                }
             }
@@ -1098,16 +1107,34 @@ fn macos_arm64_key_input(code: &[u8], call: usize) -> bool {
       0xAA14_03E0,
       0xAA15_03E2,
    ];
+   const BASE: u32 = 0x1F << 5;
+   const SOURCE: u32 = 0x1F << 16;
+   const REGISTERS: [(usize, u32); 5] =
+      [(3, BASE), (4, BASE), (7, BASE), (13, SOURCE), (14, SOURCE)];
+   const KEY: [usize; 2] = [4, 7];
    call
       .checked_sub(WORDS.len() * 4)
       .and_then(|start| code.get(start..call))
       .is_some_and(|bytes| {
-         bytes
+         let words = bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(WORDS)
-            .all(|(bytes, word)| *bytes == word.to_le_bytes())
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .collect::<Vec<_>>();
+         let free = |at: usize| {
+            REGISTERS
+               .iter()
+               .find(|(index, _)| *index == at)
+               .map_or(0, |(_, mask)| *mask)
+         };
+         let [first, second] = KEY.map(|at| words[at] & BASE);
+         first == second
+            && words
+               .iter()
+               .zip(WORDS)
+               .enumerate()
+               .all(|(at, (found, word))| (found ^ word) & !free(at) == 0)
       })
 }
 

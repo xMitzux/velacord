@@ -2,7 +2,6 @@ use iced_x86::Mnemonic;
 
 use crate::{
    Found,
-   layout,
    index::{
       Func,
       Index,
@@ -17,6 +16,7 @@ use crate::{
          Val,
       },
    },
+   layout,
    locate::{
       CodePatch,
       Frame,
@@ -34,12 +34,13 @@ const HANDLE_REACH: usize = 0x400;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSidebar {
-   pub width:        usize,
-   pub column:       usize,
-   pub column_site:  usize,
-   pub publish:      usize,
-   pub rail:         usize,
-   pub gate:         HandleGate,
+   pub width:          usize,
+   pub column:         usize,
+   pub column_site:    usize,
+   pub publish:        usize,
+   pub workspace_site: Option<usize>,
+   pub rail:           usize,
+   pub gate:           HandleGate,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -48,26 +49,7 @@ pub enum HandleGate {
    Field(CodePatch),
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarSites {
-   pub sidebar: ChannelSidebar,
-   pub inlined: Option<usize>,
-}
-
 pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
-   let found = sidebar_sites(ix)?;
-   match found.inlined {
-      Some(site) => {
-         Err(format!(
-            "the workspace publishes the width inline, call {site:#x} needs a hook: {:x?}",
-            found.sidebar
-         ))
-      },
-      None => Ok(found.sidebar),
-   }
-}
-
-pub fn sidebar_sites(ix: &Index<'_>) -> Found<SidebarSites> {
    let named = ix.literal(SIDEBAR_RESIZE);
    if named.is_empty() {
       return Err("SidebarResize is never named in code".to_owned());
@@ -122,27 +104,22 @@ pub fn sidebar_sites(ix: &Index<'_>) -> Found<SidebarSites> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
-   let (gate, inlined) = match inlined_publish(ix, publish.start, width.start)? {
+   let (gate, workspace_site) = match inlined_publish(ix, publish.start, width.start)? {
       Some((site, gate)) => (gate, Some(site)),
       None => (covered(ix, publish.start)?, None),
    };
-   Ok(SidebarSites {
-      sidebar: ChannelSidebar {
-         width: width.start,
-         column: column.start,
-         column_site,
-         publish: publish.start,
-         rail,
-         gate,
-      },
-      inlined,
+   Ok(ChannelSidebar {
+      width: width.start,
+      column: column.start,
+      column_site,
+      publish: publish.start,
+      workspace_site,
+      rail,
+      gate,
    })
 }
 
-fn width_callers<'ix>(
-   ix: &Index<'_>,
-   width: &Func<'ix>,
-) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
+fn width_callers<'ix>(ix: &Index<'_>, width: &Func<'ix>) -> (Vec<Func<'ix>>, Vec<Func<'ix>>) {
    width
       .callers()
       .filter(|func| func.size() <= SMALL)
@@ -456,10 +433,12 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
       .collect::<Vec<_>>();
    let (on_click, button_size) = one("members toolbar click handler", &handlers)?;
    let toolbar_arg = ix.isa.slot_arg(0).ok_or("no toolbar argument register")?;
-   let toolbar_size = one(
-      "members toolbar append copy",
-      &copies_from(ix, &ix.func(append)?.flat_steps(), toolbar_arg),
-   )?;
+   let appends = ix.func(append)?.flat_steps();
+   let mut toolbar_sizes = copies_from(ix, &appends, toolbar_arg);
+   if toolbar_sizes.is_empty() {
+      toolbar_sizes.extend(inline_move(ix, &appends, toolbar_arg));
+   }
+   let toolbar_size = one("members toolbar append copy", &toolbar_sizes)?;
    if on_click + 16 > button_size {
       return Err(format!(
          "the toolbar button click handler +{on_click:#x} sits past its {button_size:#x} bytes"
@@ -545,7 +524,8 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
          }
       };
       let size = match (step.op, step.native) {
-         (Op::Call(_) | Op::Jump(_), _) if holds(from) => imm(len),
+         (Op::Jump(_), _) if holds(from) => imm(len),
+         _ if flow::calls(step) && holds(from) => imm(len),
          (_, Native::X86(Mnemonic::Movsb)) if holds(6) => imm(1),
          (_, Native::X86(Mnemonic::Movsq)) if holds(6) => imm(1).map(|words| words * 8),
          _ => None,
@@ -555,6 +535,56 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes.sort_unstable();
    sizes.dedup();
    sizes
+}
+
+pub(crate) fn inline_move(ix: &Index<'_>, steps: &[Step], src: Reg) -> Option<usize> {
+   let body = &steps[..steps.iter().position(|step| step.op == Op::Ret)?];
+   let from = holders(ix.isa, body, src);
+   let to = holders(ix.isa, body, ix.isa.slot()?);
+   let mut read = Vec::new();
+   let mut written = Vec::new();
+   for (index, step) in body.iter().enumerate() {
+      let (base, offset, size, store) = match step.op {
+         Op::Load {
+            base, offset, size, ..
+         }
+         | Op::VecLoad {
+            base, offset, size, ..
+         } => (base, offset, usize::from(size), false),
+         Op::LoadPair {
+            base, offset, size, ..
+         }
+         | Op::VecLoadPair {
+            base, offset, size, ..
+         } => (base, offset, 2 * usize::from(size), false),
+         Op::Store {
+            base, offset, size, ..
+         }
+         | Op::VecStore {
+            base, offset, size, ..
+         } => (base, offset, usize::from(size), true),
+         Op::StorePair {
+            base, offset, size, ..
+         }
+         | Op::VecStorePair {
+            base, offset, size, ..
+         } => (base, offset, 2 * usize::from(size), true),
+         _ => continue,
+      };
+      let (held, spans) = if store {
+         (to[index], &mut written)
+      } else {
+         (from[index], &mut read)
+      };
+      if held & 1 << base != 0 {
+         spans.push((usize::try_from(offset).ok()?, size));
+      }
+   }
+   written.sort_unstable();
+   let end = written.iter().try_fold(0, |end, span| {
+      (span.0 == end && read.contains(span)).then_some(end + span.1)
+   })?;
+   (end > 0).then_some(end)
 }
 
 fn flat_calls(func: &Func<'_>) -> Vec<(usize, usize)> {
@@ -684,7 +714,10 @@ fn frame_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    let (call_at, label, name) = label_call(ix, &steps, stored_at, (loaded_at, channel))?;
    let call = steps[call_at];
    let Op::Call(setter) = call.op else {
-      return Err(format!("the label call at {:#x} is no direct call", call.at));
+      return Err(format!(
+         "the label call at {:#x} is no direct call",
+         call.at
+      ));
    };
    if !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
@@ -751,13 +784,22 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
       ));
    }
    let Val::Stack(sp_at) = sp_at else {
-      return Err(format!("the stack pointer is lost at the label call {:#x}", call.at));
+      return Err(format!(
+         "the stack pointer is lost at the label call {:#x}",
+         call.at
+      ));
    };
    let Some(Val::Stack(name)) = passed[2] else {
-      return Err(format!("the label call at {:#x} passes no name slot", call.at));
+      return Err(format!(
+         "the label call at {:#x} passes no name slot",
+         call.at
+      ));
    };
    if !passed.iter().all(|arg| matches!(arg, Some(Val::Stack(_)))) {
-      return Err(format!("the label call at {:#x} passes no stack slots", call.at));
+      return Err(format!(
+         "the label call at {:#x} passes no stack slots",
+         call.at
+      ));
    }
    if matches!(ix.isa, Isa::X86_64 { .. }) && !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
@@ -765,7 +807,11 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    let overlaps = |slot: isize, from: usize| {
       writes.iter().any(|&(index, at, size)| {
          (from..call_at).contains(&index)
-            && if size == 0 { at == slot } else { at < slot + 8 && slot < at + size }
+            && if size == 0 {
+               at == slot
+            } else {
+               at < slot + 8 && slot < at + size
+            }
       })
    };
    if overlaps(channel, stored_at) {
@@ -773,11 +819,15 @@ fn stack_row(ix: &Index<'_>, func: Func<'_>) -> Found<ChannelRow> {
    }
    let from_sp = |slot: isize| usize::try_from(slot - sp_at).ok();
    let spill = |reg: Reg| {
-      let (index, _, slot) = spills.iter().find(|&&(index, of, _)| of == reg && index < call_at)?;
+      let (index, _, slot) = spills
+         .iter()
+         .find(|&&(index, of, _)| of == reg && index < call_at)?;
       (!overlaps(*slot, index + 1)).then_some(())?;
       from_sp(*slot)
    };
-   let args = spill(window).zip(spill(app)).map(|(window, app)| RenderArgs { window, app });
+   let args = spill(window)
+      .zip(spill(app))
+      .map(|(window, app)| RenderArgs { window, app });
    Ok(ChannelRow {
       func: func.start,
       site: call.at,
@@ -843,7 +893,9 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             found.writes.extend(write);
          },
          Op::Offset { base, offset, .. } => {
-            found.writes.extend(at(base, offset).map(|slot| (index, slot, 0)));
+            found
+               .writes
+               .extend(at(base, offset).map(|slot| (index, slot, 0)));
          },
          Op::Call(callee) => {
             let arg = |reg: Option<Reg>| reg.map(|reg| regs[usize::from(reg)]);
@@ -1109,7 +1161,10 @@ fn start_slot_call(
       .collect::<Vec<_>>();
    let (call, slot) = one("channel row start slot setter call", &calls)?;
    if !rows::hookable(ix, &call) {
-      return Err(format!("the start slot call at {:#x} cannot be hooked", call.at));
+      return Err(format!(
+         "the start slot call at {:#x} cannot be hooked",
+         call.at
+      ));
    }
    Ok(StartSlot {
       site: call.at,

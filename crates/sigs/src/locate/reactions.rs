@@ -220,7 +220,7 @@ pub struct ReactionPoll {
 
 pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
    let mut polls = ix
-      .literal(NEEDS_NITRO)
+      .spelled(NEEDS_NITRO)
       .iter()
       .filter_map(|func| reaction_poll(ix, func))
       .collect::<Vec<_>>();

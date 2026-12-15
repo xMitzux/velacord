@@ -57,7 +57,7 @@ fn callback_steps(ix: &Index<'_>, f: &Func<'_>) -> Vec<Step> {
 pub struct ComposerInput {
    pub editor: usize,
    pub active: usize,
-   pub insert: usize,
+   pub insert: Insertion,
    pub field:  Option<usize>,
 }
 
@@ -163,7 +163,12 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    });
    let (args, handle, test) = unique(tests, "rich-text focus test")?;
    let (entity, clone, source) = match args {
-      ObserverArgs::Captures => clones.first().copied().ok_or("rich-text weak entity clone")?,
+      ObserverArgs::Captures => {
+         clones
+            .first()
+            .copied()
+            .ok_or("rich-text weak entity clone")?
+      },
       ObserverArgs::Context => context_entity(ix, &observer)?,
    };
    if !loads(ix, clone, source, 8) {
@@ -224,7 +229,9 @@ fn context_entity(ix: &Index<'_>, body: &Func<'_>) -> Found<(usize, usize, usize
             return;
          };
          found.extend(clones.iter().filter_map(|(into, clone, source)| {
-            let Expr::Stack(into) = *into else { return None };
+            let Expr::Stack(into) = *into else {
+               return None;
+            };
             Some((usize::try_from(into - cx).ok()?, *clone, *source))
          }));
       });
@@ -334,12 +341,7 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    unique(found, "author mention editor update")
 }
 
-fn draws_editor(
-   ix: &Index<'_>,
-   render: &Func<'_>,
-   editor: usize,
-   map: Option<usize>,
-) -> bool {
+fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
    };
@@ -347,17 +349,6 @@ fn draws_editor(
       return false;
    };
    let body = steps(ix, render);
-   let mut saved = Vec::new();
-   let mut homes = Vec::new();
-   trace(ix, &body[..body.len().min(95)], |step, regs| {
-      if let Op::Move { dst, src } = step.op
-         && regs.get(src) == Expr::Arg(pane)
-         && ix.isa.caller_saved() & (1 << dst) == 0
-      {
-         saved.push(Expr::Arg(dst).offset(offset));
-         homes.push(dst);
-      }
-   });
    let frame = |base: Reg| {
       base == ix.isa.sp()
          || match ix.isa {
@@ -367,6 +358,30 @@ fn draws_editor(
             Isa::X86_64 { .. } => base == 5,
          }
    };
+   let mut saved = Vec::new();
+   let mut homes = Vec::new();
+   let mut direct_slots = Vec::new();
+   trace(ix, &body[..body.len().min(95)], |step, regs| {
+      if let Op::Store {
+         base,
+         offset,
+         size: 8,
+         value: Value::Reg(reg),
+      } = step.op
+         && reg == pane
+         && regs.get(reg) == Expr::Arg(pane)
+         && frame(base)
+      {
+         direct_slots.push((base, offset));
+      }
+      if let Op::Move { dst, src } = step.op
+         && regs.get(src) == Expr::Arg(pane)
+         && ix.isa.caller_saved() & (1 << dst) == 0
+      {
+         saved.push(Expr::Arg(dst).offset(offset));
+         homes.push(dst);
+      }
+   });
    let slots = body
       .iter()
       .filter_map(|step| {
@@ -381,6 +396,16 @@ fn draws_editor(
          }
       })
       .collect::<Vec<_>>();
+   let still_pane = |slot: (Reg, isize), at: usize| {
+      direct_slots.contains(&slot)
+         && body[..at]
+            .iter()
+            .filter(
+               |step| matches!(step.op, Op::Store { base, offset, .. } if (base, offset) == slot),
+            )
+            .count()
+            == 1
+   };
    body.iter().enumerate().any(|(at, step)| {
       if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
          && !matches!(step.op, Op::Imm { value, .. } if value == editor as u64)
@@ -400,7 +425,9 @@ fn draws_editor(
                         base,
                         offset: slot,
                         size: 8,
-                     } if reg == pane && slots.contains(&(base, slot)) => {
+                     } if reg == pane
+                        && (slots.contains(&(base, slot)) || still_pane((base, slot), at)) =>
+                     {
                         Some(Expr::Arg(pane).offset(offset))
                      },
                      _ => None,
@@ -433,13 +460,13 @@ fn draws_editor(
       });
       direct
          || read
-         .and_then(|target| ix.func(target).ok())
-         .is_some_and(|get| {
-            steps(ix, &get).iter().any(|s| {
-               matches!(s.op, Op::Addr { target, .. }
+            .and_then(|target| ix.func(target).ok())
+            .is_some_and(|get| {
+               steps(ix, &get).iter().any(|s| {
+                  matches!(s.op, Op::Addr { target, .. }
             if ix.image.read(target, RICH.len()) == Some(RICH))
+               })
             })
-         })
    })
 }
 
@@ -449,31 +476,12 @@ pub enum Insertion {
    Update(InsertUpdate),
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
-pub struct ComposerParts {
-   pub editor: usize,
-   pub active: usize,
-   pub insert: Insertion,
-   pub field:  Option<usize>,
-}
-
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
-   let found = parts(ix)?;
-   let Insertion::Call(insert) = found.insert else {
-      return Err(format!("the borrowed insert is inlined: {found:x?}"));
-   };
-   Ok(ComposerInput {
-      editor: found.editor,
-      active: found.active,
-      insert,
-      field: found.field,
-   })
-}
-
-pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    let (editor, update_entity, insert_text) = mention(ix)?;
    let view = current_view(ix)?;
-   let map = crate::locate::fields::entity_map(ix).ok().map(|(_, get)| get);
+   let map = crate::locate::fields::entity_map(ix)
+      .ok()
+      .map(|(_, get)| get);
    let draws = |render: &Func<'_>| {
       render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
          && draws_editor(ix, render, editor, map)
@@ -482,7 +490,12 @@ pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    let field = if draws(&bar) {
       None
    } else {
-      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+      Some(
+         ix.literal(b"composer-field")
+            .filter(draws)
+            .one("message box render")?
+            .start,
+      )
    };
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
@@ -522,7 +535,7 @@ pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    } else {
       Insertion::Call(unique(wrappers, "borrowed composer insert")?)
    };
-   Ok(ComposerParts {
+   Ok(ComposerInput {
       editor,
       active: active_window(ix)?,
       insert,
@@ -547,6 +560,19 @@ fn inserts_string(ix: &Index<'_>, callback: usize, insert_text: usize) -> bool {
    inserted && calls == 1
 }
 
+fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
+   let Ok(callback) = ix.func(callback) else {
+      return false;
+   };
+   let done = parameter(ix, 0).field(16, 8);
+   let mut reported = false;
+   trace(ix, &callback_steps(ix, &callback), |step, regs| {
+      reported |= matches!(step.op, Op::Store { base, offset: 0, size: 1, .. }
+         if regs.get(base) == done);
+   });
+   reported
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct InsertUpdate {
    pub update:    usize,
@@ -564,7 +590,10 @@ pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
             continue;
          }
          updates(ix, f, |held| {
-            if held.target == update && inserts_string(ix, held.callback, insert_text) {
+            if held.target == update
+               && inserts_string(ix, held.callback, insert_text)
+               && reports_done(ix, held.callback)
+            {
                found.push((held.callback, InsertUpdate {
                   update,
                   table: held.table,

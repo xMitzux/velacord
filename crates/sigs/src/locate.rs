@@ -1265,8 +1265,16 @@ pub const LOCATORS: &[Locator] = &[
       name:     "settings section",
       families: DESKTOP,
       run:      |ix| {
-         settings::settings_section(ix)
-            .map(|section| format!("{:#x} (page +{:#x})", section.func, section.page_offset))
+         settings::settings_section(ix).map(|section| {
+            let args = match section.args {
+               settings::SectionArgs::Direct => "",
+               settings::SectionArgs::Captured => ", captured arguments",
+            };
+            format!(
+               "{:#x} (page +{:#x}{args})",
+               section.func, section.page_offset
+            )
+         })
       },
    },
    #[cfg(desktop_locators)]
@@ -1492,8 +1500,18 @@ pub const LOCATORS: &[Locator] = &[
       name:     "pending delete",
       families: DESKTOP,
       run:      |ix| {
-         pending::pending_delete(ix)
-            .map(|found| format!("record {:#x}, remove {:#x}", found.record, found.remove))
+         pending::pending_delete(ix).map(|found| {
+            let copy = found.announced.map_or_else(String::new, |copy| {
+               format!(
+                  ", copy {:#x} announcing {:#x} through {:#x}",
+                  copy.remove, copy.event, copy.notify
+               )
+            });
+            format!(
+               "record {:#x}, remove {:#x}{copy}",
+               found.record, found.remove
+            )
+         })
       },
    },
    #[cfg(desktop_locators)]
@@ -1736,14 +1754,16 @@ pub const LOCATORS: &[Locator] = &[
          let found = folder_icon::folder_grid(ix, img.new)?;
          let id = found.check(ix.isa, || Ok(scale_fade::scale_fade(ix)?.layout))?;
          Ok(format!(
-            "grid {} (args {:?}), layer {:#x} (mask {:#x}), source {:#x}, folder id {:#x}, {:x?}, \
+            "grid {} (args {:?}), layer {:#x} (mask {:#x}), source {:#x}, folder id {}, {:x?}, \
              {:x?}",
             hookable(ix, found.grid)?,
             found.args,
             found.layer,
             found.mask_size,
             found.source,
-            found.folder_id,
+            found
+               .folder_id
+               .map_or_else(|| "kept as is".to_owned(), |folder_id| format!("{folder_id:#x}")),
             found.layout,
             id,
          ))
@@ -1791,8 +1811,11 @@ pub const LOCATORS: &[Locator] = &[
                format!("covered flag {:#x} -> {:x?}", patch.site, &patch.patched[..patch.len])
             },
          };
+         let workspace = found
+            .workspace_site
+            .map_or_else(String::new, |site| format!(" and inline at {site:#x}"));
          Ok(format!(
-            "width {}, column {} (call {:#x}), publish {}, {gate}, rail {:#x}",
+            "width {}, column {} (call {:#x}), publish {}{workspace}, {gate}, rail {:#x}",
             hookable(ix, found.width)?,
             hookable(ix, found.column)?,
             found.column_site,

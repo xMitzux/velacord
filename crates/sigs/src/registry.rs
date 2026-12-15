@@ -387,14 +387,20 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
 }
 
 fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, seed, 2 * image.pointer_width);
-   seeds.sort_unstable();
-   seeds.dedup();
-   let mut tables = seeds
-      .iter()
-      .map(|&(slot, _)| (slot, walk_from_slot(image, slot)))
-      .filter(|(_, table)| table.len() >= 2)
-      .collect::<Vec<_>>();
+   let mut tables = image
+      .find_bytes_iter(seed.as_bytes())
+      .map(|string| {
+         let mut seeds = entries_naming(image, string, seed.len(), 2 * image.pointer_width);
+         seeds.sort_unstable();
+         seeds.dedup();
+         seeds
+            .iter()
+            .map(|&(slot, _)| (slot, walk_from_slot(image, slot)))
+            .filter(|(_, table)| table.len() >= 2)
+            .collect::<Vec<_>>()
+      })
+      .find(|tables| !tables.is_empty())
+      .unwrap_or_default();
    match tables.len() {
       1 => Ok(tables.swap_remove(0).1),
       0 => Err(Error::NotFound { seed }),
@@ -526,22 +532,24 @@ fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usiz
    } else {
       field
    };
-   let mut out = Vec::new();
-   for string in image.find_bytes_iter(key.as_bytes()) {
-      for slot in image.pointers_to(string) {
-         if image.read_usize(slot + ptr_size) != Some(key.len()) {
-            continue;
-         }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
-         }
-      }
-      if !out.is_empty() {
-         break;
-      }
-   }
-   out
+   image
+      .find_bytes_iter(key.as_bytes())
+      .map(|string| entries_naming(image, string, key.len(), field))
+      .find(|entries| !entries.is_empty())
+      .unwrap_or_default()
+}
+
+fn entries_naming(
+   image: &Image<'_>,
+   string: usize,
+   len: usize,
+   field: usize,
+) -> Vec<(usize, usize)> {
+   image
+      .pointers_to(string)
+      .into_iter()
+      .filter(|&slot| image.read_usize(slot + image.pointer_width) == Some(len))
+      .filter_map(|slot| Some((slot, image.read_usize(slot + field)?)))
+      .filter(|&(_, code)| image.is_function(code))
+      .collect()
 }

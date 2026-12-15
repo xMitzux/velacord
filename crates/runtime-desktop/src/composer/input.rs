@@ -25,7 +25,10 @@ use phoenix_runtime::{
    Platform,
    UiRefusal,
 };
-use phoenix_sigs::locate::gpui::composer_input::ComposerInput;
+use phoenix_sigs::locate::gpui::composer_input::{
+   ComposerInput,
+   Insertion,
+};
 
 use crate::{
    Desktop,
@@ -200,6 +203,51 @@ struct BorrowedString {
 }
 
 type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString);
+type Update =
+   unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize, *mut InsertClosure, *const u8);
+
+#[repr(C)]
+struct InsertClosure {
+   text:   *mut *const BorrowedString,
+   editor: *const u8,
+   done:   *mut u8,
+}
+
+unsafe fn insert_text(
+   insertion: Insertion,
+   editor: *const u8,
+   app: *mut c_void,
+   string: &BorrowedString,
+) -> bool {
+   match insertion {
+      Insertion::Call(insert) => {
+         let insert = unsafe { std::mem::transmute::<usize, Insert>(insert) };
+         unsafe { insert(editor, app, string) };
+         true
+      },
+      Insertion::Update(held) => {
+         let update = unsafe { std::mem::transmute::<usize, Update>(held.update) };
+         let mut text = ptr::from_ref(string);
+         let mut done = 0_u8;
+         let mut closure = InsertClosure {
+            text: &raw mut text,
+            editor,
+            done: &raw mut done,
+         };
+         unsafe {
+            update(
+               app,
+               editor,
+               ptr::with_exposed_provenance(held.name),
+               held.name_size,
+               &raw mut closure,
+               ptr::with_exposed_provenance(held.table),
+            );
+            (&raw const done).read_volatile() == 1
+         }
+      },
+   }
+}
 
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
    let Some(input) = INPUT.get() else { return };
@@ -230,20 +278,17 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       .extract_if(.., |edit| edit.channel == channel as u64)
       .collect();
    drop(pending);
-   let (editor, app, insert) = unsafe {
-      (
-         pane.add(input.editor),
-         cx.read(),
-         std::mem::transmute::<usize, Insert>(input.insert),
-      )
-   };
+   let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
    for edit in edits {
       let string = BorrowedString {
          capacity: edit.text.capacity(),
          bytes:    edit.text.as_ptr(),
          len:      edit.text.len(),
       };
-      unsafe { insert(editor, app, &raw const string) };
-      let _ = edit.done.send(());
+      if unsafe { insert_text(input.insert, editor, app, &string) } {
+         let _ = edit.done.send(());
+      } else {
+         log::warn!("composer insertion: the message box is gone");
+      }
    }
 }

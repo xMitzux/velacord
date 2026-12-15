@@ -661,17 +661,27 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 
 #[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   let func = match located::get("macos::pages_under_frame", || {
+   use phoenix_sigs::locate::{
+      apply_all,
+      macos::UnderFrame,
+   };
+   let found = match located::get("macos::pages_under_frame", || {
       phoenix_sigs::locate::macos::pages_under_frame(ix)
    }) {
-      Ok(func) => func,
+      Ok(found) => found,
       Err(err) => {
          log::warn!("webview pages_under_frame: {err}, leaving it");
          return;
       },
    };
-   match unsafe { image.write_code(func, &phoenix_sigs::locate::RETURN_FALSE) } {
-      Ok(()) => log::info!("webview: pages_under_frame disabled @ {func:#x}"),
+   let written = match &found {
+      UnderFrame::Getter(func) => unsafe {
+         image.write_code(*func, &phoenix_sigs::locate::RETURN_FALSE)
+      },
+      UnderFrame::Reads(patches) => unsafe { apply_all(image, patches, true) },
+   };
+   match written {
+      Ok(()) => log::info!("webview: pages_under_frame disabled @ {found:x?}"),
       Err(err) => log::error!("webview pages_under_frame: {err}"),
    }
 }
