@@ -11,6 +11,7 @@ use velacord::plugin::{
       subscribe,
    },
    http::{
+      FetchError,
       Method as HttpMethod,
       Request as HttpRequest,
       fetch,
@@ -174,6 +175,16 @@ async fn language_name(code: &str) -> String {
    map.get(code).cloned().unwrap_or_else(|| code.to_owned())
 }
 
+fn unreachable_text(service: &str, err: &FetchError) -> String {
+   let reason = match err {
+      FetchError::BadUrl => "bad address",
+      FetchError::Timeout => "timeout",
+      FetchError::TooLarge => "answer too large",
+      FetchError::Network(_) => "network error",
+   };
+   format!("{service} could not be reached: {reason}")
+}
+
 async fn google(text: &str, target: &str) -> Result<Translation, String> {
    let query = [
       ("params.client", "gtx"),
@@ -193,7 +204,8 @@ async fn google(text: &str, target: &str) -> Result<Translation, String> {
       headers: vec![],
       body:    None,
    })
-   .await?;
+   .await
+   .map_err(|err| unreachable_text("Google", &err))?;
    if response.status != 200 {
       return Err(format!("Google answered {}", response.status));
    }
@@ -231,7 +243,8 @@ async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Trans
       headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
       body:    Some(body.into_bytes()),
    })
-   .await?;
+   .await
+   .map_err(|err| unreachable_text("Kagi", &err))?;
    match response.status {
       200 => {},
       429 => {
@@ -239,10 +252,7 @@ async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Trans
          return google(text, target).await;
       },
       401 | 403 => return Err("Kagi rejected the session token".to_owned()),
-      status => {
-         let text = String::from_utf8_lossy(&response.body).into_owned();
-         return Err(format!("Kagi answered {status}: {text}"));
-      },
+      status => return Err(format!("Kagi answered {status}")),
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(parsed) = KagiResponse::parse(&body) else {
@@ -363,7 +373,8 @@ struct Translate;
    settings: Options,
    grants: [gateway, http],
    description: "Translates messages from the message menu, or every message in selected channels, using Kagi or Google",
-   version: "0.3.2",
+   warning: "Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google",
+   version: "0.3.3",
    author: "Velacord",
 )]
 impl Plugin for Translate {
