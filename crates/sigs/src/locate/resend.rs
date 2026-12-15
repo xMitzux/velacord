@@ -69,6 +69,28 @@ fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
    Ok((start, state_offset(&func)?))
 }
 
+fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {
+   let steps = func.steps();
+   let touched = steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Load { base, offset, size: 8, .. } | Op::Offset { base, offset, .. } => Some((base, offset)),
+         _ => None,
+      })
+      .collect::<BTreeSet<_>>();
+   steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Atomic { base, offset, .. } => Some((base, offset)),
+         _ => None,
+      })
+      .filter(|&(base, lock)| {
+         (LEAST_STATE..MOST_STATE).contains(&lock) && touched.contains(&(base, lock + 8))
+      })
+      .map(|(_, lock)| lock + 8)
+      .collect()
+}
+
 fn only_called_by(ix: &Index<'_>, callee: usize, wanted: &[usize]) -> bool {
    let Ok(func) = ix.func(callee) else {
       return false;
@@ -103,6 +125,13 @@ fn state_offset(func: &Func<'_>) -> Found<usize> {
       .collect::<BTreeSet<_>>()
       .into_iter()
       .collect::<Vec<_>>();
+   if states.is_empty() {
+      let locked = locked_states(func)
+         .into_iter()
+         .filter_map(|state| usize::try_from(state).ok())
+         .collect::<Vec<_>>();
+      return crate::one("voice state field", &locked);
+   }
    crate::one("voice state field", &states)
 }
 
