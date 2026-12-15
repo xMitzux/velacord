@@ -25,6 +25,8 @@ use crate::{
 
 const FIELD: Range<isize> = 0x100..0x2000;
 
+const ID: Range<isize> = 0x100..0x800;
+
 const ARG_REACH: usize = 32;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -54,8 +56,9 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    let (mut row, mut message, mut inlined) = (None, None, None);
    for helper in helpers.iter() {
       let steps = helper.flat_steps();
-      let id = formatted(ix, &steps, &templates)
-         .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
+      let Some(id) = formatted(ix, &steps, &templates) else {
+         continue;
+      };
       match (rc_deref(ix, &steps), row) {
          (Some(path), None) => {
             row = Some((id, path));
@@ -197,6 +200,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x80..0x400;
+   const EDITED: &[u8] = b"\x0fmessage-edited-";
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
@@ -207,46 +211,79 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          .iter()
          .any(|caller| caller.start == render_row)
    };
-   let loaders = ix.literal(b"\x0fmessage-edited-");
+   let loaders = ix.literal(EDITED);
    let func = if loaders.iter().any(called) {
       loaders.filter(called).one("message body builder")?
    } else {
       let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
       loaders
          .filter(|func| {
-            func
-               .callers()
+            let callers = func.callers();
+            callers
                .iter()
-               .all(|caller| !starts.contains(&caller.start))
+               .chain(callers.callers().iter())
+               .all(|caller| caller.start == func.start || !starts.contains(&caller.start))
          })
          .one("message body builder")?
    };
    let flat = func.flat_steps();
    let head = &flat[..flat.len().min(HEAD)];
 
-   let mut message_id = None;
-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
-      if let Op::Load {
-         base,
-         offset,
-         size: 8,
-         ..
-      } = step.op
-         && message_id.is_none()
-         && holds(base)
-         && (0x100..0x800).contains(&offset)
-      {
-         message_id = usize::try_from(offset).ok();
-      }
-   });
-   let message_id = message_id.ok_or("message body id load not found")?;
+   let loads = |steps: &[Step], message: Reg| {
+      let mut loads = Vec::new();
+      flow::follow(
+         ix.isa,
+         &without_restores(ix.isa, steps),
+         message,
+         |step, holds| {
+            if let Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            } = step.op
+               && holds(base)
+               && ID.contains(&offset)
+            {
+               loads.push(offset);
+            }
+         },
+      );
+      loads
+   };
+   let block = &flat[..flat.len().min(BLOCK)];
+   let edited = edited_id(ix, &flat, &ix.text(EDITED));
+   let mut entry = func.start;
+   let mut config = (0, config);
+   let mut message_id = match edited {
+      Some(id) => {
+         loads(block, message)
+            .into_iter()
+            .find(|&offset| offset == id)
+      },
+      None => loads(head, message).first().copied(),
+   };
+   if message_id.is_none()
+      && let Some(id) = edited
+      && let Some(captured) = captured_args(ix, &func, block)
+   {
+      let [(at, message), passed] = captured.args;
+      message_id = loads(&block[at..], message)
+         .into_iter()
+         .find(|&offset| offset == id);
+      entry = captured.outer;
+      config = passed;
+   }
+   let message_id = message_id
+      .and_then(|id| usize::try_from(id).ok())
+      .ok_or("message body id load not found")?;
 
    let mut row_colors = None;
    let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
-      &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
-      config,
+      &without_restores(ix.isa, &block[config.0..]),
+      config.1,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
             && row_colors.is_none()
@@ -270,10 +307,107 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
    );
    Ok(MessageBody {
-      func: func.start,
+      func: entry,
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+struct Captured {
+   outer: usize,
+   args:  [(usize, Reg); 2],
+}
+
+fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Captured> {
+   const OUTER_MAX: usize = 0x80;
+   let callers = inner.flat_callers();
+   let &[outer] = &callers.iter().copied().collect::<Vec<_>>()[..] else {
+      return None;
+   };
+   if outer.size() > OUTER_MAX {
+      return None;
+   }
+   let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let code = outer.flat_steps();
+   let regs = super::regs_of(ix, &code);
+   let call = code
+      .iter()
+      .position(|step| step.op == Op::Call(inner.start))?;
+   let parked = |reg: Reg| {
+      code[..call]
+         .iter()
+         .zip(&regs)
+         .enumerate()
+         .find_map(|(at, (step, regs))| {
+            let Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } = step.op
+            else {
+               return None;
+            };
+            let untouched = code[..at].iter().all(|step| step.writes & 1 << reg == 0);
+            match regs[usize::from(base)] {
+               flow::Val::Stack(slot) if value == reg && untouched => Some(slot + offset),
+               _ => None,
+            }
+         })
+   };
+   let (message, config) = (parked(first)?, parked(second)?);
+   let slot = message.min(config);
+   let env = (0..4)
+      .filter_map(|index| ix.isa.arg(index))
+      .find(|&arg| matches!(regs[call][usize::from(arg)], flow::Val::Stack(at) if at == slot))?;
+   let mut found = [None; 2];
+   let mut index = 0;
+   flow::follow(ix.isa, steps, env, |step, holds| {
+      index += 1;
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+      {
+         for (field, found) in [message, config].into_iter().zip(&mut found) {
+            if found.is_none() && offset == field - slot {
+               *found = Some((index, reg));
+            }
+         }
+      }
+   });
+   let [Some(message), Some(config)] = found else {
+      return None;
+   };
+   Some(Captured {
+      outer: outer.start,
+      args:  [message, config],
+   })
+}
+
+fn edited_id(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<isize> {
+   const REACH: usize = 12;
+   let frame = frame(ix, steps);
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if templates.contains(&target)))
+      .find_map(|(at, _)| {
+         steps[at.saturating_sub(REACH)..at]
+            .iter()
+            .rev()
+            .find_map(|step| {
+               match step.op {
+                  Op::Offset { base, offset, .. } if !frame.contains(&base) => Some(offset),
+                  Op::Imm { value, .. } => isize::try_from(value).ok(),
+                  _ => None,
+               }
+               .filter(|offset| ID.contains(offset))
+            })
+      })
 }
 
 fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {

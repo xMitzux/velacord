@@ -38,6 +38,10 @@ use crate::{
       copies,
       regs_of,
       seeded_steps,
+      tokio::{
+         TokioContext,
+         tokio_context,
+      },
    },
 };
 
@@ -152,8 +156,8 @@ pub fn http_transport(ix: &Index<'_>) -> Found<HttpTransport> {
    let response = ix
       .func(poll_fn)
       .and_then(|poll| response_layout(ix, poll.flat_steps()));
-   let (host_alloc, host_dealloc) = match (ix.isa, boxer) {
-      (Isa::X86_64 { .. }, Some(boxer)) => x86_allocator(ix, &send, boxer),
+   let (host_alloc, host_dealloc) = match ix.isa {
+      Isa::X86_64 { .. } => x86_allocator(ix, &send, boxer.unwrap_or(send.start)),
       _ => (None, None),
    };
    Ok(HttpTransport {
@@ -495,6 +499,23 @@ struct VectorMove {
    len:    usize,
 }
 
+fn vector_moves(image: &Image<'_>, step: &Step) -> Vec<VectorMove> {
+   let Some(first) = vector_move(image, step) else {
+      return Vec::new();
+   };
+   match step.native {
+      Native::Arm64(Insn::Other(word)) if word & 0xFF80_0000 == 0xAD00_0000 => {
+         let second = VectorMove {
+            vreg: ((word >> 10) & 31) as usize,
+            offset: first.offset + 16,
+            ..first
+         };
+         vec![first, second]
+      },
+      _ => vec![first],
+   }
+}
+
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_possible_wrap,
@@ -562,7 +583,8 @@ fn vector_move(image: &Image<'_>, step: &Step) -> Option<VectorMove> {
             _ if word & 0xFFC0_0000 == 0x3DC0_0000 => (true, scaled, 16),
             _ if word & 0xFFE0_0C00 == 0x3C80_0000 => (false, unscaled, 16),
             _ if word & 0xFFE0_0C00 == 0x3CC0_0000 => (true, unscaled, 16),
-            _ if word & 0xFFC0_0000 == 0xAD00_0000 => (false, pair, 32),
+            _ if word & 0xFFC0_0000 == 0xAD00_0000 => (false, pair, 16),
+            _ if word & 0xFFC0_0000 == 0xAD40_0000 => (true, pair, 16),
             _ => return None,
          };
          Some(VectorMove {
@@ -607,6 +629,7 @@ fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
 fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    const RCX: Reg = 1;
    const RSI: Reg = 6;
+   const HEADER_CHUNK: usize = 16;
    let isa = ix.isa;
    let (Some(req), Some(len), Some(method_arg), Some(url_arg)) =
       (isa.arg(1), isa.arg(2), isa.slot_arg(1), isa.slot_arg(2))
@@ -622,22 +645,30 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    walk.set(req, Some(Held::Field(0)));
    walk.set(isa.sp(), Some(Held::Frame(0)));
    let mut last_call = None;
+   let mut header_chunks = HashSet::new();
    let mut method_url = None;
    let mut dispatches = Vec::new();
+   let mut compared = HashMap::new();
    for (at, step) in steps.iter().enumerate() {
-      let copies_headers = |from: Reg, bytes: Reg| {
+      let copies_headers = |from: Reg, count: Reg, unit: u64| {
          walk.reg(from) == Some(Held::Field(0))
-            && walk.reg(bytes) == Some(Held::Imm(HEADER_MAP_SIZE as u64))
+            && matches!(walk.reg(count), Some(Held::Imm(count)) if count * unit == HEADER_MAP_SIZE as u64)
       };
-      let rep_movsb = matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
-         && x86_insn(ix.image, step).is_some_and(|insn| insn.has_rep_prefix());
-      let headers =
-         (rep_movsb && copies_headers(RSI, RCX)) || (flow::calls(step) && copies_headers(req, len));
+      let unit = match step.native {
+         Native::X86(iced_x86::Mnemonic::Movsb) => Some(1),
+         Native::X86(iced_x86::Mnemonic::Movsd) => Some(4),
+         Native::X86(iced_x86::Mnemonic::Movsq) => Some(8),
+         _ => None,
+      }
+      .filter(|_| x86_insn(ix.image, step).is_some_and(|insn| insn.has_rep_prefix()));
+      let headers = unit.is_some_and(|unit| copies_headers(RSI, RCX, unit))
+         || (flow::calls(step) && copies_headers(req, len, 1));
       if headers && method_url.is_none() {
          method_url = Some(last_call);
       }
       if flow::calls(step) {
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
+         header_chunks.clear();
          if !flow::probes_stack(isa, steps, at) {
             walk.call(isa);
          }
@@ -652,8 +683,32 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
             }
          }));
       }
-      if let Some(moved) = vector_move(ix.image, step) {
+      for moved in vector_moves(ix.image, step) {
+         if moved.load
+            && moved.len == HEADER_CHUNK
+            && let Some(Held::Field(at)) = walk
+               .reg(moved.base)
+               .and_then(|held| held.offset(moved.offset))
+            && at < HEADER_MAP_SIZE
+            && at.is_multiple_of(HEADER_CHUNK)
+         {
+            header_chunks.insert(at);
+         }
          walk.vector(moved);
+      }
+      if header_chunks.len() == HEADER_MAP_SIZE / HEADER_CHUNK
+         && method_url.is_none()
+         && matches!(last_call, Some((Some(_), Some(_))))
+      {
+         method_url = Some(last_call);
+      }
+      if let Op::Cmp { reg, value } = step.op
+         && let Some(Held::Less(at, by)) = walk.reg(reg)
+      {
+         compared
+            .entry((at, by))
+            .or_insert_with(HashSet::new)
+            .insert(value);
       }
       let niche = walk.niche(ix.image, step);
       walk.step(isa, step);
@@ -667,6 +722,14 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
          "the request call takes {method_url:x?}, not a method and URL"
       ));
    };
+   if dispatches.is_empty() {
+      dispatches.extend(
+         compared
+            .iter()
+            .filter(|(_, values)| values.len() >= 2)
+            .map(|(&tag, _)| tag),
+      );
+   }
    dispatches.sort_unstable();
    dispatches.dedup();
    let [(body, empty_tag)] = dispatches[..] else {
@@ -1052,8 +1115,9 @@ fn x86_allocator(ix: &Index<'_>, send: &Func<'_>, boxer: usize) -> (Option<usize
       x86_dealloc(ix, send).or_else(|| alloc.and_then(|alloc| dealloc_sharing(ix, alloc)));
    match (alloc, dealloc) {
       (Some(alloc), Some(dealloc))
-         if allocator_static(ix, alloc).is_none()
-            || allocator_static(ix, alloc) != allocator_static(ix, dealloc) =>
+         if !allocator_statics(ix, alloc)
+            .iter()
+            .any(|shared| allocator_statics(ix, dealloc).contains(shared)) =>
       {
          (None, None)
       },
@@ -1119,11 +1183,12 @@ fn x86_alloc(ix: &Index<'_>, boxer: usize) -> Option<usize> {
 }
 
 fn checks_allocator(ix: &Index<'_>, func: usize) -> bool {
+   const REACH: usize = 0x40;
    let end = ix
       .image
       .function_bounds(func)
-      .map_or(func + 0x20, |(_, end)| end.min(func + 0x20));
-   let Some(call) = op::decode_head(ix.image, ix.isa, func, end, 12)
+      .map_or(func + REACH, |(_, end)| end.min(func + REACH));
+   let Some(call) = op::decode_head(ix.image, ix.isa, func, end, 16)
       .into_iter()
       .find(flow::calls)
    else {
@@ -1178,11 +1243,10 @@ fn x86_dealloc(ix: &Index<'_>, send: &Func<'_>) -> Option<usize> {
 }
 
 fn dealloc_sharing(ix: &Index<'_>, alloc: usize) -> Option<usize> {
-   let global = allocator_static(ix, alloc)?;
    let arg0 = ix.isa.arg(0)?;
-   let mut found = ix
-      .loads_of(global..global + 1)
+   let mut found = allocator_statics(ix, alloc)
       .into_iter()
+      .flat_map(|global| ix.loads_of(global..global + 1))
       .filter(|&(site, _)| {
          op::decode_head(ix.image, ix.isa, site, site + 15, 1)
             .first()
@@ -1193,29 +1257,58 @@ fn dealloc_sharing(ix: &Index<'_>, alloc: usize) -> Option<usize> {
          func != alloc && !checks_allocator(ix, func) && counts_down(ix, func, func + 0x40)
       })
       .collect::<Vec<_>>();
+   found.sort_unstable();
    found.dedup();
+   if found.len() > 1 {
+      found.retain(|&func| frees_given_size(ix, func));
+   }
    match found[..] {
       [dealloc] => Some(dealloc),
       _ => None,
    }
 }
 
-fn allocator_static(ix: &Index<'_>, shim: usize) -> Option<usize> {
-   let arg0 = ix.isa.arg(0)?;
-   op::decode(ix.image, ix.isa, shim, shim + 0x40)
+fn frees_given_size(ix: &Index<'_>, func: usize) -> bool {
+   let Some((func, size)) = small(ix, func, 0x60).zip(ix.isa.arg(1)) else {
+      return false;
+   };
+   let steps = seeded_steps(ix, func.steps(), &[(size, 0)]);
+   let regs = regs_of(ix, &steps);
+   steps.iter().zip(&regs).any(|(step, regs)| {
+      x86_insn(ix.image, step).is_some_and(|insn| {
+         insn.has_lock_prefix()
+            && insn.mnemonic() == iced_x86::Mnemonic::Sub
+            && insn.op1_kind() == iced_x86::OpKind::Register
+            && insn.op1_register().is_gpr64()
+            && arg_offset(regs[insn.op1_register().number()]) == Some(0)
+      })
+   })
+}
+
+fn allocator_statics(ix: &Index<'_>, shim: usize) -> Vec<usize> {
+   const REACH: usize = 0x60;
+   let Some(arg0) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let end = ix
+      .image
+      .function_bounds(shim)
+      .map_or(shim + REACH, |(_, end)| end.min(shim + REACH));
+   op::decode(ix.image, ix.isa, shim, end)
       .iter()
-      .find_map(|step| {
+      .filter_map(|step| {
          match step.op {
             Op::Addr { reg, target } if reg == arg0 => Some(target),
             _ => None,
          }
       })
+      .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginRequests {
    pub extras:           RequestExtras,
-   pub context:          crate::locate::tokio::TokioContext,
+   pub context:          TokioContext,
    pub response_drop:    usize,
    pub transport_vtable: usize,
    pub error_built_in:   usize,
@@ -1231,10 +1324,70 @@ pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequ
    }
    Ok(PluginRequests {
       extras:           RequestExtras::of(http.request)?,
-      context:          crate::locate::tokio::tokio_context(ix)?,
+      context:          tokio_context(ix)
+         .or_else(|why| inlined_tokio_context(ix).map_err(|inlined| format!("{why}; {inlined}")))?,
       response_drop:    response_drop(ix)?,
       transport_vtable: transport_arc(ix, http)?,
       error_built_in:   transport_error(ix)?,
+   })
+}
+
+fn inlined_tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
+   const ENTER_DEPTH: &[u8] = b"reached max `enter` depth";
+   const MOST: usize = 0x100;
+   const NO_RUNTIME: u64 = 2;
+   let (sret, handle, passed) = (
+      ix.isa.sret(),
+      ix.isa.slot_arg(0).ok_or("no handle register")?,
+      ix.isa.slot_arg(1).ok_or("no handle register")?,
+   );
+   let setter = ix.literal(ENTER_DEPTH).one("tokio's set_current")?;
+   let enters = setter
+      .flat_callers()
+      .filter(|func| {
+         let steps = seeded_steps(ix, func.flat_steps(), &[(handle, 0)]);
+         let regs = regs_of(ix, &steps);
+         func.size() <= MOST
+            && steps.iter().zip(&regs).any(|(step, regs)| {
+               step.op == Op::Call(setter.start) && arg_offset(regs[usize::from(passed)]) == Some(0)
+            })
+      })
+      .one("try_set_current")?;
+   let mut found = enters
+      .loads()
+      .into_iter()
+      .filter(|&destructor| {
+         ix.image.is_function(destructor)
+            || ix
+               .image
+               .read_usize(destructor)
+               .is_some_and(|function| ix.image.is_function(function))
+      })
+      .flat_map(|destructor| ix.loaders(destructor..destructor + 1))
+      .filter(|func| {
+         let steps = seeded_steps(ix, func.flat_steps(), &[(sret, 0)]);
+         let regs = regs_of(ix, &steps);
+         let stores = |at: isize, size: u8, value: u64| {
+            steps.iter().zip(&regs).any(|(step, regs)| {
+               matches!(step.op, Op::Store { value: stored, base, offset, size: width }
+                  if width == size
+                     && (flow::imm_of(stored, regs) == Some(value) || value == 0 && ix.isa.is_zero(stored))
+                     && arg_offset(regs[usize::from(base)]).is_some_and(|into| into + offset == at))
+            })
+         };
+         func.start != enters.start
+            && func.size() <= MOST
+            && stores(0, 8, NO_RUNTIME)
+            && stores(8, 1, 0)
+            && stores(8, 1, 1)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   Ok(TokioContext {
+      try_current:     crate::only(found, "tokio handle readers")?,
+      try_set_current: enters.start,
    })
 }
 
@@ -1280,7 +1433,23 @@ pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
             || small(ix, builder, 0x100).is_some_and(|builder| {
                let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
                let regs = regs_of(ix, &steps);
+               let tail = steps.iter().zip(&regs).find_map(|(step, regs)| {
+                  match step.op {
+                     Op::Jump(tail)
+                        if !(builder.start..builder.end).contains(&tail)
+                           && arg_offset(regs[usize::from(into)]) == Some(at) =>
+                     {
+                        ix.func(tail).ok()
+                     },
+                     _ => None,
+                  }
+               });
                stores_kind(&steps, &regs, 0)
+                  || tail.is_some_and(|tail| {
+                     let steps = seeded_steps(ix, tail.flat_steps(), &[(into, at)]);
+                     let regs = regs_of(ix, &steps);
+                     stores_kind(&steps, &regs, 0)
+                  })
             })
       });
       if built {

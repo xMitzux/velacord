@@ -38,6 +38,7 @@ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
 const NAME_STYLE: u64 = 19;
 const NEAR: usize = 12;
+const ARM_FRAME: Reg = 29;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -104,17 +105,29 @@ pub struct NodeRow {
 struct Code {
    steps: Vec<Step>,
    regs:  Vec<Regs>,
+   frame: Option<isize>,
 }
 
 impl Code {
    fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
       let regs = regs_of(ix, &steps);
-      Self { steps, regs }
+      let frame = (ix.isa == Isa::Aarch64)
+         .then(|| {
+            regs.iter().find_map(|regs| {
+               match regs[usize::from(ARM_FRAME)] {
+                  Val::Stack(frame) => Some(frame),
+                  _ => None,
+               }
+            })
+         })
+         .flatten();
+      Self { steps, regs, frame }
    }
 
    fn stack(&self, at: usize, base: Reg, offset: isize) -> Option<isize> {
       match self.regs[at][usize::from(base)] {
          Val::Stack(addr) => Some(addr + offset),
+         Val::Spilled { .. } if base == ARM_FRAME => Some(self.frame? + offset),
          _ => None,
       }
    }
@@ -129,10 +142,14 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
    crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
       member_row_in(ix, func, &anchors, env_arg, id_arg)
    })
-   .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+   .or_else(|err| {
+      name_builder(ix, &anchors, false)
+         .or_else(|_| name_builder(ix, &anchors, true))
+         .map_err(|other| format!("{err}; {other}"))
+   })
 }
 
-fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
+fn name_builder(ix: &Index<'_>, anchors: &[usize], keyed: bool) -> Found<MemberRow> {
    let first = ix.isa.arg(0).ok_or("no argument registers")?;
    let formatters = loaders(ix, anchors);
    let starts = formatters.iter().map(|func| func.start).collect::<Vec<_>>();
@@ -145,7 +162,7 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
    rows.dedup_by_key(|func| func.start);
    let mut builders = rows
       .iter()
-      .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
+      .flat_map(|row| handed_id(ix, row, anchors, &starts, first, keyed))
       .collect::<Vec<_>>();
    builders.sort_unstable();
    let counts = builders
@@ -253,7 +270,12 @@ fn handed_id(
    anchors: &[usize],
    formatters: &[usize],
    first: Reg,
+   keyed: bool,
 ) -> Vec<usize> {
+   const KEY_REACH: usize = 96;
+   let Some(second) = ix.isa.arg(1) else {
+      return Vec::new();
+   };
    let code = Code::new(ix, row.flat_steps());
    let uses = code
       .steps
@@ -277,6 +299,12 @@ fn handed_id(
          code.stack(at, base, offset)
       })
       .collect::<Vec<_>>();
+   let keys = uses
+      .iter()
+      .filter(|_| keyed)
+      .flat_map(|&used| used.saturating_sub(KEY_REACH)..used)
+      .filter_map(|at| hashed_slot(&code, at, first, second));
+   let ids = ids.into_iter().chain(keys).collect::<Vec<_>>();
    let mut called = code
       .steps
       .iter()
@@ -293,6 +321,32 @@ fn handed_id(
    called.sort_unstable();
    called.dedup();
    called
+}
+
+fn hashed_slot(code: &Code, at: usize, first: Reg, second: Reg) -> Option<isize> {
+   let (reg, base, offset) = load(&code.steps[at])?;
+   let slot = code.stack(at, base, offset)?;
+   let end = code.steps.len().min(at + CALL_REACH);
+   let call = (at + 1..end).find(|&next| callee(&code.steps[next]).is_some())?;
+   if code.regs[call][usize::from(second)] == (Val::Spilled { slot, bias: 0 }) {
+      return Some(slot);
+   }
+   let key = (at + 1..call)
+      .take_while(|&next| next == at + 1 || code.steps[next - 1].writes & 1 << reg == 0)
+      .find_map(|next| {
+         let (value, base, offset) = store(&code.steps[next])?;
+         (value == reg)
+            .then(|| code.stack(next, base, offset))
+            .flatten()
+      })?;
+   let by_value = || {
+      (at + 1..call).any(|next| {
+         load(&code.steps[next]).is_some_and(|(into, base, offset)| {
+            into == second && code.stack(next, base, offset) == Some(key)
+         })
+      })
+   };
+   (key != slot && (code.stack(call, first, 0) == Some(key) || by_value())).then_some(slot)
 }
 
 fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
@@ -1102,6 +1156,15 @@ fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
 }
 
 pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   matches!(ix.isa, Isa::X86_64 { .. }) && same_body(ix, first, second)
+}
+
+pub(crate) fn same_body(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   #[derive(PartialEq, Eq)]
+   enum Raw<'code> {
+      Insn(Instruction),
+      Word(&'code [u8]),
+   }
    let body = |start: usize| {
       let func = ix.func(start).ok()?;
       let steps = func.head(0x100);
@@ -1112,17 +1175,22 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
             Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
                (Op::Branch(target - func.start), None)
             },
-            Op::Other => (Op::Other, decode(ix, step)),
+            Op::Other if matches!(ix.isa, Isa::X86_64 { .. }) => {
+               (Op::Other, decode(ix, step).map(Raw::Insn))
+            },
+            Op::Other => {
+               let word = ix.image.read(step.at, usize::from(step.len));
+               (Op::Other, word.map(Raw::Word))
+            },
             op => (op, None),
          }
       };
       Some(steps[..end].iter().map(shape).collect::<Vec<_>>())
    };
-   matches!(ix.isa, Isa::X86_64 { .. })
-      && body(first).is_some_and(|steps| Some(steps) == body(second))
+   body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)

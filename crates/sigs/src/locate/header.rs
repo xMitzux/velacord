@@ -120,7 +120,7 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
 }
 
 fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
-   const HEAD: usize = 8;
+   const HEAD: usize = 20;
    let Some(child) = ix.isa.arg(1) else {
       return false;
    };
@@ -137,7 +137,13 @@ fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
    };
    let mut tags = Vec::new();
    let mut handles = Vec::new();
+   let mut passed = true;
    for (at, step) in steps.iter().enumerate() {
+      if flow::calls(step) {
+         break;
+      }
+      let holds_child = passed;
+      passed &= step.writes & 1 << child == 0;
       let (value, base, offset, size) = if let Op::Store {
          value,
          base,
@@ -157,7 +163,7 @@ fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
       };
       if size == 4 && ix.isa.is_zero(value) {
          tags.push(sp + offset);
-      } else if size == 8 && value == Value::Reg(child) {
+      } else if size == 8 && holds_child && value == Value::Reg(child) {
          handles.push(sp + offset);
       }
    }
@@ -184,6 +190,76 @@ fn carries(isa: Isa, steps: &[Step], at: usize, entry: Reg, reg: Reg) -> bool {
       }
    });
    kept
+}
+
+fn origin(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize)> {
+   #[derive(Clone, Copy, PartialEq, Eq)]
+   enum Place {
+      Reg(Reg),
+      Slot(Reg, isize, u8),
+   }
+   let mut place = Place::Reg(reg);
+   for from in (0..at).rev() {
+      let step = &steps[from];
+      match place {
+         Place::Reg(reg) => {
+            if flow::calls(step) && (reg == isa.ret() || isa.caller_saved() & 1 << reg != 0) {
+               let Op::Call(callee) = step.op else {
+                  return None;
+               };
+               return (reg == isa.ret()).then_some((from, callee));
+            }
+            if step.writes & 1 << reg == 0 {
+               continue;
+            }
+            place = match step.op {
+               Op::Move { dst, src } if dst == reg => Place::Reg(src),
+               Op::Load {
+                  reg: into,
+                  base,
+                  offset,
+                  size: size @ (4 | 8),
+               } if into == reg => Place::Slot(base, offset, size),
+               Op::LoadPair {
+                  regs,
+                  base,
+                  offset,
+                  size: 8,
+               } => {
+                  let index = regs.iter().position(|&into| into == reg)?;
+                  Place::Slot(base, offset + 8 * index.cast_signed(), 8)
+               },
+               _ => return None,
+            };
+         },
+         Place::Slot(base, slot, width) => {
+            match step.op {
+               Op::Store {
+                  value,
+                  base: into,
+                  offset,
+                  size,
+               } if into == base && offset == slot && size == width => {
+                  let Value::Reg(value) = value else {
+                     return None;
+                  };
+                  place = Place::Reg(value);
+               },
+               Op::StorePair {
+                  values,
+                  base: into,
+                  offset,
+                  size: 8,
+               } if into == base && width == 8 && (offset == slot || offset + 8 == slot) => {
+                  place = Place::Reg(values[usize::from(offset != slot)]);
+               },
+               _ if step.writes & 1 << base != 0 => return None,
+               _ => {},
+            }
+         },
+      }
+   }
+   None
 }
 
 fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
@@ -217,6 +293,14 @@ fn name_site(
       let (_, producer) = feeder(isa, steps, at, child)?;
       Some((producer, only_builders(producer)?))
    };
+   let made = |at: usize, arg: Reg| {
+      let (from, producer) = origin(isa, steps, at, arg)?;
+      if let Some(callers) = only_builders(producer) {
+         return Some((producer, callers));
+      }
+      let (_, producer) = origin(isa, steps, from, node)?;
+      Some((producer, only_builders(producer)?))
+   };
    let regs = regs_of(ix, steps);
    let mut names = Vec::new();
    for (at, step) in steps.iter().enumerate() {
@@ -227,7 +311,13 @@ fn name_site(
          names.push((*step, producer, callers, frame_at(isa, &regs[at])));
       }
    }
-   if names.is_empty() {
+   let shared = |names: &[(Step, usize, usize, Option<isize>)]| {
+      names
+         .iter()
+         .any(|&(_, _, callers, _)| callers == builders.len())
+   };
+   let alone = names.is_empty();
+   if !shared(&names) {
       let pushed = if matches!(isa, Isa::X86_64 { .. }) {
          8
       } else {
@@ -244,7 +334,16 @@ fn name_site(
          if callers.is_empty() || callers.iter().any(|caller| caller.start != builder) {
             continue;
          }
-         let Some((producer, users)) = source(at) else {
+         let direct = source(at).filter(|&(_, users)| alone || users == builders.len());
+         let passed = direct.map(|found| (child, found)).or_else(|| {
+            (1..4)
+               .find_map(|index| {
+                  let arg = isa.arg(index)?;
+                  Some((arg, made(at, arg)?))
+               })
+               .filter(|&(_, (_, users))| alone || users == builders.len())
+         });
+         let Some((entry, (producer, users))) = passed else {
             continue;
          };
          let inner = helper.flat_steps();
@@ -257,15 +356,25 @@ fn name_site(
             if call.op != Op::Call(child_node) {
                continue;
             }
-            let adds_name = carries(isa, &inner, site, child, child)
+            let adds_name = carries(isa, &inner, site, entry, child)
                || feeder(isa, &inner, site, child)
-                  .is_some_and(|(from, _)| carries(isa, &inner, from, child, node));
+                  .is_some_and(|(from, _)| carries(isa, &inner, from, entry, node));
             if adds_name {
                let frame = sp
                   .zip(frame_at(isa, &inner_regs[site]))
                   .map(|(sp, at)| sp + at);
                names.push((*call, producer, users, frame));
             }
+         }
+      }
+   }
+   if names.is_empty() || !alone && !shared(&names) {
+      for (at, step) in steps.iter().enumerate() {
+         if step.op == Op::Call(child_node)
+            && let Some((producer, callers)) = made(at, child)
+            && (alone || callers == builders.len())
+         {
+            names.push((*step, producer, callers, frame_at(isa, &regs[at])));
          }
       }
    }
@@ -734,6 +843,9 @@ fn converts_color(ix: &Index<'_>, func: usize, push_child: usize) -> bool {
    carries(isa, &steps, *convert, color, into_arg)
       && matches!(into, Val::Stack(_))
       && regs[*set][usize::from(color)] == into
+      && !isa
+         .arg(2)
+         .is_some_and(|third| matches!(regs[*set][usize::from(third)], Val::Addr(_)))
 }
 
 fn passed_kind(ix: &Index<'_>, steps: &[Step], push: usize, kind_arg: Reg) -> Option<usize> {
@@ -748,13 +860,10 @@ fn passed_kind(ix: &Index<'_>, steps: &[Step], push: usize, kind_arg: Reg) -> Op
       })
 }
 
-pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
+fn text_push(ix: &Index<'_>, child_node: usize) -> Found<(usize, usize)> {
    const HEAD: usize = 24;
-   let isa = ix.isa;
-   let (Some(node), Some(kind_arg)) = (isa.arg(0), isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let child_node = ix.func(header.child_node)?;
+   let kind_arg = ix.isa.arg(2).ok_or("no argument registers")?;
+   let child_node = ix.func(child_node)?;
    let push_child = child_node.call(0)?;
    let kind_of = |steps: &[Step]| passed_kind(ix, steps, push_child.start, kind_arg);
    let head = |func: &Func<'_>| {
@@ -762,7 +871,9 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
       steps.truncate(HEAD);
       steps
    };
-   let child_kind = kind_of(&head(&child_node)).ok_or("child_node passes no node kind")?;
+   let Some(child_kind) = kind_of(&head(&child_node)) else {
+      return inlined_text_push(ix, &child_node);
+   };
    let pushes = push_child
       .flat_callers()
       .iter()
@@ -803,6 +914,95 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
    } else {
       one("node push_text", &owns)?
    };
+   Ok((push_child.start, push))
+}
+
+fn pushed_leaf(ix: &Index<'_>, func: &Func<'_>) -> Option<([usize; 2], u64)> {
+   const PUSH_MAX: usize = 0x180;
+   let leaf_arg = ix.isa.arg(1)?;
+   if func.size() > PUSH_MAX {
+      return None;
+   }
+   let mut steps = func.flat_steps();
+   let end = steps.iter().position(|step| step.op == Op::Ret)?;
+   steps.truncate(end);
+   let regs = regs_of(ix, &steps);
+   let &[(_, unique), (push, children)] = &calls_in(&steps)[..] else {
+      return None;
+   };
+   let Val::Stack(leaf) = regs[push][usize::from(leaf_arg)] else {
+      return None;
+   };
+   let tag = steps[..push]
+      .iter()
+      .zip(&regs)
+      .rev()
+      .find_map(|(step, regs)| {
+         let (value, base, offset) = match step.op {
+            Op::Store {
+               value,
+               base,
+               offset,
+               size: 4,
+            } => (value, base, offset),
+            _ => {
+               let (base, offset, size) = clears(ix, step)?;
+               (size == 4).then_some((Value::Imm(0), base, offset))?
+            },
+         };
+         let Val::Stack(slot) = regs[usize::from(base)] else {
+            return None;
+         };
+         if slot + offset != leaf {
+            return None;
+         }
+         if ix.isa.is_zero(value) {
+            Some(0)
+         } else {
+            flow::imm_of(value, regs)
+         }
+      })?;
+   Some(([unique, children], tag))
+}
+
+fn inlined_text_push(ix: &Index<'_>, child_node: &Func<'_>) -> Found<(usize, usize)> {
+   let Some((calls, 0)) = pushed_leaf(ix, child_node) else {
+      return Err("child_node passes no node kind".to_owned());
+   };
+   let mut pushes = ix
+      .func(calls[1])?
+      .flat_callers()
+      .iter()
+      .filter(|func| pushed_leaf(ix, func) == Some((calls, 1)))
+      .map(|func| (func.start.abs_diff(child_node.start), func.start))
+      .collect::<Vec<_>>();
+   pushes.sort_unstable();
+   let &(_, push) = pushes.first().ok_or("node push_text matched 0 times")?;
+   let shape = |func: usize| {
+      let func = ix.func(func).ok()?;
+      if ix.isa == Isa::Aarch64 {
+         return Some(vec![None; func.size()]);
+      }
+      let steps = func.flat_steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      Some(
+         steps[..end]
+            .iter()
+            .map(|step| rows::decode(ix, step).map(|insn| insn.mnemonic()))
+            .collect::<Vec<_>>(),
+      )
+   };
+   let first = shape(push);
+   if pushes.iter().any(|&(_, other)| shape(other) != first) {
+      return Err("the node push_text copies differ".to_owned());
+   }
+   Ok((calls[1], push))
+}
+
+pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
+   let isa = ix.isa;
+   let node = isa.arg(0).ok_or("no argument registers")?;
+   let (push_child, push) = text_push(ix, header.child_node)?;
 
    let builders = builders(header);
    let ret = isa.ret();
@@ -820,7 +1020,7 @@ pub fn node_text(ix: &Index<'_>, header: &MessageHeader) -> Found<NodeText> {
          {
             opens.push(target);
          }
-         if converts_color(ix, target, push_child.start) {
+         if converts_color(ix, target, push_child) {
             colors.push((target, builder));
          }
       }
@@ -883,37 +1083,12 @@ pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
 }
 
 fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
-   const PICK: usize = 12;
-   const HEIGHT: usize = 48;
-   let arg1 = ix.isa.arg(1)?;
-   let steps = ix.func(func).ok()?.steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, offset } = step.op else {
-         return None;
-      };
-      let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
-      if reg != base || reg == ix.isa.sp() {
-         return None;
-      }
-      let window = &steps[at + 1..steps.len().min(at + PICK)];
-      let call = window
-         .iter()
-         .position(|step| matches!(step.op, Op::Call(_)))?;
-      let moved = window[..call].iter().any(|step| {
-         step.op
-            == Op::Move {
-               dst: arg1,
-               src: reg,
-            }
-      });
-      let Op::Call(typography) = window[call].op else {
-         return None;
-      };
-      if !moved {
-         return None;
-      }
-      let after = &steps[at + 2 + call..steps.len().min(at + HEIGHT + call)];
-      after.windows(2).enumerate().find_map(|(load, pair)| {
+   const HEIGHT: usize = 36;
+   let steps = ix.func(func).ok()?.flat_steps();
+   (0..steps.len()).find_map(|at| {
+      let (call, typography, style) = picks_style(ix, &steps, at)?;
+      let after = &steps[call + 1..steps.len().min(call + HEIGHT + 12)];
+      let called = after.windows(2).enumerate().find_map(|(load, pair)| {
          let (
             Op::Global {
                target,
@@ -931,15 +1106,203 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
                _ => None,
             }
          })?;
-         (8.0..=64.0).contains(&height).then_some(NameStyle {
-            typography,
-            style,
-            scale,
-            line_height,
-            height,
-         })
+         (8.0..=64.0)
+            .contains(&height)
+            .then_some((scale, line_height, height))
+      });
+      let (scale, line_height, height) = called.or_else(|| inlined_scale(ix, after))?;
+      Some(NameStyle {
+         typography,
+         style,
+         scale,
+         line_height,
+         height,
       })
    })
+}
+
+fn picks_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(usize, usize, u32)> {
+   const PICK: usize = 12;
+   let arg1 = ix.isa.arg(1)?;
+   let small = |offset: isize| u32::try_from(offset).ok().filter(|&style| style < 0x100);
+   match steps[at].op {
+      Op::Offset { reg, base, offset } if reg == base && reg != ix.isa.sp() => {
+         let style = small(offset)?;
+         let window = &steps[at + 1..steps.len().min(at + PICK)];
+         let call = window
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)))?;
+         let moved = window[..call].iter().any(|step| {
+            step.op
+               == Op::Move {
+                  dst: arg1,
+                  src: reg,
+               }
+         });
+         let Op::Call(typography) = window[call].op else {
+            return None;
+         };
+         moved.then_some((at + 1 + call, typography, style))
+      },
+      Op::Call(typography) => {
+         let (_, picker) = origin(ix.isa, steps, at, arg1)?;
+         let picker = ix.func(picker).ok()?;
+         if picker.size() > 0x10 {
+            return None;
+         }
+         let (arg, ret) = (ix.isa.arg(0)?, ix.isa.ret());
+         let style = picker.flat_steps().iter().find_map(|step| {
+            match step.op {
+               Op::Offset { reg, base, offset } if reg == ret && base == arg => small(offset),
+               _ => None,
+            }
+         })?;
+         (style != 0).then_some((at, typography, style))
+      },
+      _ => None,
+   }
+}
+
+fn calls_in(steps: &[Step]) -> Vec<(usize, usize)> {
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(callee) => Some((at, callee)),
+            _ => None,
+         }
+      })
+      .collect()
+}
+
+fn thread_local(ix: &Index<'_>, getter: usize) -> Option<usize> {
+   const GETTER_MAX: usize = 0x10;
+   let arg = ix.isa.arg(0)?;
+   let getter = ix
+      .func(getter)
+      .ok()
+      .filter(|func| func.size() <= GETTER_MAX)?;
+   let mut slots = getter.flat_steps().into_iter().filter_map(|step| {
+      match step.op {
+         Op::Addr { reg, target } => Some((reg, target)),
+         _ => None,
+      }
+   });
+   let (reg, slot) = slots.next()?;
+   (reg == arg && slots.next().is_none()).then_some(slot)
+}
+
+fn scale_keys(ix: &Index<'_>, steps: &[Step], calls: &[(usize, usize)]) -> Option<[usize; 2]> {
+   let &[(flag, _), (first, read), (second, again)] = calls else {
+      return None;
+   };
+   if read != again {
+      return None;
+   }
+   let arg = ix.isa.arg(0)?;
+   let key = |from: usize, to: usize| {
+      steps[from..to].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Addr { reg, target } if reg == arg => {
+               let key = ix.image.read_usize(target)?;
+               Some(thread_local(ix, key).unwrap_or(key))
+            },
+            _ => None,
+         }
+      })
+   };
+   Some([key(flag, first)?, key(first, second)?])
+}
+
+fn inlined_scale(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize, f32)> {
+   let calls = calls_in(steps);
+   calls.windows(4).find_map(|calls| {
+      let [flag, read, _, line_height] = [calls[0], calls[1], calls[2], calls[3]];
+      let keys = scale_keys(ix, steps, &calls[..3])?;
+      let height = steps[read.0..calls[2].0].iter().find_map(|step| {
+         let Op::Global {
+            target,
+            store: false,
+         } = step.op
+         else {
+            return None;
+         };
+         let height = f32::from_le_bytes(ix.image.read(target, 4)?.try_into().ok()?);
+         (8.0..=64.0).contains(&height).then_some(height)
+      })?;
+      let scale = ix
+         .func(flag.1)
+         .ok()?
+         .flat_callers()
+         .iter()
+         .find(|func| scales(ix, func, [flag.1, read.1, read.1], keys))?
+         .start;
+      Some((scale, line_height.1, height))
+   })
+}
+
+fn scales(ix: &Index<'_>, func: &Func<'_>, callees: [usize; 3], keys: [usize; 2]) -> bool {
+   use iced_x86::{
+      FlowControl,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   const SCALE_MAX: usize = 0x80;
+   if func.size() > SCALE_MAX || func.calls() != callees {
+      return false;
+   }
+   let steps = func.flat_steps();
+   let calls = calls_in(&steps);
+   if calls.len() != callees.len() {
+      return false;
+   }
+   let code = steps
+      .iter()
+      .map(|step| rows::decode(ix, step))
+      .collect::<Option<Vec<_>>>()
+      .unwrap_or_default();
+   let Some(entry) = code.get(..calls[0].0) else {
+      return false;
+   };
+   let Some(kept) = entry
+      .iter()
+      .find(|insn| insn.op1_kind() == OpKind::Register && insn.op1_register() == Register::XMM0)
+   else {
+      return false;
+   };
+   let on_stack = |base: Register| matches!(base, Register::RSP | Register::RBP);
+   let is_kept = |insn: &iced_x86::Instruction, op: u32| {
+      match kept.op0_kind() {
+         OpKind::Register => {
+            insn.op_kind(op) == OpKind::Register && insn.op_register(op) == kept.op0_register()
+         },
+         _ => {
+            insn.op_kind(op) == OpKind::Memory
+               && insn.memory_base() == kept.memory_base()
+               && insn.memory_displacement64() == kept.memory_displacement64()
+         },
+      }
+   };
+   let products = code
+      .iter()
+      .filter(|insn| insn.mnemonic() == Mnemonic::Mulss)
+      .count();
+   let uses_kept = code[calls[1].0..calls[2].0]
+      .iter()
+      .any(|insn| insn.mnemonic() == Mnemonic::Mulss && (is_kept(insn, 0) || is_kept(insn, 1)));
+   products == 2
+      && uses_kept
+      && entry
+         .iter()
+         .all(|insn| insn.flow_control() == FlowControl::Next)
+      && code.iter().all(|insn| {
+         matches!(insn.mnemonic(), Mnemonic::Lea | Mnemonic::Call)
+            || (0..insn.op_count()).all(|op| insn.op_kind(op) != OpKind::Memory)
+            || on_stack(insn.memory_base())
+      })
+      && scale_keys(ix, &steps, &calls) == Some(keys)
 }
 
 const TOOLTIP_KEY: &[u8] = b"SUPPRESS_NOTIFICATIONS_TOOLTIP";
