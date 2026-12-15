@@ -113,7 +113,11 @@ impl VisibilityGuard {
    #[must_use]
    pub const fn lowered(&self, cmp: u32) -> u32 {
       const NO_PAGE: u32 = 0xFFF;
-      let span = if self.first == 0 { NO_PAGE } else { self.span as u32 - 1 };
+      let span = if self.first == 0 {
+         NO_PAGE
+      } else {
+         self.span as u32 - 1
+      };
       (cmp & !(0xFFF << 10)) | (span << 10)
    }
 }
@@ -190,9 +194,9 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
 }
 
 fn compared_page(steps: &[Step]) -> Option<Reg> {
-   let by_flag = steps.iter().any(|step| {
-      matches!(step.native, Native::Arm64(Insn::Tbz { rt: 1, bit: 0, .. }))
-   });
+   let by_flag = steps
+      .iter()
+      .any(|step| matches!(step.native, Native::Arm64(Insn::Tbz { rt: 1, bit: 0, .. })));
    by_flag.then(|| {
       steps.iter().find_map(|step| {
          match step.native {
@@ -274,9 +278,7 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
             disp.unsigned_abs(),
          ))
       },
-      Native::Arm64(Insn::Other(word))
-         if word & 0xFFC0_0000 == 0x5100_0000 =>
-      {
+      Native::Arm64(Insn::Other(word)) if word & 0xFFC0_0000 == 0x5100_0000 => {
          Some(((word & 0x1F) as Reg, u64::from((word >> 10) & 0xFFF)))
       },
       _ => None,

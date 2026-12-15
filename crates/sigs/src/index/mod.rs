@@ -636,10 +636,7 @@ impl<'img> Index<'img> {
    pub fn spelled(&self, needle: &[u8]) -> Funcs<'_> {
       let loaded = self.literal(needle);
       let (words, _) = needle.as_chunks::<8>();
-      if !loaded.is_empty()
-         || matches!(self.isa, Isa::Aarch64 | Isa::Thumb2)
-         || words.len() < 2
-      {
+      if !loaded.is_empty() || matches!(self.isa, Isa::Aarch64 | Isa::Thumb2) || words.len() < 2 {
          return loaded;
       }
       let mut sites = Vec::new();
@@ -830,9 +827,8 @@ impl<'img> Index<'img> {
    reason = "every chunk spawns before the first join"
 )]
 fn immediates<'a>(code: &'a [u8], word: &'a [u8; 8]) -> impl Iterator<Item = usize> + 'a {
-   memchr::memmem::find_iter(code, word).filter(|&at| {
-      at >= 2 && matches!(code[at - 2..at], [0x48 | 0x49, 0xB8..=0xBF])
-   })
+   memchr::memmem::find_iter(code, word)
+      .filter(|&at| at >= 2 && matches!(code[at - 2..at], [0x48 | 0x49, 0xB8..=0xBF]))
 }
 
 fn across<T: Send>(

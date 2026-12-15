@@ -78,30 +78,27 @@ pub fn pages_under_frame(ix: &Index<'_>) -> Found<UnderFrame> {
          };
          (rt == tested).then_some(target)
       }));
-      let gate = before
-         .windows(2)
-         .rev()
-         .find_map(|pair| {
-            let Op::Call(target) = pair[0].op else {
-               return None;
-            };
-            let on_false = matches!(
-               pair[1].native,
-               Native::Arm64(
-                  Insn::Tbz {
-                     rt: 0,
-                     bit: 0,
-                     nonzero: false,
-                     ..
-                  } | Insn::Cbz {
-                     rt: 0,
-                     nonzero: false,
-                     ..
-                  }
-               )
-            );
-            (on_false && ix.func(target).is_ok()).then_some(target)
-         });
+      let gate = before.windows(2).rev().find_map(|pair| {
+         let Op::Call(target) = pair[0].op else {
+            return None;
+         };
+         let on_false = matches!(
+            pair[1].native,
+            Native::Arm64(
+               Insn::Tbz {
+                  rt: 0,
+                  bit: 0,
+                  nonzero: false,
+                  ..
+               } | Insn::Cbz {
+                  rt: 0,
+                  nonzero: false,
+                  ..
+               }
+            )
+         );
+         (on_false && ix.func(target).is_ok()).then_some(target)
+      });
       found.extend(gate);
    }
    found.sort_unstable();
