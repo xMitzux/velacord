@@ -66,7 +66,7 @@ struct VolumeBooster;
 #[velacord_sdk::plugin(
    settings: Options,
    description: "Lets you turn the user and stream volume up past 200% and remembers it for every person",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

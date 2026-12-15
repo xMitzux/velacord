@@ -48,7 +48,7 @@ static KEEP: OnceLock<(KeepFn, usize, usize)> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static STEPPED: AtomicBool = AtomicBool::new(false);
 static VOLUMES_OF: OnceLock<VolumesOfFn> = OnceLock::new();
-static FILE: OnceLock<PathBuf> = OnceLock::new();
+static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static SEEN_SET: AtomicBool = AtomicBool::new(false);
 static SEEN_KEEP: AtomicBool = AtomicBool::new(false);
@@ -91,7 +91,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
    }
    let file = home.join(SAVED);
    *LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
-   let _ = FILE.set(file);
+   keep_in(file);
    let _ = std::thread::Builder::new().name("volume-boost-save".to_owned()).spawn(|| {
       loop {
          std::thread::sleep(std::time::Duration::from_secs(1));
@@ -136,6 +136,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
    log::info!("volume boost: hooked {found:x?}");
 }
 
+fn keep_in(file: PathBuf) {
+   *FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file);
+}
+
+pub fn moved(home: &Path) {
+   keep_in(home.join(SAVED));
+}
+
 fn load(file: &Path) -> HashMap<Key, f32> {
    let Ok(text) = std::fs::read_to_string(file) else {
       return HashMap::new();
@@ -149,7 +157,7 @@ fn load(file: &Path) -> HashMap<Key, f32> {
 }
 
 fn save(list: &[(u64, bool, f32)]) {
-   let Some(file) = FILE.get() else {
+   let Some(file) = FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else {
       return;
    };
    match serde_json::to_string(list).map(|text| std::fs::write(file, text)) {
