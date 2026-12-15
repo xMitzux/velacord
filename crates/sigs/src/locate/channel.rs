@@ -34,12 +34,13 @@ const HANDLE_REACH: usize = 0x400;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSidebar {
-   pub width:        usize,
-   pub column:       usize,
-   pub column_site:  usize,
-   pub publish:      usize,
-   pub rail:         usize,
-   pub gate:         HandleGate,
+   pub width:          usize,
+   pub column:         usize,
+   pub column_site:    usize,
+   pub publish:        usize,
+   pub workspace_site: Option<usize>,
+   pub rail:           usize,
+   pub gate:           HandleGate,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -48,26 +49,7 @@ pub enum HandleGate {
    Field(CodePatch),
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarSites {
-   pub sidebar: ChannelSidebar,
-   pub inlined: Option<usize>,
-}
-
 pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
-   let found = sidebar_sites(ix)?;
-   match found.inlined {
-      Some(site) => {
-         Err(format!(
-            "the workspace publishes the width inline, call {site:#x} needs a hook: {:x?}",
-            found.sidebar
-         ))
-      },
-      None => Ok(found.sidebar),
-   }
-}
-
-pub fn sidebar_sites(ix: &Index<'_>) -> Found<SidebarSites> {
    let named = ix.literal(SIDEBAR_RESIZE);
    if named.is_empty() {
       return Err("SidebarResize is never named in code".to_owned());
@@ -122,20 +104,18 @@ pub fn sidebar_sites(ix: &Index<'_>) -> Found<SidebarSites> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
-   let (gate, inlined) = match inlined_publish(ix, publish.start, width.start)? {
+   let (gate, workspace_site) = match inlined_publish(ix, publish.start, width.start)? {
       Some((site, gate)) => (gate, Some(site)),
       None => (covered(ix, publish.start)?, None),
    };
-   Ok(SidebarSites {
-      sidebar: ChannelSidebar {
-         width: width.start,
-         column: column.start,
-         column_site,
-         publish: publish.start,
-         rail,
-         gate,
-      },
-      inlined,
+   Ok(ChannelSidebar {
+      width: width.start,
+      column: column.start,
+      column_site,
+      publish: publish.start,
+      workspace_site,
+      rail,
+      gate,
    })
 }
 

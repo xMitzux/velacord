@@ -1785,8 +1785,11 @@ pub const LOCATORS: &[Locator] = &[
                format!("covered flag {:#x} -> {:x?}", patch.site, &patch.patched[..patch.len])
             },
          };
+         let workspace = found
+            .workspace_site
+            .map_or_else(String::new, |site| format!(" and inline at {site:#x}"));
          Ok(format!(
-            "width {}, column {} (call {:#x}), publish {}, {gate}, rail {:#x}",
+            "width {}, column {} (call {:#x}), publish {}{workspace}, {gate}, rail {:#x}",
             hookable(ix, found.width)?,
             hookable(ix, found.column)?,
             found.column_site,

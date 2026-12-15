@@ -57,7 +57,7 @@ fn callback_steps(ix: &Index<'_>, f: &Func<'_>) -> Vec<Step> {
 pub struct ComposerInput {
    pub editor: usize,
    pub active: usize,
-   pub insert: usize,
+   pub insert: Insertion,
    pub field:  Option<usize>,
 }
 
@@ -449,28 +449,7 @@ pub enum Insertion {
    Update(InsertUpdate),
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
-pub struct ComposerParts {
-   pub editor: usize,
-   pub active: usize,
-   pub insert: Insertion,
-   pub field:  Option<usize>,
-}
-
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
-   let found = parts(ix)?;
-   let Insertion::Call(insert) = found.insert else {
-      return Err(format!("the borrowed insert is inlined: {found:x?}"));
-   };
-   Ok(ComposerInput {
-      editor: found.editor,
-      active: found.active,
-      insert,
-      field: found.field,
-   })
-}
-
-pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    let (editor, update_entity, insert_text) = mention(ix)?;
    let view = current_view(ix)?;
    let map = crate::locate::fields::entity_map(ix).ok().map(|(_, get)| get);
@@ -522,7 +501,7 @@ pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    } else {
       Insertion::Call(unique(wrappers, "borrowed composer insert")?)
    };
-   Ok(ComposerParts {
+   Ok(ComposerInput {
       editor,
       active: active_window(ix)?,
       insert,
@@ -547,6 +526,19 @@ fn inserts_string(ix: &Index<'_>, callback: usize, insert_text: usize) -> bool {
    inserted && calls == 1
 }
 
+fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
+   let Ok(callback) = ix.func(callback) else {
+      return false;
+   };
+   let done = parameter(ix, 0).field(16, 8);
+   let mut reported = false;
+   trace(ix, &callback_steps(ix, &callback), |step, regs| {
+      reported |= matches!(step.op, Op::Store { base, offset: 0, size: 1, .. }
+         if regs.get(base) == done);
+   });
+   reported
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct InsertUpdate {
    pub update:    usize,
@@ -564,7 +556,10 @@ pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
             continue;
          }
          updates(ix, f, |held| {
-            if held.target == update && inserts_string(ix, held.callback, insert_text) {
+            if held.target == update
+               && inserts_string(ix, held.callback, insert_text)
+               && reports_done(ix, held.callback)
+            {
                found.push((held.callback, InsertUpdate {
                   update,
                   table: held.table,

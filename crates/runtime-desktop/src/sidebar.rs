@@ -67,6 +67,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
+      && found
+         .workspace_site
+         .is_none_or(|site| hook_width_call(image, site))
       && match found.gate {
          HandleGate::Call { covered, site } => hook_covered(image, covered, site),
          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
@@ -102,11 +105,11 @@ fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
 fn hook_width_call(image: &Image<'static>, site: usize) -> bool {
    match unsafe { image.hook_call(site, &[], column_width_detour as *const () as usize) } {
       Ok(_) => {
-         log::info!("channel sidebar: hooked the column's width call @ {site:#x}");
+         log::info!("channel sidebar: hooked the width call @ {site:#x}");
          true
       },
       Err(err) => {
-         log::warn!("channel sidebar: column width call @ {site:#x}: {err}");
+         log::warn!("channel sidebar: width call @ {site:#x}: {err}");
          false
       },
    }
