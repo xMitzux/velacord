@@ -64,7 +64,7 @@ struct Options {
    #[setting(
       key = "velacordUser",
       title = "Velacord User badge",
-      description = "Let other Velacord users see that you use Velacord",
+      description = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev",
       default = true
    )]
    velacord_user: bool,
@@ -844,7 +844,7 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows Velacord badges for everyone who uses Velacord, plus community badges", version: "0.8.1", author: "Velacord", warning: "Tells velacord.dev your Discord ID so other Velacord users see your badge (you can turn that off), and fetches community badges from an external badge service")]
+#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows Velacord badges for everyone who uses Velacord, plus community badges", version: "0.8.2", author: "Velacord", warning: "Tells velacord.dev your Discord ID so other Velacord users see your badge (you can turn that off). To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();

@@ -11,6 +11,9 @@ All notable changes to Velacord. Versions are named after their build date.
 ### Improved
 - Each plugin's page shows how much memory it has used since Discord started.
 
+### Clearer
+- **Global Badges** now says exactly what velacord.dev keeps: your Discord ID until 60 days after you last used Velacord, and a short hash of your IP address for one day to stop abuse. It also says that the IDs of people on your screen are looked up there to show their badges.
+
 ## Beta, Update 6 (2026.12.14.1605)
 
 ### New

@@ -2207,8 +2207,10 @@ fn ask_badge() {
       Some("Show that you use Velacord?"),
       Some(
          "Turns on Global Badges: other Velacord users see a Velacord badge next to your name, and \
-          you see theirs. For that, velacord.dev stores your Discord ID, nothing else. You can turn \
-          it off any time in the plugin list.",
+          you see theirs. For that, velacord.dev keeps your Discord ID until 60 days after you last \
+          used Velacord, and a short hash of your IP address for one day to stop abuse. To show \
+          badges, the IDs of people on your screen are looked up there too. You can turn it off any \
+          time in the plugin list.",
       ),
       &[ChoiceSpec::new("Show my badge", true), ChoiceSpec::new("No thanks", false)],
    );
