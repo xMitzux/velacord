@@ -20,6 +20,7 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
       Value,
       flow::{
          self,
@@ -199,11 +200,22 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
    let field = |i: usize, base: Reg, offset: isize| {
       usize::try_from(arg_offset(regs[i][usize::from(base)])?.checked_add(offset)?).ok()
    };
+   let loads = |before: &[Step], at: usize| {
+      before.iter().enumerate().any(|(j, step)| {
+         matches!(step.op,
+         Op::Load {base, offset, size: 8, ..} if field(j, base, offset) == Some(at))
+      })
+   };
    let mut trigger_field = None;
+   let mut compared: Option<usize> = None;
    let mut query = None;
    for (i, step) in steps.iter().enumerate().skip(1) {
       if trigger_field.is_some() && query.is_none() && flow::calls(step) {
-         query = field(i, prev, 0);
+         query = field(i, prev, 0).or_else(|| {
+            let len = compared?;
+            let ptr = len.checked_sub(8)?;
+            loads(&steps[..i], ptr).then_some(ptr.checked_sub(8)?)
+         });
          query?;
       } else if matches!(step.native, Native::X86(Mnemonic::Cmp | Mnemonic::Imul)) {
          let code = ix.image.read(step.at, usize::from(step.len))?;
@@ -212,15 +224,19 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
             && ins.op0_kind() == OpKind::Memory
             && ins.memory_index() == Register::None
             && ins.op1_kind() == OpKind::Register
-            && ins.op1_register().is_gpr32()
-            && ins.op1_register().number() == usize::from(trigger)
             && query.is_none()
          {
-            trigger_field = field(
+            let read = field(
                i,
                Reg::try_from(ins.memory_base().number()).ok()?,
                isize::try_from(ins.memory_displacement64().cast_signed()).ok()?,
             );
+            let with = ins.op1_register();
+            if with.is_gpr32() && with.number() == usize::from(trigger) {
+               trigger_field = read;
+            } else if with.is_gpr64() && trigger_field.is_some() {
+               compared = read;
+            }
          } else if ins.mnemonic() == Mnemonic::Imul
             && query.is_some()
             && ins.op_count() == 3
@@ -232,10 +248,7 @@ fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, us
             };
             let len = usize::try_from(arg_offset(Val::Stack(slot))?).ok()?;
             let ptr = len.checked_sub(8)?;
-            if !steps[..i].iter().enumerate().any(|(j, step)| {
-               matches!(step.op,
-               Op::Load {base, offset, size: 8, ..} if field(j, base, offset) == Some(ptr))
-            }) {
+            if !loads(&steps[..i], ptr) {
                return None;
             }
             return Some((
