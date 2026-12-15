@@ -196,7 +196,7 @@ fn origin(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize
    #[derive(Clone, Copy, PartialEq, Eq)]
    enum Place {
       Reg(Reg),
-      Slot(Reg, isize),
+      Slot(Reg, isize, u8),
    }
    let mut place = Place::Reg(reg);
    for from in (0..at).rev() {
@@ -218,8 +218,8 @@ fn origin(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize
                   reg: into,
                   base,
                   offset,
-                  size: 8,
-               } if into == reg => Place::Slot(base, offset),
+                  size: size @ (4 | 8),
+               } if into == reg => Place::Slot(base, offset, size),
                Op::LoadPair {
                   regs,
                   base,
@@ -227,19 +227,19 @@ fn origin(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize
                   size: 8,
                } => {
                   let index = regs.iter().position(|&into| into == reg)?;
-                  Place::Slot(base, offset + 8 * index.cast_signed())
+                  Place::Slot(base, offset + 8 * index.cast_signed(), 8)
                },
                _ => return None,
             };
          },
-         Place::Slot(base, slot) => {
+         Place::Slot(base, slot, width) => {
             match step.op {
                Op::Store {
                   value,
                   base: into,
                   offset,
-                  size: 8,
-               } if into == base && offset == slot => {
+                  size,
+               } if into == base && offset == slot && size == width => {
                   let Value::Reg(value) = value else {
                      return None;
                   };
@@ -250,7 +250,7 @@ fn origin(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize
                   base: into,
                   offset,
                   size: 8,
-               } if into == base && (offset == slot || offset + 8 == slot) => {
+               } if into == base && width == 8 && (offset == slot || offset + 8 == slot) => {
                   place = Place::Reg(values[usize::from(offset != slot)]);
                },
                _ if step.writes & 1 << base != 0 => return None,
@@ -1078,36 +1078,11 @@ pub fn name_style(ix: &Index<'_>, header: &MessageHeader) -> Found<NameStyle> {
 }
 
 fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
-   const PICK: usize = 12;
-   const HEIGHT: usize = 48;
-   let arg1 = ix.isa.arg(1)?;
-   let steps = ix.func(func).ok()?.steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Offset { reg, base, offset } = step.op else {
-         return None;
-      };
-      let style = u32::try_from(offset).ok().filter(|&style| style < 0x100)?;
-      if reg != base || reg == ix.isa.sp() {
-         return None;
-      }
-      let window = &steps[at + 1..steps.len().min(at + PICK)];
-      let call = window
-         .iter()
-         .position(|step| matches!(step.op, Op::Call(_)))?;
-      let moved = window[..call].iter().any(|step| {
-         step.op
-            == Op::Move {
-               dst: arg1,
-               src: reg,
-            }
-      });
-      let Op::Call(typography) = window[call].op else {
-         return None;
-      };
-      if !moved {
-         return None;
-      }
-      let after = &steps[at + 2 + call..steps.len().min(at + HEIGHT + call)];
+   const HEIGHT: usize = 36;
+   let steps = ix.func(func).ok()?.flat_steps();
+   (0..steps.len()).find_map(|at| {
+      let (call, typography, style) = picks_style(ix, &steps, at)?;
+      let after = &steps[call + 1..steps.len().min(call + HEIGHT + 12)];
       let called = after.windows(2).enumerate().find_map(|(load, pair)| {
          let (
             Op::Global {
@@ -1126,25 +1101,61 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
                _ => None,
             }
          })?;
-         (8.0..=64.0).contains(&height).then_some(NameStyle {
-            typography,
-            style,
-            scale,
-            line_height,
-            height,
-         })
+         (8.0..=64.0)
+            .contains(&height)
+            .then_some((scale, line_height, height))
       });
-      called.or_else(|| {
-         let (scale, line_height, height) = inlined_scale(ix, after)?;
-         Some(NameStyle {
-            typography,
-            style,
-            scale,
-            line_height,
-            height,
-         })
+      let (scale, line_height, height) = called.or_else(|| inlined_scale(ix, after))?;
+      Some(NameStyle {
+         typography,
+         style,
+         scale,
+         line_height,
+         height,
       })
    })
+}
+
+fn picks_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(usize, usize, u32)> {
+   const PICK: usize = 12;
+   let arg1 = ix.isa.arg(1)?;
+   let small = |offset: isize| u32::try_from(offset).ok().filter(|&style| style < 0x100);
+   match steps[at].op {
+      Op::Offset { reg, base, offset } if reg == base && reg != ix.isa.sp() => {
+         let style = small(offset)?;
+         let window = &steps[at + 1..steps.len().min(at + PICK)];
+         let call = window
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)))?;
+         let moved = window[..call].iter().any(|step| {
+            step.op
+               == Op::Move {
+                  dst: arg1,
+                  src: reg,
+               }
+         });
+         let Op::Call(typography) = window[call].op else {
+            return None;
+         };
+         moved.then_some((at + 1 + call, typography, style))
+      },
+      Op::Call(typography) => {
+         let (_, picker) = origin(ix.isa, steps, at, arg1)?;
+         let picker = ix.func(picker).ok()?;
+         if picker.size() > 0x10 {
+            return None;
+         }
+         let (arg, ret) = (ix.isa.arg(0)?, ix.isa.ret());
+         let style = picker.flat_steps().iter().find_map(|step| {
+            match step.op {
+               Op::Offset { reg, base, offset } if reg == ret && base == arg => small(offset),
+               _ => None,
+            }
+         })?;
+         (style != 0).then_some((at, typography, style))
+      },
+      _ => None,
+   }
 }
 
 fn calls_in(steps: &[Step]) -> Vec<(usize, usize)> {
@@ -1160,7 +1171,21 @@ fn calls_in(steps: &[Step]) -> Vec<(usize, usize)> {
       .collect()
 }
 
-fn scale_keys(ix: &Index<'_>, steps: &[Step], calls: &[(usize, usize)]) -> Option<[u64; 2]> {
+fn thread_local(ix: &Index<'_>, getter: usize) -> Option<usize> {
+   const GETTER_MAX: usize = 0x10;
+   let arg = ix.isa.arg(0)?;
+   let getter = ix.func(getter).ok().filter(|func| func.size() <= GETTER_MAX)?;
+   let mut slots = getter.flat_steps().into_iter().filter_map(|step| {
+      match step.op {
+         Op::Addr { reg, target } => Some((reg, target)),
+         _ => None,
+      }
+   });
+   let (reg, slot) = slots.next()?;
+   (reg == arg && slots.next().is_none()).then_some(slot)
+}
+
+fn scale_keys(ix: &Index<'_>, steps: &[Step], calls: &[(usize, usize)]) -> Option<[usize; 2]> {
    let &[(flag, _), (first, read), (second, again)] = calls else {
       return None;
    };
@@ -1172,9 +1197,8 @@ fn scale_keys(ix: &Index<'_>, steps: &[Step], calls: &[(usize, usize)]) -> Optio
       steps[from..to].iter().rev().find_map(|step| {
          match step.op {
             Op::Addr { reg, target } if reg == arg => {
-               Some(u64::from_le_bytes(
-                  ix.image.read(target, 8)?.try_into().ok()?,
-               ))
+               let key = ix.image.read_usize(target)?;
+               Some(thread_local(ix, key).unwrap_or(key))
             },
             _ => None,
          }
@@ -1202,7 +1226,7 @@ fn inlined_scale(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize, f32)> 
       let scale = ix
          .func(flag.1)
          .ok()?
-         .callers()
+         .flat_callers()
          .iter()
          .find(|func| scales(ix, func, [flag.1, read.1, read.1], keys))?
          .start;
@@ -1210,8 +1234,9 @@ fn inlined_scale(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize, f32)> 
    })
 }
 
-fn scales(ix: &Index<'_>, func: &Func<'_>, callees: [usize; 3], keys: [u64; 2]) -> bool {
+fn scales(ix: &Index<'_>, func: &Func<'_>, callees: [usize; 3], keys: [usize; 2]) -> bool {
    use iced_x86::{
+      FlowControl,
       Mnemonic,
       OpKind,
       Register,
@@ -1220,35 +1245,55 @@ fn scales(ix: &Index<'_>, func: &Func<'_>, callees: [usize; 3], keys: [u64; 2]) 
    if func.size() > SCALE_MAX || func.calls() != callees {
       return false;
    }
-   let steps = func.steps();
+   let steps = func.flat_steps();
    let calls = calls_in(&steps);
+   if calls.len() != callees.len() {
+      return false;
+   }
    let code = steps
       .iter()
       .map(|step| rows::decode(ix, step))
       .collect::<Option<Vec<_>>>()
       .unwrap_or_default();
-   let Some(kept) = code.iter().take(calls[0].0).find_map(|insn| {
-      (insn.op0_kind() == OpKind::Register
-         && insn.op1_kind() == OpKind::Register
-         && insn.op1_register() == Register::XMM0)
-         .then(|| insn.op0_register())
-   }) else {
+   let Some(entry) = code.get(..calls[0].0) else {
       return false;
+   };
+   let Some(kept) = entry
+      .iter()
+      .find(|insn| insn.op1_kind() == OpKind::Register && insn.op1_register() == Register::XMM0)
+   else {
+      return false;
+   };
+   let on_stack = |base: Register| matches!(base, Register::RSP | Register::RBP);
+   let is_kept = |insn: &iced_x86::Instruction, op: u32| {
+      match kept.op0_kind() {
+         OpKind::Register => {
+            insn.op_kind(op) == OpKind::Register && insn.op_register(op) == kept.op0_register()
+         },
+         _ => {
+            insn.op_kind(op) == OpKind::Memory
+               && insn.memory_base() == kept.memory_base()
+               && insn.memory_displacement64() == kept.memory_displacement64()
+         },
+      }
    };
    let products = code
       .iter()
-      .filter(|insn| insn.mnemonic() == Mnemonic::Mulss && insn.op1_kind() == OpKind::Register)
-      .collect::<Vec<_>>();
-   let touches = |reg: Register| {
-      products
+      .filter(|insn| insn.mnemonic() == Mnemonic::Mulss)
+      .count();
+   let uses_kept = code[calls[1].0..calls[2].0].iter().any(|insn| {
+      insn.mnemonic() == Mnemonic::Mulss && (is_kept(insn, 0) || is_kept(insn, 1))
+   });
+   products == 2
+      && uses_kept
+      && entry
          .iter()
-         .any(|insn| insn.op0_register() == reg || insn.op1_register() == reg)
-   };
-   products.len() == 2
-      && touches(kept)
-      && steps
-         .iter()
-         .all(|step| !matches!(step.op, Op::Load { .. } | Op::Store { .. } | Op::Global { .. }))
+         .all(|insn| insn.flow_control() == FlowControl::Next)
+      && code.iter().all(|insn| {
+         matches!(insn.mnemonic(), Mnemonic::Lea | Mnemonic::Call)
+            || (0..insn.op_count()).all(|op| insn.op_kind(op) != OpKind::Memory)
+            || on_stack(insn.memory_base())
+      })
       && scale_keys(ix, &steps, &calls) == Some(keys)
 }
 
