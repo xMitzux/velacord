@@ -50,7 +50,7 @@ struct Options {
       key = "multiplier",
       title = "Volume multiplier",
       description = "How far the user and stream volume sliders go. 1x keeps Discord's 200%",
-      default = Multiplier::Two
+      default = Multiplier::OneHalf
    )]
    multiplier: Multiplier,
 }
@@ -66,7 +66,7 @@ struct VolumeBooster;
 #[velacord_sdk::plugin(
    settings: Options,
    description: "Lets you turn the user and stream volume up past 200% and remembers it for every person",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
