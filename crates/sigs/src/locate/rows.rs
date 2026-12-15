@@ -1122,7 +1122,7 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
