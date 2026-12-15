@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -41,6 +42,21 @@ const fail = (message) => {
    console.error(message);
    process.exit(1);
 };
+
+const need = (file, what) => {
+   if (!existsSync(file)) fail(`${what} is missing: ${file}`);
+   return readFileSync(file);
+};
+
+const discord = JSON.parse(need(join(repo, "web", "discord.json"), "web/discord.json").toString("utf8"));
+if (!discord.desktop) fail("web/discord.json has no desktop versions");
+const checked = JSON.parse(need(join(repo, "web", "discord-checked.json"), "web/discord-checked.json, run scripts/check-build.mjs --accept").toString("utf8"));
+const git = (...rest) => execFileSync("git", ["-C", repo, ...rest], { encoding: "utf8" }).trim();
+if (checked.locators !== git("rev-parse", "HEAD:crates/sigs") || git("status", "--porcelain", "--", "crates/sigs")) fail("crates/sigs changed since the last check, run scripts/check-build.mjs --accept");
+for (const key of ["windows-x86_64", "macos-x86_64", "macos-aarch64", "linux-x86_64"]) {
+   const desktop = discord.desktop[key.split("-")[0]];
+   if (!desktop || desktop !== checked.builds[key]) fail(`web/discord.json names Discord ${desktop} for ${key}, checked was ${checked.builds[key]}`);
+}
 
 const keyFile = options.key ?? (process.env.VELACORD_SIGNING_KEY && resolve(process.env.VELACORD_SIGNING_KEY));
 if (!keyFile || !existsSync(keyFile)) fail("no signing key, pass --key or set VELACORD_SIGNING_KEY");
@@ -91,11 +107,6 @@ const marker = (bytes, what) => {
    const versions = [...new Set(found)];
    if (versions.length !== 1) fail(`${what} has ${versions.length ? `several version markers (${versions.join(", ")})` : "no version marker"}`);
    return versions[0];
-};
-
-const need = (file, what) => {
-   if (!existsSync(file)) fail(`${what} is missing: ${file}`);
-   return readFileSync(file);
 };
 
 const dll = need(options.loader, "the Windows loader");
@@ -195,8 +206,6 @@ for (const [name, bytes] of binaries) {
 }
 writeFileSync(join(out, "binaries", "SHA256SUMS.txt"), [...binaries].map(([name, bytes]) => `${sha(bytes)}  ${name}\n`).join(""));
 
-const discord = JSON.parse(need(join(repo, "web", "discord.json"), "web/discord.json").toString("utf8"));
-if (!discord.desktop) fail("web/discord.json has no desktop versions");
 if (Object.keys(discord.loaders ?? {}).length) console.warn("web/discord.json maps Discord builds to older loaders, which this release does not carry; they are left out of version.json");
 copyFileSync(join(repo, "web", "discord.json"), join(site, "discord.json"));
 
