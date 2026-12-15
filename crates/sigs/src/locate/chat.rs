@@ -40,36 +40,43 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    let [runner] = runner.as_slice() else {
       return Err(format!("message command runners: {runner:?}"));
    };
-   let shim = runner
-      .callers()
-      .iter()
-      .max_by_key(|func| func.flat_callers().iter().count())
-      .copied()
-      .ok_or("message command runner has no callers")?;
-   let callbacks = shim.flat_callers();
-   let callback = |command| {
-      let found = callbacks
+   let entries = std::iter::once(*runner)
+      .chain(runner.callers().iter().copied())
+      .map(|entry| (entry.start, entry.flat_callers()))
+      .collect::<Vec<_>>();
+   let callback = |command, id: &[u8]| {
+      let mut found = entries
          .iter()
-         .filter(|func| passes(ix, func, shim.start, command))
+         .flat_map(|(entry, callers)| {
+            callers
+               .iter()
+               .filter(|func| passes(ix, func, *entry, command))
+               .copied()
+         })
+         .collect::<Vec<Func<'_>>>();
+      found.sort_unstable_by_key(|func| func.start);
+      found.dedup_by_key(|func| func.start);
+      let run = found
+         .iter()
+         .filter_map(|func| Some((*func, handler(ix, func).ok()?)))
+         .filter(|&(_, handler)| menu_item_runs(ix, id, handler))
          .collect::<Vec<_>>();
-      match found.as_slice() {
-         [func] => Ok(**func),
-         funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
+      match run.as_slice() {
+         [only] => Ok(*only),
+         _ => {
+            Err(format!(
+               "the menu's {:?} item runs {} of the message command {command} callbacks {found:?}",
+               String::from_utf8_lossy(id),
+               run.len()
+            ))
+         },
       }
    };
-   let (reply, edit) = (callback(REPLY)?, callback(EDIT)?);
-   let pane_type = pane_type(ix, &edit)?;
-   if pane_type != self::pane_type(ix, &reply)? {
+   let (reply_callback, reply) = callback(REPLY, b"reply")?;
+   let (edit_callback, edit) = callback(EDIT, b"edit")?;
+   let pane_type = pane_type(ix, &edit_callback)?;
+   if pane_type != self::pane_type(ix, &reply_callback)? {
       return Err("reply and edit check different pane types".to_owned());
-   }
-   let (reply, edit) = (handler(ix, &reply)?, handler(ix, &edit)?);
-   for (id, handler) in [(&b"reply"[..], reply), (b"edit", edit)] {
-      if !menu_item_runs(ix, id, handler) {
-         return Err(format!(
-            "the menu's {:?} item does not run {handler:#x}",
-            String::from_utf8_lossy(id)
-         ));
-      }
    }
    Ok(PaneCommands {
       reply,
