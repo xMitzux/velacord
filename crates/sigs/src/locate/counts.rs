@@ -150,7 +150,13 @@ fn home(
       return first
          .callers()
          .filter(|func| {
-            let calls = func.calls();
+            let mut calls = func.calls();
+            calls.extend(
+               func
+                  .loads()
+                  .into_iter()
+                  .filter_map(|at| ix.image.read_usize(at)),
+            );
             func.start != friend_requests
                && sources.iter().all(|source| calls.contains(source))
                && tallied(func)

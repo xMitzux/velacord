@@ -3,6 +3,9 @@ use crate::{
    index::{
       Func,
       Index,
+      Op,
+      Step,
+      Value,
    },
 };
 
@@ -14,8 +17,16 @@ const REFUSED: &[u8] = b"a pending message edit or delete was refused";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingDelete {
-   pub record: usize,
+   pub record:    usize,
+   pub remove:    usize,
+   pub announced: Option<Announced>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Announced {
    pub remove: usize,
+   pub notify: usize,
+   pub event:  u64,
 }
 
 pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
@@ -84,6 +95,38 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
       .collect::<Vec<_>>();
    removes.sort_unstable();
    removes.dedup();
+   if removes.is_empty() {
+      let ours = |callee: &usize| replayed.contains(callee) && messages.contains(callee);
+      let outer = steps.iter().copied().filter(ours).collect::<Vec<_>>();
+      let mut copies = replayed
+         .iter()
+         .copied()
+         .filter(ours)
+         .filter_map(|callee| ix.func(callee).ok())
+         .filter(|func| {
+            func
+               .callers()
+               .iter()
+               .all(|caller| caller.start == replay.start)
+         })
+         .flat_map(|func| {
+            outer
+               .iter()
+               .filter_map(|&outer| {
+                  Some((func.start, announced(ix, &func, &ix.func(outer).ok()?)?))
+               })
+               .collect::<Vec<_>>()
+         })
+         .collect::<Vec<_>>();
+      copies.sort_unstable_by_key(|&(remove, announced)| (remove, announced.remove));
+      copies.dedup();
+      let (remove, announced) = crate::one("pending delete removal copy", &copies)?;
+      return Ok(PendingDelete {
+         record: record.start,
+         remove,
+         announced: Some(announced),
+      });
+   }
    let [remove] = removes[..] else {
       return Err(format!(
          "pending delete removal matched {} times",
@@ -93,6 +136,95 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    Ok(PendingDelete {
       record: record.start,
       remove,
+      announced: None,
+   })
+}
+
+fn announced(ix: &Index<'_>, remove: &Func<'_>, outer: &Func<'_>) -> Option<Announced> {
+   if remove.start == outer.start {
+      return None;
+   }
+   let body = |func: &Func<'_>| {
+      let mut steps = func.steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      steps.truncate(end);
+      Some(steps)
+   };
+   let (inner, steps) = (body(remove)?, body(outer)?);
+   let shared = inner
+      .iter()
+      .zip(&steps)
+      .take_while(|(left, right)| {
+         left.op == right.op && left.writes == right.writes && left.len == right.len
+      })
+      .count();
+   let (same, rest) = steps.split_at(shared);
+   let calls = |steps: &[Step]| {
+      steps
+         .iter()
+         .filter(|step| matches!(step.op, Op::Call(_)))
+         .count()
+   };
+   let leaves = |steps: &[Step]| {
+      !steps.iter().any(|step| {
+         matches!(
+            step.op,
+            Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Store { .. } | Op::StorePair { .. }
+         )
+      })
+   };
+   if calls(same) < 2 || !leaves(&inner[shared..]) {
+      return None;
+   }
+   let call = rest
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   let Op::Call(notify) = rest[call].op else {
+      return None;
+   };
+   if !leaves(&rest[call + 1..]) {
+      return None;
+   }
+   let (store, event) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let saved = same.iter().enumerate().find_map(|(at, step)| {
+      match step.op {
+         Op::Move { dst, src } if src == store => Some((at, dst)),
+         _ => None,
+      }
+   })?;
+   let mut tag = None;
+   let mut written = None;
+   let mut passed = None;
+   let mut holder = false;
+   for step in &rest[..call] {
+      match step.op {
+         Op::Imm { reg, value } => tag = Some((reg, value)),
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if written.is_none() && base != saved.1 => {
+            let (held, value) = tag?;
+            if held != reg {
+               return None;
+            }
+            written = Some((base, offset, value));
+         },
+         Op::Offset { reg, base, offset } if reg == event => passed = Some((base, offset)),
+         Op::Move { dst, src } if dst == store && src == saved.1 => holder = true,
+         _ => return None,
+      }
+   }
+   let (base, offset, value) = written?;
+   let kept = !same[saved.0 + 1..]
+      .iter()
+      .chain(&rest[..call])
+      .any(|step| step.writes & (1 << saved.1) != 0);
+   (holder && kept && passed == Some((base, offset))).then_some(Announced {
+      remove: outer.start,
+      notify,
+      event: value,
    })
 }
 
