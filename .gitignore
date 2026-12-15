@@ -12,6 +12,7 @@
 !Cargo.toml
 !README.md
 !CHANGELOG.md
+!PLUGIN-DATA.md
 !flake.lock
 !flake.nix
 

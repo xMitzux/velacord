@@ -21,10 +21,10 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **400 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **405 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
 - **Privacy tools:** QuickBlur (blur anything on screen with one key), StreamProof, Hidden Chats, FakeLive and more.
-- **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for.
+- **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins.
 - **Automatic updates:** every downloaded file is checked against a published checksum before it is used.
@@ -41,7 +41,10 @@ All release files are on [velacord-releases](https://github.com/xMitzux/velacord
 ## FAQ
 
 **Is Velacord safe?**
-The code is right here. Plugins run in a sandbox with the permissions listed on their page, and Velacord does not send your messages, your token or your files anywhere.
+The code is right here. Plugins run in a sandbox with the permissions listed on their page. Velacord itself does not send your messages, your token or your files anywhere. Some plugins use another service to do their job, for example Translate sends the text you translate to Google or Kagi. [PLUGIN-DATA.md](PLUGIN-DATA.md) lists what each plugin sends, downloads or keeps.
+
+**What about the Velacord badge?**
+It comes with the Global Badges plugin and is off by default. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 60 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
 
 **Can I get banned for using it?**
 Using any client mod is against Discord's Terms of Service. We have not heard of bans for using Velacord, but use it at your own risk.
