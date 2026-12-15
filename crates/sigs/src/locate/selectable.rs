@@ -428,6 +428,14 @@ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
          _ => None,
       }
    });
+   let text = text.or_else(|| {
+      words.retain(|at| !stored.contains(at));
+      words.sort_unstable();
+      match words[..] {
+         [data, length, capacity] if length == data + 8 && capacity == data + 16 => Some(data),
+         _ => None,
+      }
+   });
    stored.sort_unstable();
    let (&[key, caller], &[pointer]) = (stored.as_slice(), dangling.as_slice()) else {
       return None;
