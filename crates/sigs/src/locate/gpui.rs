@@ -206,8 +206,7 @@ struct Toggle {
 fn real_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
    const LARGE: usize = 0x40;
    let steps = func.steps();
-   let mut regs = vec![[Val::Unknown; 32]; steps.len()];
-   flow::walk(ix.isa, &steps, |at, _, held| regs[at] = *held);
+   let regs = super::regs_of(ix, &steps);
    let copiers = super::copies(ix, &steps, &regs)
       .into_iter()
       .filter(|copy| copy.len >= LARGE)

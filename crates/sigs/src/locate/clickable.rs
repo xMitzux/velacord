@@ -22,12 +22,21 @@ use crate::{
    },
 };
 
-fn copy_regs(isa: Isa) -> Option<(Reg, Reg)> {
-   const RDI: Reg = 7;
-   const RCX: Reg = 1;
-   match isa {
-      Isa::X86_64 { .. } => Some((RDI, RCX)),
-      _ => Some((isa.arg(0)?, isa.arg(2)?)),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copy {
+   Inline,
+   Simd,
+   Called,
+}
+
+impl Copy {
+   fn regs(self, isa: Isa) -> Option<(Reg, Reg)> {
+      const RDI: Reg = 7;
+      const RCX: Reg = 1;
+      match isa {
+         Isa::X86_64 { .. } if self != Self::Called => Some((RDI, RCX)),
+         _ => Some((isa.arg(0)?, isa.arg(2)?)),
+      }
    }
 }
 
@@ -52,9 +61,14 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
       .ok_or("Clickable is never named in code")?;
    let (new, size, tooltip) = toolbar_placement(ix).or_else(|err| {
       let into_any = ix.func(into_any)?;
-      element_placement(ix, &into_any, false)
+      element_placement(ix, &into_any, Copy::Inline)
          .or_else(|plain| {
-            element_placement(ix, &into_any, true).map_err(|simd| format!("{plain}; {simd}"))
+            element_placement(ix, &into_any, Copy::Called)
+               .map_err(|called| format!("{plain}; {called}"))
+         })
+         .or_else(|plain| {
+            element_placement(ix, &into_any, Copy::Simd)
+               .map_err(|simd| format!("{plain}; {simd}"))
          })
          .map_err(|later| format!("{err}, and {later}"))
    })?;
@@ -82,7 +96,7 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    );
    let found = works
       .iter()
-      .filter_map(|func| placement(ix.isa, func, false).map(|(new, field, _)| (new, field)))
+      .filter_map(|func| placement(ix.isa, func, Copy::Inline).map(|(new, field, _)| (new, field)))
       .collect::<Vec<_>>();
    let (new, tooltip) = match found.as_slice() {
       [found] => *found,
@@ -100,7 +114,7 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
 fn element_placement(
    ix: &Index<'_>,
    into_any: &Func<'_>,
-   simd: bool,
+   copy: Copy,
 ) -> Found<(usize, usize, usize)> {
    let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.size;
    let mut built = BTreeMap::<usize, usize>::new();
@@ -112,11 +126,12 @@ fn element_placement(
          *built.entry(callee).or_default() += 1;
       }
    }
+   let simd = copy == Copy::Simd;
    let inner = |func: &Func<'_>| {
       if simd {
          inner_block(ix, func)
       } else {
-         inner_copy(ix, func)
+         inner_copy(ix, func, copy)
       }
    };
    let mut candidates = built
@@ -125,6 +140,7 @@ fn element_placement(
       .filter(|(func, _)| {
          inner(func).is_some_and(|(inner, size)| {
             size == div
+               && names_by_text(ix.isa, func)
                && unset_bytes(ix, func, simd)
                   .iter()
                   .any(|&byte| byte >= inner + size)
@@ -136,7 +152,7 @@ fn element_placement(
       let mut first = None;
       let mut found = None;
       for (new, _) in &candidates {
-         match tooltip_of(ix, new, true) {
+         match tooltip_of(ix, new, copy) {
             Ok(tooltip) => {
                found = Some((new.start, tooltip));
                break;
@@ -155,7 +171,7 @@ fn element_placement(
          .max_by_key(|&(_, count)| count)
          .map(|(func, _)| func)
          .ok_or("no caller of Clickable::into_any builds one")?;
-      (new.start, tooltip_of(ix, &new, false)?)
+      (new.start, tooltip_of(ix, &new, copy)?)
    };
    let length = ix.isa.arg(2).ok_or("no third argument register")?;
    let copied = |steps: &[Step]| {
@@ -182,8 +198,29 @@ fn element_placement(
    Ok((new, size, tooltip))
 }
 
-fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
-   let unset = unset_bytes(ix, new, simd);
+fn names_by_text(isa: Isa, new: &Func<'_>) -> bool {
+   let skipped = usize::from(isa.slot() == isa.arg(0));
+   let (Some(name), Some(length)) = (isa.arg(skipped), isa.arg(skipped + 1)) else {
+      return false;
+   };
+   let steps = new.flat_steps();
+   [name, length].into_iter().all(|entry| {
+      let mut read = false;
+      flow::follow(isa, &steps, entry, |step, holds| {
+         read |= match step.op {
+            Op::Load { base, .. }
+            | Op::LoadPair { base, .. }
+            | Op::VecLoad { base, .. }
+            | Op::VecLoadPair { base, .. } => holds(base),
+            _ => false,
+         };
+      });
+      !read
+   })
+}
+
+fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
+   let unset = unset_bytes(ix, new, copy == Copy::Simd);
    let mut placements = BTreeMap::<usize, bool>::new();
    let stubs = new
       .callers()
@@ -196,7 +233,7 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
       .collect::<Vec<_>>();
    for caller in new.flat_callers().iter() {
       if let Some((_, tooltip, value)) =
-         placement(ix.isa, caller, simd).filter(|&(called, tooltip, _)| {
+         placement(ix.isa, caller, copy).filter(|&(called, tooltip, _)| {
             (called == new.start || stubs.contains(&called)) && unset.contains(&tooltip)
          })
       {
@@ -280,8 +317,8 @@ fn stored_after(isa: Isa, func: &Func<'_>, new: usize, stubs: &[usize]) -> Vec<u
    found
 }
 
-fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(usize, usize, Value)> {
-   let (destination, length) = copy_regs(isa)?;
+fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<(usize, usize, Value)> {
+   let (destination, length) = copy.regs(isa)?;
    let steps = func.steps();
    steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Imm { reg, value } = step.op else {
@@ -306,7 +343,7 @@ fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(usize, usize, Val
       };
       let byte = start.checked_add(field)?;
       let (source, reach) = match isa {
-         Isa::Aarch64 if simd => {
+         Isa::Aarch64 if copy == Copy::Simd => {
             let from = isa.arg(1)?;
             let source = steps[..at].iter().rev().take(4).find_map(|step| {
                match step.op {
@@ -444,8 +481,8 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
    unset
 }
 
-fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
-   let (destination, length) = copy_regs(ix.isa)?;
+fn inner_copy(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
+   let (destination, length) = copy.regs(ix.isa)?;
    let steps = new.flat_steps();
    let copies = steps.iter().enumerate().filter_map(|(at, step)| {
       let Op::Offset { reg, offset, .. } = step.op else {
@@ -466,7 +503,9 @@ fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
 }
 
 fn inner_block(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
-   inner_copy(ix, new).or_else(|| moved_block(ix.isa, &new.flat_steps()))
+   inner_copy(ix, new, Copy::Inline)
+      .or_else(|| inner_copy(ix, new, Copy::Called))
+      .or_else(|| moved_block(ix.isa, &new.flat_steps()))
 }
 
 fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
