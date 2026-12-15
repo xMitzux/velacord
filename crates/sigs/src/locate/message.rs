@@ -25,6 +25,8 @@ use crate::{
 
 const FIELD: Range<isize> = 0x100..0x2000;
 
+const ID: Range<isize> = 0x100..0x800;
+
 const ARG_REACH: usize = 32;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -198,6 +200,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x80..0x400;
+   const EDITED: &[u8] = b"\x0fmessage-edited-";
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
@@ -208,7 +211,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          .iter()
          .any(|caller| caller.start == render_row)
    };
-   let loaders = ix.literal(b"\x0fmessage-edited-");
+   let loaders = ix.literal(EDITED);
    let func = if loaders.iter().any(called) {
       loaders.filter(called).one("message body builder")?
    } else {
@@ -226,28 +229,38 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let flat = func.flat_steps();
    let head = &flat[..flat.len().min(HEAD)];
 
-   let mut message_id = None;
-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
-      if let Op::Load {
-         base,
-         offset,
-         size: 8,
-         ..
-      } = step.op
-         && message_id.is_none()
-         && holds(base)
-         && (0x100..0x800).contains(&offset)
-      {
-         message_id = usize::try_from(offset).ok();
-      }
-   });
-   let message_id = message_id.ok_or("message body id load not found")?;
+   let loads = |steps: &[Step]| {
+      let mut loads = Vec::new();
+      flow::follow(ix.isa, &without_restores(ix.isa, steps), message, |step, holds| {
+         if let Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } = step.op
+            && holds(base)
+            && ID.contains(&offset)
+         {
+            loads.push(offset);
+         }
+      });
+      loads
+   };
+   let block = &flat[..flat.len().min(BLOCK)];
+   let edited = edited_id(ix, &flat, &ix.text(EDITED));
+   let message_id = match edited {
+      Some(id) => loads(block).into_iter().find(|&offset| offset == id),
+      None => loads(head).first().copied(),
+   };
+   let message_id = message_id
+      .and_then(|id| usize::try_from(id).ok())
+      .ok_or("message body id load not found")?;
 
    let mut row_colors = None;
    let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
-      &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
+      &without_restores(ix.isa, block),
       config,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
@@ -276,6 +289,28 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+fn edited_id(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<isize> {
+   const REACH: usize = 12;
+   let frame = frame(ix, steps);
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if templates.contains(&target)))
+      .find_map(|(at, _)| {
+         steps[at.saturating_sub(REACH)..at]
+            .iter()
+            .rev()
+            .find_map(|step| {
+               match step.op {
+                  Op::Offset { base, offset, .. } if !frame.contains(&base) => Some(offset),
+                  Op::Imm { value, .. } => isize::try_from(value).ok(),
+                  _ => None,
+               }
+               .filter(|offset| ID.contains(offset))
+            })
+      })
 }
 
 fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
