@@ -19,6 +19,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::voice_volume::sites;
 
 type CurveFn = extern "C" fn(f32) -> f32;
+type TopFn = extern "C" fn(*mut u8, f32, f32, f32) -> *mut u8;
 type ReadFn = extern "C" fn(*const u8, u64) -> f32;
 type SetFn = extern "C" fn(usize, usize, u64, u8, f32, u8, u8, usize);
 type KeepFn = extern "C" fn(*mut u8, usize, usize, usize, *mut u8, usize) -> *mut u8;
@@ -38,6 +39,7 @@ const MAX_FACTOR: f32 = 5.0;
 
 static FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static TO_SLIDER: OnceLock<CurveFn> = OnceLock::new();
+static TOP: OnceLock<TopFn> = OnceLock::new();
 static TO_VOLUME: OnceLock<CurveFn> = OnceLock::new();
 static READ_USER: OnceLock<ReadFn> = OnceLock::new();
 static READ_STREAM: OnceLock<ReadFn> = OnceLock::new();
@@ -62,19 +64,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       },
    };
    let mut missed = 0;
-   for site in [found.menu_to_slider, found.drawn_to_slider, found.keys_to_slider] {
-      match unsafe { crate::hook_call::<CurveFn>(image, site, to_slider as *const () as usize, "volume boost slider") }
-      {
+   for (site, detour) in [
+      (found.menu_to_slider, menu_position as *const () as usize),
+      (found.drawn_to_slider, to_slider as *const () as usize),
+      (found.keys_to_slider, to_slider as *const () as usize),
+   ] {
+      match unsafe { crate::hook_call::<CurveFn>(image, site, detour, "volume boost slider") } {
          Some(original) => drop(TO_SLIDER.set(original)),
          None => missed += 1,
       }
    }
-   for site in [found.keys_to_volume, found.dragged_to_volume, found.picked_to_volume] {
-      match unsafe { crate::hook_call::<CurveFn>(image, site, to_volume as *const () as usize, "volume boost volume") }
-      {
+   for (site, detour) in [
+      (found.keys_to_volume, to_volume as *const () as usize),
+      (found.dragged_to_volume, to_volume as *const () as usize),
+      (found.picked_to_volume, menu_volume as *const () as usize),
+   ] {
+      match unsafe { crate::hook_call::<CurveFn>(image, site, detour, "volume boost volume") } {
          Some(original) => drop(TO_VOLUME.set(original)),
          None => missed += 1,
       }
+   }
+   match unsafe { crate::hook_call::<TopFn>(image, found.menu_top, menu_top as *const () as usize, "volume boost top") }
+   {
+      Some(original) => drop(TOP.set(original)),
+      None => missed += 1,
    }
    let file = home.join(SAVED);
    *LOUD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(load(&file));
@@ -162,7 +175,7 @@ fn remember(key: Key, volume: f32) {
 
 fn louder(stored: f32, remembered: Option<f32>, factor: f32) -> f32 {
    match remembered {
-      Some(volume) if factor > MIN_FACTOR && stored >= SYNC_TOP - SYNC_STEP => volume,
+      Some(volume) if factor > MIN_FACTOR && stored >= SYNC_TOP - SYNC_STEP => volume.min(SLIDER_TOP * factor),
       _ => stored,
    }
 }
@@ -276,28 +289,42 @@ fn factor() -> f32 {
    f32::from_bits(FACTOR.load(Ordering::Acquire))
 }
 
-extern "C" fn to_slider(volume: f32) -> f32 {
-   let Some(original) = TO_SLIDER.get() else {
-      return volume;
-   };
-   let position = original(volume);
-   let factor = factor();
-   if factor <= MIN_FACTOR {
-      return position;
-   }
-   let position = if position >= SLIDER_TOP && volume > 0.0 {
-      (f64::from(volume) / 100.0).log10().mul_add(20.0 / 6.0, 1.0) * 100.0
+fn position_of(volume: f32, original: CurveFn) -> f32 {
+   if factor() > MIN_FACTOR && volume > SLIDER_TOP { volume } else { original(volume) }
+}
+
+fn volume_of(position: f32, original: CurveFn) -> f32 {
+   if factor() > MIN_FACTOR && position > SLIDER_TOP {
+      position.min(SLIDER_TOP * factor())
    } else {
-      f64::from(position)
+      original(position)
+   }
+}
+
+extern "C" fn menu_position(volume: f32) -> f32 {
+   TO_SLIDER.get().map_or(volume, |&original| position_of(volume, original))
+}
+
+extern "C" fn menu_volume(position: f32) -> f32 {
+   TO_VOLUME.get().map_or(position, |&original| volume_of(position, original))
+}
+
+extern "C" fn menu_top(out: *mut u8, least: f32, most: f32, value: f32) -> *mut u8 {
+   let Some(original) = TOP.get() else {
+      return out;
    };
-   (position.min(f64::from(SLIDER_TOP * factor)) / f64::from(factor)) as f32
+   original(out, least, most * factor(), value)
+}
+
+extern "C" fn to_slider(volume: f32) -> f32 {
+   TO_SLIDER.get().map_or(volume, |&original| {
+      let factor = factor();
+      position_of(volume, original).min(SLIDER_TOP * factor) / factor
+   })
 }
 
 extern "C" fn to_volume(position: f32) -> f32 {
-   let Some(original) = TO_VOLUME.get() else {
-      return position;
-   };
-   original(position * factor())
+   TO_VOLUME.get().map_or(position, |&original| volume_of(position * factor(), original))
 }
 
 #[cfg(test)]
@@ -309,6 +336,7 @@ mod tests {
       assert_eq!(louder(40.0, Some(350.0), 2.0), 40.0);
       assert_eq!(louder(200.0, Some(350.0), 2.0), 350.0);
       assert_eq!(louder(199.75, Some(350.0), 2.0), 350.0);
+      assert_eq!(louder(200.0, Some(900.0), 2.0), 400.0);
    }
 
    #[test]
@@ -331,5 +359,18 @@ mod tests {
       assert_eq!(remembered(key), Some(350.0));
       remember(key, 80.0);
       assert_eq!(remembered(key), None);
+   }
+
+   #[test]
+   fn the_slider_says_what_you_hear() {
+      extern "C" fn same(value: f32) -> f32 {
+         value
+      }
+      FACTOR.store(2.0_f32.to_bits(), Ordering::Release);
+      for percent in [32.0, 76.0, 200.0, 350.0, 400.0] {
+         assert_eq!(position_of(volume_of(percent, same), same), percent);
+      }
+      assert_eq!(volume_of(900.0, same), 400.0);
+      FACTOR.store(1.0_f32.to_bits(), Ordering::Release);
    }
 }

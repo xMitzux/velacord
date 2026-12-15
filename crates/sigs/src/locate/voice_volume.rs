@@ -23,6 +23,7 @@ const CURVE: f64 = 2.8;
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VoiceVolume {
    pub menu_to_slider:    usize,
+   pub menu_top:          usize,
    pub drawn_to_slider:   usize,
    pub keys_to_slider:    usize,
    pub keys_to_volume:    usize,
@@ -96,6 +97,14 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
    let menu = ix
       .function(menu_to_slider)
       .ok_or_else(|| format!("no function around {menu_to_slider:#x}"))?;
+   let tops = menu
+      .calls_at()
+      .into_iter()
+      .filter(|&(site, _)| site > menu_to_slider)
+      .take(3)
+      .filter_map(|(_, builder)| top_call(ix, &ix.function(builder)?))
+      .collect::<Vec<_>>();
+   let menu_top = one(&tops, "menu slider tops")?;
    let before = menu
       .calls_at()
       .into_iter()
@@ -127,6 +136,7 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
 
    Ok(VoiceVolume {
       menu_to_slider,
+      menu_top,
       drawn_to_slider,
       keys_to_slider,
       keys_to_volume,
@@ -140,6 +150,13 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
       set_volume,
       volumes_of,
    })
+}
+
+fn top_call(ix: &Index<'_>, builder: &Func<'_>) -> Option<usize> {
+   let code = decode(ix, builder.start, builder.end);
+   let top = code.iter().position(|insn| constant(ix, insn, Mnemonic::Movss) == Some(TOP))?;
+   let next = code[top + 1..].iter().take(3).find(|insn| insn.is_call_near() || insn.is_call_near_indirect())?;
+   Some(next.ip() as usize)
 }
 
 struct Picked {

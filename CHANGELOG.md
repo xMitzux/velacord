@@ -10,6 +10,7 @@ All notable changes to Velacord. Versions are named after their build date.
 
 ### Fixed
 - **VolumeBooster:** the volume you set for a person stays where you put it. Before, the slider jumped back when you opened the menu again and the person could suddenly be far too loud.
+- **VolumeBooster:** the slider in the menu shows the real percentage and simply goes further, up to 400% with 2x. 400% is now really four times as loud, before it was almost eight times.
 - **VolumeBooster** now remembers boosted volumes after a restart, and a quieter volume always wins over a remembered louder one.
 - Keyboard shortcuts and plugin dropdowns without a selection no longer pass a broken value to Discord.
 

@@ -90,7 +90,7 @@ function check(binary, optional) {
    const lines = run.stdout.split(/\r?\n/);
    const misses = lines.filter((line) => line.startsWith("MISS"));
    const found = lines.filter((line) => line.startsWith("ok ")).length;
-   const lost = misses.filter((line) => !optional.includes(line.slice(6, 27).trim()));
+   const lost = misses.filter((line) => !optional.some((name) => line.slice(6).startsWith(`${name} `)));
    return { found, total: found + misses.length, lost };
 }
 
