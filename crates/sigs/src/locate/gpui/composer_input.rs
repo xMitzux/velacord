@@ -260,6 +260,7 @@ struct Update {
    app:      Expr,
    capture:  Expr,
    callback: usize,
+   table:    usize,
    target:   usize,
 }
 
@@ -298,6 +299,7 @@ fn updates(ix: &Index<'_>, f: &Func<'_>, mut visit: impl FnMut(Update)) {
          app: argument(ix, regs, 0),
          capture: regs.load(regs.load(closure, 0, 8), 0, 8),
          callback,
+         table: vtable,
          target,
       });
    });
@@ -332,7 +334,12 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    unique(found, "author mention editor update")
 }
 
-fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
+fn draws_editor(
+   ix: &Index<'_>,
+   render: &Func<'_>,
+   editor: usize,
+   map: Option<usize>,
+) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
    };
@@ -404,8 +411,16 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       };
       let mut clone = None;
       let mut read = None;
+      let mut direct = false;
       trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
          if let Op::Call(target) = s.op {
+            direct |= map == Some(target)
+               && clone.as_ref().is_some_and(|out: &Expr| {
+                  [0, 4].into_iter().zip(1..).all(|(field, index)| {
+                     let read = argument(ix, regs, index);
+                     read != Expr::Unknown && read == regs.load(out.clone(), field, 4)
+                  })
+               });
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
             {
@@ -416,7 +431,8 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
             }
          }
       });
-      read
+      direct
+         || read
          .and_then(|target| ix.func(target).ok())
          .is_some_and(|get| {
             steps(ix, &get).iter().any(|s| {
@@ -427,12 +443,40 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
    })
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub enum Insertion {
+   Call(usize),
+   Update(InsertUpdate),
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ComposerParts {
+   pub editor: usize,
+   pub active: usize,
+   pub insert: Insertion,
+   pub field:  Option<usize>,
+}
+
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
+   let found = parts(ix)?;
+   let Insertion::Call(insert) = found.insert else {
+      return Err(format!("the borrowed insert is inlined: {found:x?}"));
+   };
+   Ok(ComposerInput {
+      editor: found.editor,
+      active: found.active,
+      insert,
+      field: found.field,
+   })
+}
+
+pub fn parts(ix: &Index<'_>) -> Found<ComposerParts> {
    let (editor, update_entity, insert_text) = mention(ix)?;
    let view = current_view(ix)?;
+   let map = crate::locate::fields::entity_map(ix).ok().map(|(_, get)| get);
    let draws = |render: &Func<'_>| {
       render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
-         && draws_editor(ix, render, editor)
+         && draws_editor(ix, render, editor, map)
    };
    let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
    let field = if draws(&bar) {
@@ -468,25 +512,77 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
          {
             return;
          }
-         let Ok(callback) = ix.func(update.callback) else {
-            return;
-         };
-         let string = parameter(ix, 0).field(0, 8).field(0, 8);
-         trace(ix, &callback_steps(ix, &callback), |step, regs| {
-            if step.op == Op::Call(insert_text)
-               && argument(ix, regs, 0) == parameter(ix, 1)
-               && argument(ix, regs, 1) == string.clone().field(8, 8)
-               && argument(ix, regs, 2) == string.clone().field(16, 8)
-            {
-               wrappers.push(f.start);
-            }
-         });
+         if inserts_string(ix, update.callback, insert_text) {
+            wrappers.push(f.start);
+         }
       });
    }
-   Ok(ComposerInput {
+   let insert = if wrappers.is_empty() {
+      Insertion::Update(insert_update(ix)?)
+   } else {
+      Insertion::Call(unique(wrappers, "borrowed composer insert")?)
+   };
+   Ok(ComposerParts {
       editor,
       active: active_window(ix)?,
-      insert: unique(wrappers, "borrowed composer insert")?,
+      insert,
       field,
    })
+}
+
+fn inserts_string(ix: &Index<'_>, callback: usize, insert_text: usize) -> bool {
+   let Ok(callback) = ix.func(callback) else {
+      return false;
+   };
+   let string = parameter(ix, 0).field(0, 8).field(0, 8);
+   let (mut inserted, mut calls) = (false, 0);
+   trace(ix, &callback_steps(ix, &callback), |step, regs| {
+      if step.op == Op::Call(insert_text) {
+         calls += 1;
+         inserted |= argument(ix, regs, 0) == parameter(ix, 1)
+            && argument(ix, regs, 1) == string.clone().field(8, 8)
+            && argument(ix, regs, 2) == string.clone().field(16, 8);
+      }
+   });
+   inserted && calls == 1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct InsertUpdate {
+   pub update:    usize,
+   pub table:     usize,
+   pub name:      usize,
+   pub name_size: usize,
+}
+
+pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
+   let (_, update, insert_text) = mention(ix)?;
+   let mut found = Vec::new();
+   for name in ix.text(RICH) {
+      for f in ix.loaders(name..name + 1).iter() {
+         if !f.calls().contains(&update) {
+            continue;
+         }
+         updates(ix, f, |held| {
+            if held.target == update && inserts_string(ix, held.callback, insert_text) {
+               found.push((held.callback, InsertUpdate {
+                  update,
+                  table: held.table,
+                  name,
+                  name_size: RICH.len(),
+               }));
+            }
+         });
+      }
+   }
+   let bodies = found
+      .iter()
+      .filter_map(|&(callback, _)| ix.func(callback).ok())
+      .map(|callback| callback.calls());
+   unique(bodies, "borrowed composer insert callback")?;
+   found
+      .into_iter()
+      .min_by_key(|&(callback, update)| (callback, update.table, update.name))
+      .map(|(_, update)| update)
+      .ok_or_else(|| "no borrowed composer insert update".to_owned())
 }
