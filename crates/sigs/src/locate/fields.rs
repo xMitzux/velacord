@@ -321,6 +321,7 @@ fn none_stores(ix: &Index<'_>, steps: &[Step]) -> Vec<(Reg, usize)> {
 
 fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew> {
    const HEAD: usize = 24;
+   const UNSHARED: usize = 0x260;
    let most = match ix.isa {
       Isa::Aarch64 if ix.image.format == Format::Pe => 0x200,
       Isa::Aarch64 => 0x160,
@@ -350,12 +351,12 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
             }
          })
    };
-   let mut found = ix
-      .func(ctor)?
-      .flat_callers()
+   let callers = ix.func(ctor)?.flat_callers();
+   let search = |most: usize, whole: bool| {
+      let mut found = callers
       .iter()
       .filter_map(|func| {
-         let end = if ix.isa == Isa::Aarch64 {
+         let end = if whole {
             func.end
          } else {
             func
@@ -399,10 +400,11 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
          }))
       })
       .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|&(calls, found)| (calls, found.func));
-   found
-      .first()
-      .map(|&(_, found)| found)
+      found.sort_unstable_by_key(|&(calls, found)| (calls, found.func));
+      found.first().map(|&(_, found)| found)
+   };
+   search(most, ix.isa == Isa::Aarch64)
+      .or_else(|| search(UNSHARED, false))
       .ok_or_else(|| format!("{name} not found"))
 }
 
@@ -614,10 +616,12 @@ fn pick_set_value(
       })?;
       Some((steps, target))
    };
-   let outlined_drop = |drop: usize| {
-      let (steps, target) = tail(tail(drop, false)?.1, true)?;
+   let releasing = |drop: usize| {
+      let (steps, target) = tail(drop, true)?;
       steps.iter().any(releases).then_some(target)
    };
+   let outlined_drop =
+      |drop: usize| releasing(drop).or_else(|| releasing(tail(drop, false)?.1));
    let mut found = Vec::new();
    for func in rich {
       let calls = func.calls();
