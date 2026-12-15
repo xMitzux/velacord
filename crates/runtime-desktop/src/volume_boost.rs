@@ -297,7 +297,7 @@ fn volume_of(position: f32, original: CurveFn) -> f32 {
    if factor() > MIN_FACTOR && position > SLIDER_TOP {
       position.min(SLIDER_TOP * factor())
    } else {
-      original(position)
+      original(position.min(SLIDER_TOP))
    }
 }
 
@@ -372,5 +372,6 @@ mod tests {
       }
       assert_eq!(volume_of(900.0, same), 400.0);
       FACTOR.store(1.0_f32.to_bits(), Ordering::Release);
+      assert_eq!(volume_of(304.0, same), 200.0);
    }
 }
