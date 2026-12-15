@@ -589,6 +589,8 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 }
 
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+   #[cfg(x86_desktop)]
+   volume_boost::moved(&home);
    safe_mode::begin(&home);
    mana_theme::load_persisted(&home);
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
@@ -1534,6 +1536,7 @@ impl Platform for Desktop {
             phoenix_ui_desktop::notify("Velacord ready", Some(&ready_body));
          }
          std::thread::spawn(ask_badge);
+         phoenix_runtime::badge_exit::check();
       }
       std::thread::spawn(discord_version::check);
       match phoenix_ui_desktop::claim_links() {
@@ -2192,45 +2195,56 @@ fn update_is_staged(update: &phoenix_runtime::update::Update) -> bool {
 
 const BADGES: &str = "global-badges";
 
-fn ask_badge() {
-   std::thread::sleep(std::time::Duration::from_secs(20));
-   let Some(state) = phoenix_runtime::state() else {
-      return;
-   };
-   let asked = state.home.join("badge-question.asked");
-   if asked.exists() {
-      return;
-   }
-   let on = phoenix_runtime::plugins()
+const BADGE_SETTING: &str = "velacordUser";
+const BADGE_ANSWER: &str = "badge-question.asked";
+
+fn badges_on() -> bool {
+   phoenix_runtime::plugins()
       .iter()
-      .any(|plugin| plugin.name == BADGES && matches!(plugin.state, phoenix_runtime::PluginState::On));
-   if on {
-      let _ = std::fs::write(&asked, "on");
+      .any(|plugin| plugin.name == BADGES && matches!(plugin.state, phoenix_runtime::PluginState::On))
+}
+
+fn ask_badge() {
+   loop {
+      std::thread::sleep(std::time::Duration::from_secs(20));
+      if !badges_on() {
+         continue;
+      }
+      let Some(state) = phoenix_runtime::state() else {
+         return;
+      };
+      let file = state.home.join(BADGE_ANSWER);
+      let answer = std::fs::read_to_string(&file).unwrap_or_default();
+      match answer.as_str() {
+         "shown" | "hidden" | "no" => return,
+         _ => {},
+      }
+      let Some(show) = (answer == "yes").then_some(true).or_else(choose_badge) else {
+         return;
+      };
+      phoenix_runtime::set_setting(BADGES, BADGE_SETTING, phoenix_runtime::Chosen::Switch(show));
+      if let Err(err) = std::fs::write(&file, if show { "shown" } else { "hidden" }) {
+         log::warn!("badge question: {}: {err}", file.display());
+      }
       return;
    }
-   let Some(platform) = phoenix_runtime::platform() else {
-      return;
-   };
-   let picked = platform.choose(
+}
+
+fn choose_badge() -> Option<bool> {
+   let picked = phoenix_runtime::platform()?.choose(
       Some("Show that you use Velacord?"),
       Some(
-         "Turns on Global Badges: other Velacord users see a Velacord badge next to your name, and \
-          you see theirs. For that, velacord.dev keeps your Discord ID until 60 days after you last \
-          used Velacord, and a short hash of your IP address for one day to stop abuse. To show \
-          badges, the IDs of people on your screen are looked up there too. You can turn it off any \
-          time in the plugin list.",
+         "Other Velacord users would see a Velacord badge next to your name.\n\n\
+          If you show it, velacord.dev stores your Discord ID. It is deleted when you turn the badge \
+          off, or 60 days after you last used Velacord. A short hash of your IP address is kept for \
+          one day to stop abuse.\n\n\
+          If you don't, your ID is not stored. Global Badges still looks up the IDs of people on \
+          your screen on velacord.dev to show their badges. Turn the plugin off if you don't want \
+          that.",
       ),
-      &[ChoiceSpec::new("Show my badge", true), ChoiceSpec::new("No thanks", false)],
+      &[ChoiceSpec::new("Show my badge", false), ChoiceSpec::new("No thanks", false)],
    );
-   let Ok(answer) = picked else {
-      return;
-   };
-   if answer == Some(0) {
-      phoenix_runtime::set_enabled(BADGES, true);
-      let _ = std::fs::write(&asked, "yes");
-   } else {
-      let _ = std::fs::write(&asked, "no");
-   }
+   picked.ok().map(|answer| answer == Some(0))
 }
 
 fn restart_after_update() {

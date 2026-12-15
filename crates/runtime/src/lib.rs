@@ -36,6 +36,7 @@ use crate::permissions::Permissions;
 pub mod account;
 pub mod arguments;
 mod atomic_file;
+pub mod badge_exit;
 pub mod console;
 pub mod debug;
 pub mod display;
@@ -850,6 +851,7 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
 }
 
 fn plugins_changed() {
+   badge_exit::check();
    if let Some(platform) = platform() {
       platform.plugins_changed();
    }

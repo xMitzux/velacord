@@ -64,8 +64,8 @@ struct Options {
    #[setting(
       key = "velacordUser",
       title = "Velacord User badge",
-      description = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev",
-      default = true
+      description = "Let other Velacord users see that you use Velacord. Sends your Discord ID to velacord.dev, turning it off deletes it there",
+      default = false
    )]
    velacord_user: bool,
    #[setting(
@@ -99,6 +99,8 @@ const MEMBERS_API: &str = "https://velacord.dev/api/users";
 const HELLO_API: &str = "https://velacord.dev/api/hello";
 const MEMBERS_CACHE_KEY: &str = "velacordusers";
 const HELLO_KEY: &str = "velacordhello";
+const BYE_API: &str = "https://velacord.dev/api/bye";
+const TOKEN_KEY: &str = "velacordtoken";
 const MEMBER_BADGE: &str = "user";
 const MEMBERS_TTL: u64 = 30 * 60 * 1000;
 const HELLO_TTL: u64 = 12 * 60 * 60 * 1000;
@@ -448,7 +450,20 @@ struct Members {
 
 #[derive(velacord_sdk::ToJson)]
 struct Hello {
-   id: String,
+   id:    String,
+   token: bool,
+}
+
+#[derive(velacord_sdk::FromJson)]
+struct Welcome {
+   #[json(default)]
+   token: String,
+}
+
+#[derive(velacord_sdk::ToJson)]
+struct Bye {
+   id:    String,
+   token: String,
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -467,6 +482,7 @@ struct State {
    fetching:        bool,
    author:          Option<Decorator>,
    names:           Option<Decorator>,
+   greeted:         Option<String>,
 }
 
 type Interceptor = velacord::plugin::discord::Interceptor;
@@ -483,6 +499,7 @@ thread_local! {
       fetching:        false,
       author:          None,
       names:           None,
+      greeted:         None,
    }) };
 }
 
@@ -638,24 +655,85 @@ async fn is_member(user_id: &str) -> bool {
    member
 }
 
+fn read_text(key: &str) -> Option<String> {
+   storage::get(key).map(|json| json.trim_matches('"').to_owned())
+}
+
+fn save_text(key: &str, text: &str) {
+   if let Err(err) = storage::set(key, &format!("\"{text}\"")) {
+      write(Level::Warn, &format!("saving {key}: {}", err.name()));
+   }
+}
+
+fn tokens() -> Vec<(String, String)> {
+   read_text(TOKEN_KEY)
+      .unwrap_or_default()
+      .split(',')
+      .filter_map(|pair| pair.split_once(':'))
+      .map(|(id, token)| (id.to_owned(), token.to_owned()))
+      .collect()
+}
+
+fn keep_tokens(tokens: &[(String, String)]) {
+   if tokens.is_empty() {
+      storage::delete(TOKEN_KEY);
+      return;
+   }
+   let text = tokens
+      .iter()
+      .map(|(id, token)| format!("{id}:{token}"))
+      .collect::<Vec<_>>()
+      .join(",");
+   save_text(TOKEN_KEY, &text);
+}
+
+async fn send(url: &str, body: String) -> Option<(u16, String)> {
+   velacord::plugin::http::fetch(HttpRequest {
+      method:  HttpMethod::Post,
+      url:     url.to_owned(),
+      headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+      body:    Some(body.into_bytes()),
+   })
+   .await
+   .ok()
+   .map(|response| (response.status, String::from_utf8_lossy(&response.body).into_owned()))
+}
+
 async fn say_hello(id: String) {
-   let last = storage::get(HELLO_KEY).and_then(|text| {
+   let last = read_text(HELLO_KEY).and_then(|text| {
       text.split_once(':')
          .map(|(who, at)| (who.to_owned(), at.parse::<u64>().unwrap_or(0)))
    });
-   if last.as_ref().is_some_and(|(who, at)| *who == id && now() < at + HELLO_TTL) {
+   let greeted = STATE.with_borrow(|state| state.greeted.as_deref() == Some(id.as_str()));
+   if greeted && last.as_ref().is_some_and(|(who, at)| *who == id && now() < at + HELLO_TTL) {
       return;
    }
-   let sent = velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Post,
-      url:     HELLO_API.to_owned(),
-      headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-      body:    Some(Hello { id: id.clone() }.to_json().into_bytes()),
-   })
-   .await;
-   if sent.is_ok_and(|response| response.status == 200) {
-      let _ = storage::set(HELLO_KEY, &format!("{id}:{}", now()));
+   let Some((200, body)) = send(HELLO_API, Hello { id: id.clone(), token: true }.to_json()).await else {
+      return;
+   };
+   if let Some(welcome) = Welcome::parse(&body)
+      && !welcome.token.is_empty()
+   {
+      let mut known = tokens();
+      known.retain(|(who, _)| *who != id);
+      known.push((id.clone(), welcome.token));
+      keep_tokens(&known);
    }
+   save_text(HELLO_KEY, &format!("{id}:{}", now()));
+   STATE.with_borrow_mut(|state| state.greeted = Some(id));
+}
+
+async fn say_goodbye() {
+   let mut left = Vec::new();
+   for (id, token) in tokens() {
+      let answer = send(BYE_API, Bye { id: id.clone(), token: token.clone() }.to_json()).await;
+      if !matches!(answer, Some((200 | 403, _))) {
+         left.push((id, token));
+      }
+   }
+   keep_tokens(&left);
+   storage::delete(HELLO_KEY);
+   STATE.with_borrow_mut(|state| state.greeted = None);
 }
 
 async fn keep_members_fresh() {
@@ -667,6 +745,8 @@ async fn keep_members_fresh() {
             sleep(SIGN_IN_WAIT).await;
             continue;
          }
+      } else if !tokens().is_empty() {
+         say_goodbye().await;
       }
       sleep(NAP).await;
    }
@@ -844,7 +924,7 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows Velacord badges for everyone who uses Velacord, plus community badges", version: "0.8.2", author: "Velacord", warning: "Tells velacord.dev your Discord ID so other Velacord users see your badge (you can turn that off). To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service")]
+#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.4", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();
@@ -898,7 +978,12 @@ impl Plugin for GlobalBadges {
    async fn setting_changed(key: OptionsKey, options: Options) {
       match key {
          OptionsKey::NextToNames => sync_names(options.next_to_names),
-         OptionsKey::VelacordUser => redraw(current_user()),
+         OptionsKey::VelacordUser => {
+            redraw(current_user());
+            if !options.velacord_user {
+               say_goodbye().await;
+            }
+         },
          _ => {},
       }
    }
