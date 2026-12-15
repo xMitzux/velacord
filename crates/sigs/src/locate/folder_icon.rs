@@ -588,14 +588,25 @@ fn inlined_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<IdLayout> {
          .rev()
          .find(|store| store.index < first && store.at == id + at && store.size == size)
    };
+   let value = |at: isize, size: u8| {
+      let store = last(at, size)?;
+      let Val::Spilled { slot, bias: 0 } = store.value else {
+         return Some(store.value);
+      };
+      stores
+         .iter()
+         .rev()
+         .find(|source| source.index < store.index && source.at == slot && source.size == size)
+         .map(|source| source.value)
+   };
    let mut names = (8..=ID_BYTES.cast_signed() - 16).step_by(8).filter(|&at| {
-      matches!(last(at, 8).map(|store| store.value), Some(Val::Addr(name))
+      matches!(value(at, 8), Some(Val::Addr(name))
          if ix.image.read(name, FOLDER.len()) == Some(FOLDER))
-         && matches!(last(at + 8, 8).map(|store| store.value), Some(Val::Imm(len))
+         && matches!(value(at + 8, 8), Some(Val::Imm(len))
             if len == FOLDER.len() as u64)
    });
    let name = names.next().ok_or("the inlined folder id holds no name")?;
-   let Some(Val::Imm(tag)) = last(0, 1).map(|store| store.value) else {
+   let Some(Val::Imm(tag)) = value(0, 1) else {
       return Err("the inlined folder id has no tag".to_owned());
    };
    let mut keys = Vec::new();

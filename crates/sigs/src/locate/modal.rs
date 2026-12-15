@@ -1024,7 +1024,13 @@ fn inlined_push(
 }
 
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
-   const ROOT_STEPS: usize = 28;
+   const NEAR: usize = 28;
+   const INLINED: usize = 64;
+   animation_frame_within(ix, NEAR)
+      .or_else(|err| animation_frame_within(ix, INLINED).map_err(|_| err))
+}
+
+fn animation_frame_within(ix: &Index<'_>, root_steps: usize) -> Found<usize> {
    const DEPTH: usize = 4;
    const VISITS: usize = 96;
    let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
@@ -1037,7 +1043,7 @@ pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
             .into_iter()
             .skip_while(move |step| step.at != site)
             .skip(1);
-         after.take(ROOT_STEPS).filter_map(|step| {
+         after.take(root_steps).filter_map(|step| {
             match step.op {
                Op::Call(callee) => Some(callee),
                _ => None,
