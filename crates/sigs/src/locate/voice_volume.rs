@@ -54,7 +54,7 @@ pub fn sites(ix: &Index<'_>) -> Found<VoiceVolume> {
    for site in ix.call_sites(to_slider) {
       let after = decode(ix, site, site + 0x60);
       let after = after.get(1..).unwrap_or_default();
-      if after.iter().take(16).any(|insn| constant(ix, insn, Mnemonic::Divss) == Some(TOP)) {
+      if after.iter().take(24).any(|insn| constant(ix, insn, Mnemonic::Divss) == Some(TOP)) {
          drawn.push(site);
       }
       if after.iter().take(8).any(|insn| constant(ix, insn, Mnemonic::Minss) == Some(TOP)) {
@@ -254,13 +254,13 @@ fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
    const MOST: usize = 0x40;
    let func = ix.function(wrapper)?;
    func.calls().into_iter().find_map(|inner| {
-      let hop = decode(ix, inner, inner + 0x10);
-      let target = hop
-         .iter()
-         .take(3)
-         .find(|insn| insn.mnemonic() == Mnemonic::Jmp && insn.is_jmp_short_or_near())?
-         .near_branch_target();
-      let target = usize::try_from(target).ok()?;
+      let hop = decode(ix, inner, inner + 0x20);
+      let jump = hop.iter().take(5).find(|insn| insn.mnemonic() == Mnemonic::Jmp)?;
+      let target = if jump.is_ip_rel_memory_operand() {
+         ix.image.read_usize(usize::try_from(jump.ip_rel_memory_address()).ok()?)?
+      } else {
+         usize::try_from(jump.near_branch_target()).ok()?
+      };
       let getter = decode(ix, target, target + MOST);
       let end = getter.iter().position(|insn| insn.mnemonic() == Mnemonic::Ret)?;
       let code = &getter[..end];
