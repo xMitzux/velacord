@@ -594,7 +594,15 @@ fn check(
          if macho {
             report(
                "pages under frame",
-               locate::macos::pages_under_frame(ix).map(at),
+               locate::macos::pages_under_frame(ix).map(|found| {
+                  match found {
+                     locate::macos::UnderFrame::Getter(func) => at(func),
+                     locate::macos::UnderFrame::Reads(patches) => {
+                        let sites = patches.iter().map(|patch| patch.site).collect::<Vec<_>>();
+                        format!("inlined, flag reads at {sites:x?}")
+                     },
+                  }
+               }),
             );
             report(
                "relaunch",
