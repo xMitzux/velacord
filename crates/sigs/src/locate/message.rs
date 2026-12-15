@@ -229,7 +229,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let flat = func.flat_steps();
    let head = &flat[..flat.len().min(HEAD)];
 
-   let loads = |steps: &[Step]| {
+   let loads = |steps: &[Step], message: Reg| {
       let mut loads = Vec::new();
       flow::follow(ix.isa, &without_restores(ix.isa, steps), message, |step, holds| {
          if let Op::Load {
@@ -248,10 +248,25 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    };
    let block = &flat[..flat.len().min(BLOCK)];
    let edited = edited_id(ix, &flat, &ix.text(EDITED));
-   let message_id = match edited {
-      Some(id) => loads(block).into_iter().find(|&offset| offset == id),
-      None => loads(head).first().copied(),
+   let mut entry = func.start;
+   let mut config = (0, config);
+   let mut message_id = match edited {
+      Some(id) => loads(block, message)
+         .into_iter()
+         .find(|&offset| offset == id),
+      None => loads(head, message).first().copied(),
    };
+   if message_id.is_none()
+      && let Some(id) = edited
+      && let Some(captured) = captured_args(ix, &func, block)
+   {
+      let [(at, message), passed] = captured.args;
+      message_id = loads(&block[at..], message)
+         .into_iter()
+         .find(|&offset| offset == id);
+      entry = captured.outer;
+      config = passed;
+   }
    let message_id = message_id
       .and_then(|id| usize::try_from(id).ok())
       .ok_or("message body id load not found")?;
@@ -260,8 +275,8 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
-      &without_restores(ix.isa, block),
-      config,
+      &without_restores(ix.isa, &block[config.0..]),
+      config.1,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
             && row_colors.is_none()
@@ -285,9 +300,80 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
    );
    Ok(MessageBody {
-      func: func.start,
+      func: entry,
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
+   })
+}
+
+struct Captured {
+   outer: usize,
+   args:  [(usize, Reg); 2],
+}
+
+fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Captured> {
+   const OUTER_MAX: usize = 0x80;
+   let callers = inner.flat_callers();
+   let &[outer] = &callers.iter().copied().collect::<Vec<_>>()[..] else {
+      return None;
+   };
+   if outer.size() > OUTER_MAX {
+      return None;
+   }
+   let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let code = outer.flat_steps();
+   let regs = super::regs_of(ix, &code);
+   let call = code
+      .iter()
+      .position(|step| step.op == Op::Call(inner.start))?;
+   let parked = |reg: Reg| {
+      code[..call].iter().zip(&regs).enumerate().find_map(|(at, (step, regs))| {
+         let Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } = step.op
+         else {
+            return None;
+         };
+         let untouched = code[..at].iter().all(|step| step.writes & 1 << reg == 0);
+         match regs[usize::from(base)] {
+            flow::Val::Stack(slot) if value == reg && untouched => Some(slot + offset),
+            _ => None,
+         }
+      })
+   };
+   let (message, config) = (parked(first)?, parked(second)?);
+   let slot = message.min(config);
+   let env = (0..4)
+      .filter_map(|index| ix.isa.arg(index))
+      .find(|&arg| matches!(regs[call][usize::from(arg)], flow::Val::Stack(at) if at == slot))?;
+   let mut found = [None; 2];
+   let mut index = 0;
+   flow::follow(ix.isa, steps, env, |step, holds| {
+      index += 1;
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+      {
+         for (field, found) in [message, config].into_iter().zip(&mut found) {
+            if found.is_none() && offset == field - slot {
+               *found = Some((index, reg));
+            }
+         }
+      }
+   });
+   let [Some(message), Some(config)] = found else {
+      return None;
+   };
+   Some(Captured {
+      outer: outer.start,
+      args:  [message, config],
    })
 }
 
