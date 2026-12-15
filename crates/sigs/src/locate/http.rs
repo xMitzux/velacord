@@ -625,14 +625,19 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    let mut method_url = None;
    let mut dispatches = Vec::new();
    for (at, step) in steps.iter().enumerate() {
-      let copies_headers = |from: Reg, bytes: Reg| {
+      let copies_headers = |from: Reg, count: Reg, unit: u64| {
          walk.reg(from) == Some(Held::Field(0))
-            && walk.reg(bytes) == Some(Held::Imm(HEADER_MAP_SIZE as u64))
+            && matches!(walk.reg(count), Some(Held::Imm(count)) if count * unit == HEADER_MAP_SIZE as u64)
       };
-      let rep_movsb = matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
-         && x86_insn(ix.image, step).is_some_and(|insn| insn.has_rep_prefix());
-      let headers =
-         (rep_movsb && copies_headers(RSI, RCX)) || (flow::calls(step) && copies_headers(req, len));
+      let unit = match step.native {
+         Native::X86(iced_x86::Mnemonic::Movsb) => Some(1),
+         Native::X86(iced_x86::Mnemonic::Movsd) => Some(4),
+         Native::X86(iced_x86::Mnemonic::Movsq) => Some(8),
+         _ => None,
+      }
+      .filter(|_| x86_insn(ix.image, step).is_some_and(|insn| insn.has_rep_prefix()));
+      let headers = unit.is_some_and(|unit| copies_headers(RSI, RCX, unit))
+         || (flow::calls(step) && copies_headers(req, len, 1));
       if headers && method_url.is_none() {
          method_url = Some(last_call);
       }
