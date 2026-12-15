@@ -5,7 +5,7 @@ use crate::{
       Isa,
       LITERAL_REACH,
       Op,
-      Step,
+      Reg,
       Value,
       flow::{
          Regs,
@@ -46,7 +46,6 @@ pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
 pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    const BLOCK: usize = 128;
    const SKIP: usize = 0x20;
-   const GAP: usize = 3;
    let ids = ix
       .text(b"gift-button.wrap")
       .into_iter()
@@ -79,36 +78,72 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
          _ => false,
       }
    };
-   let after = (at..steps.len().min(at + BLOCK).saturating_sub(1))
-      .find_map(|index| {
-         let next = steps[index + 1..]
-            .iter()
-            .take(GAP)
-            .find(|step| matches!(step.op, Op::Jump(_) | Op::Call(_) | Op::Branch(_)))?;
-         match next.op {
-            Op::Jump(after) if stores_one(index) => Some(after),
+   let slot_of = |index: usize, base: Reg, offset: isize| {
+      match regs[index][usize::from(base)] {
+         Val::Stack(slot) => Some(slot + offset),
+         _ => None,
+      }
+   };
+   let shown = (at..steps.len().min(at + BLOCK))
+      .filter(|&index| stores_one(index))
+      .filter_map(|index| {
+         match steps[index].op {
+            Op::Store { base, offset, .. } => slot_of(index, base, offset),
             _ => None,
          }
       })
-      .ok_or("gift button stores no Some")?;
-   let none = none_store(ix, &steps, &regs, after)?;
+      .collect::<Vec<isize>>();
+   if shown.is_empty() {
+      return Err("gift button stores no Some".to_owned());
+   }
+   let hidden = (0..steps.len())
+      .filter(|&index| {
+         let (base, offset, size) = match steps[index].op {
+            Op::Store {
+               value,
+               base,
+               offset,
+               size,
+            } if value == Value::Imm(0)
+               || Some(value) == ix.isa.zero().map(Value::Reg)
+               || matches!(value, Value::Reg(reg) if regs[index][usize::from(reg)] == Val::Imm(0)) =>
+            {
+               (base, offset, size)
+            },
+            _ => {
+               let Some(clear) = clears(ix, &steps[index]) else {
+                  return false;
+               };
+               clear
+            },
+         };
+         size == 8 && slot_of(index, base, offset).is_some_and(|slot| shown.contains(&slot))
+      })
+      .map(|index| steps[index].at)
+      .collect::<Vec<usize>>();
    let (site, target) = steps
       .iter()
-      .take_while(|step| step.at < none)
+      .take(at)
       .find_map(|step| {
-         match step.op {
-            Op::Branch(target) if (none.saturating_sub(SKIP)..=none).contains(&target) => {
-               Some((step.at, target))
-            },
-            _ => None,
-         }
+         let Op::Branch(target) = step.op else {
+            return None;
+         };
+         hidden
+            .iter()
+            .any(|&none| step.at < none && (none.saturating_sub(SKIP)..=none).contains(&target))
+            .then_some((step.at, target))
       })
-      .ok_or_else(|| format!("no branch skips the gift button before {none:#x}"))?;
+      .ok_or_else(|| format!("no branch skips the gift button to one of {hidden:x?}"))?;
    if let Isa::X86_64 { .. } = ix.isa {
-      if ix.image.read(site, 2) != Some(&[0x0F, 0x85][..]) || site % 8 == 7 {
-         return Err(format!(
-            "the gift button branch at {site:#x} is no patchable jne"
-         ));
+      if ix.image.read(site, 2) != Some(&[0x0F, 0x85][..]) {
+         return Err(format!("the gift button branch at {site:#x} is no jne"));
+      }
+      if site % 8 == 7 {
+         let test = site - 2;
+         return match ix.image.read(test, 2) {
+            Some(&[0x84, regs]) if regs >= 0xC0 => CodePatch::at(ix, test, &[0x85, 0xE4]),
+            _ => Err(format!("the gift button branch at {site:#x} crosses a word")),
+         };
       }
       return CodePatch::at(ix, site, &[0x90, 0xE9]);
    }
@@ -123,38 +158,4 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    )]
    let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
    CodePatch::at(ix, site, &jump.to_le_bytes())
-}
-
-fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Found<usize> {
-   const RELOADS: usize = 2;
-   let end = steps
-      .iter()
-      .position(|step| step.at + usize::from(step.len) == after)
-      .ok_or_else(|| format!("gift button jumps to {after:#x}, between steps"))?;
-   (end.saturating_sub(RELOADS)..=end)
-      .rev()
-      .take_while(|&index| {
-         index == end
-            || steps[index + 1..=end]
-               .iter()
-               .all(|step| matches!(step.op, Op::Load { .. } | Op::Imm { .. }))
-      })
-      .find(|&index| {
-         let (base, size) = match steps[index].op {
-            Op::Store {
-               value, base, size, ..
-            } if value == Value::Imm(0) || Some(value) == ix.isa.zero().map(Value::Reg) => {
-               (base, size)
-            },
-            _ => {
-               let Some((base, _, size)) = clears(ix, &steps[index]) else {
-                  return false;
-               };
-               (base, size)
-            },
-         };
-         size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
-      })
-      .map(|index| steps[index].at)
-      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }
