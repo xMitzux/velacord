@@ -38,6 +38,7 @@ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
 const DM_STATUS: &[u8] = b"dm-status";
 const NAME_STYLE: u64 = 19;
 const NEAR: usize = 12;
+const ARM_FRAME: Reg = 29;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
 const ENV_REACH: isize = 0x80;
@@ -104,17 +105,29 @@ pub struct NodeRow {
 struct Code {
    steps: Vec<Step>,
    regs:  Vec<Regs>,
+   frame: Option<isize>,
 }
 
 impl Code {
    fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
       let regs = regs_of(ix, &steps);
-      Self { steps, regs }
+      let frame = (ix.isa == Isa::Aarch64)
+         .then(|| {
+            regs.iter().find_map(|regs| {
+               match regs[usize::from(ARM_FRAME)] {
+                  Val::Stack(frame) => Some(frame),
+                  _ => None,
+               }
+            })
+         })
+         .flatten();
+      Self { steps, regs, frame }
    }
 
    fn stack(&self, at: usize, base: Reg, offset: isize) -> Option<isize> {
       match self.regs[at][usize::from(base)] {
          Val::Stack(addr) => Some(addr + offset),
+         Val::Spilled { .. } if base == ARM_FRAME => Some(self.frame? + offset),
          _ => None,
       }
    }
@@ -326,7 +339,14 @@ fn hashed_slot(code: &Code, at: usize, first: Reg, second: Reg) -> Option<isize>
             .then(|| code.stack(next, base, offset))
             .flatten()
       })?;
-   (key != slot && code.stack(call, first, 0) == Some(key)).then_some(slot)
+   let by_value = || {
+      (at + 1..call).any(|next| {
+         load(&code.steps[next]).is_some_and(|(into, base, offset)| {
+            into == second && code.stack(next, base, offset) == Some(key)
+         })
+      })
+   };
+   (key != slot && (code.stack(call, first, 0) == Some(key) || by_value())).then_some(slot)
 }
 
 fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
