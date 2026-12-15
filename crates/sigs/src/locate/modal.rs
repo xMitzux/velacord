@@ -381,12 +381,16 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
    let args = stack_arity(ix, &list)
       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
       .ok_or("overlay list render's arguments did not decode")?;
-   if entry_hookable(ix, thunk.start).is_ok() {
-      return Ok((thunk, args, None));
+   if let Some(scope) = thunk_scope(ix, &thunk)
+      && entry_hookable(ix, list.start).is_ok()
+   {
+      return Ok((list, args + 1, Some(scope)));
    }
-   let scope = thunk_scope(ix, &thunk).ok_or("the main window overlay thunk sets no scope")?;
-   entry_hookable(ix, list.start)?;
-   Ok((list, args + 1, Some(scope)))
+   if ix.call_sites(list.start).len() > 2 {
+      return Err("the main window overlay thunk is inlined and sets no scope".to_owned());
+   }
+   entry_hookable(ix, thunk.start)?;
+   Ok((thunk, args, None))
 }
 
 fn thunk_scope(ix: &Index<'_>, thunk: &Func<'_>) -> Option<Scope> {
@@ -402,7 +406,7 @@ fn thunk_scope(ix: &Index<'_>, thunk: &Func<'_>) -> Option<Scope> {
          let arg = (0..8).find(|&n| ix.isa.arg(n) == Some(reg))?;
          Some(Scope {
             arg:   arg + sret,
-            value: u8::try_from(value).ok()?,
+            value: u8::try_from(value).or_else(|_| i8::try_from(value).map(i8::cast_unsigned)).ok()?,
          })
       });
    let scope = scopes.next()?;

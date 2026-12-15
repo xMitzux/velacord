@@ -53,20 +53,31 @@ fn name_model(ix: &Index<'_>, row: &crate::index::Func<'_>, site: usize) -> Opti
          if calls.first() != Some(&leaf) {
             continue;
          }
-         for window in calls.windows(3) {
-            let [before, _, model] = window else {
-               continue;
-            };
-            if let Ok(model) = ix.func(*model)
-               && model.calls().len() == 4
-               && model.calls().first() == Some(before)
-            {
-               return Some((render.start, model.start));
-            }
+         if let Some(model) = style_model(ix, &calls) {
+            return Some((render.start, model));
+         }
+         let inner = calls
+            .iter()
+            .filter_map(|&call| ix.func(call).ok())
+            .filter_map(|body| style_model(ix, &body.calls()))
+            .collect::<std::collections::BTreeSet<_>>();
+         if inner.len() == 1 {
+            return inner.first().map(|&model| (render.start, model));
          }
       }
    }
    None
+}
+
+fn style_model(ix: &Index<'_>, calls: &[usize]) -> Option<usize> {
+   calls.windows(3).find_map(|window| {
+      let &[before, _, model] = window else {
+         return None;
+      };
+      let model = ix.func(model).ok()?;
+      let inner = model.calls();
+      (inner.len() == 4 && inner.first() == Some(&before)).then_some(model.start)
+   })
 }
 
 fn shape_text(ix: &Index<'_>) -> Option<usize> {
