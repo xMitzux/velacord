@@ -71,7 +71,7 @@ thread_local! {
 #[expect(clippy::cast_possible_wrap, reason = "milliseconds since 1970 fit in i64")]
 fn today() -> i64 {
    let at = now();
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 60_000;
+   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
    (at as i64 + offset).div_euclid(DAY_MS)
 }
 
@@ -141,7 +141,8 @@ struct RpcStats;
    settings: Options,
    grants: [gateway, presence],
    description: "Shows how many messages you sent today as an activity on your profile",
-   version: "1.0.0",
+   warning: "Others can see your message count on your profile. Only the count is saved on this PC",
+   version: "1.0.1",
    author: "Velacord",
    platform: "desktop",
    enabled: false,

@@ -29,6 +29,7 @@ use velacord::plugin::{
 };
 
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+const SECOND_MS: i64 = 1_000;
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -172,7 +173,7 @@ fn offset_ms(at: i64) -> i64 {
    u64::try_from(at)
       .ok()
       .and_then(local_offset)
-      .map_or(0, |minutes| i64::from(minutes) * MINUTE_MS)
+      .map_or(0, |seconds| i64::from(seconds) * SECOND_MS)
 }
 
 fn local_to_utc(local: i64) -> i64 {
@@ -265,7 +266,7 @@ struct JumpToDate;
 #[velacord_sdk::plugin(
    grants: [discord_read, navigation],
    description: "Adds /jumpdate to jump to the first message on or after a date in the channel you have open",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    platform: "desktop",
    enabled: false,

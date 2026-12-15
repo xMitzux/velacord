@@ -318,7 +318,7 @@ fn parse_time(text: &str) -> Option<u64> {
 }
 
 fn clock(at: u64) -> String {
-   let offset = i64::from(local_offset(at).unwrap_or(0)) * 60_000;
+   let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0) + offset;
    let ms = local.rem_euclid(DAY_MS);
    format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
@@ -633,7 +633,7 @@ struct SecuritySounds;
    tags: Hook,
    grants: [gateway, audio],
    description: "Plays an alarm when your roles change, you get timed out, someone adds you to a group or your account signs in on a new kind of device",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
