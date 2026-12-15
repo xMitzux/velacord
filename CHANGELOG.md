@@ -2,6 +2,15 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 9
+
+### Safer
+- Plugins from outside the official catalog (a file, a link or another repository) no longer start right away. Velacord first shows where the plugin comes from and what it is allowed to do, and only installs it if you say yes.
+- Every plugin now has a memory limit of 256 MB. A plugin that goes over it is stopped and restarted, and Discord keeps running.
+
+### Improved
+- Each plugin's page shows how much memory it has used since Discord started.
+
 ## Beta, Update 6 (2026.12.14.1605)
 
 ### New

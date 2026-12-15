@@ -527,7 +527,7 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
       )));
    };
    let bytes = bytes.map_err(crate::Error::Unverified)?;
-   crate::add(
+   crate::add_verified(
       name.to_owned(),
       bytes,
       &format!("{}plugins/{asset}", assets()),

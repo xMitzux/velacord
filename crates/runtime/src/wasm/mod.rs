@@ -12,6 +12,8 @@ pub mod imports;
 pub mod json;
 pub mod media;
 pub mod lists;
+mod limits;
+pub use limits::MEMORY_CAP;
 pub mod pages;
 pub mod picks;
 pub mod regex;
@@ -183,6 +185,7 @@ pub struct Guest {
    cpu_at:   Duration,
    allowed:  Duration,
    refused:  Option<String>,
+   limits:   limits::Limits,
 }
 
 pub struct Shared {
@@ -195,6 +198,7 @@ pub struct Shared {
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
    answer:      Mutex<Option<(u16, Vec<u8>)>>,
+   memory_peak: std::sync::atomic::AtomicUsize,
 }
 
 pub struct Exports {
@@ -626,6 +630,7 @@ impl Host {
             storage,
             io:          Mutex::default(),
             answer:      Mutex::new(None),
+            memory_peak: std::sync::atomic::AtomicUsize::new(0),
          }),
          bytes: bytes.into(),
          header,
@@ -665,6 +670,7 @@ impl Host {
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
          refused:  None,
+         limits:   limits::Limits::new(limits::MEMORY_CAP),
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
@@ -742,6 +748,14 @@ impl Host {
    #[must_use]
    pub fn code(&self, name: &str) -> Option<Arc<[u8]>> {
       self.plugin(name).map(|plugin| Arc::clone(&plugin.bytes))
+   }
+
+   #[must_use]
+   pub fn memory_peak(&self, name: &str) -> Option<usize> {
+      self
+         .plugin(name)
+         .map(|plugin| plugin.shared.memory_peak.load(std::sync::atomic::Ordering::Relaxed))
+         .filter(|peak| *peak > 0)
    }
 
    #[must_use]

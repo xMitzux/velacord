@@ -1537,9 +1537,10 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          std::thread::spawn(move || {
             match phoenix_runtime::install(&url) {
                Ok(installed) => {
-                  close_active();
+                  close_install_url();
                   phoenix_ui_desktop::toast(&installed.to_string());
                },
+               Err(phoenix_runtime::Error::Declined { .. }) => close_install_url(),
                Err(err) => {
                   set_install_status(FieldStatus::Failed(err.to_string()));
                },
@@ -1888,6 +1889,13 @@ fn save_code(plugin: &str, code: &str) {
       other => (format!("Save failed: {other}"), None),
    };
    set_editor_failure(FieldStatus::Failed(message), excerpt);
+}
+
+fn close_install_url() {
+   let open = matches!(active_modal().active.as_ref(), Some(ActiveModal::InstallUrl(_)));
+   if open {
+      close_active();
+   }
 }
 
 fn set_install_status(status: FieldStatus) {

@@ -671,6 +671,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                      phoenix_ui_desktop::toast(&installed.to_string());
                      crate::settings::refresh();
                   },
+                  Err(phoenix_runtime::Error::Declined { .. }) => {},
                   Err(err) => {
                      log::warn!("velacord settings: install file {file_name}: {err}");
                      phoenix_ui_desktop::toast(&words::with_reason(
@@ -760,6 +761,7 @@ fn announce_install(
          log::info!("velacord settings: {installed}");
          phoenix_ui_desktop::toast(&installed.to_string());
       },
+      Err(phoenix_runtime::Error::Declined { .. }) => {},
       Err(err) => {
          log::warn!("velacord settings: install {name}: {err}");
          phoenix_ui_desktop::toast(&words::with_reason(

@@ -170,6 +170,12 @@ fn page(name: &str) -> Option<PageModalSpec> {
       title: Some("What it can do".to_owned()),
       text:  reach(&plugin),
    });
+   if let Some(peak) = phoenix_runtime::memory_peak(&plugin.name) {
+      sections.push(ModalSection::Text {
+         title: Some("Memory".to_owned()),
+         text:  memory(peak),
+      });
+   }
    sections.push(ModalSection::Footer(page_actions(&plugin, &facts)));
    Some(PageModalSpec {
       title: phoenix_runtime::display::display_name(&plugin.name),
@@ -270,6 +276,23 @@ fn made_by(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) 
       rows,
       empty: None,
    }
+}
+
+fn memory(peak: usize) -> String {
+   let megabytes = |bytes: usize| {
+      let value = f64::from(u32::try_from(bytes >> 10).unwrap_or(u32::MAX)) / 1024.0;
+      if value < 10.0 {
+         format!("{value:.1} MB")
+      } else {
+         format!("{value:.0} MB")
+      }
+   };
+   format!(
+      "Used up to {} since Discord started. If it ever needs more than {}, Velacord stops it so \
+       Discord stays fast.",
+      megabytes(peak),
+      megabytes(phoenix_runtime::wasm::MEMORY_CAP)
+   )
 }
 
 fn reach(plugin: &phoenix_runtime::PluginInfo) -> String {

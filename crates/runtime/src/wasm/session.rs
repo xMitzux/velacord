@@ -289,6 +289,7 @@ fn ticks(budget: Duration) -> u64 {
 
 pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
    let mut store = Store::new(engine, guest);
+   store.limiter(|guest| guest as &mut dyn wasmtime::ResourceLimiter);
    store.epoch_deadline_callback(|state| {
       let guest = state.data();
       let left = thread_cpu()

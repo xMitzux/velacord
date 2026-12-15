@@ -193,6 +193,8 @@ pub enum Error {
    Fetch(#[from] fetch::FetchError),
    #[error("update Velacord to {version} first, the site's plugins need it")]
    LoaderOutdated { version: String },
+   #[error("{name} was not installed, you chose Cancel")]
+   Declined { name: String },
    #[error("{url}: SHA-256 {actual} is not the {expected} the repository lists")]
    HashMismatch {
       url:      String,
@@ -626,6 +628,11 @@ pub fn reach(name: &str) -> Option<Arc<Permissions>> {
    ))
 }
 
+#[must_use]
+pub fn memory_peak(name: &str) -> Option<usize> {
+   wasm::host()?.memory_peak(name)
+}
+
 pub fn component_reach(name: &str, bytes: &[u8]) -> Result<Permissions, Error> {
    if seal::is_sealed(bytes) {
       return wasm::grants_of(name, &seal::open(bytes.to_vec())).map_err(Error::Wasm);
@@ -982,6 +989,66 @@ pub(crate) fn add(
    origin: &str,
    repo: Option<&str>,
 ) -> Result<installer::Installed, Error> {
+   consent(&name, &bytes, origin, repo)?;
+   add_verified(name, bytes, origin, repo)
+}
+
+fn consent(name: &str, bytes: &[u8], origin: &str, repo: Option<&str>) -> Result<(), Error> {
+   let reach = if is_wasm(bytes) {
+      component_reach(name, bytes)?
+   } else if let Ok(source) = std::str::from_utf8(bytes) {
+      source
+         .parse::<Permissions>()
+         .map_err(|err| Error::Unverified(format!("{name}: {err}")))?
+   } else {
+      return Ok(());
+   };
+   let from = repo.map_or_else(|| origin.to_owned(), repos::label);
+   let asks = reach.declared();
+   let access = if asks.is_empty() {
+      "Nothing beyond the basics. It can still add buttons, menus and settings to Discord."
+         .to_owned()
+   } else {
+      asks
+         .iter()
+         .map(|permission| format!("- {}: {}", permission.label(), permission.summary()))
+         .collect::<Vec<_>>()
+         .join("\n")
+   };
+   let message = format!(
+      "{name} is not from the official Velacord catalog, so nobody at Velacord has checked its \
+       code.\n\nFrom: {from}\n\nWhat it can do:\n{access}\n\nInstall it only if you trust \
+       where it comes from."
+   );
+   let picked = platform().map(|platform| {
+      platform.choose(
+         Some(&format!("Install {name}?")),
+         Some(&message),
+         &[
+            ChoiceSpec::new("Install", true),
+            ChoiceSpec::new("Cancel", false),
+         ],
+      )
+   });
+   let logged = from
+      .split_once("://")
+      .map_or(from.as_str(), |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""));
+   log::info!("install {name} from {logged}: asks for {asks:?}, picked {picked:?}");
+   if matches!(picked, Some(Ok(Some(0)))) {
+      Ok(())
+   } else {
+      Err(Error::Declined {
+         name: name.to_owned(),
+      })
+   }
+}
+
+pub(crate) fn add_verified(
+   name: String,
+   bytes: Vec<u8>,
+   origin: &str,
+   repo: Option<&str>,
+) -> Result<installer::Installed, Error> {
    native::forget(&name);
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if is_wasm(&bytes) {
@@ -1278,5 +1345,28 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
          path: path.to_owned(),
          source,
       }
+   }
+}
+
+#[cfg(test)]
+mod consent_tests {
+   use super::*;
+
+   #[test]
+   fn installs_from_outside_the_catalog_need_a_yes() {
+      let source = b"// @name Probe\n// @permissions hooks\n".to_vec();
+      assert!(matches!(
+         consent("probe", &source, "probe.js", None),
+         Err(Error::Declined { .. })
+      ));
+   }
+
+   #[test]
+   fn unknown_permissions_are_refused_before_asking() {
+      let source = b"// @permissions everything\n".to_vec();
+      assert!(matches!(
+         consent("probe", &source, "probe.js", None),
+         Err(Error::Unverified(_))
+      ));
    }
 }
