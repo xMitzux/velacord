@@ -1136,6 +1136,15 @@ fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
 }
 
 pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   matches!(ix.isa, Isa::X86_64 { .. }) && same_body(ix, first, second)
+}
+
+pub(crate) fn same_body(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   #[derive(PartialEq, Eq)]
+   enum Raw<'code> {
+      Insn(Instruction),
+      Word(&'code [u8]),
+   }
    let body = |start: usize| {
       let func = ix.func(start).ok()?;
       let steps = func.head(0x100);
@@ -1146,14 +1155,19 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
             Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
                (Op::Branch(target - func.start), None)
             },
-            Op::Other => (Op::Other, decode(ix, step)),
+            Op::Other if matches!(ix.isa, Isa::X86_64 { .. }) => {
+               (Op::Other, decode(ix, step).map(Raw::Insn))
+            },
+            Op::Other => {
+               let word = ix.image.read(step.at, usize::from(step.len));
+               (Op::Other, word.map(Raw::Word))
+            },
             op => (op, None),
          }
       };
       Some(steps[..end].iter().map(shape).collect::<Vec<_>>())
    };
-   matches!(ix.isa, Isa::X86_64 { .. })
-      && body(first).is_some_and(|steps| Some(steps) == body(second))
+   body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
 pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {

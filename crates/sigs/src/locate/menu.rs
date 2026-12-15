@@ -673,14 +673,21 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
 #[cfg(desktop_locators)]
 fn stores_half(ix: &Index<'_>, func: &Func<'_>, value: Reg) -> bool {
    const REACH: usize = 24;
-   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-      return false;
-   }
-   func
-      .flat_steps()
+   let steps = func.flat_steps();
+   let untouched = steps
       .iter()
       .take(REACH)
-      .take_while(|step| !flow::calls(step) && step.writes & 1 << value == 0)
+      .take_while(|step| !flow::calls(step) && step.writes & 1 << value == 0);
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return untouched.into_iter().any(|step| {
+         matches!(step.op, Op::Store {
+            value: Value::Reg(stored),
+            size: 2,
+            ..
+         } if stored == value)
+      });
+   }
+   untouched
       .filter_map(|step| super::rows::decode(ix, step))
       .any(|insn| {
          insn.mnemonic() == iced_x86::Mnemonic::Mov
@@ -756,7 +763,7 @@ fn inlined_push(
    let &first = pushes.first()?;
    pushes
       .iter()
-      .all(|&push| super::rows::same_code(ix, first, push))
+      .all(|&push| super::rows::same_body(ix, first, push))
       .then_some((first, len))
 }
 
