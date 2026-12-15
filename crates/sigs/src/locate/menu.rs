@@ -392,43 +392,11 @@ fn separator_tag(ix: &Index<'_>, vec_push: &Func<'_>, layout: &MenuLayout) -> Op
          let Some(Val::Stack(slot)) = regs.last().map(|regs| regs[usize::from(item)]) else {
             continue;
          };
-         let size = isize::try_from(layout.size).unwrap_or(isize::MAX);
-         let stores = window
-            .iter()
-            .enumerate()
-            .filter_map(|(index, step)| {
-               let (base, offset, size_of, value) = match step.op {
-                  Op::Store {
-                     value,
-                     base,
-                     offset,
-                     size,
-                  } => (base, offset, size, value),
-                  Op::StorePair {
-                     values: [first, _],
-                     base,
-                     offset,
-                     size,
-                  } => (base, offset, size * 2, Value::Reg(first)),
-                  _ => return None,
-               };
-               let Val::Stack(from) = regs[index][usize::from(base)] else {
-                  return None;
-               };
-               let field = from + offset - slot;
-               (0..size)
-                  .contains(&field)
-                  .then_some((index, field, size_of, value))
-            })
-            .collect::<Vec<_>>();
-         if let [(index, 0, 8, value)] = stores[..]
-            && let Some(tag) = constant(ix, &regs[index], value)
-            && tag < 0x10
-            && tag != layout.action_tag
-         {
-            tags.push(tag);
-         }
+         tags.extend(lone_tag(ix, window, &regs, slot, layout));
       }
+   }
+   if tags.is_empty() {
+      tags = inlined_separators(ix, vec_push, layout);
    }
    tags.sort_unstable();
    tags.dedup();
@@ -436,6 +404,99 @@ fn separator_tag(ix: &Index<'_>, vec_push: &Func<'_>, layout: &MenuLayout) -> Op
       [tag] => Some(tag),
       _ => None,
    }
+}
+
+#[cfg(desktop_locators)]
+fn lone_tag(
+   ix: &Index<'_>,
+   window: &[Step],
+   regs: &[Regs],
+   slot: isize,
+   layout: &MenuLayout,
+) -> Option<u64> {
+   let size = isize::try_from(layout.size).unwrap_or(isize::MAX);
+   let stores = window
+      .iter()
+      .enumerate()
+      .filter_map(|(index, step)| {
+         let (base, offset, size_of, value) = match step.op {
+            Op::Store {
+               value,
+               base,
+               offset,
+               size,
+            } => (base, offset, size, value),
+            Op::StorePair {
+               values: [first, _],
+               base,
+               offset,
+               size,
+            } => (base, offset, size * 2, Value::Reg(first)),
+            _ => return None,
+         };
+         let Val::Stack(from) = regs[index][usize::from(base)] else {
+            return None;
+         };
+         let field = from + offset - slot;
+         (0..size)
+            .contains(&field)
+            .then_some((index, field, size_of, value))
+      })
+      .collect::<Vec<_>>();
+   let [(index, 0, 8, value)] = stores[..] else {
+      return None;
+   };
+   constant(ix, &regs[index], value).filter(|&tag| tag < 0x10 && tag != layout.action_tag)
+}
+
+#[cfg(desktop_locators)]
+fn inlined_separators(ix: &Index<'_>, vec_push: &Func<'_>, layout: &MenuLayout) -> Vec<u64> {
+   const BEFORE: usize = 12;
+   let Some(&(_, Some(grow))) = all_calls(&until_return(vec_push)).first() else {
+      return Vec::new();
+   };
+   if !grows(ix, grow, layout.size) {
+      return Vec::new();
+   }
+   let Ok(grow) = ix.func(grow) else {
+      return Vec::new();
+   };
+   let mut tags = Vec::new();
+   for caller in grow.flat_callers() {
+      let steps = caller.flat_steps();
+      let regs = regs_of(ix, &steps);
+      let copied = copies(ix, &steps, &regs);
+      let calls = all_calls(&steps);
+      for (index, pair) in calls.windows(2).enumerate() {
+         let [(at, callee), (copy, _)] = [pair[0], pair[1]];
+         if callee != Some(grow.start) {
+            continue;
+         }
+         let Some(slot) = copied.iter().find_map(|made| {
+            match made.src {
+               Val::Stack(slot) if made.step == copy && made.len == layout.size => Some(slot),
+               _ => None,
+            }
+         }) else {
+            continue;
+         };
+         let before = index
+            .checked_sub(1)
+            .map_or(0, |index| calls[index].0 + 1)
+            .max(at.saturating_sub(BEFORE));
+         tags.extend(lone_tag(
+            ix,
+            &steps[before..at],
+            &regs[before..at],
+            slot,
+            layout,
+         ));
+      }
+   }
+   if let Ok(submenu) = submenu(ix) {
+      tags.retain(|&tag| tag != submenu.tag);
+   }
+   tags
 }
 
 #[cfg(desktop_locators)]
