@@ -708,17 +708,19 @@ fn inlined_push(
    least: usize,
 ) -> Option<(usize, usize)> {
    const PUSH_MAX: usize = 0x80;
-   let calls = call_steps(steps);
+   let calls = all_calls(steps);
    let copied = copies(ix, steps, regs);
    let grown = calls
       .windows(2)
       .enumerate()
       .filter_map(|(index, pair)| {
-         let [(_, grow), (copy, _)] = [pair[0], pair[1]];
+         let &[(_, Some(grow)), (copy, _)] = pair else {
+            return None;
+         };
          let copy = copied
             .iter()
             .find(|made| made.step == copy && made.len >= ITEM_MIN)?;
-         let before = index.checked_sub(1).map(|index| calls[index].1);
+         let before = index.checked_sub(1).and_then(|index| calls[index].1);
          (after.is_none_or(|after| before == Some(after)) && !matches!(copy.dest, Val::Stack(_)))
             .then_some((grow, copy.len))
       })
@@ -731,16 +733,20 @@ fn inlined_push(
    let mut pushes = ix
       .func(grow)
       .ok()?
-      .callers()
+      .flat_callers()
       .iter()
       .filter(|func| func.size() <= PUSH_MAX)
       .filter(|func| {
-         let steps = func.steps();
+         let steps = until_return(func);
          let made = copies(ix, &steps, &regs_of(ix, &steps));
-         let calls = call_steps(&steps);
+         let calls = all_calls(&steps);
          matches!(made[..], [copy] if copy.len == len && !matches!(copy.src, Val::Stack(_)))
-            && calls.first().is_some_and(|&(at, callee)| callee == grow && at < made[0].step)
-            && calls.iter().all(|&(at, callee)| callee == grow || at == made[0].step)
+            && calls
+               .first()
+               .is_some_and(|&(at, callee)| callee == Some(grow) && at < made[0].step)
+            && calls
+               .iter()
+               .all(|&(at, callee)| callee == Some(grow) || at == made[0].step)
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
@@ -761,7 +767,7 @@ fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
       OpKind,
    };
    const HEAD: usize = 40;
-   const PUSH_MAX: usize = 0xA0;
+   const PUSH_MAX: usize = 0xC0;
    let (Some(item), Some(bytes)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
       return Vec::new();
    };
@@ -774,8 +780,8 @@ fn optional_pushes(ix: &Index<'_>, len: usize) -> Vec<usize> {
    .iter()
    .filter(|func| func.size() <= PUSH_MAX)
    .filter(|func| {
-      let steps = func.steps();
-      let calls = call_steps(&steps);
+      let steps = until_return(func);
+      let calls = all_calls(&steps);
       let [(reserve, _), (copy, _)] = calls[..] else {
          return false;
       };
@@ -818,7 +824,7 @@ fn grows(ix: &Index<'_>, func: usize, len: usize) -> bool {
    const GROW_MAX: usize = 0x80;
    ix.func(func).is_ok_and(|func| {
       func.size() <= GROW_MAX
-         && func.steps().iter().any(|step| {
+         && func.flat_steps().iter().any(|step| {
             match step.op {
                Op::Imm { value, .. }
                | Op::Store {
@@ -917,6 +923,30 @@ fn danger_setter(
       [(setter, count)] if count >= LEAST => Some(setter),
       _ => None,
    }
+}
+
+#[cfg(desktop_locators)]
+fn until_return(func: &Func<'_>) -> Vec<Step> {
+   let mut steps = func.flat_steps();
+   if let Some(end) = steps.iter().position(|step| step.op == Op::Ret) {
+      steps.truncate(end);
+   }
+   steps
+}
+
+#[cfg(desktop_locators)]
+fn all_calls(steps: &[Step]) -> Vec<(usize, Option<usize>)> {
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| flow::calls(step))
+      .map(|(at, step)| {
+         match step.op {
+            Op::Call(callee) => (at, Some(callee)),
+            _ => (at, None),
+         }
+      })
+      .collect()
 }
 
 #[cfg(desktop_locators)]
