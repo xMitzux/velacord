@@ -14,8 +14,33 @@ All notable changes to Velacord. Versions are named after their build date.
 - **VolumeBooster** now remembers boosted volumes after a restart, and a quieter volume always wins over a remembered louder one.
 - Keyboard shortcuts and plugin dropdowns without a selection no longer pass a broken value to Discord.
 
+- On Windows the new Discord moves its data to another folder. Velacord now follows it, so your plugins and settings stay.
+
+- **ShowHiddenChannels:** channels you are allowed to open are no longer locked. This happened when two accounts were signed in, even on your own server. Channels that were locked by mistake are repaired when Discord starts.
+- **StatusWhileActive** no longer guesses your status when Discord gives no answer. It could show you as online while you were invisible.
+- **JumpToDate**, **RpcStats** and **SecuritySounds** use your time zone correctly.
+- **LinkDestination** now really follows short links step by step and stops before known IP loggers.
+- **ReadingList** can now open links to other websites.
+- **Translate** no longer writes the text or your Kagi token into the log when the connection fails.
+
+### Privacy
+- Every plugin was read line by line. Each one that uses the web, or keeps data about you or others, now has a note in the catalog that says so before you install it. [PLUGIN-DATA.md](PLUGIN-DATA.md) lists them all.
+- The plugin pages on velacord.dev now show what each plugin is allowed to do.
+- **Global Badges:** your own badge is off until you turn it on, also if you had it on before by default. Velacord asks you once, and "No thanks" deletes your Discord ID from velacord.dev.
+- **Global Badges:** turning your badge or the plugin off deletes your Discord ID from velacord.dev right away. IDs that are not used anymore are deleted after 60 days.
+- The short hash of your IP address is now mixed with a random value that is thrown away every day, so it can't be matched from one day to the next.
+
+### Corrected descriptions
+- **FakeDeafen** does not mute your microphone. Others can still hear you, the old description said they can't.
+- **VoiceSpy** only sees servers you share with someone, not every server.
+- Several other descriptions promised more than the plugin does and were corrected.
+
+### Not working on the new Discord yet
+- Colored mention text in chat and colors in the message box, plugin commands in some places, AvatarViewer in full size, and favorites for media. They work again on Discord 2.0.101321 and will follow in a later update.
+
 ### Improved
 - **VolumeBooster** now also works on Intel Macs.
+- Unused code was removed from more than 130 plugins.
 
 ## Beta, Update 9
 
