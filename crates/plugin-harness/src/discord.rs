@@ -360,10 +360,6 @@ impl Discord {
       self.blocked.push(user);
    }
 
-   pub const fn shows_game(&self) -> bool {
-      !self.hidden
-   }
-
    pub fn set_language(&mut self, language: &str) {
       language.clone_into(&mut self.language);
    }

@@ -2,6 +2,14 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Game Activity Toggle 1.1.0
+
+- **New in the catalog:** a gamepad button in your panel. It opens a small menu where you pick what others should not see: games, music, videos, streams, your custom status or everything else. Press "Hide now" and it is gone for others, press "Show again" and it comes back.
+- It stays hidden after a restart until you press "Show again" or turn the plugin off.
+- It only covers Discord on this PC. Your phone or console can still show a game.
+- It changes no setting of your account. It leaves your activities out of what this PC sends.
+- Only this plugin changed, so there is no new version of Velacord itself.
+
 ## Beta, Update 12
 
 ### Theme Studio: build your own layout

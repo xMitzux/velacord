@@ -83,6 +83,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Focus Servers | While focus is on, saves the IDs of your servers on this PC so they can come back |
 | Friend Anniversaries | Saves the IDs of friends you were already reminded about on this PC |
 | Friend Request Filter | Declines matching friend requests by itself. The last 100 are listed on this PC with name and reason |
+| Game Activity Toggle | Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden |
 | Game Idler | Shows everyone a game you are not playing for as long as the plugin is on |
 | Game Stats | Saves which games you and your friends play and for how long on this PC, for 30 days |
 | GIF History | Saves links to the last 120 GIFs you send on this PC |

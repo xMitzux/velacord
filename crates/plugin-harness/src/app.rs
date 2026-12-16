@@ -10,6 +10,7 @@ use std::{
 };
 
 use phoenix_runtime::{
+   gateway::SendAction,
    Chosen,
    CommandOutcome,
    Decoration,
@@ -931,8 +932,18 @@ impl App {
    }
 
    #[must_use]
-   pub fn shows_game_activity(&self) -> bool {
-      RECORDER.discord(|discord| discord.shows_game())
+   pub fn presence(&self, activities: &serde_json::Value) -> serde_json::Value {
+      let frame = serde_json::json!({
+         "op": 3,
+         "d": { "status": "online", "since": 0, "afk": false, "activities": activities },
+      });
+      let sent = match phoenix_runtime::gateway::observe_send(&frame.to_string()) {
+         SendAction::Pass => frame,
+         SendAction::Replace(frame) => serde_json::from_str(&frame).expect("the frame is JSON"),
+         SendAction::Drop => serde_json::Value::Null,
+      };
+      self.settle();
+      sent["d"]["activities"].clone()
    }
 
    #[must_use]
@@ -1354,7 +1365,8 @@ impl Page<'_> {
 
    fn nodes(&self) -> Vec<&PageNode> {
       let mut found = Vec::new();
-      let mut rest = vec![&self.spec.root];
+      let footer = self.spec.dialog.as_ref().and_then(|dialog| dialog.footer.as_ref());
+      let mut rest = footer.into_iter().chain([&self.spec.root]).collect::<Vec<_>>();
       while let Some(node) = rest.pop() {
          found.push(node);
          rest.extend(node.children.iter().rev());
@@ -1420,6 +1432,17 @@ impl Page<'_> {
          .map(|node| node.key)
          .collect::<Vec<u32>>();
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(keys[input], text.to_owned()));
+      self.app.settle();
+   }
+
+   pub fn check(&self, label: &str, on: bool) {
+      let key = self
+         .nodes()
+         .into_iter()
+         .find(|node| matches!(&node.kind, PageKind::Checkbox { label: shown, .. } if shown == label))
+         .map(|node| node.key)
+         .expect("a checkbox with that label");
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Toggled(key, on));
       self.app.settle();
    }
 
