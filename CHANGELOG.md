@@ -2,6 +2,12 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Security Sounds 1.0.3
+
+- The harsh beeps are now soft chimes.
+- The volume starts at 5 instead of 70. If you picked a volume yourself, it stays. You can change it in the plugin's settings and listen to it with "Play test sound".
+- Only this plugin changed, so there is no new version of Velacord itself.
+
 ## Beta, Update 11
 
 ### New: Theme Studio

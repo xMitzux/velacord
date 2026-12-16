@@ -55,9 +55,8 @@ use velacord::plugin::{
 use velacord_sdk::{
    Event,
    tone::{
-      Note,
-      Wave,
-      melody,
+      SAMPLE_RATE,
+      wav,
    },
 };
 
@@ -67,6 +66,10 @@ const KNOWN_DEVICES: &str = "knownDevices";
 const SETTLE_MS: u32 = 3000;
 const NOT_READY_RETRY_MS: u32 = 2000;
 const DAY_MS: i64 = 86_400_000;
+const QUIET: u8 = 5;
+const LOUDNESS: f32 = 0.55;
+const RISE_SECONDS: f32 = 0.03;
+const RING_SECONDS: f32 = 0.8;
 
 const ROLES: &str = "roles";
 const TIMEOUT: &str = "timeout";
@@ -102,49 +105,48 @@ impl Alarm {
       }
    }
 
-   fn sound(self) -> Vec<u8> {
-      let notes = match self {
-         Self::Roles => {
-            vec![
-               Note::new(988.0, 120).wave(Wave::Square),
-               Note::rest(40),
-               Note::new(740.0, 120).wave(Wave::Square),
-               Note::rest(40),
-               Note::new(988.0, 120).wave(Wave::Square),
-               Note::rest(40),
-               Note::new(740.0, 180).wave(Wave::Square),
-            ]
-         },
-         Self::Timeout => {
-            vec![
-               Note::new(1250.0, 420).wave(Wave::Square).slide(-1500.0),
-               Note::rest(60),
-               Note::new(560.0, 260).wave(Wave::Square),
-            ]
-         },
-         Self::Group => {
-            vec![
-               Note::new(1320.0, 90).wave(Wave::Square),
-               Note::rest(50),
-               Note::new(1320.0, 90).wave(Wave::Square),
-               Note::rest(50),
-               Note::new(1320.0, 90).wave(Wave::Square),
-               Note::rest(50),
-               Note::new(880.0, 220).wave(Wave::Square),
-            ]
-         },
-         Self::Device => {
-            vec![
-               Note::new(620.0, 260).wave(Wave::Triangle).slide(2600.0),
-               Note::rest(40),
-               Note::new(620.0, 260).wave(Wave::Triangle).slide(2600.0),
-               Note::rest(40),
-               Note::new(1300.0, 200).wave(Wave::Square),
-            ]
-         },
-      };
-      melody(&notes, 0.85)
+   const fn notes(self) -> &'static [(f32, f32)] {
+      match self {
+         Self::Roles => &[(523.25, 0.0), (659.25, 0.18)],
+         Self::Timeout => &[(523.25, 0.0), (392.0, 0.24)],
+         Self::Group => &[(440.0, 0.0), (554.37, 0.15), (659.25, 0.3)],
+         Self::Device => &[(587.33, 0.0), (440.0, 0.22), (587.33, 0.44)],
+      }
    }
+
+   fn sound(self) -> Vec<u8> {
+      wav(&chime(self.notes()))
+   }
+}
+
+fn bell(hz: f32, at: f32) -> f32 {
+   if !(0.0..RING_SECONDS).contains(&at) {
+      return 0.0;
+   }
+   let turn = at * hz * std::f32::consts::TAU;
+   let rise = (at / RISE_SECONDS).min(1.0);
+   let rise = rise * rise * (3.0 - 2.0 * rise);
+   let end = ((RING_SECONDS - at) / RISE_SECONDS).min(1.0);
+   let overtone = 0.12 * (turn * 2.0).sin() * (-9.0 * at).exp();
+   (turn.sin() * (-5.0 * at).exp() + overtone) * rise * end
+}
+
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_precision_loss,
+   clippy::cast_sign_loss,
+   reason = "a chime is about a second long and stays inside the i16 range"
+)]
+fn chime(notes: &[(f32, f32)]) -> Vec<i16> {
+   let rate = SAMPLE_RATE as f32;
+   let last = notes.iter().fold(0.0_f32, |last, note| last.max(note.1));
+   (0..((last + RING_SECONDS) * rate) as usize)
+      .map(|index| {
+         let at = index as f32 / rate;
+         let mixed = notes.iter().map(|&(hz, start)| bell(hz, at - start)).sum::<f32>();
+         (mixed * LOUDNESS * f32::from(i16::MAX)) as i16
+      })
+      .collect()
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -206,12 +208,12 @@ fn define_settings() {
          key:         VOLUME.to_owned(),
          title:       "Volume".to_owned(),
          description: Some("From 0 to 100".to_owned()),
-         kind:        Kind::Number(70.0),
+         kind:        Kind::Number(f64::from(QUIET)),
       },
       Spec {
          key:         TEST.to_owned(),
          title:       "Play test sound".to_owned(),
-         description: Some("Plays the alarm you hear when your roles change".to_owned()),
+         description: Some("Plays the chime you hear when your roles change".to_owned()),
          kind:        Kind::Button(None),
       },
    ]);
@@ -229,7 +231,7 @@ fn wanted(alarm: Alarm) -> bool {
 fn volume() -> u8 {
    match get(VOLUME) {
       Setting::Number(number) if number.is_finite() => number.clamp(0.0, 100.0).round() as u8,
-      _ => 70,
+      _ => QUIET,
    }
 }
 
@@ -632,9 +634,9 @@ struct SecuritySounds;
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [gateway, audio],
-   description: "Plays an alarm when your roles change, you get timed out, someone adds you to a group or your account signs in on a new kind of device",
+   description: "Plays a soft chime when your roles change, you get timed out, someone adds you to a group or your account signs in on a new kind of device",
    warning: "Saves the kinds of devices your account signed in on, like Windows or Android, on this PC. Nothing is sent anywhere",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
@@ -716,6 +718,17 @@ impl Plugin for SecuritySounds {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn chimes_start_softly_and_never_clip() {
+      for alarm in [Alarm::Roles, Alarm::Timeout, Alarm::Group, Alarm::Device] {
+         let samples = chime(alarm.notes());
+         let peak = samples.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+         assert!((8_000..28_000).contains(&peak), "{alarm:?} peaks at {peak}");
+         assert!(samples[..40].iter().all(|sample| sample.unsigned_abs() < 600));
+         assert!(samples[samples.len() - 20..].iter().all(|sample| sample.unsigned_abs() < 200));
+      }
+   }
 
    #[test]
    fn reads_discord_timestamps() {
