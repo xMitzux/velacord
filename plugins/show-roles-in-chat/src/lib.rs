@@ -40,6 +40,7 @@ use velacord_sdk::{
    Event,
 };
 
+const BESIDE_ROLE_ICON: i32 = 100;
 const WATCH_MS: u32 = 500;
 const CACHE_LIMIT: usize = 20_000;
 const PLAIN_COLOR: u32 = 0xFF94_9BA4;
@@ -232,7 +233,7 @@ struct ShowRolesInChat;
    settings: Options,
    tags: Hook,
    description: "Shows each person's highest role next to their name in server chats",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -253,7 +254,9 @@ impl Plugin for ShowRolesInChat {
             Err(err) => write(Level::Info, &format!("show-roles-in-chat: {event} is not tracked: {err:?}")),
          }
       }
-      let decorator = decorate(Hook::Author.into(), Decoration::AuthorName.name(), 0).map_err(|err| err.name().to_owned())?;
+      let decorator = decorate(Hook::Author.into(), Decoration::AuthorRole.name(), BESIDE_ROLE_ICON)
+         .or_else(|_| decorate(Hook::Author.into(), Decoration::AuthorName.name(), BESIDE_ROLE_ICON))
+         .map_err(|err| err.name().to_owned())?;
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.decorator = Some(decorator);

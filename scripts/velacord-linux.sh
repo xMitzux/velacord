@@ -28,14 +28,22 @@ terminal_entry=$HOME/.local/bin/velacord
 entry=$data/applications/com.discord.libdiscord.desktop
 old_entry=$data/applications/velacord.desktop
 gate_entry=$data/applications/velacord-gate-only.desktop
+icon=$data/icons/hicolor/scalable/apps/velacord.svg
+settings=${LIBDISCORD_DATA_DIR:-$data/discord-phoenix}/velacord
 
 if [ "${1:-}" = --uninstall ]; then
+   discord=$(sed -n "s/^discord='\(.*\)'$/\1/p" "$home/velacord" 2>/dev/null | tail -n 1)
    if [ -L "$terminal_entry" ] && [ "$(readlink "$terminal_entry")" = "$home/velacord" ]; then
       rm -f "$terminal_entry"
    fi
    # The login entry Velacord's settings add (`crates/ui-desktop/src/linux.rs`).
-   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/velacord.desktop"
-   echo "Velacord is uninstalled. Discord itself was not changed."
+   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "$icon" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/velacord.desktop"
+   if [ -d "$data/applications" ] && command -v update-desktop-database >/dev/null; then
+      update-desktop-database "$data/applications" || true
+   fi
+   echo "Velacord is removed. Discord and your login stay."
+   [ ! -d "$settings" ] || echo "Your Velacord settings stay in $settings. Delete that folder to remove them too."
+   [ ! -x "$discord" ] || echo "Start Discord with: $discord"
    exit 0
 fi
 
@@ -168,13 +176,12 @@ if [ -z "$discord" ]; then
 fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
-Couldn't find Discord Phoenix. Looked for discord-phoenix and DiscordDevelopment
-on PATH and in ~/.local/opt/discord-phoenix, for in-app installs in Discord's
-config folders, and for a Discord AppImage in $PWD, ~/Applications, ~/AppImages,
-~/Downloads and ~/Desktop.
+Couldn't find Discord on this computer. Velacord needs the new Discord app for
+Linux (Discord Phoenix). This installs it together with Velacord:
+  curl -fsSL $site/plugins/install-discord.sh | sh
 
-Download Discord Phoenix's AppImage, then run this again with its path:
-  $script /path/to/discord-desktop.AppImage
+If you already have Discord's AppImage, run this again with its path:
+  $script /path/to/Discord.AppImage
 EOF
    exit 1
 fi
@@ -395,7 +402,9 @@ if [ -n "\$version" ] && { [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix
    # A captive portal's page would otherwise replace the loader, and ld.so
    # skips a preload it can't map, starting Discord without Velacord.
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$from" &&
+   limit=60
+   if [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.so" ]; then limit=3600; fi
+   if fetch --connect-timeout 15 --speed-limit 1000 --speed-time 30 --max-time "\$limit" -o "\$tmp" "\$from" &&
       [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       # Stage the version before replacing the loader. Renaming it also works
       # when the previous version file is read-only.
@@ -410,12 +419,19 @@ if [ -n "\$version" ] && { [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix
       fi
    else
       rm -f "\$tmp"
-      [ "\${1:-}" != --update ] || exit 1
+      if [ "\${1:-}" = --update ]; then
+         echo "Velacord's download stopped or is damaged, so nothing was changed." >&2
+         exit 1
+      fi
    fi
 fi
 if [ "\${1:-}" = --update ]; then
-   { [ -n "\$version" ] || [ -n "\$kept" ]; } && [ -f "\$home/libphoenix.so" ]
-   exit \$?
+   if { [ -n "\$version" ] || [ -n "\$kept" ]; } && [ -f "\$home/libphoenix.so" ]; then
+      echo "Velacord \$(cat "\$home/version" 2>/dev/null) is ready."
+      exit 0
+   fi
+   echo "Couldn't reach \$site. Check your connection and try again." >&2
+   exit 1
 fi
 # Without the loader Discord would only show its access gate.
 if [ ! -f "\$home/libphoenix.so" ]; then
@@ -476,6 +492,10 @@ fi
 # an older build.
 case \$build in
    [2-9].* | [1-9][0-9]*.*)
+      used=\$(ls -A "\${conf%/velacord/*}" 2>/dev/null | grep -vx velacord | head -n 1)
+      if [ ! -e "\$home/login-copied" ] && [ -z "\$used" ]; then
+         : >"\$home/login-copied"
+      fi
       if [ ! -e "\$home/login-copied" ]; then
          old=com.discord.libdiscord.storage new=com.discord.libdiscord.storage.integrated failed=
          if command -v secret-tool >/dev/null 2>&1; then
@@ -531,13 +551,29 @@ fi
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
 rm -f "$old_entry"
+mkdir -p "${icon%/*}"
+cat >"$icon" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512">
+<defs>
+<linearGradient id="tile" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1c1936"/><stop offset="1" stop-color="#0d0f1f"/></linearGradient>
+<linearGradient id="edge" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#8b5cf6" stop-opacity="0.85"/><stop offset="1" stop-color="#3b82f6" stop-opacity="0.35"/></linearGradient>
+<linearGradient id="v" x1="29" y1="36" x2="71" y2="76" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#b79cff"/><stop offset="1" stop-color="#6d8dff"/></linearGradient>
+<radialGradient id="glow" cx="50" cy="27" r="22" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f6c453" stop-opacity="0.45"/><stop offset="1" stop-color="#f6c453" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="4" y="4" width="92" height="92" rx="22" fill="url(#tile)"/>
+<rect x="5" y="5" width="90" height="90" rx="21" fill="none" stroke="url(#edge)" stroke-width="2"/>
+<circle cx="50" cy="27" r="22" fill="url(#glow)"/>
+<polyline points="29,40 50,78 71,40" fill="none" stroke="url(#v)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M50 13Q50 26 63 26Q50 26 50 39Q50 26 37 26Q50 26 50 13Z" fill="#f6c453"/>
+</svg>
+EOF
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Velacord
 Comment=Discord with Velacord
 Exec="$home/velacord"$exec_args %U
-Icon=com.discord.libdiscord
+Icon=velacord
 StartupWMClass=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
@@ -547,10 +583,10 @@ EOF
 cat >"$gate_entry" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Velacord (access gate only)
-Comment=Discord past the access gate, without plugins
+Name=Velacord (safe start)
+Comment=Discord without plugins, for when Velacord has a problem
 Exec="$home/velacord" --no-runtime %U
-Icon=com.discord.libdiscord
+Icon=velacord
 Terminal=false
 Categories=Network;InstantMessaging;
 EOF
@@ -567,7 +603,7 @@ echo "Downloading Velacord${channel:+ ($channel)}..."
 if VELACORD_CHANNEL=$channel "$home/velacord" --update; then
    echo "Velacord is installed. Open \"Velacord\" from your app menu to start Discord with it."
 else
-   echo "Couldn't complete the Velacord loader update. Run the installer again to retry." >&2
+   echo "Velacord isn't fully installed. Run the installer again to retry." >&2
    exit 1
 fi
 echo "It runs Discord from $discord: if you move or replace that file, run this again."

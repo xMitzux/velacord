@@ -1,0 +1,69 @@
+use crate::velacord::plugin::{
+   ui::{
+      Align,
+      Card,
+      Component,
+      Node,
+      Scroll,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+   },
+};
+
+pub fn column(tag: u32, gap: Space) -> Option<Node> {
+   Node::create(
+      tag,
+      &Component::Column(Stack {
+         gap,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   )
+   .ok()
+}
+
+pub fn line(value: &str, style: TextStyle, color: Option<u32>) -> Component {
+   Component::Text(Text {
+      value: value.to_owned(),
+      style,
+      color,
+   })
+}
+
+pub fn text(value: &str, style: TextStyle) -> Option<Node> {
+   Node::create(0, &line(value, style, None)).ok()
+}
+
+pub fn scroll() -> Option<Node> {
+   Node::create(
+      0,
+      &Component::Scroll(Scroll {
+         max_height: None,
+         columns:    1,
+      }),
+   )
+   .ok()
+}
+
+pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
+   Node::create_card(0, &Card {
+      title:  title.map(str::to_owned),
+      accent,
+   })
+   .ok()
+   .or_else(|| {
+      let fallback = column(0, Space::Sm)?;
+      if let Some(title) = title {
+         add(&fallback, text(title, TextStyle::Heading));
+      }
+      Some(fallback)
+   })
+}
+
+pub fn add(parent: &Node, child: Option<Node>) {
+   if let Some(child) = child {
+      parent.insert(&child, None);
+   }
+}

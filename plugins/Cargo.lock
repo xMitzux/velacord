@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "personal-info-guard"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "questify"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "ram-saver"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "secret-leak-guard"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "show-roles-in-chat"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "spotify-controls"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2783,6 +2783,13 @@ dependencies = [
 [[package]]
 name = "text-styler"
 version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
+name = "theme-studio"
+version = "0.1.0"
 dependencies = [
  "velacord-sdk",
 ]

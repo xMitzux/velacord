@@ -2,20 +2,26 @@ use iced_x86::{
    Code,
    Decoder,
    DecoderOptions,
+   Instruction,
+   OpKind,
    Register,
 };
 
 use crate::{
    Found,
    index::Index,
+   locate::CodePatch,
 };
 
 const VOICE_PANEL: &[u8] = b"voice-panel";
 const LOOK_BACK: usize = 10;
+const EMPTY: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VoiceSlot {
    pub slot: usize,
+   #[serde(default)]
+   pub gate: Option<CodePatch>,
 }
 
 pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
@@ -41,14 +47,35 @@ pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
                   .is_some_and(|text| text == VOICE_PANEL)
          });
          if named {
-            found.push(insn.ip() as usize);
+            found.push((insn.ip() as usize, gate(ix, &code, at)));
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
+   found.sort_unstable_by_key(|&(slot, _)| slot);
+   found.dedup_by_key(|&mut (slot, _)| slot);
    match found[..] {
-      [slot] => Ok(VoiceSlot { slot }),
+      [(slot, gate)] => Ok(VoiceSlot { slot, gate }),
       _ => Err(format!("{} voice panel slots", found.len())),
    }
+}
+
+fn gate(ix: &Index<'_>, code: &[Instruction], call: usize) -> Option<CodePatch> {
+   let start = call.saturating_sub(LOOK_BACK);
+   let (at, skip) = code[start..call]
+      .iter()
+      .enumerate()
+      .rev()
+      .find(|(_, insn)| insn.code() == Code::Je_rel8_64)
+      .map(|(at, insn)| (start + at, insn))?;
+   let tested = code.get(at.checked_sub(1)?)?;
+   let past = code
+      .iter()
+      .find(|insn| insn.ip() == skip.near_branch_target())?;
+   let empties = past.code() == Code::Mov_rm64_imm32
+      && past.op0_kind() == OpKind::Memory
+      && past.immediate(1) == EMPTY;
+   if tested.code() != Code::Test_rm64_r64 || !empties || skip.len() != 2 {
+      return None;
+   }
+   CodePatch::at(ix, usize::try_from(skip.ip()).ok()?, &[0x90, 0x90]).ok()
 }

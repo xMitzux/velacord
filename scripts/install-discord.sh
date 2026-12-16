@@ -117,7 +117,6 @@ main() {
    fi
    [ "$channel" = prerelease ] || channel=stable
    # Each channel's build publishes the pins its release is tested with.
-   # Stable's archives from before that have none, so stable then takes main's.
    builds=$site/discord.json
    [ "$channel" = stable ] || builds=$site/$channel/discord.json
    # Marks what this script installed, the only thing it replaces or removes,
@@ -492,7 +491,7 @@ $1"
       fi
       if [ -n "$matches" ]; then
          velacord_sh --uninstall
-      elif [ "$os" != windows ]; then
+      elif [ "$os" = macos ] || [ -f "$launcher" ]; then
          echo "Velacord was left as it is. To remove it too, run:"
          echo "  curl -fsSL $site/plugins/velacord-$os.sh | sh -s -- --uninstall"
       fi
@@ -522,10 +521,7 @@ $1"
       fi
    }
    trap cleanup EXIT
-   pins=$(curl -fsSL "$builds" 2>/dev/null) || {
-      [ "$channel" = stable ] && builds=https://update.velacord.dev/discord.json &&
-         pins=$(curl -fsSL "$builds")
-   } || pins=
+   pins=$(curl -fsSL "$builds") || pins=
    # Each pin nests the build it replaced, whose fields would otherwise win.
    pin=$(printf '%s' "$pins" | tr -d '\n' | sed 's/"previous": *{[^}]*}//g' |
       sed -n "s/.*\"$os-$arch\": *{\([^}]*\)}.*/\1/p")

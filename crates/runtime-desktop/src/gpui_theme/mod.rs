@@ -7,6 +7,9 @@ use phoenix_hook::image::Image;
 
 mod geometry;
 mod radius;
+mod windows;
+
+pub use windows::card_mark;
 
 pub fn draw_hooked() -> bool {
    radius::DRAW_HOOKED.load(std::sync::atomic::Ordering::Acquire)

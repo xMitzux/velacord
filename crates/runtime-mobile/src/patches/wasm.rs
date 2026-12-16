@@ -138,7 +138,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       Decoration::MessageContent | Decoration::MessageContentMarkup => Some(Target::Content),
       Decoration::MessageHeader => Some(Target::Timestamp),
       Decoration::MemberName => Some(Target::Member),
-      Decoration::AuthorName => Some(Target::Author),
+      Decoration::AuthorName | Decoration::AuthorRole => Some(Target::Author),
       Decoration::ProfileSection => Some(Target::Profile),
       Decoration::ChannelStart
       | Decoration::ChannelEnd
@@ -183,7 +183,10 @@ pub fn redecorate(decorator: &WasmDecorator, item: Option<u64>) {
    };
    match (decorator.decoration, item) {
       (
-         Decoration::MemberName | Decoration::AuthorName | Decoration::ProfileSection,
+         Decoration::MemberName
+         | Decoration::AuthorName
+         | Decoration::AuthorRole
+         | Decoration::ProfileSection,
          Some(user),
       ) => {
          update_user(id, &user.to_string());

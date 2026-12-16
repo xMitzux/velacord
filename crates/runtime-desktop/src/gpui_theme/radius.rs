@@ -6,12 +6,15 @@ use std::sync::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mana_theme::SceneDraw;
 
-use crate::gpui_theme::geometry::{
-   QUAD_SIZE,
-   read4,
-   repair_quad_partitions,
-   scaled_radii,
-   write4,
+use crate::gpui_theme::{
+   geometry::{
+      QUAD_SIZE,
+      read4,
+      repair_quad_partitions,
+      scaled_radii,
+      write4,
+   },
+   windows,
 };
 
 static SCENE: OnceLock<SceneDraw> = OnceLock::new();
@@ -116,9 +119,24 @@ unsafe fn scale_list(
    Some(())
 }
 
+unsafe fn fill_windows(scene: usize, quads: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) -> Option<()> {
+   let surfaces = crate::arrange::surfaces()?;
+   let (cap, ptr, len) = unsafe { vec_at(scene, quads)? };
+   if ptr == 0 || len > cap || len > MAX_PRIMITIVES {
+      return None;
+   }
+   let base = ptr as *mut u8;
+   let items = unsafe { std::slice::from_raw_parts_mut(base, len.checked_mul(QUAD_SIZE)?) };
+   windows::fill(items, &surfaces, &mut |at, color| {
+      saved.push((base.wrapping_add(at), color));
+   });
+   Some(())
+}
+
 unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
-   let scale = crate::mana_theme::radius_scale()?;
-   if !scale.is_finite() || (scale - 1.0).abs() <= 0.001 {
+   let scale = crate::mana_theme::radius_scale()
+      .filter(|scale| scale.is_finite() && (scale - 1.0).abs() > 0.001);
+   if scale.is_none() && crate::arrange::surfaces().is_none() {
       return None;
    }
    let found = SCENE.get()?;
@@ -128,6 +146,8 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    let mut guard = GeometryGuard { saved: Vec::new() };
    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       unsafe {
+         fill_windows(scene, found.quads, &mut guard.saved);
+         let Some(scale) = scale else { return };
          scale_list(scene, found.quads, &QUAD, scale, &mut guard.saved);
          if let Some(shadows) = found.shadows {
             scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);

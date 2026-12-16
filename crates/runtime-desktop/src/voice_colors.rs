@@ -7,7 +7,6 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::voice_name::voice_name;
 
 type RowFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 type NameColorFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
@@ -24,7 +23,7 @@ thread_local! {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("voice_name::styled", || voice_name(ix)) {
+   let found = match crate::located::VOICE_NAME.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("voice name colors: {err}");

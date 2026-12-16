@@ -1,6 +1,8 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod arrange;
+mod picture;
 #[cfg(windows)]
 mod audio;
 mod avatar_viewer;
@@ -414,6 +416,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          "launcher.conf exists but cannot be read, leaving build expiry as shipped"
       ),
    }
+   #[cfg(windows)]
+   feature("installed_build", || ignore_older_builds(&image, &ix));
    settings::install(&image, &ix);
    critical(
       "gpui",
@@ -489,6 +493,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    }
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
+   feature("arrange", || arrange::install(&image, &ix));
    feature("forward", || forward::install(&ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
@@ -706,6 +711,24 @@ fn route_direct_calls(image: &Image<'static>) {
       "desktop: {hooked} of {} gateway handlers hooked for direct calls",
       handlers.len()
    );
+}
+
+#[cfg(windows)]
+fn ignore_older_builds(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = located::get("installed_build::only_newer", || {
+      phoenix_sigs::locate::installed_build::only_newer(ix)
+   });
+   let patch = match found {
+      Ok(patch) => patch,
+      Err(err) => {
+         log::info!("older builds: {err}, leaving the update check as shipped");
+         return;
+      },
+   };
+   match unsafe { phoenix_sigs::locate::apply_all(image, &[patch], true) } {
+      Ok(()) => log::info!("older builds: no longer offered as an update"),
+      Err(err) => log::error!("older builds: {err}"),
+   }
 }
 
 fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -1263,6 +1286,10 @@ impl Platform for Desktop {
                .then_some(())
                .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
          },
+         Look::Arrangement(arrangement) => {
+            looks::arrange(owner, arrangement);
+            Ok(())
+         },
          Look::Fonts { main, mono } => {
             if !gpui_font::is_supported() {
                return Err(LookError::NotOnThisPlatform);
@@ -1281,6 +1308,10 @@ impl Platform for Desktop {
       let dir = looks::themes_dir();
       std::thread::spawn(move || gpui_theme::open_dir(&dir));
       Ok(())
+   }
+
+   fn pick_picture(&self, into: &Path) -> Result<Option<String>, LookError> {
+      picture::pick(into).map_err(LookError::Failed)
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
@@ -1965,6 +1996,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::ProfileSection => {},
       Decoration::MemberName
       | Decoration::AuthorName
+      | Decoration::AuthorRole
       | Decoration::ChannelStart
       | Decoration::ChannelEnd => {
          if let Some(place) = members::Place::of(decoration) {

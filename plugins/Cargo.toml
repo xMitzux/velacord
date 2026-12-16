@@ -362,6 +362,7 @@ members  = [
   "text-replace",
   "text-stats",
   "text-styler",
+  "theme-studio",
   "timezones",
   "tone-indicators",
   "translate",

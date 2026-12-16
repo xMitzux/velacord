@@ -95,7 +95,8 @@ fn shape_text(ix: &Index<'_>) -> Option<usize> {
 fn shape_line(ix: &Index<'_>, near: usize) -> Option<usize> {
    let line = ix.literal(RUNS_UNCOVERED).one("shaped line").ok()?;
    let mut found = Vec::new();
-   for font in line.calls() {
+   let mut seen = std::collections::HashSet::new();
+   for font in line.calls().into_iter().filter(|font| seen.insert(*font)) {
       let Ok(font) = ix.func(font) else {
          continue;
       };

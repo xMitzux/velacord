@@ -2,6 +2,42 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 11
+
+### New: Theme Studio
+- **Theme Studio** is our own theme plugin. Type /theme and change Discord while you look at it. Every change shows right away, no restart needed.
+- **Colors:** server bar, channel list, chat, member list, your panel, message box, menus, settings, profile card, calls, accent and text each have their own color. The areas of the main window can also be see-through.
+- **Your own background picture**, with visibility, blur, zoom and position. A copy stays on your PC and is never part of a theme code you share.
+- **Move things:** server bar, channel list and member list go left or right, your panel goes to the top or the bottom. You can also put space between the areas, round their corners and make the channel list wider or narrower.
+- **Font:** pick any font that is installed on your PC.
+- **19 designs to start from.** Seven are ours. Twelve use the colors of themes made by other people, each with the name of its author. Their licenses are listed in [DESIGNS.md](plugins/theme-studio/DESIGNS.md).
+- Save your own themes, share them as a short code, undo a change, or turn everything off and Discord looks like before.
+- The plugin starts after you install it, but Discord looks the same until you pick a design or change something. It sends nothing.
+
+### New: Linux, experimental
+- Velacord can now be installed on Linux. We tested that Discord starts with it and reaches the login screen, on X11 and on Wayland. We have **not** tested it after signing in, so please tell us what works and what doesn't.
+- The first start takes about half a minute until Discord's window shows up, because Velacord has to look through the new Discord file once. The starts after that take a few seconds.
+- Install it with `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh | sh`. It needs an x86-64 PC and the new Discord app. If Discord is missing, the script tells you how to get it.
+
+### Improved
+- **Questify** has its own window now: type /quests to see each quest with its reward, your progress and the time left. It can remind you before a quest ends or a reward runs out. It only reads what Discord loads and never finishes a quest for you.
+- **Show roles in chat:** the role and its icon now stay together in front of the server tag.
+- **Secret Leak Guard** recognizes much more before a message goes out: passwords written like pw:, pw= or "my password is …", PINs, backup codes, more kinds of tokens and keys, and now also email addresses and PayPal accounts. It still only asks, pressing Enter again sends the message. The check runs on your PC, nothing is saved or sent. Email and PayPal are on after the update and can be turned off in its settings.
+- **Personal Info Guard** finds the same email addresses and PayPal accounts.
+- **RAM Saver:** the button above the server list is narrower.
+- The Velacord shortcut has its own icon now instead of Discord's.
+
+### Fixed
+- **Spotify Controls:** the panel also shows up when you are not in a call, and a new song shows up faster after you skip.
+- Status dots were grey with any theme turned on.
+- Buttons that plugins add to the message box and to your panel were hard to see in light themes. They now have the same color as Discord's own buttons.
+- The green update icon kept coming back on Windows. Discord offered an older version as an update.
+
+### Known gaps
+- Theme Studio was tested on Windows. The Mac and Linux versions are built from the same code, but nobody has tried them on a real Mac or after signing in on Linux yet.
+- In a forum post, Discord's bar for reacting and following can show on top of Velacord's windows.
+- The older Discord version 2.0.101321 can't move the bars and the member list on Macs and Linux.
+
 ## Beta, Update 10
 
 ### Works with the new Discord

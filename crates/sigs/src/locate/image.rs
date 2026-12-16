@@ -36,6 +36,8 @@ pub struct ImgBuilders {
    pub style_box: usize,
    #[serde(default)]
    pub takes_cx:  bool,
+   #[serde(default)]
+   pub fit:       Option<usize>,
 }
 
 pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {
@@ -145,7 +147,47 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
       size,
       style_box,
       takes_cx: takes_cx(ix, new)?,
+      fit: fit(ix, new, interactivity, size),
    })
+}
+
+fn fit(ix: &Index<'_>, new: usize, interactivity: usize, size: usize) -> Option<usize> {
+   const CONTAIN: u64 = 1;
+   let isa = ix.isa;
+   let mut starts = Vec::new();
+   let mut ones = Vec::new();
+   flow::walk(isa, &ix.func(new).ok()?.flat_steps(), |_, step, regs| {
+      let reg = |index: usize| isa.arg(index).map(|reg| regs[usize::from(reg)]);
+      match step.op {
+         Op::Call(_) | Op::Other if reg(2) == Some(Val::Imm(interactivity as u64)) => {
+            if let Some(Val::Stack(at)) = reg(0) {
+               starts.push(at);
+            }
+         },
+         Op::Store { base, offset, value, size: width @ (1 | 2) } => {
+            let one = match value {
+               Value::Imm(value) => value == CONTAIN,
+               Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(CONTAIN),
+            };
+            if one && let Val::Stack(at) = regs[usize::from(base)] {
+               ones.push((at + offset, width));
+            }
+         },
+         _ => {},
+      }
+   });
+   let mut found = starts
+      .iter()
+      .flat_map(|start| ones.iter().map(move |(at, _)| at - start))
+      .filter_map(|field| usize::try_from(field).ok())
+      .filter(|field| (interactivity..size).contains(field))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [field] => Some(field),
+      _ => None,
+   }
 }
 
 fn copies_element(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<usize> {

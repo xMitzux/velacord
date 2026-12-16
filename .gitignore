@@ -31,6 +31,7 @@
 !crates/*/build.rs
 !crates/platform.rs
 !crates/loader/winres.rs
+!crates/inject/velacord.ico
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
@@ -83,6 +84,7 @@
 !plugins/Cargo.toml
 !plugins/*/Cargo.toml
 !plugins/*/manifest.ts
+!plugins/theme-studio/DESIGNS.md
 !plugins/*/src/
 !plugins/*/src/**/
 !plugins/*/src/**/*.png

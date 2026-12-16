@@ -1,4 +1,6 @@
+mod account;
 mod detect;
+mod label;
 
 use std::cell::RefCell;
 
@@ -46,8 +48,8 @@ struct Options {
    discord:      bool,
    #[setting(
       key = "developer",
-      title = "Developer keys",
-      description = "Hold back GitHub, Slack, Stripe, AWS and Google keys and login tokens (JWT)",
+      title = "Tokens and keys",
+      description = "Hold back keys for services like GitHub, Google, AWS, Stripe, OpenAI or Telegram, login tokens, and lines like token: … or api key=…",
       default = true
    )]
    developer:    bool,
@@ -61,10 +63,17 @@ struct Options {
    #[setting(
       key = "passwords",
       title = "Passwords",
-      description = "Hold back lines like password=… or passwd: …",
+      description = "Hold back lines like password=…, pw: …, pin: … or backup codes",
       default = true
    )]
    passwords:    bool,
+   #[setting(
+      key = "contact",
+      title = "Email addresses and PayPal",
+      description = "Hold back any email address, and lines like email: …, PP: … or PayPal links",
+      default = true
+   )]
+   contact:      bool,
 }
 
 impl Options {
@@ -74,6 +83,7 @@ impl Options {
          developer:    self.developer,
          private_keys: self.private_keys,
          passwords:    self.passwords,
+         contact:      self.contact,
       }
    }
 }
@@ -114,8 +124,8 @@ struct SecretLeakGuard;
 #[velacord_sdk::plugin(
    grants: [messages],
    settings: Options,
-   description: "Holds back a message that contains a token, key or password and asks you to press Enter again if you really meant to send it",
-   version: "1.0.0",
+   description: "Holds back a message that contains a password, token, key, email address or PayPal account and asks you to press Enter again if you really meant to send it",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -140,9 +150,7 @@ impl Plugin for SecretLeakGuard {
             .held
             .as_ref()
             .is_some_and(|held| held.fingerprint == print && at.saturating_sub(held.at) <= GRACE_MS);
-         if again {
-            state.held = None;
-         } else {
+         if !again {
             state.held = Some(Held {
                fingerprint: print,
                at,

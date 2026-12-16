@@ -99,7 +99,9 @@ impl Place {
    const fn wasm(self) -> &'static [(Decoration, Side)] {
       match self {
          Self::Members => &[(Decoration::MemberName, Side::Start)],
-         Self::Headers => &[(Decoration::AuthorName, Side::Start)],
+         Self::Headers => {
+            &[(Decoration::AuthorName, Side::Start), (Decoration::AuthorRole, Side::End)]
+         },
          Self::Channels => {
             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
          },
@@ -109,7 +111,7 @@ impl Place {
    pub const fn of(decoration: Decoration) -> Option<Self> {
       match decoration {
          Decoration::MemberName => Some(Self::Members),
-         Decoration::AuthorName => Some(Self::Headers),
+         Decoration::AuthorName | Decoration::AuthorRole => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup

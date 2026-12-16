@@ -19,6 +19,45 @@ interface appearance {
       imported,
    }
 
+   enum side {
+      left,
+      right,
+   }
+
+   record picture {
+      file: string,
+      strength: f32,
+      blur: f32,
+      zoom: f32,
+      across: f32,
+      down: f32,
+   }
+
+   record surfaces {
+      gap: f32,
+      round: f32,
+      frame: u32,
+      servers: u32,
+      channels: u32,
+      chat: u32,
+      members: u32,
+      panel: u32,
+      menus: u32,
+      windows: u32,
+      profile: u32,
+      call: u32,
+   }
+
+   record arrangement {
+      servers: side,
+      channels: side,
+      members: side,
+      panel-on-top: bool,
+      channels-width: f32,
+      surfaces: option<surfaces>,
+      picture: option<picture>,
+   }
+
    resource look;
 
    themes: func() -> result<list<theme>, look-error>;
@@ -27,6 +66,8 @@ interface appearance {
    open-themes-folder: func() -> result<_, look-error>;
    fonts: func() -> result<list<string>, look-error>;
    set-fonts: func(main: string, mono: string) -> result<look, look-error>;
+   arrange: func(arrangement: arrangement) -> result<look, look-error>;
+   pick-picture: async func() -> result<option<string>, look-error>;
    import-font: async func() -> result<bool, look-error>;
    set-face: async func(face: face) -> result<_, look-error>;
    restart: func() -> result<_, look-error>;

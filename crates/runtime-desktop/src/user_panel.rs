@@ -90,6 +90,7 @@ static WRAP_RETURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 thread_local! {
    static IN_PANEL: Cell<bool> = const { Cell::new(false) };
+   static PLACED: Cell<bool> = const { Cell::new(false) };
    static CARDS: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -224,6 +225,7 @@ unsafe extern "C" fn detour(
    let app = args.get(APP_ARG.load(Ordering::Acquire)).copied().unwrap_or(0);
    let outer = IN_PANEL.replace(true);
    let cards = CARDS.take();
+   PLACED.set(false);
    let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
       orig(a0, a1, a2, a3, a4, a5, a6, a7)
    });
@@ -250,7 +252,15 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
          stack.cast::<RawDiv>().write_unaligned(div);
       }
    }
-   let cards = if ours { CARDS.take() } else { Vec::new() };
+   let mut cards = if ours { CARDS.take() } else { Vec::new() };
+   if ours
+      && SLOT.get().is_some()
+      && IN_PANEL.get()
+      && !PLACED.replace(true)
+      && !crate::sidebar::collapsed()
+   {
+      cards = panic::catch_unwind(AssertUnwindSafe(panel_cards)).unwrap_or_default();
+   }
    if !cards.is_empty() && !stack.is_null() {
       unsafe { above_account(stack, cards) };
    }
@@ -302,10 +312,12 @@ unsafe fn above_account(stack: *mut u8, cards: Vec<RawDiv>) {
 
 type SlotFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut crate::gpui::RawAnyElement, u8) -> *mut u8;
 
+const EMPTY_SLOT: u64 = u64::MAX;
+
 static SLOT: OnceLock<SlotFn> = OnceLock::new();
 
 fn hook_slot(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render: usize) {
-   let found = match crate::located::get("user_panel::voice_slot_in_render", || {
+   let found = match crate::located::get("user_panel::voice_slot_always", || {
       phoenix_sigs::locate::voice_slot::voice_slot(ix, render)
    }) {
       Ok(found) => found,
@@ -318,6 +330,12 @@ fn hook_slot(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render:
       crate::hook_call::<SlotFn>(image, found.slot, slot_detour as *const () as usize, "user panel slot")
    } {
       let _ = SLOT.set(original);
+      if let Some(gate) = found.gate {
+         match unsafe { phoenix_sigs::locate::apply_all(image, &[gate], true) } {
+            Ok(()) => log::info!("user panel: the voice slot stays open without a call"),
+            Err(err) => log::warn!("user panel: {err}, plugin panels sit above the panel without a call"),
+         }
+      }
       log::info!("user panel: plugin panels sit in the voice slot @ {:#x}", found.slot);
    }
 }
@@ -344,7 +362,12 @@ unsafe extern "C" fn slot_detour(
 ) -> *mut u8 {
    let original = *SLOT.get().expect("the detour only runs once SLOT is set");
    if !element.is_null() && IN_PANEL.get() && !crate::sidebar::collapsed() {
+      PLACED.set(true);
       let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { fill_slot(element) }));
+   }
+   if !element.is_null() && unsafe { element.cast::<usize>().read_unaligned() } == 0 {
+      unsafe { out.cast::<u64>().write_unaligned(EMPTY_SLOT) };
+      return out;
    }
    unsafe { original(out, name, len, element, kind) }
 }

@@ -205,21 +205,21 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
          "Discord past the access gate, without plugins",
       ),
    ];
-   let icon = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
    if remove {
+      let client = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
       for (lnk, ..) in &links {
          let _ = fs::remove_file(lnk);
       }
       init_com()?;
       for lnk in discord_links()? {
-         let _ = retarget(&lnk, |path| same_path(path, launcher), &icon);
+         let _ = retarget(&lnk, |path| same_path(path, launcher), &client);
       }
       return Ok(());
    }
    init_com()?;
    for (lnk, args, description) in &links {
       if !lnk.exists() {
-         create(lnk, launcher, args, description, &icon)?;
+         create(lnk, launcher, args, description, launcher)?;
       }
    }
    Ok(())
@@ -230,9 +230,17 @@ pub fn route(app: &Path, launcher: &Path) -> misstep::Result<()> {
    for lnk in discord_links()? {
       let _ = retarget(&lnk, |path| crate::discord::is_client(app, path), launcher);
    }
-   if let Some(client) = crate::discord::client(app) {
-      for lnk in links()? {
-         let _ = repair_icon(&lnk, launcher, &client);
+   let client = crate::discord::client(app);
+   for lnk in links()? {
+      let repaired = if is_ours(&lnk) {
+         give_own_icon(&lnk, launcher)
+      } else if let Some(client) = &client {
+         repair_icon(&lnk, launcher, client)
+      } else {
+         Ok(())
+      };
+      if let Err(err) = repaired {
+         eprintln!("{}: {err}", lnk.display());
       }
    }
    Ok(())
@@ -264,13 +272,15 @@ fn links() -> misstep::Result<Vec<PathBuf>> {
 fn discord_links() -> misstep::Result<Vec<PathBuf>> {
    Ok(links()?
       .into_iter()
-      .filter(|path| {
-         !path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("Velacord"))
-      })
+      .filter(|path| !is_ours(path))
       .collect())
+}
+
+fn is_ours(shortcut: &Path) -> bool {
+   shortcut
+      .file_name()
+      .and_then(OsStr::to_str)
+      .is_some_and(|name| name.starts_with("Velacord"))
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -379,6 +389,45 @@ fn repair_icon(shortcut: &Path, launcher: &Path, icon: &Path) -> misstep::Result
    shortcut.save()
 }
 
+fn give_own_icon(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
+   let shortcut = Shortcut::load(shortcut)?;
+   let from_discord = shortcut
+      .icon
+      .parent()
+      .is_some_and(|folder| crate::discord::is_client(folder, &shortcut.icon));
+   if !same_path(&shortcut.target, launcher) || !(from_discord || !shortcut.icon.exists()) {
+      return Ok(());
+   }
+   shortcut.set_icon(launcher)?;
+   shortcut.save()
+}
+
 fn until_nul(units: &[u16]) -> &[u16] {
    &units[..units.iter().position(|&unit| unit == 0).unwrap_or(units.len())]
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_velacord_shortcut_gets_the_velacord_icon_and_keeps_a_chosen_one() {
+      init_com().unwrap();
+      let folder = std::env::temp_dir().join(format!("velacord-shortcut-{}", std::process::id()));
+      fs::create_dir_all(&folder).unwrap();
+      let launcher = folder.join("velacord.exe");
+      let chosen = folder.join("my.ico");
+      for file in [&launcher, &chosen] {
+         fs::write(file, b"").unwrap();
+      }
+      let gone = folder.join("phoenix-2.0.1").join("Discord.exe");
+      for (icon, expected) in [(&gone, &launcher), (&chosen, &chosen), (&launcher, &launcher)] {
+         let lnk = folder.join("Velacord.lnk");
+         create(&lnk, &launcher, "", "Discord with Velacord", icon).unwrap();
+         give_own_icon(&lnk, &launcher).unwrap();
+         let found = Shortcut::load(&lnk).unwrap();
+         assert!(same_path(&found.icon, expected), "{}", found.icon.display());
+      }
+      fs::remove_dir_all(&folder).unwrap();
+   }
 }

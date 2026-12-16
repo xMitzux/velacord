@@ -43,7 +43,8 @@
     "mention avatar",
     "voice name",
     "reaction pill",
-    "role menu"
+    "role menu",
+    "installed build"
   ],
   "linux-x86_64": [
     "header tooltip",
@@ -62,6 +63,7 @@
     "mention avatar",
     "voice name",
     "reaction pill",
-    "role menu"
+    "role menu",
+    "installed build"
   ]
 }

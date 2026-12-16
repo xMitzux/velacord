@@ -98,6 +98,53 @@ impl appearance::Host for Guest {
       self.look(&crate::Look::Fonts { main, mono })
    }
 
+   fn arrange(
+      &mut self,
+      arrangement: appearance::Arrangement,
+   ) -> Result<Resource<Look>, appearance::LookError> {
+      use appearance::Side;
+      let dir = super::files::dir_for(&self.plugin.storage);
+      let picture = match arrangement.picture {
+         Some(picture) if !super::files::valid_name(&picture.file) => {
+            return Err(appearance::LookError::Failed("that is no picture name".to_owned()));
+         },
+         picture => picture.map(|picture| {
+            crate::Picture {
+               file:     dir.join(picture.file),
+               strength: picture.strength,
+               blur:     picture.blur,
+               zoom:     picture.zoom,
+               across:   picture.across,
+               down:     picture.down,
+            }
+         }),
+      };
+      self.look(&crate::Look::Arrangement(crate::Arrangement {
+         servers_right: arrangement.servers == Side::Right,
+         channels_right: arrangement.channels == Side::Right,
+         members_left: arrangement.members == Side::Left,
+         panel_on_top: arrangement.panel_on_top,
+         channels_width: arrangement.channels_width,
+         surfaces: arrangement.surfaces.map(|surfaces| {
+            crate::Surfaces {
+               gap:      surfaces.gap,
+               round:    surfaces.round,
+               frame:    surfaces.frame,
+               servers:  surfaces.servers,
+               channels: surfaces.channels,
+               chat:     surfaces.chat,
+               members:  surfaces.members,
+               panel:    surfaces.panel,
+               menus:    surfaces.menus,
+               windows:  surfaces.windows,
+               profile:  surfaces.profile,
+               call:     surfaces.call,
+            }
+         }),
+         picture,
+      }))
+   }
+
    fn restart(&mut self) -> Result<(), appearance::LookError> {
       flush(Duration::from_secs(2));
       Ok(platform()?.restart()?)
@@ -112,6 +159,16 @@ impl appearance::HostLook for Guest {
 }
 
 impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
+   async fn pick_picture(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Option<String>, appearance::LookError> {
+      let plugin = owner(accessor);
+      let dir = super::files::dir_for(&plugin.storage);
+      off_thread(&plugin, move || Ok(platform()?.pick_picture(&dir)?))
+         .await
+         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+   }
+
    async fn import_font(accessor: &Accessor<T, Self>) -> Result<bool, appearance::LookError> {
       let plugin = owner(accessor);
       let name = plugin.name.clone();

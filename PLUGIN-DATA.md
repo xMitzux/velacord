@@ -117,6 +117,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Payment Detail Watch | Saves who sent you payment details and a fingerprint of each on this PC, not the details themselves |
 | Ping Inbox | Saves your last 300 mentions, replies and direct messages on this PC, with the sender and up to 200 characters of each |
 | Purchase Alert | Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC |
+| Questify | Saves your quest list and progress on this PC and sends nothing. It only reads what Discord loads and never plays, watches or finishes a quest for you. Reading that needs the permission to write to Discord, but it writes nothing |
 | Raid Alert | Saves the last 20 waves of joins on this PC, with up to 12 names each |
 | RAM Saver | Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off |
 | Reaction Stats | Saves who reacted to your messages and with which emoji on this PC |
@@ -143,6 +144,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Stranger Link Lock | Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere |
 | Stream History | Saves who streamed, where and when on this PC |
 | Stream Stats | Saves who watched your streams and for how long on this PC |
+| Theme Studio | Saves your themes and a copy of your background picture on this PC and sends nothing. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
 | Unsent Typing Log | Saves who typed to you in DMs without sending, on this PC |
 | User Messages Pronouns | Asks Discord for the profile of people whose messages you see, one every 1.5 seconds, to read their pronouns. Turn off Look up pronouns to stop this |
@@ -154,4 +156,4 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Voice Timeline | Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left |
 | Wallet Lookalike Guard | Saves the first and last characters and a fingerprint of up to 500 wallet addresses you sent, on this PC. Nothing is sent anywhere |
 
-The other 263 plugins have no web access, so they can't contact any site other than Discord.
+The other 262 plugins have no web access, so they can't contact any site other than Discord.

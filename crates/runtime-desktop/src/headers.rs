@@ -245,7 +245,7 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
 }
 
 pub fn install(image: &Image<'static>, found: Result<Located, String>) {
-   let (symbols, sites, frame, tinted) = match found {
+   let (symbols, sites, extras, badges, frame, tinted) = match found {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop headers: {err}, skipping");
@@ -271,10 +271,19 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
          Err(err) => log::warn!("desktop headers: header name hook failed: {err}"),
       }
    }
+   install_extras(image, &extras);
+   install_badges(image, badges, extras.len());
    install_name_tint(image, &tinted);
 }
 
-type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
+type Located = (
+   Symbols,
+   Vec<usize>,
+   Vec<Option<usize>>,
+   Option<header::Badges>,
+   Frame,
+   Vec<usize>,
+);
 
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
    let found = crate::located::HEADER.get(ix)?;
@@ -306,6 +315,8 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
    Ok((
       symbols,
       sites,
+      found.sites.iter().map(|site| site.extras).collect(),
+      found.badges,
       Frame::of(phoenix_hook::x86::Abi::of(image)),
       tinted,
    ))
@@ -657,7 +668,156 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
    let Ok((message_id, drawn)) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
+   if EXTRAS.get(SITE).is_none_or(|orig| orig.get().is_none()) {
+      return append_drawn(&symbols.nodes, node, drawn, ICON_SIZE, message_id);
+   }
+   let (roles, drawn) = drawn
+      .into_iter()
+      .partition::<Vec<_>, _>(|item| item.side == accessories::Side::End);
+   ROLES.set((!roles.is_empty()).then_some((message_id, roles)));
    append_drawn(&symbols.nodes, node, drawn, ICON_SIZE, message_id)
+}
+
+type ExtrasFn = unsafe extern "C" fn(*mut c_void, *mut Extras) -> *mut c_void;
+
+static EXTRAS: [OnceLock<ExtrasFn>; SITES] = [const { OnceLock::new() }; SITES];
+
+std::thread_local! {
+   static ROLES: std::cell::Cell<Option<(u64, Vec<RenderedAccessory>)>> =
+      const { std::cell::Cell::new(None) };
+}
+
+fn install_extras(image: &Image<'static>, found: &[Option<usize>]) {
+   let detours: [usize; SITES] = [
+      extras_detour::<0> as *const () as usize,
+      extras_detour::<1> as *const () as usize,
+      extras_detour::<2> as *const () as usize,
+   ];
+   for ((extras, detour), orig) in found.iter().zip(detours).zip(&EXTRAS) {
+      let Some(site) = *extras else {
+         log::warn!("desktop headers: no badge list after a header name, roles stay at the name");
+         continue;
+      };
+      match unsafe { image.hook_call(site, &[], detour) } {
+         Ok(target) => {
+            let _ = orig.set(unsafe { std::mem::transmute::<usize, ExtrasFn>(target) });
+            log::info!("desktop headers: hooked the header badges @ {site:#x}");
+         },
+         Err(err) => log::warn!("desktop headers: header badges hook failed: {err}"),
+      }
+   }
+}
+
+type BadgesFn = unsafe extern "C" fn(*const u8, usize) -> *mut c_void;
+
+const BADGES_CAP: usize = 0x100;
+
+static BADGES: OnceLock<(BadgesFn, header::Badges)> = OnceLock::new();
+
+std::thread_local! {
+   static ICON: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+fn install_badges(image: &Image<'static>, found: Option<header::Badges>, sites: usize) {
+   let Some(found) = found.filter(|found| found.size <= BADGES_CAP) else {
+      log::warn!("desktop headers: server tag and role icon stay together");
+      return;
+   };
+   if EXTRAS.iter().filter(|orig| orig.get().is_some()).count() != sites {
+      return;
+   }
+   let Some(orig) = (unsafe {
+      crate::hook::<BadgesFn>(
+         image,
+         found.func,
+         badges_detour as *const () as usize,
+         "desktop headers: header badges",
+      )
+   }) else {
+      return;
+   };
+   let _ = BADGES.set((orig, found));
+   log::info!("desktop headers: hooked the tag and role icon @ {:#x}", found.func);
+}
+
+unsafe extern "C" fn badges_detour(item: *const u8, flag: usize) -> *mut c_void {
+   let Some((orig, found)) = BADGES.get() else {
+      return std::ptr::null_mut();
+   };
+   if item.is_null() || !phoenix_runtime::wasm_decorates(Decoration::AuthorRole) {
+      return unsafe { orig(item, flag) };
+   }
+   let read = |at: usize| unsafe { item.add(at).cast::<usize>().read_unaligned() };
+   if read(found.icon) == 0 {
+      ICON.set(std::ptr::null_mut());
+      return unsafe { orig(item, flag) };
+   }
+   let without = |at: usize| {
+      let mut copy = [0u64; BADGES_CAP / 8];
+      let copy = copy.as_mut_ptr().cast::<u8>();
+      unsafe {
+         std::ptr::copy_nonoverlapping(item, copy, found.size);
+         copy.add(at).cast::<usize>().write_unaligned(0);
+         orig(copy, flag)
+      }
+   };
+   ICON.set(without(found.tag));
+   without(found.icon)
+}
+
+#[repr(C)]
+struct Extras {
+   some:   u64,
+   next:   usize,
+   count:  usize,
+   badges: *mut c_void,
+}
+
+unsafe extern "C" fn extras_detour<const SITE: usize>(
+   mut node: *mut c_void,
+   list: *mut Extras,
+) -> *mut c_void {
+   let Some(orig) = EXTRAS[SITE].get() else {
+      return node;
+   };
+   let icon = ICON.replace(std::ptr::null_mut());
+   let roles = ROLES.take();
+   if roles.is_none() && icon.is_null() {
+      return unsafe { orig(node, list) };
+   }
+   if let Some(symbols) = SYMBOLS.get()
+      && let Some(extras) = unsafe { list.as_mut() }
+      && !node.is_null()
+   {
+      let nodes = &symbols.nodes;
+      let add = |node: *mut c_void, child: *mut c_void| {
+         if node.is_null() || child.is_null() {
+            node
+         } else {
+            unsafe { (nodes.child_node)(node, child) }
+         }
+      };
+      let tag = if extras.some == 1 && extras.next == 0 && extras.count > 0 {
+         std::mem::replace(&mut extras.badges, std::ptr::null_mut())
+      } else {
+         std::ptr::null_mut()
+      };
+      if let Some((message_id, roles)) = roles {
+         node = append_after(nodes, node, roles, ICON_SIZE, message_id, DOT.trim_start());
+         node = add(node, icon);
+         if let Some(fns) = &nodes.text
+            && !tag.is_null()
+            && !node.is_null()
+         {
+            node = append_text(node, nodes.child_node, fns, DOT, None);
+         }
+         node = add(node, tag);
+      } else {
+         node = add(node, tag);
+         node = add(node, icon);
+      }
+   }
+   unsafe { orig(node, list) }
 }
 
 #[cfg(x86_desktop)]
@@ -698,12 +858,25 @@ pub fn append_to_node(
    })
 }
 
+const DOT: &str = " \u{b7} ";
+
 fn append_drawn(
+   nodes: &Nodes,
+   node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+   key: u64,
+) -> *mut c_void {
+   append_after(nodes, node, drawn, icon_size, key, DOT)
+}
+
+fn append_after(
    nodes: &Nodes,
    mut node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
    icon_size: f32,
    key: u64,
+   lead: &str,
 ) -> *mut c_void {
    let mut previous: Option<bool> = None;
    let mut slot = 0;
@@ -738,7 +911,8 @@ fn append_drawn(
          continue;
       }
       let gap = match (previous, text) {
-         (_, true) => " \u{b7} ",
+         (None, true) => lead,
+         (Some(_), true) => DOT,
          (None, false) => "\u{2009}",
          (Some(_), false) => " ",
       };

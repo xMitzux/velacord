@@ -11,10 +11,30 @@ pub enum Kind {
    Dll,
 }
 
+const RT_ICON: u16 = 3;
+const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
 const RT_MANIFEST: u16 = 24;
 
-pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&str>) {
+struct Resource {
+   kind: u16,
+   id:   u16,
+   data: Vec<u8>,
+}
+
+impl Resource {
+   const fn new(kind: u16, id: u16, data: Vec<u8>) -> Self {
+      Self { kind, id, data }
+   }
+}
+
+pub fn embed(
+   kind: Kind,
+   file_name: &str,
+   description: &str,
+   manifest: Option<&str>,
+   icon: Option<&[u8]>,
+) {
    println!("cargo:rerun-if-changed=build.rs");
    println!("cargo:rerun-if-changed=../loader/winres.rs");
    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -35,9 +55,10 @@ pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&s
       ("ProductVersion", &version),
    ]);
 
-   let mut resources = vec![(RT_VERSION, info)];
+   let mut resources = icon.map(icons).unwrap_or_default();
+   resources.push(Resource::new(RT_VERSION, 1, info));
    if let Some(manifest) = manifest {
-      resources.push((RT_MANIFEST, manifest.as_bytes().to_vec()));
+      resources.push(Resource::new(RT_MANIFEST, 1, manifest.as_bytes().to_vec()));
    }
 
    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -58,19 +79,41 @@ pub fn embed(kind: Kind, file_name: &str, description: &str, manifest: Option<&s
    println!("{link}={}", path.display());
 }
 
-fn res(resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
+fn icons(ico: &[u8]) -> Vec<Resource> {
+   const HEADER: usize = 6;
+   const ENTRY: usize = 16;
+   const SHARED: usize = 12;
+   let u32_at = |at: usize| {
+      let bytes = ico[at..at + 4].try_into().expect("four bytes");
+      usize::try_from(u32::from_le_bytes(bytes)).expect("an icon under 4 GiB")
+   };
+   let count = u16::from_le_bytes([ico[4], ico[5]]);
+   let mut group = ico[..HEADER].to_vec();
+   let mut resources = Vec::new();
+   for id in 1..=count {
+      let entry = HEADER + usize::from(id - 1) * ENTRY;
+      let (size, at) = (u32_at(entry + 8), u32_at(entry + SHARED));
+      group.extend_from_slice(&ico[entry..entry + SHARED]);
+      group.extend(id.to_le_bytes());
+      resources.push(Resource::new(RT_ICON, id, ico[at..at + size].to_vec()));
+   }
+   resources.push(Resource::new(RT_GROUP_ICON, 1, group));
+   resources
+}
+
+fn res(resources: &[Resource]) -> Vec<u8> {
    let mut res: Vec<u8> = [0u32, 32, 0xFFFF, 0xFFFF]
       .iter()
       .flat_map(|word| word.to_le_bytes())
       .collect();
    res.resize(32, 0);
-   for (kind, data) in resources {
-      resource(&mut res, *kind, data);
+   for found in resources {
+      resource(&mut res, found);
    }
    res
 }
 
-fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
+fn coff(arch: &str, resources: &[Resource]) -> Vec<u8> {
    const HEADER: usize = 20;
    const SECTION: usize = 40;
    const DIRECTORY: usize = 16;
@@ -88,8 +131,11 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
 
    let count = resources.len();
    let directory = |entries: usize| DIRECTORY + entries * ENTRY;
-   let names_at = directory(count);
-   let languages_at = names_at + count * directory(1);
+   let kinds = resources
+      .chunk_by(|left, right| left.kind == right.kind)
+      .collect::<Vec<_>>();
+   let names_at = directory(kinds.len());
+   let languages_at = names_at + kinds.iter().map(|kind| directory(kind.len())).sum::<usize>();
    let entries_at = languages_at + count * directory(1);
    let mut data_at = entries_at + count * DATA_ENTRY;
    let mut section = Vec::new();
@@ -99,17 +145,23 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
       section.extend(entries.to_le_bytes());
    };
    let u32_at = |at: usize| u32::try_from(at).expect("a resource section under 4 GiB");
-   let entries = u16::try_from(count).expect("a few resources");
+   let entries = |count: usize| u16::try_from(count).expect("a few resources");
 
-   header(&mut section, entries);
-   for (index, (kind, _)) in resources.iter().enumerate() {
-      section.extend(u32::from(*kind).to_le_bytes());
-      section.extend((u32_at(names_at + index * directory(1)) | SUBDIRECTORY).to_le_bytes());
+   header(&mut section, entries(kinds.len()));
+   let mut name_at = names_at;
+   for kind in &kinds {
+      section.extend(u32::from(kind[0].kind).to_le_bytes());
+      section.extend((u32_at(name_at) | SUBDIRECTORY).to_le_bytes());
+      name_at += directory(kind.len());
    }
-   for index in 0..count {
-      header(&mut section, 1);
-      section.extend(1u32.to_le_bytes());
-      section.extend((u32_at(languages_at + index * directory(1)) | SUBDIRECTORY).to_le_bytes());
+   let mut language_at = languages_at;
+   for kind in &kinds {
+      header(&mut section, entries(kind.len()));
+      for found in *kind {
+         section.extend(u32::from(found.id).to_le_bytes());
+         section.extend((u32_at(language_at) | SUBDIRECTORY).to_le_bytes());
+         language_at += directory(1);
+      }
    }
    for index in 0..count {
       header(&mut section, 1);
@@ -117,14 +169,14 @@ fn coff(arch: &str, resources: &[(u16, Vec<u8>)]) -> Vec<u8> {
       section.extend(u32_at(entries_at + index * DATA_ENTRY).to_le_bytes());
    }
    let mut relocations = Vec::new();
-   for (_, data) in resources {
+   for Resource { data, .. } in resources {
       relocations.push(u32_at(section.len()));
       section.extend(u32_at(data_at).to_le_bytes());
       section.extend(u32_at(data.len()).to_le_bytes());
       section.extend([0u8; 8]);
       data_at = (data_at + data.len()).next_multiple_of(8);
    }
-   for (_, data) in resources {
+   for Resource { data, .. } in resources {
       section.extend_from_slice(data);
       section.resize(section.len().next_multiple_of(8), 0);
    }
@@ -175,13 +227,13 @@ fn pad(bytes: &mut Vec<u8>) {
    bytes.resize(bytes.len().next_multiple_of(4), 0);
 }
 
-fn resource(res: &mut Vec<u8>, kind: u16, data: &[u8]) {
+fn resource(res: &mut Vec<u8>, Resource { kind, id, data }: &Resource) {
    let size = u32::try_from(data.len()).expect("a resource under 4 GiB");
    let header = [
       size,
       32,
-      0xFFFF | u32::from(kind) << 16,
-      0xFFFF | 1 << 16,
+      0xFFFF | u32::from(*kind) << 16,
+      0xFFFF | u32::from(*id) << 16,
       0,
       0x0409_0030,
       0,

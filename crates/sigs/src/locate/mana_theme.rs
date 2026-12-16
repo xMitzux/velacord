@@ -45,6 +45,7 @@ pub struct ManaTheme {
    pub size:          usize,
    pub get_mut:       usize,
    pub colors_size:   usize,
+   pub table_size:    usize,
    pub layout:        ManaThemeLayout,
 }
 
@@ -90,6 +91,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
    let ((base_theme, arc_theme_colors, arc_colors_data, gradient_tag, gradient_none), eqs) =
       decode_eq_layout(ix, global, size)?;
    let pool_set = locate_pool_set(ix, set_global, sync_pool, &eqs).ok();
+   let table_size = decode_table_size(ix, drop_in_place, arc_colors_data, colors_size)?;
    Ok(ManaTheme {
       set_global,
       sync_pool,
@@ -99,6 +101,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
       size,
       get_mut,
       colors_size,
+      table_size,
       layout: ManaThemeLayout {
          theme_ref,
          colors_ref,
@@ -424,6 +427,47 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
    let last = last_token(ix.isa, &ix.func(get_mut)?.flat_steps())
       .ok_or_else(|| format!("SemanticColors max token offset not found in {get_mut:#x}"))?;
    Ok((last + 4).next_multiple_of(8))
+}
+
+fn decode_table_size(
+   ix: &Index<'_>,
+   drop_in_place: usize,
+   arc_colors_data: usize,
+   colors_size: usize,
+) -> Found<usize> {
+   const MOST_EXTRA: usize = 0x40;
+   let mut seen = vec![drop_in_place];
+   let mut next = vec![drop_in_place];
+   for _ in 0..3 {
+      let mut further = Vec::new();
+      for start in next {
+         let Ok(func) = ix.func(start) else {
+            continue;
+         };
+         for step in func.steps() {
+            match step.op {
+               Op::Imm { value, .. } => {
+                  let table = usize::try_from(value)
+                     .ok()
+                     .and_then(|value| value.checked_sub(arc_colors_data));
+                  if let Some(table) = table
+                     && (colors_size..=colors_size + MOST_EXTRA).contains(&table)
+                     && table.is_multiple_of(8)
+                  {
+                     return Ok(table);
+                  }
+               },
+               Op::Call(target) | Op::Jump(target) if !seen.contains(&target) => {
+                  seen.push(target);
+                  further.push(target);
+               },
+               _ => {},
+            }
+         }
+      }
+      next = further;
+   }
+   Err(format!("the size of Discord's color table was not found from {drop_in_place:#x}"))
 }
 
 fn collect_self_regs(

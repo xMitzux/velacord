@@ -318,6 +318,11 @@ impl Pick {
       label:      "Themes",
       extensions: &["css", "json"],
    };
+   pub const PICTURE: Self = Self {
+      title:      "Choose a Background Picture",
+      label:      "Pictures",
+      extensions: &["png", "jpg", "jpeg", "webp"],
+   };
    pub const ANY: Self = Self {
       title:      "Choose a File for the Command",
       label:      "All Files",

@@ -6,7 +6,10 @@ use std::{
    },
 };
 
+use phoenix_runtime::Arrangement;
+
 use crate::{
+   arrange,
    gpui_font,
    gpui_theme,
    mana_theme,
@@ -25,6 +28,7 @@ struct Theme {
 }
 
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
+static ARRANGED: Mutex<Option<Owner>> = Mutex::new(None);
 static FONTS: Mutex<Option<Owner>> = Mutex::new(None);
 
 pub fn themes_dir() -> PathBuf {
@@ -83,7 +87,20 @@ pub fn clear_fonts() {
    gpui_font::clear();
 }
 
+pub fn arrange(owner: Owner, arrangement: &Arrangement) {
+   let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
+   *arranged = Some(owner);
+   arrange::apply(arrangement);
+}
+
 pub fn release(owner: &Owner) {
+   {
+      let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
+      if arranged.as_ref() == Some(owner) {
+         *arranged = None;
+         arrange::apply(&Arrangement::default());
+      }
+   }
    let theme = THEME
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -181,5 +198,12 @@ mod tests {
       assert!(saved_showing(Some(&Owner::Settings)));
       assert!(!saved_showing(Some(&Owner::Wasm(3))));
       assert!(!saved_showing(Some(&Owner::Js("theme".to_owned()))));
+   }
+
+   #[test]
+   fn turning_a_look_off_keeps_the_own_list_width() {
+      let own = phoenix_runtime::Arrangement::default();
+      assert_eq!(own.channels_width, 1.0);
+      assert!(own.surfaces.is_none() && own.picture.is_none());
    }
 }

@@ -7,6 +7,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU32,
          Ordering,
       },
    },
@@ -25,6 +26,9 @@ type RailFn = unsafe extern "C" fn() -> f32;
 type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
 const RAIL_BORDER: f32 = 1.0;
+const OWN_WIDTH: f32 = 1.0;
+const NARROWEST: f32 = 0.5;
+const WIDEST: f32 = 2.0;
 
 static COLLAPSED: AtomicBool = AtomicBool::new(false);
 static WIDTH: OnceLock<WidthFn> = OnceLock::new();
@@ -33,6 +37,8 @@ static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
 static RAIL: OnceLock<RailFn> = OnceLock::new();
 static COVERED: OnceLock<CoveredFn> = OnceLock::new();
 static FLAG: OnceLock<CodePatch> = OnceLock::new();
+static LAST_WIDTH: AtomicU32 = AtomicU32::new(0);
+static STRETCH: AtomicU32 = AtomicU32::new(OWN_WIDTH.to_bits());
 static READY: AtomicBool = AtomicBool::new(false);
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 
@@ -154,6 +160,29 @@ pub fn collapsed() -> bool {
    COLLAPSED.load(Ordering::Acquire)
 }
 
+pub fn last_width() -> f32 {
+   f32::from_bits(LAST_WIDTH.load(Ordering::Acquire))
+}
+
+pub fn stretch(factor: f32) {
+   let factor = if factor.is_finite() {
+      factor.clamp(NARROWEST, WIDEST)
+   } else {
+      OWN_WIDTH
+   };
+   if STRETCH.swap(factor.to_bits(), Ordering::AcqRel) != factor.to_bits() {
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
+fn stretch_factor() -> f32 {
+   f32::from_bits(STRETCH.load(Ordering::Acquire))
+}
+
+fn stretched() -> bool {
+   (stretch_factor() - OWN_WIDTH).abs() > 0.001
+}
+
 pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
@@ -166,7 +195,11 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
       return unsafe { rail() } + RAIL_BORDER;
    }
    let width = *WIDTH.wait();
-   unsafe { width(root, cx) }
+   let own = unsafe { width(root, cx) };
+   let rail = RAIL.get().map_or(0.0, |rail| unsafe { rail() });
+   let full = if stretched() { (rail + (own - rail) * stretch_factor()).round() } else { own };
+   LAST_WIDTH.store(full.to_bits(), Ordering::Release);
+   full
 }
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {
@@ -192,7 +225,7 @@ unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, 
 }
 
 unsafe extern "C" fn covered_detour(root: *const c_void, extra: *const c_void) -> bool {
-   if COLLAPSED.load(Ordering::Acquire) {
+   if COLLAPSED.load(Ordering::Acquire) || stretched() {
       return true;
    }
    let covered = *COVERED.wait();

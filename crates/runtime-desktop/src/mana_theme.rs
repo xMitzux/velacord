@@ -62,6 +62,7 @@ struct Hooks {
    get_mut:         GetMutFn,
    size:            usize,
    colors_size:     usize,
+   table_size:      usize,
    layout:          ManaThemeLayout,
    dummy_colors:    Box<[u64]>,
 }
@@ -301,7 +302,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   if !layout_within_bounds(found.size, found.colors_size, found.layout) {
+   if found.table_size < found.colors_size
+      || !layout_within_bounds(found.size, found.colors_size, found.layout)
+   {
       log::warn!(
          "mana theme: decoded layout out of bounds (size {:#x}, colors {:#x}, {:?}), semantic \
           themes disabled",
@@ -346,7 +349,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    ORIG_SET_GLOBAL.store(trampoline, Ordering::Release);
    let orig_set_global = unsafe { std::mem::transmute::<usize, SetGlobalFn>(trampoline) };
-   let dummy_colors = vec![0u64; found.colors_size.div_ceil(8)].into_boxed_slice();
+   let dummy_colors = vec![0u64; found.table_size.div_ceil(8)].into_boxed_slice();
    let _ = HOOKS.set(Hooks {
       orig_set_global,
       sync_pool,
@@ -355,6 +358,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       get_mut,
       size: found.size,
       colors_size: found.colors_size,
+      table_size: found.table_size,
       layout: found.layout,
       dummy_colors,
    });
@@ -1039,7 +1043,7 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
          fallback.positive,
       ),
       icon:       pick(
-         &["interactive-icon-default", "interactive-normal"],
+         &["icon-default", "interactive-icon-default"],
          fallback.icon,
       ),
    });
@@ -1185,7 +1189,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       let base_raw = base.raw.clone();
       if radius_changed {
          let mut nudged = colors;
-         for word in &mut nudged.words {
+         for word in nudged.words.iter_mut().take(hooks.colors_size / 8) {
             *word ^= 0x0000_0001_0000_0001;
          }
          let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
@@ -1445,9 +1449,9 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
       2 => ptr.checked_add(hooks.layout.arc_colors_data)?,
       _ => return None,
    };
-   let mut out = AlignedBuf::filled(hooks.colors_size, 0);
+   let mut out = AlignedBuf::filled(hooks.table_size, 0);
    unsafe {
-      std::ptr::copy_nonoverlapping(data_ptr as *const u8, out.as_mut_ptr(), hooks.colors_size);
+      std::ptr::copy_nonoverlapping(data_ptr as *const u8, out.as_mut_ptr(), hooks.table_size);
    }
    Some(out)
 }

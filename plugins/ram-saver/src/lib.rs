@@ -225,9 +225,9 @@ fn mb(value: u32) -> String {
 fn short_mb(value: u32) -> String {
    if value >= 1024 {
       let gb = f64::from(value) / 1024.0;
-      format!("{gb:.1}G")
+      format!("{gb:.1} GB")
    } else {
-      format!("{value}M")
+      format!("{value} MB")
    }
 }
 
@@ -341,7 +341,7 @@ fn look(label: String) -> Component {
 }
 
 fn usage_label(usage: Option<MemoryUsage>) -> String {
-   usage.map_or_else(|| "RAM –".to_owned(), |usage| format!("RAM {}", short_mb(usage.total_mb)))
+   usage.map_or_else(|| "RAM –".to_owned(), |usage| short_mb(usage.total_mb))
 }
 
 fn show_usage(usage: MemoryUsage) {
@@ -415,7 +415,7 @@ struct RamSaver;
    platform: "desktop",
    grants: [gateway],
    description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    warning: "Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off",
 )]

@@ -358,6 +358,7 @@ pub mod buttons {
       if super::row_hidden(id) {
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
+      crate::arrange::dress(unsafe { &mut *out }, id);
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]

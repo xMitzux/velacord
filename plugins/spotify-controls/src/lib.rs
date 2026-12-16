@@ -106,9 +106,15 @@ impl Track {
       let moved = if self.playing { at.saturating_sub(self.read_at) } else { 0 };
       (self.progress + moved).min(self.duration)
    }
+
+   fn same_song(&self, other: &Self) -> bool {
+      self.title == other.title && self.artists == other.artists && self.duration == other.duration
+   }
 }
 
 const HOLD_MS: u64 = 2500;
+const SKIP_WAITS_MS: [u32; 8] = [150, 200, 250, 300, 400, 600, 900, 1200];
+const RESTARTED_MS: u64 = 1500;
 
 #[derive(Default)]
 struct State {
@@ -117,6 +123,7 @@ struct State {
    token: Option<String>,
    track: Option<Track>,
    wake:  u64,
+   said:  String,
 }
 
 thread_local! {
@@ -202,6 +209,17 @@ fn draw() {
    });
 }
 
+fn note(text: String) {
+   let new = STATE.with_borrow_mut(|state| {
+      let new = state.said != text;
+      state.said.clone_from(&text);
+      new
+   });
+   if new {
+      write(Level::Info, &text);
+   }
+}
+
 fn text_of(value: Option<Value>) -> Option<String> {
    value.and_then(|value| value.text())
 }
@@ -209,6 +227,7 @@ fn text_of(value: Option<Value>) -> Option<String> {
 async fn discord_json(path: &str) -> Option<Value> {
    let response = get(path.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
+      note(format!("Discord answered {} for the Spotify connection", response.status));
       return None;
    }
    Value::parse(&response.body)
@@ -298,8 +317,10 @@ async fn read_player(token: &str) -> Fetched {
    })
    .await;
    let Ok(response) = response else {
+      note("could not reach Spotify".to_owned());
       return Fetched::Failed;
    };
+   note(format!("Spotify answered {}", response.status));
    match response.status {
       204 => Fetched::Nothing,
       401 => Fetched::Expired,
@@ -316,6 +337,7 @@ async fn read_player(token: &str) -> Fetched {
 async fn refresh() -> bool {
    for _ in 0..2 {
       let Some(token) = token().await else {
+         note("no Spotify account to read from".to_owned());
          STATE.with_borrow_mut(|state| state.track = None);
          draw();
          return false;
@@ -417,6 +439,29 @@ fn wanted(tag: Hook, track: &Track) -> (Method, String, String) {
    }
 }
 
+async fn show_skipped(before: &Track) {
+   for wait in SKIP_WAITS_MS {
+      sleep(wait).await;
+      let Some(token) = STATE.with_borrow(|state| state.token.clone()) else {
+         return;
+      };
+      let Fetched::Playing(track) = read_player(&token).await else {
+         continue;
+      };
+      let restarted = track.progress + RESTARTED_MS < before.position(now());
+      if !track.same_song(before) || restarted {
+         STATE.with_borrow_mut(|state| {
+            state.held_until = 0;
+            state.track = Some(track);
+         });
+         draw();
+         nudge();
+         return;
+      }
+   }
+   nudge();
+}
+
 async fn press(tag: Hook) {
    let Some(track) = STATE.with_borrow(|state| state.track.clone()) else {
       toast("Nothing is playing on Spotify");
@@ -460,6 +505,7 @@ async fn press(tag: Hook) {
       break;
    }
    match status {
+      Some(200..=299) if matches!(tag, Hook::Next | Hook::Previous) => show_skipped(&track).await,
       Some(200..=299) => {
          sleep(HOLD_MS as u32).await;
          nudge();
@@ -493,7 +539,7 @@ struct SpotifyControls;
    grants: [discord_read, http],
    description: "Shows what you are playing on Spotify above your account panel, with buttons to control it",
    warning: "Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for SpotifyControls {

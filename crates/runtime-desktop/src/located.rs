@@ -36,6 +36,14 @@ use phoenix_sigs::{
          self,
          Autocomplete,
       },
+      body_layout::{
+         self,
+         BodyLayout,
+      },
+      side_panel::{
+         self,
+         SidePanel,
+      },
       build_expiry::{
          self,
          BuildExpiry,
@@ -295,6 +303,10 @@ pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
 pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
 pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+pub static VOICE_NAME: Locator<phoenix_sigs::locate::voice_name::VoiceName> =
+   Locator::new("voice_name::styled", |ix| {
+      phoenix_sigs::locate::voice_name::voice_name(ix)
+   });
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -371,6 +383,13 @@ pub static DISMISS_STACK: Locator<DismissStack> =
    Locator::new("dismiss_stack::dismiss_stack", |ix| {
       dismiss_stack::dismiss_stack(ix)
    });
+pub static BODY_LAYOUT: Locator<BodyLayout> = Locator::new("body_layout::body_layout", |ix| {
+   let style = GPUI_LAYOUTS.get(ix)?.style;
+   body_layout::body_layout(ix, &CHANNEL_SIDEBAR.get(ix)?, &style)
+});
+pub static SIDE_PANEL: Locator<SidePanel> = Locator::new("side_panel::side_panel", |ix| {
+   side_panel::side_panel(ix, GPUI.get(ix)?.div_new)
+});
 pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
    Locator::new("channel::channel_sidebar", |ix| {
       channel::channel_sidebar(ix)
@@ -467,10 +486,13 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &SELECTABLE,
+      &VOICE_NAME,
       &SELECTION_COPY,
       &RAIL_ITEM,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
+      &BODY_LAYOUT,
+      &SIDE_PANEL,
       &STREAM_QUALITY,
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]

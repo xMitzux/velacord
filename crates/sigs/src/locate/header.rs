@@ -35,6 +35,8 @@ const PUSH_REACH: usize = 24;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageHeader {
    pub sites:      Vec<HeaderSite>,
+   #[serde(default)]
+   pub badges:     Option<Badges>,
    pub child_node: usize,
    pub svg:        NodeSvg,
 }
@@ -63,6 +65,108 @@ pub struct HeaderSite {
    pub builder:  usize,
    pub producer: usize,
    pub slot:     usize,
+   #[serde(default)]
+   pub extras:   Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct Badges {
+   pub func: usize,
+   pub tag:  usize,
+   pub icon: usize,
+   pub size: usize,
+}
+
+fn badges(ix: &Index<'_>, builders: &[usize], child_node: usize) -> Option<Badges> {
+   let mut callers = builders
+      .iter()
+      .filter_map(|&builder| ix.func(builder).ok())
+      .flat_map(|func| func.flat_callers().iter().map(|caller| caller.start).collect::<Vec<_>>())
+      .collect::<Vec<_>>();
+   callers.sort_unstable();
+   callers.dedup();
+   let mut callees = ix
+      .func(*callers.first()?)
+      .ok()?
+      .flat_steps()
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Call(callee) => Some(callee),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   callees.sort_unstable();
+   callees.dedup();
+   let found = callees
+      .into_iter()
+      .filter_map(|callee| {
+         let func = ix.func(callee).ok()?;
+         let mut from = func.flat_callers().iter().map(|caller| caller.start).collect::<Vec<_>>();
+         from.sort_unstable();
+         from.dedup();
+         (from == callers).then(|| badge_fields(ix, callee, &func.flat_steps(), child_node))?
+      })
+      .collect::<Vec<_>>();
+   only(found, "header badges").ok()
+}
+
+fn badge_fields(ix: &Index<'_>, func: usize, steps: &[Step], child_node: usize) -> Option<Badges> {
+   const WORD: isize = 8;
+   let item = ix.isa.arg(0)?;
+   if !steps.iter().any(|step| matches!(step.op, Op::Call(to) | Op::Jump(to) if to == child_node)) {
+      return None;
+   }
+   let kept = steps.iter().find_map(|step| match step.op {
+      Op::Move { dst, src } if src == item => Some(dst),
+      _ => None,
+   })?;
+   let mut offsets = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let first = !steps[..at].iter().any(flow::calls);
+      if let Op::Load { base, offset, size: 8, .. } = step.op
+         && (base == kept || base == item && first)
+         && offset > 0
+         && !offsets.contains(&offset)
+      {
+         offsets.push(offset);
+      }
+   }
+   let tag = *offsets.first()?;
+   let icon = tag + 2 * WORD;
+   (offsets.len() == 4 && offsets.contains(&(tag + WORD)) && offsets.contains(&icon) && offsets.contains(&(icon + WORD)))
+      .then_some(())?;
+   let size = steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Load { base, offset, .. } | Op::CmpMem { base, offset, .. } if base == kept => Some(offset),
+         _ => None,
+      })
+      .max()?;
+   Some(Badges {
+      func,
+      tag: usize::try_from(tag).ok()?,
+      icon: usize::try_from(icon).ok()?,
+      size: usize::try_from(size + WORD).ok()? & !7,
+   })
+}
+
+fn extras(ix: &Index<'_>, call: &Step) -> Option<usize> {
+   const REACH: usize = 32;
+   const COUNT: isize = 0x10;
+   let steps = ix.function(call.at)?.flat_steps();
+   let from = steps.iter().position(|step| step.at == call.at)? + 1;
+   let after = steps.get(from..)?;
+   let end = after.iter().take(REACH).position(flow::calls)?;
+   let listed = after[..end].iter().any(|step| {
+      matches!(step.op, Op::Store {
+         value: Value::Imm(2..=6),
+         offset: COUNT,
+         size: 8,
+         ..
+      })
+   });
+   (listed && matches!(after[end].op, Op::Call(_)) && rows::hookable(ix, &after[end]))
+      .then_some(after[end].at)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -113,6 +217,7 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
       .map(|(builder, steps)| name_site(ix, *builder, steps, &starts, child_node, anchor))
       .collect::<Found<Vec<_>>>()?;
    Ok(MessageHeader {
+      badges: badges(ix, &starts, child_node),
       sites,
       child_node,
       svg: node_svg(ix, child_node)?,
@@ -399,6 +504,7 @@ fn name_site(
       producer,
       slot: usize::try_from(id - frame)
          .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
+      extras: extras(ix, &call),
    })
 }
 

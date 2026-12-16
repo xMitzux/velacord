@@ -5,6 +5,10 @@ pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod blur;
 #[cfg(desktop_locators)]
+pub mod body_layout;
+#[cfg(desktop_locators)]
+pub mod side_panel;
+#[cfg(desktop_locators)]
 pub mod build_expiry;
 #[cfg(desktop_locators)]
 pub mod calls;
@@ -38,6 +42,8 @@ pub mod forward;
 pub mod frames;
 #[cfg(desktop_locators)]
 pub mod gateway;
+#[cfg(desktop_locators)]
+pub mod installed_build;
 #[cfg(desktop_locators)]
 pub mod gif_menu;
 #[cfg(desktop_locators)]
@@ -513,6 +519,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "build expiry",
       families: DESKTOP,
       run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "installed build",
+      families: DESKTOP,
+      run:      |ix| installed_build::only_newer(ix).map(|found| format!("{found:x?}")),
    },
    Locator {
       name:     "media fetch",
@@ -1414,7 +1426,7 @@ pub const LOCATORS: &[Locator] = &[
          mana_theme::mana_theme(ix).and_then(|found| {
             Ok(format!(
                "set_global {}, pool {:#x}, pool_set {}, sync {:#x}, drop {:#x}, size {:#x}, \
-                get_mut {:#x}, colors {:#x}, {:x?}",
+                get_mut {:#x}, colors {:#x} of {:#x}, {:x?}",
                hookable(ix, found.set_global)?,
                found.sync_pool,
                match found.pool_set {
@@ -1426,6 +1438,7 @@ pub const LOCATORS: &[Locator] = &[
                found.size,
                found.get_mut,
                found.colors_size,
+               found.table_size,
                found.layout,
             ))
          })
@@ -1856,6 +1869,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "picture fit",
+      families: DESKTOP,
+      run:      |ix| {
+         let layouts = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?;
+         image::img_builders(ix, layouts.div.interactivity_size)?
+            .fit
+            .map(|fit| format!("{fit:#x}"))
+            .ok_or_else(|| "no fit field".to_owned())
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "server folder grid",
       families: DESKTOP,
       run:      |ix| {
@@ -1905,6 +1930,25 @@ pub const LOCATORS: &[Locator] = &[
             hookable(ix, found.render)?,
             found.guild
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "side panel",
+      families: DESKTOP,
+      run:      |ix| {
+         side_panel::side_panel(ix, gpui::gpui(ix)?.div_new).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "body layout",
+      families: DESKTOP,
+      run:      |ix| {
+         let style = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.style;
+         let sidebar = channel::channel_sidebar(ix)?;
+         let found = body_layout::body_layout(ix, &sidebar, &style)?;
+         Ok(format!("{} {found:x?}", hookable(ix, found.func)?))
       },
    },
    #[cfg(desktop_locators)]

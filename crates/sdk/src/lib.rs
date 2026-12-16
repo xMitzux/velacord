@@ -179,6 +179,7 @@ names! {
       MessageText = "message-text",
       MemberName = "member-name",
       AuthorName = "author-name",
+      AuthorRole = "author-role",
       ChannelStart = "channel-start",
       ChannelEnd = "channel-end",
       ServerTooltip = "server-tooltip",

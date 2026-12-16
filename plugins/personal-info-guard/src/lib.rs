@@ -1,3 +1,8 @@
+#[path = "../../secret-leak-guard/src/account.rs"]
+mod account;
+#[path = "../../secret-leak-guard/src/label.rs"]
+mod label;
+
 use std::cell::RefCell;
 
 use exports::velacord::plugin::messages_handler::Verdict;
@@ -31,38 +36,45 @@ struct Options {
    #[setting(
       key = "email",
       title = "Email addresses",
-      description = "Hold back messages that contain an email address",
+      description = "Hold back messages that contain an email address, or lines like email: …",
       default = true
    )]
-   email: bool,
+   email:  bool,
+   #[setting(
+      key = "paypal",
+      title = "PayPal",
+      description = "Hold back PayPal links and lines like PayPal: … or PP: …",
+      default = true
+   )]
+   paypal: bool,
    #[setting(
       key = "phone",
       title = "Phone numbers",
       description = "Hold back messages that contain a phone number",
       default = true
    )]
-   phone: bool,
+   phone:  bool,
    #[setting(
       key = "bank",
       title = "Bank account numbers (IBAN)",
       description = "Hold back messages that contain a valid IBAN",
       default = true
    )]
-   bank:  bool,
+   bank:   bool,
    #[setting(
       key = "card",
       title = "Card numbers",
       description = "Hold back messages that contain a valid credit or debit card number",
       default = true
    )]
-   card:  bool,
+   card:   bool,
    #[setting(
       key = "ip",
       title = "IP addresses",
       description = "Hold back messages that contain a public IP address. Off by default because version numbers can look like one",
       default = false
    )]
-   ip:    bool,
+   ip:     bool,
    #[setting(
       key = "words",
       title = "My private words",
@@ -70,12 +82,13 @@ struct Options {
       default = "",
       multiline
    )]
-   words: String,
+   words:  String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Found {
    Email,
+   PayPal,
    Phone,
    Bank,
    Card,
@@ -87,6 +100,7 @@ impl Found {
    const fn words(self) -> &'static str {
       match self {
          Self::Email => "an email address",
+         Self::PayPal => "a PayPal account",
          Self::Phone => "a phone number",
          Self::Bank => "a bank account number",
          Self::Card => "a card number",
@@ -97,23 +111,25 @@ impl Found {
 }
 
 struct Cached {
-   email: bool,
-   phone: bool,
-   bank:  bool,
-   card:  bool,
-   ip:    bool,
-   words: Vec<String>,
+   email:  bool,
+   paypal: bool,
+   phone:  bool,
+   bank:   bool,
+   card:   bool,
+   ip:     bool,
+   words:  Vec<String>,
 }
 
 impl From<Options> for Cached {
    fn from(options: Options) -> Self {
       Self {
-         email: options.email,
-         phone: options.phone,
-         bank:  options.bank,
-         card:  options.card,
-         ip:    options.ip,
-         words: options
+         email:  options.email,
+         paypal: options.paypal,
+         phone:  options.phone,
+         bank:   options.bank,
+         card:   options.card,
+         ip:     options.ip,
+         words:  options
             .words
             .lines()
             .map(|line| line.trim().to_lowercase())
@@ -161,29 +177,6 @@ fn without_links(text: &str) -> String {
       }
    }
    out
-}
-
-fn is_email(token: &str) -> bool {
-   let token = token.trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
-   let Some((local, domain)) = token.split_once('@') else {
-      return false;
-   };
-   if local.is_empty()
-      || !local
-         .chars()
-         .all(|letter| letter.is_ascii_alphanumeric() || "._%+-".contains(letter))
-   {
-      return false;
-   }
-   let Some((host, tld)) = domain.rsplit_once('.') else {
-      return false;
-   };
-   !host.is_empty()
-      && host
-         .chars()
-         .all(|letter| letter.is_ascii_alphanumeric() || letter == '.' || letter == '-')
-      && tld.len() >= 2
-      && tld.chars().all(|letter| letter.is_ascii_alphabetic())
 }
 
 fn number_runs(text: &str, separators: &str) -> Vec<String> {
@@ -375,8 +368,11 @@ fn scan(text: &str, options: &Cached) -> Vec<Found> {
          found.push(kind);
       }
    };
-   if options.email && clean.split_whitespace().any(is_email) {
+   if options.email && account::email_in(&clean) {
       add(Found::Email);
+   }
+   if options.paypal && account::paypal_in(text) {
+      add(Found::PayPal);
    }
    if options.card && number_runs(&clean, " -").iter().any(|run| is_card(run)) {
       add(Found::Card);
@@ -414,14 +410,10 @@ fn listing(found: &[Found]) -> String {
 }
 
 fn confirmed(text: &str, channel: Option<u64>) -> bool {
-   HELD.with_borrow_mut(|held| {
-      let again = held
+   HELD.with_borrow(|held| {
+      held
          .as_ref()
-         .is_some_and(|held| held.text == text && held.channel == channel && now().saturating_sub(held.at) < CONFIRM_MS);
-      if again {
-         *held = None;
-      }
-      again
+         .is_some_and(|held| held.text == text && held.channel == channel && now().saturating_sub(held.at) < CONFIRM_MS)
    })
 }
 
@@ -442,8 +434,8 @@ struct PersonalInfoGuard;
 #[velacord_sdk::plugin(
    grants: [messages],
    settings: Options,
-   description: "Holds back a message for a second look when it contains your email, phone number, bank or card number, or words you mark as private",
-   version: "1.0.0",
+   description: "Holds back a message for a second look when it contains an email address, PayPal account, phone number, bank or card number, or words you mark as private",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -497,12 +489,13 @@ mod tests {
 
    fn all() -> Cached {
       Cached {
-         email: true,
-         phone: true,
-         bank:  true,
-         card:  true,
-         ip:    true,
-         words: vec!["musterstraße".to_owned()],
+         email:  true,
+         paypal: true,
+         phone:  true,
+         bank:   true,
+         card:   true,
+         ip:     true,
+         words:  vec!["musterstraße".to_owned()],
       }
    }
 

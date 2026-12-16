@@ -1,6 +1,9 @@
 use std::{
    ffi::c_void,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    str::FromStr,
    sync::Arc,
 };
@@ -215,6 +218,7 @@ pub enum Decoration {
    MessageText,
    MemberName,
    AuthorName,
+   AuthorRole,
    ChannelStart,
    ChannelEnd,
    ServerTooltip,
@@ -590,8 +594,60 @@ pub struct ThemeInfo {
    pub author:      Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+   pub file:     PathBuf,
+   pub strength: f32,
+   pub blur:     f32,
+   pub zoom:     f32,
+   pub across:   f32,
+   pub down:     f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Surfaces {
+   pub gap:      f32,
+   pub round:    f32,
+   pub frame:    u32,
+   pub servers:  u32,
+   pub channels: u32,
+   pub chat:     u32,
+   pub members:  u32,
+   pub panel:    u32,
+   pub menus:    u32,
+   pub windows:  u32,
+   pub profile:  u32,
+   pub call:     u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrangement {
+   pub servers_right:  bool,
+   pub channels_right: bool,
+   pub members_left:   bool,
+   pub panel_on_top:   bool,
+   pub channels_width: f32,
+   pub surfaces:       Option<Surfaces>,
+   pub picture:        Option<Picture>,
+}
+
+impl Default for Arrangement {
+   fn default() -> Self {
+      Self {
+         servers_right:  false,
+         channels_right: false,
+         members_left:   false,
+         panel_on_top:   false,
+         channels_width: 1.0,
+         surfaces:       None,
+         picture:        None,
+      }
+   }
+}
+
 #[derive(Clone, Debug)]
 pub enum Look {
+   Arrangement(Arrangement),
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
@@ -920,6 +976,10 @@ pub trait Platform: Sync {
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn pick_picture(&self, _into: &Path) -> Result<Option<String>, LookError> {
       Err(LookError::NotOnThisPlatform)
    }
 

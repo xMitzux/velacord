@@ -22,11 +22,15 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
+const ICON: &[u8] = include_bytes!("velacord.ico");
+
 fn main() {
+   println!("cargo:rerun-if-changed=velacord.ico");
    winres::embed(
       winres::Kind::App,
       "velacord.exe",
       "Velacord launcher for Discord Phoenix",
       Some(MANIFEST),
+      Some(ICON),
    );
 }

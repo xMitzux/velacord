@@ -5,7 +5,7 @@
 **Plugins for Discord Phoenix, the new native Discord app.**
 
 [![Release](https://img.shields.io/github/v/release/xMitzux/velacord-releases?label=release&color=5865F2)](https://github.com/xMitzux/velacord-releases/releases/latest)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS-5865F2)](https://velacord.dev/#download)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20(experimental)-5865F2)](https://velacord.dev/#download)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/rpdjNWG8Wj)
 [![License](https://img.shields.io/badge/license-EUPL--1.2-5865F2)](LICENSE)
 
@@ -21,9 +21,10 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **403 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **404 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
-- **Privacy tools:** QuickBlur (blur anything on screen with one key), StreamProof, Hidden Chats, FakeLive and more.
+- **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
+- **Theme Studio:** your own colors, background picture and font, and you choose on which side the bars and lists go. Type /theme, every change shows right away. Your picture and your themes stay on your PC.
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins.
@@ -35,6 +36,9 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 |---|---|
 | Windows | Download the installer from [velacord.dev](https://velacord.dev/#download) |
 | macOS | `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh \| sh` |
+| Linux (experimental) | `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh \| sh` |
+
+Linux needs an x86-64 PC and the new Discord app. We tested it up to the login screen, not after signing in. The first start takes about half a minute until Discord's window shows up.
 
 All release files are on [velacord-releases](https://github.com/xMitzux/velacord-releases/releases/latest), together with what Velacord installs, where, and how to remove it.
 
@@ -53,7 +57,7 @@ Using any client mod is against Discord's Terms of Service. We have not heard of
 The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.
 
 **How do I uninstall it?**
-On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. Discord itself is not changed.
+On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. On macOS, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --uninstall`. On Linux, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh | sh -s -- --uninstall`. Discord itself is not changed.
 
 ## Building
 

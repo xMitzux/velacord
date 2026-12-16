@@ -35,6 +35,7 @@ crc32fast               = "1"
 ed25519-dalek           = { default-features = false, version = "2.2" }
 flub                    = "0.1"
 futures                 = { default-features = false, features = [ "async-await", "executor", "std" ], version = "0.3" }
+image                   = { default-features = false, features = [ "jpeg", "png", "webp" ], version = "0.25" }
 iced-x86                = { default-features = false, features = [
   "decoder",
   "instr_info",

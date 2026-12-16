@@ -6,5 +6,6 @@ fn main() {
       "phoenix.dll",
       "Velacord runtime for Discord Phoenix",
       None,
+      None,
    );
 }

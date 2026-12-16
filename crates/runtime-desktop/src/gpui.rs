@@ -908,6 +908,29 @@ pub struct Style {
 }
 
 impl Style {
+   pub fn over(ptr: *mut u8) -> Option<Self> {
+      Some(Self {
+         ptr,
+         at: &layout()?.style,
+      })
+   }
+
+   pub fn read(&self, field: usize) -> u8 {
+      if field < self.at.bytes {
+         unsafe { self.ptr.add(field).read() }
+      } else {
+         0
+      }
+   }
+
+   pub fn read_length(&self, field: usize) -> u64 {
+      if field + 8 <= self.at.bytes {
+         unsafe { self.ptr.add(field).cast::<u64>().read_unaligned() }
+      } else {
+         0
+      }
+   }
+
    fn put<T>(&self, field: usize, value: T) {
       if field + size_of::<T>() <= self.at.bytes {
          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
@@ -2091,6 +2114,7 @@ struct ImgSymbols {
    new:       ImgNew,
    into_any:  ImgIntoAnyFn,
    style_box: usize,
+   fit:       Option<usize>,
 }
 
 type RawImg = Scratch<{ layout::IMG_CAP }>;
@@ -2166,6 +2190,7 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
       new,
       into_any: unsafe { std::mem::transmute::<usize, ImgIntoAnyFn>(into_any) },
       style_box: found.style_box,
+      fit: found.fit,
    };
    let _ = IMG.set(symbols);
    log::info!("desktop gpui: resolved Img builders {found:x?}");
@@ -2205,8 +2230,39 @@ const fn shared_app() -> Option<*mut c_void> {
    None
 }
 
+pub fn image_behind(source: &str, opacity: f32) -> Option<RawAnyElement> {
+   const COVER: u8 = 2;
+   let fit = IMG.get()?.fit?;
+   let mut built = raw_image(source)?;
+   unsafe { built.as_mut_ptr().cast::<u8>().add(fit).write(COVER) };
+   image_done(built, |s| {
+      s.lengths(&s.at.size, W_FULL);
+      s.set(s.at.position, 1);
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.float(s.at.opacity, opacity);
+   })
+}
+
+pub fn color_behind(hsla: [f32; 4], inset: [f32; 4], round: f32) -> Option<RawAnyElement> {
+   let builder = Builder::new(SYMBOLS.get()?);
+   let mut div = builder.raw_div();
+   builder.style_div(&mut div, |s| {
+      s.set(s.at.position, 1);
+      for (side, inset) in s.at.inset.into_iter().zip(inset) {
+         s.length(side, gpui_px(inset));
+      }
+      s.lengths(&s.at.corner_radii, gpui_px(round));
+      s.solid_background(hsla);
+   });
+   div_any(div)
+}
+
 fn image_styled(source: &str, styled: impl FnOnce(&Style)) -> Option<RawAnyElement> {
-   let sym = SYMBOLS.get()?;
+   image_done(raw_image(source)?, styled)
+}
+
+fn raw_image(source: &str) -> Option<RawImg> {
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
    match img.new {
@@ -2219,6 +2275,12 @@ fn image_styled(source: &str, styled: impl FnOnce(&Style)) -> Option<RawAnyEleme
          unsafe { new(&raw mut built, source.as_ptr(), source.len(), app) }
       },
    };
+   Some(built)
+}
+
+fn image_done(mut built: RawImg, styled: impl FnOnce(&Style)) -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   let img = IMG.get()?;
    let style = unsafe {
       built
          .as_mut_ptr()
