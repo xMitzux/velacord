@@ -121,6 +121,7 @@ use phoenix_sigs::{
          MessageRow,
       },
       modal::{
+         Deferred,
          self,
          HitboxBehavior,
          Modal,
@@ -132,6 +133,10 @@ use phoenix_sigs::{
       rail_entries::{
          self,
          RailEntries,
+      },
+      rail_pill::{
+         self,
+         RailPill,
       },
       rows::{
          self,
@@ -279,8 +284,14 @@ pub static APP_BORROW: Locator<gpui::AppBorrow> =
 #[cfg(all(target_os = "linux", x86_desktop))]
 pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
    Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
+#[cfg(x86_desktop)]
+pub static FORGET_MEDIA: Locator<usize> = Locator::new("image::forget_media", |ix| {
+   locate::image::forget_media(ix, &APP_BORROW.get(ix)?)
+});
 pub static TEXT_FIELDS: Locator<TextFields> =
    Locator::new("fields::text_fields", |ix| fields::text_fields(ix));
+pub static DEFERRED: Locator<Deferred> =
+   Locator::new("modal::deferred", |ix| modal::deferred(ix));
 pub static ANIMATION_FRAME: Locator<usize> =
    Locator::new("modal::animation_frame", |ix| modal::animation_frame(ix));
 pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
@@ -379,6 +390,13 @@ pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::ite
 pub static RAIL_ENTRIES: Locator<RailEntries> = Locator::new("rail_entries::entries", |ix| {
    rail_entries::entries(ix, RAIL_ITEM.get(ix)?)
 });
+#[cfg(all(windows, x86_desktop))]
+pub static RAIL_TIPS: Locator<locate::rail::RailTips> = Locator::new("rail::tips", |ix| locate::rail::tips(ix));
+pub static RAIL_ZONE: Locator<usize> = Locator::new("rail::drop_zone", |ix| locate::rail::drop_zone(ix));
+pub static BLOB_MASK: Locator<locate::blob_mask::BlobMask> =
+   Locator::new("blob_mask::blob_mask", |ix| locate::blob_mask::blob_mask(ix));
+pub static RAIL_PILL: Locator<RailPill> =
+   Locator::new("rail_pill::pill", |ix| rail_pill::pill(ix));
 pub static DISMISS_STACK: Locator<DismissStack> =
    Locator::new("dismiss_stack::dismiss_stack", |ix| {
       dismiss_stack::dismiss_stack(ix)
@@ -389,6 +407,9 @@ pub static BODY_LAYOUT: Locator<BodyLayout> = Locator::new("body_layout::body_la
 });
 pub static SIDE_PANEL: Locator<SidePanel> = Locator::new("side_panel::side_panel", |ix| {
    side_panel::side_panel(ix, GPUI.get(ix)?.div_new)
+});
+pub static PAGE: Locator<usize> = Locator::new("side_panel::page", |ix| {
+   side_panel::page(ix, GPUI.get(ix)?.div_new)
 });
 pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
    Locator::new("channel::channel_sidebar", |ix| {
@@ -446,6 +467,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEW_NOTIFY,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &APP_BORROW,
+      #[cfg(x86_desktop)]
+      &FORGET_MEDIA,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
@@ -453,6 +476,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &DM_ROW,
       &MODAL,
       &HITBOX_BEHAVIOR,
+      &DEFERRED,
       #[cfg(target_os = "linux")]
       &PRIMARY_DISPLAY,
       #[cfg(target_os = "linux")]
@@ -493,6 +517,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &CHANNEL_SIDEBAR,
       &BODY_LAYOUT,
       &SIDE_PANEL,
+      &PAGE,
       &STREAM_QUALITY,
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]

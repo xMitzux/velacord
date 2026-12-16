@@ -133,7 +133,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Session Notifier | Asks Discord for your signed-in devices every 20 minutes by default. Saves their session IDs and the device kinds, without places, on this PC |
 | Shared By | Opens the link you click in your browser |
 | Shared Songs | Opens the link you click in your browser |
-| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Turn off Show hidden channels before you turn the plugin off. Sometimes asks Discord for a server's channel list again, but changes nothing there |
+| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
 | Silence Users | Saves the IDs of the people you silence with a right click on this PC. Nothing is sent anywhere |
 | Split Large Messages | Sends a long message as several messages in a row by itself |
 | Status History | Saves your friends' custom statuses on this PC |
@@ -144,7 +144,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Stranger Link Lock | Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere |
 | Stream History | Saves who streamed, where and when on this PC |
 | Stream Stats | Saves who watched your streams and for how long on this PC |
-| Theme Studio | Saves your themes and a copy of your background picture on this PC and sends nothing. Turn off other theme and font plugins first, the last one that changes something wins |
+| Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
 | Unsent Typing Log | Saves who typed to you in DMs without sending, on this PC |
 | User Messages Pronouns | Asks Discord for the profile of people whose messages you see, one every 1.5 seconds, to read their pronouns. Turn off Look up pronouns to stop this |

@@ -2,6 +2,32 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 12
+
+### Theme Studio: build your own layout
+- **Edit with the mouse:** open /theme and press "Edit with the mouse". Drag the title bar, server bar, channel list, member list, your panel, chat and message box where you want them. Dock them to an edge, put them in the middle, leave them floating or hide them, and pull the handles to change their size. Undo, Redo and Reset all are right there, and nothing is kept until you press Done.
+- **Server bar at the top or bottom:** it becomes a horizontal row. The mouse wheel scrolls it sideways, the white marks sit below the icons, and the search field can move into the bar. Icons can be round, bigger or smaller, with more or less space between them.
+- **Pictures:** one picture can run behind the whole window, title bar and server bar included. Each area can also have its own picture.
+- **Share it as a file:** "Save as file" writes your whole theme into one file, with your layout and your pictures. A friend opens it with "Open a file". The short code still works and holds the layout too, but no pictures.
+- **New design "Bottom Bar":** server bar at the bottom, your panel on top, made for your own picture.
+- **Every setting only changes itself:** change one color and the rest stays Discord's own. Move an area and your colors, pictures and sizes stay as they are. Picking another design changes the colors and keeps your layout, pictures and font. Only "Bottom Bar" brings its own server bar.
+- Themes and codes from Update 11 keep working. Theme Studio still sends nothing.
+
+### Fixed
+- **Show Hidden Channels:** the locked channels are gone right away when you turn the plugin off or remove it. Before, they stayed in the list.
+- **Forum posts:** with a Theme Studio design, messages no longer show through the bar at the top of the post.
+- **Velacord windows:** the bar at the top of a forum post no longer shows on top of them, and clicks no longer go through to it.
+- **Gradient themes:** your own color for menus, settings, profile card or calls only changes that part. The gradient stays everywhere else.
+- **Accent color and corners** now reach reactions and other parts inside messages too.
+- **Show Hidden Channels:** with two signed-in accounts, the channels of one account no longer end up in the other.
+
+### Known gaps
+- Update 12 was tested on Windows. The Mac and Linux versions are built from the same code, but nobody has tried the new layout there yet.
+- On Apple Silicon Macs and Linux, Discord keeps a background picture you replaced in memory until you restart it.
+- In a server bar at the top or bottom, the server name shows above the icon only on Windows.
+- On Macs, your accent color and corners don't reach reactions and other parts inside messages yet.
+- With a picture behind the chat, messages show through the bar at the top of a forum post.
+
 ## Security Sounds 1.0.3
 
 - The harsh beeps are now soft chimes.

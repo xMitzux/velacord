@@ -295,8 +295,11 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 
+const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+const OFN_HIDEREADONLY: u32 = 0x0000_0004;
 const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
 const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -777,8 +780,16 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-fn pick_path(pick: &Pick) -> Option<PathBuf> {
+fn file_dialog(pick: &Pick, save: Option<&str>) -> Option<PathBuf> {
    let mut file_buf = vec![0u16; 32_768];
+   for (slot, unit) in file_buf.iter_mut().zip(save.unwrap_or_default().encode_utf16().take(255)) {
+      *slot = unit;
+   }
+   let only_for = if save.is_some() {
+      OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY
+   } else {
+      OFN_FILEMUSTEXIST
+   };
    let patterns = pick.patterns();
    let filter: Vec<u16> = format!(
       "{} ({})\0{}\0All Files (*.*)\0*.*\0\0",
@@ -808,7 +819,7 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       n_max_file_title:    0,
       lpstr_initial_dir:   ptr::null(),
       lpstr_title:         title.as_ptr(),
-      flags:               OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | only_for,
       n_file_offset:       0,
       n_file_extension:    0,
       lpstr_def_ext:       def_ext.as_ptr(),
@@ -819,7 +830,14 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       dw_reserved:         0,
       flags_ex:            0,
    };
-   if unsafe { GetOpenFileNameW(&raw mut ofn) } == 0 {
+   let chosen = unsafe {
+      if save.is_some() {
+         GetSaveFileNameW(&raw mut ofn)
+      } else {
+         GetOpenFileNameW(&raw mut ofn)
+      }
+   };
+   if chosen == 0 {
       return None;
    }
    let nul = file_buf
@@ -1214,7 +1232,11 @@ impl DesktopHost for Host {
    }
 
    fn pick_path(pick: &Pick) -> Option<PathBuf> {
-      pick_path(pick)
+      file_dialog(pick, None)
+   }
+
+   fn save_path(pick: &Pick, name: &str) -> Option<PathBuf> {
+      file_dialog(pick, Some(name))
    }
 
    fn notify(title: &str, body: &str) {

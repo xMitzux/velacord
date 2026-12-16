@@ -71,7 +71,7 @@ struct Options {
    #[setting(
       key = "showHidden",
       title = "Show hidden channels",
-      description = "Turn this off before you turn the plugin off, so Discord hides those channels again",
+      description = "Turn this off to hide them again without turning the plugin off",
       default = true
    )]
    show_hidden: bool,
@@ -109,6 +109,7 @@ struct State {
    guards: Vec<Interceptor>,
    guilds: HashMap<u64, GuildInfo>,
    lost:   HashMap<u64, Vec<u64>>,
+   leaving: bool,
 }
 
 thread_local! {
@@ -629,19 +630,36 @@ fn lock_message(channel: u64) -> String {
    )
 }
 
-fn restore_all() -> usize {
+async fn restore_all(forget: bool) -> usize {
    let Some(me) = current_user() else {
       return 0;
    };
-   let mine = format!("{ORIGINAL_PREFIX}{me}:");
+   let Ok(rows) = sql("SELECT CAST(v AS TEXT) FROM channels".to_owned(), Vec::new()).await else {
+      write(Level::Warn, "show-hidden-channels: could not read the cached channels");
+      return 0;
+   };
    let mut restored = 0;
-   for key in storage::keys().into_iter().filter(|key| key.starts_with(&mine)) {
-      if let Some(json) = storage::get(&key) {
-         if enqueue(Event::ChannelUpdate.name(), &json).is_ok() {
-            restored += 1;
-         }
+   for row in &rows.rows {
+      let Some(Cell::Text(json)) = row.first() else {
+         continue;
+      };
+      let Some(channel) = Value::parse(json).filter(|channel| is_touched(channel, me)) else {
+         continue;
+      };
+      let Some(id) = id_of(channel.get("id")) else {
+         continue;
+      };
+      let key = original_key(me, id);
+      let Some(original) = storage::get(&key) else {
+         continue;
+      };
+      if enqueue(Event::ChannelUpdate.name(), &original).is_err() {
+         continue;
       }
-      storage::delete(&key);
+      restored += 1;
+      if forget {
+         storage::delete(&key);
+      }
    }
    restored
 }
@@ -652,10 +670,10 @@ struct ShowHiddenChannels;
    tags: Hook,
    settings: Options,
    grants: [rewrite, discord_write],
-   min_velacord: "2026.12.14.1606",
+   min_velacord: "2026.12.16.2030",
    description: "Shows the channels a server hides from you, marked with a lock, so you know they exist",
-   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Turn off Show hidden channels before you turn the plugin off. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.0.3",
+   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]
@@ -740,6 +758,9 @@ impl Plugin for ShowHiddenChannels {
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+      if STATE.with_borrow(|state| state.leaving) {
+         return Verdict::Keep;
+      }
       let options = Options::load();
       let json = payload.json();
       match tag {
@@ -798,8 +819,14 @@ impl Plugin for ShowHiddenChannels {
       if options.show_hidden {
          open_cached(&options).await;
       } else {
-         restore_all();
+         restore_all(true).await;
       }
+   }
+
+   async fn stopping() {
+      STATE.with_borrow_mut(|state| state.leaving = true);
+      let restored = restore_all(false).await;
+      write(Level::Info, &format!("show-hidden-channels: hid {restored} channels again before stopping"));
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
@@ -814,7 +841,7 @@ impl Plugin for ShowHiddenChannels {
             }
          },
          OptionsKey::ShowHidden => {
-            let restored = restore_all();
+            let restored = restore_all(true).await;
             if restored == 0 {
                toast("Hidden channels are hidden again");
             } else if restored == 1 {

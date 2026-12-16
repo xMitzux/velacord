@@ -219,6 +219,7 @@ pub struct Exports {
    gif:           Option<handlers::gif_handler::Guest>,
    voice:         Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
+   stopping:      Option<handlers::stopping_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
    composer:      Option<handlers::composer_handler::Guest>,
 }
@@ -257,6 +258,7 @@ impl Exports {
          gif:           optional!(gif_handler),
          voice:         optional!(voice_join_handler),
          account:       optional!(account_handler),
+         stopping:      optional!(stopping_handler),
          gateway_send:  optional!(gateway_send_handler),
          composer:      optional!(composer_handler),
       })
@@ -279,6 +281,8 @@ enum Lifecycle {
    Backoff { token: u64, traps: u32 },
    Failed(String),
 }
+
+const TIDY_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn token() -> u64 {
    static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -784,6 +788,7 @@ impl Host {
          return Err(crate::ToggleError::Unsupported);
       }
       if !enabled {
+         plugin.let_tidy_up();
          plugin.stop(Lifecycle::Off);
          return Ok(());
       }
@@ -902,6 +907,12 @@ impl Host {
       }
    }
 
+   pub fn let_tidy_up(&self, name: &str) {
+      if let Some(plugin) = self.plugin(name) {
+         plugin.let_tidy_up();
+      }
+   }
+
    pub fn set_setting(&self, name: &str, key: &str, value: Chosen) {
       let Some(plugin) = self.plugin(name) else {
          return;
@@ -981,6 +992,26 @@ impl Plugin {
          Lifecycle::Unsupported { requested } => requested,
          Lifecycle::Off => false,
          _ => true,
+      }
+   }
+
+   fn let_tidy_up(&self) {
+      let Some(session) = self.session().filter(|session| session.wants_to_tidy_up()) else {
+         return;
+      };
+      let (done, waiting) = std::sync::mpsc::channel::<()>();
+      session.run(Box::new(move |accessor, instance| {
+         Box::pin(async move {
+            let outcome = match instance.stopping.as_ref() {
+               Some(handler) => handler.call_stopping(accessor).await,
+               None => Ok(()),
+            };
+            drop(done);
+            outcome
+         })
+      }));
+      if waiting.recv_timeout(TIDY_UP_WAIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+         log::warn!("[{}] did not finish tidying up in time", self.shared.name);
       }
    }
 

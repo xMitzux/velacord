@@ -25,6 +25,11 @@ use crate::{
 pub const HOME: &[u8] = b"rail-home";
 pub const FOLDER: &[u8] = b"rail-folder";
 pub const LIST: &[u8] = b"rail-list";
+const TIP_SOURCE: &str = "tooltip_layer.rs";
+const TIP_SIDE: isize = 0x80;
+const TIP_BOUNDS: isize = 0x20;
+const TIP_ASKED: u64 = 0x160;
+const DRAG_SOURCE: &str = "rail/dnd.rs";
 const LIST_SOURCE: &str = "virtual_list/state.rs";
 const ENTRY_HEAD: usize = 64;
 const fn ctrl_tail(isa: Isa) -> isize {
@@ -37,6 +42,47 @@ pub struct List {
    pub field:     isize,
    pub borrow:    isize,
    pub remeasure: usize,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RailTips {
+   pub shown: usize,
+   pub moved: usize,
+}
+
+pub fn tips(ix: &Index<'_>) -> Found<RailTips> {
+   let asks = ix
+      .source(TIP_SOURCE)
+      .iter()
+      .filter(|func| {
+         let touched = func
+            .steps()
+            .iter()
+            .flat_map(|step| accesses(ix, step))
+            .map(|access| (access.base, access.offset, access.size))
+            .collect::<Vec<_>>();
+         touched.iter().any(|&(base, offset, size)| {
+            (offset, size) == (TIP_SIDE, 1)
+               && touched.contains(&(base, TIP_SIDE + 1, 1))
+               && touched.contains(&(base, TIP_BOUNDS, 4))
+         })
+      })
+      .map(|func| {
+         let whole = func.steps().iter().any(|step| matches!(step.op, Op::Imm { value: TIP_ASKED, .. }));
+         (func.start, whole)
+      })
+      .collect::<Vec<_>>();
+   let pick = |name: &str, whole: bool| {
+      let starts = asks.iter().filter(|ask| ask.1 == whole).map(|ask| ask.0).collect::<Vec<_>>();
+      one(name, &starts)
+   };
+   let found = RailTips {
+      shown: pick("the tooltip layer's show", true)?,
+      moved: pick("the tooltip layer's move", false)?,
+   };
+   crate::locate::entry_hookable(ix, found.shown)?;
+   crate::locate::entry_hookable(ix, found.moved)?;
+   Ok(found)
 }
 
 pub fn item(ix: &Index<'_>) -> Found<usize> {
@@ -61,6 +107,29 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
    }
    crate::locate::entry_hookable(ix, home)?;
    Ok(home)
+}
+
+pub fn drop_zone(ix: &Index<'_>) -> Found<usize> {
+   let starts = |funcs: Vec<usize>| {
+      let mut funcs = funcs;
+      funcs.sort_unstable();
+      funcs.dedup();
+      funcs
+   };
+   let only = |func: usize| starts(ix.func(func).map_or_else(|_| Vec::new(), |func| func.callers().iter().map(|f| f.start).collect()));
+   let drag = starts(ix.source(DRAG_SOURCE).iter().map(|func| func.start).collect());
+   let found = drag
+      .iter()
+      .copied()
+      .filter(|&zone| {
+         let shown = ix.func(zone).map_or_else(|_| Vec::new(), |func| func.calls());
+         only(zone).len() >= 2
+            && shown.iter().any(|&mark| drag.contains(&mark) && only(mark) == [zone])
+      })
+      .collect::<Vec<_>>();
+   let zone = one("the server list's drop zone", &found)?;
+   crate::locate::entry_hookable(ix, zone)?;
+   Ok(zone)
 }
 
 fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {

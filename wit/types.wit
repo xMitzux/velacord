@@ -36,6 +36,10 @@ interface account-handler {
    switched: async func(user: snowflake);
 }
 
+interface stopping-handler {
+   stopping: async func();
+}
+
 interface log {
    enum level { debug, info, warn, error }
 

@@ -179,15 +179,13 @@ impl DesktopHost for Host {
 
    fn pick_path(pick: &Pick) -> Option<PathBuf> {
       let (title, extensions) = (pick.title, pick.extensions);
-      if unsafe { pthread_main_np() } != 0 {
-         return unsafe { open_panel(title, extensions) };
-      }
-      let (tx, rx) = mpsc::channel();
-      on_main(move || {
-         let picked = unsafe { open_panel(title, extensions) };
-         let _ = tx.send(picked);
-      });
-      rx.recv().ok().flatten()
+      on_main_thread(move || unsafe { open_panel(title, extensions) })
+   }
+
+   fn save_path(pick: &Pick, name: &str) -> Option<PathBuf> {
+      let (title, extensions) = (pick.title, pick.extensions);
+      let name = name.to_owned();
+      on_main_thread(move || unsafe { save_panel(title, &name, extensions) })
    }
 
    fn notify(title: &str, body: &str) {
@@ -279,8 +277,35 @@ unsafe fn write_pasteboard(text: &str) -> bool {
    }
 }
 
+fn on_main_thread(ask: impl FnOnce() -> Option<PathBuf> + Send + 'static) -> Option<PathBuf> {
+   if unsafe { pthread_main_np() } != 0 {
+      return ask();
+   }
+   let (tx, rx) = mpsc::channel();
+   on_main(move || {
+      let picked = ask();
+      let _ = tx.send(picked);
+   });
+   rx.recv().ok().flatten()
+}
+
+unsafe fn save_panel(title: &str, name: &str, extensions: &[&str]) -> Option<PathBuf> {
+   unsafe {
+      let cls = class(c"NSSavePanel");
+      if cls.is_null() {
+         return None;
+      }
+      let panel = send(cls, sel(c"savePanel"));
+      if panel.is_null() {
+         return None;
+      }
+      send_id(panel, sel(c"setTitle:"), ns_string(title));
+      send_id(panel, sel(c"setNameFieldStringValue:"), ns_string(name));
+      chosen_in(panel, extensions)
+   }
+}
+
 unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
-   const MODAL_OK: isize = 1;
    unsafe {
       let cls = class(c"NSOpenPanel");
       if cls.is_null() {
@@ -294,6 +319,13 @@ unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
+      chosen_in(panel, extensions)
+   }
+}
+
+unsafe fn chosen_in(panel: Id, extensions: &[&str]) -> Option<PathBuf> {
+   const MODAL_OK: isize = 1;
+   unsafe {
       let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() && !extensions.is_empty() {
          for ext in extensions {

@@ -3,6 +3,8 @@
 mod accessories;
 mod arrange;
 mod picture;
+#[cfg(x86_desktop)]
+mod picture_cache;
 #[cfg(windows)]
 mod audio;
 mod avatar_viewer;
@@ -30,6 +32,7 @@ mod composer;
 mod config;
 mod context_menu;
 mod counts;
+mod design_file;
 mod desk;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod composer_keys;
@@ -70,6 +73,8 @@ mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
 mod located;
+mod layout;
+mod layout_edit;
 mod looks;
 pub mod mana_theme;
 mod managed;
@@ -437,6 +442,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    modal::install_redraw(&ix);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("targeted_redraw", || redraw::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("picture_memory", || picture_cache::install(&ix));
    modal::install(&image, &ix);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
@@ -1290,6 +1297,16 @@ impl Platform for Desktop {
             looks::arrange(owner, arrangement);
             Ok(())
          },
+         Look::ServerBar(bar) => {
+            looks::set_server_bar(owner, bar)
+               .then_some(())
+               .ok_or(LookError::NotOnThisPlatform)
+         },
+         Look::Layout(pieces) => {
+            looks::set_layout(owner, pieces)
+               .then_some(())
+               .ok_or(LookError::NotOnThisPlatform)
+         },
          Look::Fonts { main, mono } => {
             if !gpui_font::is_supported() {
                return Err(LookError::NotOnThisPlatform);
@@ -1308,6 +1325,18 @@ impl Platform for Desktop {
       let dir = looks::themes_dir();
       std::thread::spawn(move || gpui_theme::open_dir(&dir));
       Ok(())
+   }
+
+   fn edit_layout(&self, pieces: &[phoenix_runtime::ScreenPiece]) -> Result<Option<Vec<phoenix_runtime::ScreenPiece>>, LookError> {
+      layout_edit::edit(pieces).map_err(LookError::Failed)
+   }
+
+   fn export_design(&self, from: &Path, name: &str, design: &str, pictures: &[String]) -> Result<bool, LookError> {
+      design_file::export(from, name, design, pictures).map_err(LookError::Failed)
+   }
+
+   fn import_design(&self, into: &Path) -> Result<Option<phoenix_runtime::ImportedDesign>, LookError> {
+      design_file::import(into).map_err(LookError::Failed)
    }
 
    fn pick_picture(&self, into: &Path) -> Result<Option<String>, LookError> {
@@ -1518,6 +1547,10 @@ impl Platform for Desktop {
 
    fn gateway(&self, store: *mut c_void) {
       unsafe { staff::apply(store) };
+   }
+
+   fn store_owner(&self, store: *mut c_void, accounts: &[u64]) -> Option<u64> {
+      unsafe { staff::owner(store, accounts) }
    }
 
    #[cfg(windows)]

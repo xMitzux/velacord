@@ -17,15 +17,60 @@ const BOUNDS: usize = 8;
 const MASK: usize = 24;
 const KIND: usize = 40;
 const COLOR: usize = 48;
+const FADE: [usize; 2] = [68, 88];
+const FADING: u32 = 1;
+const BORDER: usize = 112;
+const BRAND: u32 = 0xFF58_65F2;
 const SAME: f32 = 0.002;
 const TITLE_BAR: f32 = 0.1;
 const STAGE: [f32; 2] = [0.4, 0.25];
+const MOST_OF: [f32; 2] = [0.6, 0.3];
+const BACKING: f32 = 254.0 / 255.0;
 
 pub fn card_mark(profile: u32) -> u32 {
    profile & RGB | NEARLY_SOLID
 }
 
+#[derive(Clone, Copy, Default)]
+struct Backgrounds {
+   pages: [u32; 3],
+   cards: [u32; 2],
+}
+
+fn solid<const N: usize>(colors: [u32; N]) -> [Option<[f32; 4]>; N] {
+   colors.map(|color| (color >= SOLID).then(|| argb_to_hsla(color)))
+}
+
+fn one_of(colors: &[Option<[f32; 4]>], color: [f32; 4]) -> bool {
+   colors.iter().flatten().any(|known| same(color, *known))
+}
+
+fn fade(quad: &mut [u8], start: usize, pages: &[Option<[f32; 4]>], own: [f32; 4], save: &mut impl FnMut(usize, [f32; 4])) {
+   for at in FADE {
+      let color = read4(quad, at);
+      if one_of(pages, [color[0], color[1], color[2], 1.0]) {
+         save(start + at, color);
+         write4(quad, at, [own[0], own[1], own[2], color[3]]);
+      }
+   }
+}
+
 pub(super) fn fill(quads: &mut [u8], surfaces: &Surfaces, save: &mut impl FnMut(usize, [f32; 4])) {
+   let backgrounds = Backgrounds {
+      pages: crate::mana_theme::page_colors(),
+      cards: crate::mana_theme::card_colors(),
+   };
+   recolor(quads, surfaces, backgrounds, save);
+}
+
+fn recolor(
+   quads: &mut [u8],
+   surfaces: &Surfaces,
+   backgrounds: Backgrounds,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) {
+   let pages = solid(if surfaces.windows == 0 { [0; 3] } else { backgrounds.pages });
+   let cards = solid(if surfaces.profile == 0 { [0; 2] } else { backgrounds.cards });
    let faint = argb_to_hsla(surfaces.windows & RGB | FAINT);
    let frame = argb_to_hsla(surfaces.frame);
    let panel = argb_to_hsla(surfaces.panel);
@@ -38,26 +83,34 @@ pub(super) fn fill(quads: &mut [u8], surfaces: &Surfaces, save: &mut impl FnMut(
       .map(|quad| read4(quad, MASK))
       .fold([0.0_f32; 2], |[wide, tall], [x, y, w, h]| [wide.max(x + w), tall.max(y + h)]);
    let mark = argb_to_hsla(card_mark(surfaces.profile));
+   let page = argb_to_hsla(card_mark(surfaces.chat));
    let mut in_window = false;
    let mut card = None;
    for (index, quad) in quads.chunks_exact_mut(QUAD_SIZE).enumerate() {
       if quad[KIND..KIND + 4] != [0; 4] {
+         if in_window && surfaces.panel == 0 && quad[KIND..KIND + 4] == FADING.to_ne_bytes() {
+            fade(quad, index * QUAD_SIZE, &pages, windows, save);
+         }
          continue;
       }
       let color = read4(quad, COLOR);
       let bounds = read4(quad, BOUNDS);
       let inside = card.is_some_and(|card| holds(card, bounds));
-      let [hue, saturation, lightness, alpha] = if inside && same(color, menus) {
+      let [hue, saturation, lightness, alpha] = if inside && (surfaces.menus != 0 && same(color, menus) || one_of(&cards, color)) {
          profile
-      } else if is_stage(bounds, color, size) {
+      } else if surfaces.call != 0 && is_stage(bounds, color, size) {
          call
-      } else if in_window && is_faint(color, faint) {
+      } else if in_window && surfaces.windows != 0 && is_faint(color, faint) {
          let [hue, saturation, lightness, _] = windows;
          [hue, saturation, lightness, (color[3] / faint[3]).min(1.0)]
-      } else if in_window && same(color, panel) {
+      } else if in_window && surfaces.windows != 0 && surfaces.chat != 0 && same(color, page) {
+         windows
+      } else if in_window && surfaces.windows != 0 && surfaces.panel != 0 && same(color, panel) {
+         windows
+      } else if in_window && one_of(&pages, color) {
          windows
       } else {
-         if same(color, mark) {
+         if surfaces.profile != 0 && same(color, mark) {
             card = Some(bounds);
          }
          in_window = in_window || dims(bounds, color, size) && !same(color, frame);
@@ -66,6 +119,73 @@ pub(super) fn fill(quads: &mut [u8], surfaces: &Surfaces, save: &mut impl FnMut(
       save(index * QUAD_SIZE + COLOR, color);
       write4(quad, COLOR, [hue, saturation, lightness, alpha]);
    }
+}
+
+pub(super) fn tint(
+   quads: &mut [u8],
+   accent: Option<u32>,
+   areas: &[([f32; 4], u32)],
+   window: f32,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) {
+   let wide = quads
+      .chunks_exact(QUAD_SIZE)
+      .map(|quad| read4(quad, MASK))
+      .fold(0.0_f32, |wide, [x, _, w, _]| wide.max(x + w));
+   let scale = wide / window.max(1.0);
+   let brand = argb_to_hsla(BRAND);
+   let accent = accent.map(argb_to_hsla);
+   for (index, quad) in quads.chunks_exact_mut(QUAD_SIZE).enumerate() {
+      let start = index * QUAD_SIZE;
+      if let Some([hue, saturation, lightness, _]) = accent {
+         for at in [COLOR, BORDER] {
+            let color = read4(quad, at);
+            if color[3] > 0.0 && same([color[0], color[1], color[2], 1.0], brand) {
+               save(start + at, color);
+               write4(quad, at, [hue, saturation, lightness, color[3]]);
+            }
+         }
+      }
+      let color = read4(quad, COLOR);
+      let bounds = seen(read4(quad, BOUNDS), read4(quad, MASK));
+      let own = areas.iter().find(|(area, _)| covers(area.map(|side| side * scale), bounds));
+      if let Some((_, own)) = own
+         && (color[3] > 0.0 || quad[KIND..KIND + 4] != [0; 4])
+      {
+         save(start + KIND, read4(quad, KIND));
+         save(start + COLOR, color);
+         quad[KIND..KIND + 4].fill(0);
+         write4(quad, COLOR, argb_to_hsla(*own));
+      }
+   }
+}
+
+fn covers(area: [f32; 4], bounds: [f32; 4]) -> bool {
+   holds(area, bounds) && bounds[2] >= area[2] * MOST_OF[0] && bounds[3] >= area[3] * MOST_OF[1]
+}
+
+pub(super) fn uncover(quads: &mut [u8], areas: &[[f32; 4]], window: f32, save: &mut impl FnMut(usize, [f32; 4])) {
+   let wide = quads
+      .chunks_exact(QUAD_SIZE)
+      .map(|quad| read4(quad, MASK))
+      .fold(0.0_f32, |wide, [x, _, w, _]| wide.max(x + w));
+   let scale = wide / window.max(1.0);
+   for (index, quad) in quads.chunks_exact_mut(QUAD_SIZE).enumerate() {
+      let color = read4(quad, COLOR);
+      if quad[KIND..KIND + 4] != [0; 4] || color[3] <= 0.0 || (color[3] - BACKING).abs() < SAME / 2.0 {
+         continue;
+      }
+      let bounds = seen(read4(quad, BOUNDS), read4(quad, MASK));
+      if areas.iter().any(|area| covers(area.map(|side| side * scale), bounds)) {
+         save(index * QUAD_SIZE + COLOR, color);
+         write4(quad, COLOR, [color[0], color[1], color[2], 0.0]);
+      }
+   }
+}
+
+fn seen([x, y, w, h]: [f32; 4], [left, top, wide, tall]: [f32; 4]) -> [f32; 4] {
+   let (near, high) = (x.max(left), y.max(top));
+   [near, high, (x + w).min(left + wide) - near, (y + h).min(top + tall) - high]
 }
 
 fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
@@ -126,10 +246,14 @@ mod tests {
    }
 
    fn filled(quads: &[[u8; QUAD_SIZE]]) -> Vec<[f32; 4]> {
+      filled_with(&LOOK, Backgrounds::default(), quads)
+   }
+
+   fn filled_with(look: &Surfaces, backgrounds: Backgrounds, quads: &[[u8; QUAD_SIZE]]) -> Vec<[f32; 4]> {
       let mut all = quads.concat();
       let before = all.clone();
       let mut saved = Vec::new();
-      fill(&mut all, &LOOK, &mut |at, color| saved.push((at, color)));
+      recolor(&mut all, look, backgrounds, &mut |at, color| saved.push((at, color)));
       let colors = all.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect();
       for (at, color) in saved {
          write4(&mut all, at, color);
@@ -155,6 +279,157 @@ mod tests {
       let windows = argb_to_hsla(LOOK.windows);
       let expected = [argb_to_hsla(LOOK.frame), faint, panel, dim, windows, windows, [0.1, 0.5, 0.5, 1.0]];
       assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+   }
+
+   const NOTHING: Surfaces = Surfaces {
+      gap:      0.0,
+      round:    0.0,
+      frame:    0,
+      servers:  0,
+      channels: 0,
+      chat:     0,
+      members:  0,
+      panel:    0,
+      menus:    0,
+      windows:  0,
+      profile:  0,
+      call:     0,
+   };
+   const USUAL: Backgrounds = Backgrounds {
+      pages: [0xFF10_1011, 0xFF14_1417, 0xFF18_181A],
+      cards: [0xFF1A_1A1D, 0xFF1C_1C1F],
+   };
+
+   #[test]
+   fn an_own_window_color_stays_in_the_window() {
+      let dim = [0.0, 0.0, 0.0, 0.8];
+      let menu = argb_to_hsla(USUAL.cards[0]);
+      let [first, second, third] = USUAL.pages.map(argb_to_hsla);
+      let quads = [
+         quad([300.0, 32.0, 700.0, 768.0], second),
+         quad(INSIDE, third),
+         quad(WHOLE, dim),
+         quad([49.0, 41.0, 250.0, 700.0], second),
+         quad([299.0, 41.0, 600.0, 700.0], third),
+         quad(INSIDE, first),
+         quad(INSIDE, menu),
+      ];
+      let look = Surfaces { windows: 0xFF10_3040, ..NOTHING };
+      let own = argb_to_hsla(look.windows);
+      let colors = filled_with(&look, USUAL, &quads);
+      let expected = [second, third, dim, own, own, own, menu];
+      assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+      for look in [Surfaces { menus: 0xFF10_3040, ..NOTHING }, Surfaces { call: 0xFF10_3040, ..NOTHING }, NOTHING] {
+         let colors = filled_with(&look, USUAL, &quads);
+         let expected = [second, third, dim, second, third, first, menu];
+         assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+      }
+   }
+
+   #[test]
+   fn fading_edges_in_the_window_follow_its_color() {
+      let dim = [0.0, 0.0, 0.0, 0.8];
+      let page = argb_to_hsla(USUAL.pages[1]);
+      let clear = [page[0], page[1], page[2], 0.0];
+      let other = [0.1, 0.5, 0.5, 1.0];
+      let faded = |from, to| {
+         let mut quad = quad(INSIDE, [0.0; 4]);
+         quad[KIND..KIND + 4].copy_from_slice(&FADING.to_ne_bytes());
+         write4(&mut quad, FADE[0], from);
+         write4(&mut quad, FADE[1], to);
+         quad
+      };
+      let stops = |look: &Surfaces| {
+         let mut all = [faded(page, clear), quad(WHOLE, dim), faded(page, clear), faded(other, page)].concat();
+         let before = all.clone();
+         let mut saved = Vec::new();
+         recolor(&mut all, look, USUAL, &mut |at, color| saved.push((at, color)));
+         let found = [0, 2, 3].map(|index| FADE.map(|at| read4(&all[index * QUAD_SIZE..], at)));
+         for (at, color) in saved {
+            write4(&mut all, at, color);
+         }
+         assert_eq!(all, before);
+         found
+      };
+      let look = Surfaces { windows: 0xFF10_3040, ..NOTHING };
+      let own = argb_to_hsla(look.windows);
+      let [hue, saturation, lightness, _] = own;
+      assert_eq!(stops(&look), [[page, clear], [own, [hue, saturation, lightness, 0.0]], [other, own]]);
+      let usual = [[page, clear], [page, clear], [other, page]];
+      assert_eq!(stops(&NOTHING), usual);
+      assert_eq!(stops(&Surfaces { panel: 0xFF1B_0E11, ..look }), usual);
+   }
+
+   #[test]
+   fn an_own_card_color_stays_in_the_card() {
+      let look = Surfaces { profile: 0xFF10_3040, ..NOTHING };
+      let menu = argb_to_hsla(USUAL.cards[0]);
+      let page = argb_to_hsla(USUAL.pages[1]);
+      let mark = argb_to_hsla(card_mark(look.profile));
+      let colors = filled_with(&look, USUAL, &[
+         quad(INSIDE, menu),
+         quad([50.0, 50.0, 300.0, 400.0], mark),
+         quad([51.0, 51.0, 298.0, 398.0], menu),
+         quad([100.0, 300.0, 50.0, 50.0], page),
+         quad([500.0, 300.0, 50.0, 50.0], menu),
+      ]);
+      let expected = [menu, mark, argb_to_hsla(look.profile), page, menu];
+      assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+   }
+
+   #[test]
+   fn an_own_call_color_stays_in_the_call() {
+      let look = Surfaces { call: 0xFF10_3040, ..NOTHING };
+      let black = [0.0, 0.0, 0.0, 1.0];
+      let page = argb_to_hsla(USUAL.pages[1]);
+      let menu = argb_to_hsla(USUAL.cards[0]);
+      let colors = filled_with(&look, USUAL, &[
+         quad(WHOLE, page),
+         quad([300.0, 32.0, 700.0, 768.0], black),
+         quad(INSIDE, black),
+         quad(INSIDE, menu),
+      ]);
+      let expected = [page, argb_to_hsla(look.call), black, menu];
+      assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+   }
+
+   #[test]
+   fn a_full_design_does_not_need_the_usual_colors() {
+      let dim = [0.0, 0.0, 0.0, 0.8];
+      let look = Surfaces { chat: 0xFF12_0A0C, panel: 0xFF1B_0E11, ..LOOK };
+      let backgrounds = Backgrounds {
+         pages: [look.windows & RGB | FAINT, look.chat & RGB | NEARLY_SOLID, look.panel],
+         cards: [look.menus; 2],
+      };
+      let quads = [
+         quad(INSIDE, argb_to_hsla(look.panel)),
+         quad(WHOLE, dim),
+         quad(INSIDE, argb_to_hsla(look.windows & RGB | FAINT)),
+         quad(INSIDE, argb_to_hsla(look.chat & RGB | NEARLY_SOLID)),
+         quad(INSIDE, argb_to_hsla(look.panel)),
+         quad(INSIDE, argb_to_hsla(look.menus)),
+         quad([50.0, 50.0, 300.0, 400.0], argb_to_hsla(card_mark(look.profile))),
+         quad([51.0, 51.0, 298.0, 398.0], argb_to_hsla(look.menus)),
+      ];
+      let before = filled_with(&look, Backgrounds::default(), &quads);
+      assert_eq!(filled_with(&look, backgrounds, &quads), before);
+   }
+
+   #[test]
+   fn only_the_backgrounds_over_a_picture_vanish() {
+      let solid = [0.5, 0.5, 0.5, 1.0];
+      let backing = [0.5, 0.5, 0.5, BACKING];
+      let area = [0.0, 100.0, 300.0, 400.0];
+      let mut all = [
+         quad(WHOLE, solid),
+         quad(area, solid),
+         quad(area, backing),
+         quad([10.0, 120.0, 280.0, 40.0], solid),
+      ]
+      .concat();
+      uncover(&mut all, &[[0.0, 50.0, 150.0, 200.0]], 500.0, &mut |_, _| {});
+      let left = all.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)[3]).collect::<Vec<_>>();
+      assert_eq!(left, [1.0, 0.0, BACKING, 1.0]);
    }
 
    #[test]

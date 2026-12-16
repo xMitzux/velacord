@@ -125,6 +125,16 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
 }
 
 #[must_use]
+pub fn accounts(files: &Path) -> Vec<u64> {
+   fs::read_dir(files.join("store"))
+      .into_iter()
+      .flatten()
+      .filter_map(Result::ok)
+      .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+      .collect()
+}
+
+#[must_use]
 pub fn main_account(files: &Path) -> Option<String> {
    #[derive(serde::Deserialize)]
    struct Prefs {

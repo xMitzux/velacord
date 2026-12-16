@@ -182,6 +182,37 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
    }
 }
 
+pub fn listen_moves(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
+   let (Some(edges), Some(interactivity)) = (EDGES.get(), crate::modal::interactivity(div)) else {
+      return false;
+   };
+   unsafe {
+      crate::modal::push_listener(
+         edges.moves.push,
+         interactivity.add(edges.moves.listeners).cast::<c_void>(),
+         data,
+         vtbl,
+      );
+   }
+   true
+}
+
+pub unsafe fn moved(event: *const u8) -> Option<([f32; 2], bool)> {
+   let edges = EDGES.get()?;
+   if event.is_null() {
+      return None;
+   }
+   unsafe {
+      Some((
+         event
+            .add(edges.moves.position)
+            .cast::<[f32; 2]>()
+            .read_unaligned(),
+         event.add(edges.moves.pressed_button).read() == edges.left,
+      ))
+   }
+}
+
 unsafe fn on_move(
    data: *const Edge,
    event: *const u8,

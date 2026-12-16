@@ -266,6 +266,60 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
    })
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Deferred {
+   pub into_any: usize,
+   pub priority: usize,
+}
+
+pub fn deferred(ix: &Index<'_>) -> Found<Deferred> {
+   const TOP_BAND: u64 = 0x5000_0000;
+   const REACH: usize = 60;
+   let child = ix.isa.slot_arg(0).ok_or("no argument registers")?;
+   let mut found = BTreeSet::new();
+   for func in ix.literal(b"overlay-dialog").iter() {
+      let steps = func.steps();
+      for (at, step) in steps.iter().enumerate() {
+         let Op::Imm {
+            reg: band,
+            value: TOP_BAND,
+         } = step.op
+         else {
+            continue;
+         };
+         let (mut priority, mut element) = (None, None);
+         for step in steps[at + 1..].iter().take(REACH) {
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(value),
+                  base,
+                  offset,
+                  size: 8,
+               } if value == band => priority = Some((base, offset)),
+               Op::Offset { reg, base, offset } if reg == child => element = Some((base, offset)),
+               Op::Move { dst, src } if dst == child => element = Some((src, 0)),
+               Op::Call(target) => {
+                  if let (Some((base, at)), Some((from, start))) = (priority, element)
+                     && base == from
+                     && let Ok(priority) = usize::try_from(at - start)
+                  {
+                     found.insert((target, priority));
+                  }
+                  break;
+               },
+               _ => {},
+            }
+         }
+      }
+   }
+   let found = found.into_iter().collect::<Vec<_>>();
+   let (into_any, priority) = one("deferred element", &found)?;
+   if priority != layout::ANY_ELEMENT {
+      return Err(format!("deferred element keeps its priority at {priority:#x}"));
+   }
+   Ok(Deferred { into_any, priority })
+}
+
 pub fn dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Dismiss> {
    let backdrop =
       |outlined| overlay_draw(ix).and_then(|draw| backdrop_dismiss(ix, &draw, div, outlined));

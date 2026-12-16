@@ -400,6 +400,7 @@ enum Snapshot {
 type RawModal = Scratch<{ layout::SCRATCH_CAP }>;
 type RawTextInput = Scratch<{ layout::SCRATCH_CAP }>;
 type RawTextArea = Scratch<{ layout::SCRATCH_CAP }>;
+type RawDeferred = Scratch<0x40>;
 type RawScaleFade = Scratch<{ layout::SCALE_FADE_CAP }>;
 
 #[repr(C, align(8))]
@@ -516,6 +517,17 @@ struct ScaleFadeSymbols {
    layout:     ScaleFadeLayout,
 }
 
+type DeferredIntoAnyFn = unsafe extern "C" fn(
+   *mut RawAnyElement,
+   *mut RawDeferred,
+   *const c_void,
+) -> *mut RawAnyElement;
+
+struct DeferredSymbols {
+   into_any: DeferredIntoAnyFn,
+   priority: usize,
+}
+
 struct ModalSymbols {
    vec_push_any:        VecPush,
    modal_new:           ModalNewFn,
@@ -586,6 +598,7 @@ const SETTINGS_RECENT_MS: u64 = 500;
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
 static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
+static DEFERRED_SYM: OnceLock<DeferredSymbols> = OnceLock::new();
 static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
 static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
 static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
@@ -596,6 +609,8 @@ static PRESS_IN_CARD: AtomicBool = AtomicBool::new(false);
 static WINDOW_VAL_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static HITBOX_BEHAVIOR: AtomicUsize = AtomicUsize::new(0);
 const BLOCK_MOUSE: u8 = 1;
+
+const ABOVE_PAGE: usize = 0x3FF;
 
 const MODAL_SCALE_FROM: f32 = 0.90;
 const OPEN_STIFFNESS: f32 = 1000.0;
@@ -1163,7 +1178,11 @@ pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
 
 unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
-   let _ = std::panic::catch_unwind(close_active);
+   let _ = std::panic::catch_unwind(|| {
+      if !crate::layout_edit::escape() {
+         close_active();
+      }
+   });
 }
 
 fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
@@ -1188,6 +1207,12 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
    };
    config.put(slot * size_of::<usize>(), ptr::from_ref(stack.ours));
    unsafe { (stack.register)(config.as_mut_ptr(), window, app) };
+}
+
+pub fn register_escape(window: *mut c_void, app: *mut c_void) {
+   if !window.is_null() && !app.is_null() {
+      register_dismiss("velacord-layout", window, app);
+   }
 }
 
 pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
@@ -2081,6 +2106,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       },
    };
    let _ = MODAL_SYM.set(modal_sym);
+   install_deferred(ix);
 
    match crate::located::TEXT_FIELDS.get(ix) {
       Ok(tf) => {
@@ -2188,6 +2214,21 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       found.vec_push_any,
       found.layout,
    );
+}
+
+fn install_deferred(ix: &LazyIndex<'_>) {
+   let found = crate::located::DEFERRED
+      .get(ix)
+      .and_then(|found| Ok((sret_wrap(found.into_any)?, found.priority)));
+   match found {
+      Ok((into_any, priority)) => {
+         let _ = DEFERRED_SYM.set(DeferredSymbols {
+            into_any: unsafe { std::mem::transmute::<usize, DeferredIntoAnyFn>(into_any) },
+            priority,
+         });
+      },
+      Err(err) => log::warn!("desktop modal: {err}, raised parts of a page cover Velacord windows"),
+   }
 }
 
 fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
@@ -2566,6 +2607,9 @@ unsafe extern "C" fn overlay_render_detour(
                push_overlay(sret, notices);
             }
          });
+         if let Ok(Some(layer)) = std::panic::catch_unwind(|| crate::layout_edit::overlay(window, app)) {
+            push_overlay(sret, layer);
+         }
       }
    });
    out
@@ -2581,6 +2625,20 @@ const fn holds_vec(sret: *const RawVecAny) -> bool {
    vec.len <= vec.cap && vec.cap <= 1 << 16 && (vec.cap == 0 || !vec.ptr.is_null())
 }
 
+fn raised(child: RawAnyElement) -> RawAnyElement {
+   let (Some(deferred), Some(caller)) = (DEFERRED_SYM.get(), gpui::caller_loc()) else {
+      return child;
+   };
+   let mut raw = RawDeferred::zeroed();
+   raw.put(0, child);
+   raw.put(deferred.priority, ABOVE_PAGE);
+   let mut out = MaybeUninit::<RawAnyElement>::uninit();
+   unsafe {
+      (deferred.into_any)(out.as_mut_ptr(), &raw mut raw, caller);
+      out.assume_init()
+   }
+}
+
 fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
    let Some(msym) = MODAL_SYM.get() else {
       return;
@@ -2588,7 +2646,7 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    gpui::write_any(div, any.as_mut_ptr());
    unsafe {
-      let mut any = any.assume_init();
+      let mut any = raised(any.assume_init());
       match msym.vec_push_any {
          VecPush::Call(push) => {
             std::mem::transmute::<usize, VecPushAnyFn>(push)(sret, &raw mut any);
@@ -2596,6 +2654,10 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
          VecPush::Grow(grow) => grow_push(sret.cast::<c_void>(), grow, any),
       }
    }
+}
+
+pub fn settings_drawn_after(ms: u64) -> bool {
+   SETTINGS_AT.load(Ordering::Acquire) > ms
 }
 
 fn settings_drawn_recently() -> bool {
@@ -2981,6 +3043,17 @@ const fn js_color(kind: Kind, syntax: &SyntaxColors, plain: u32) -> u32 {
       Kind::Comment => syntax.comment,
       Kind::Plain => plain,
    }
+}
+
+pub fn sideways(id: &str, width: f32, height: f32) -> Option<RawDiv> {
+   let mut row = div_with_id(MODAL_SYM.get()?, gpui::h_row(0.0, false)?, id);
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
+      s.set(s.at.overflow_x, OVERFLOW_SCROLL);
+      s.set(s.at.align_items, ALIGN_CENTER);
+   });
+   Some(row)
 }
 
 fn code_frame(msym: &ModalSymbols, box_id: &str, monospace: bool) -> Option<RawDiv> {
@@ -4757,6 +4830,12 @@ mod tests {
          vec![(Plain, "    c".to_owned())],
       ]);
       assert_eq!(code.text, ["a /* x", "y */ b", "\tc"]);
+   }
+
+   #[test]
+   fn a_window_stays_as_it_is_without_the_deferred_element() {
+      let child = super::RawAnyElement([7; phoenix_sigs::layout::ANY_ELEMENT]);
+      assert_eq!(super::raised(child).0, [7; phoenix_sigs::layout::ANY_ELEMENT]);
    }
 
    #[test]

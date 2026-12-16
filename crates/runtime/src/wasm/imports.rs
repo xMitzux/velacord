@@ -755,7 +755,8 @@ impl rewrite::Host for Guest {
       if self.plugin.permissions.foreign(&links, |_| false).is_some() {
          return Err(gateway::GatewayError::Refused);
       }
-      crate::gateway::enqueue(id, json);
+      let only = event.starts_with("CHANNEL_").then(crate::account::current_user).flatten();
+      crate::gateway::enqueue_for(id, json, only);
       Ok(())
    }
 

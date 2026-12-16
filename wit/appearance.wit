@@ -58,6 +58,72 @@ interface appearance {
       picture: option<picture>,
    }
 
+   enum edge {
+      left,
+      right,
+      top,
+      bottom,
+   }
+
+   record server-bar {
+      place: edge,
+      icons: f32,
+      spacing: f32,
+      round: bool,
+      centered: bool,
+      search: bool,
+   }
+
+   enum part {
+      servers,
+      channels,
+      chat,
+      members,
+      panel,
+      title-bar,
+      message-box,
+   }
+
+   enum hold {
+      fill,
+      start,
+      center,
+      end,
+   }
+
+   record dock {
+      edge: edge,
+      hold: hold,
+      size: f32,
+      length: f32,
+   }
+
+   record spot {
+      across: f32,
+      down: f32,
+      wide: f32,
+      tall: f32,
+   }
+
+   variant place {
+      usual,
+      docked(dock),
+      free(spot),
+   }
+
+   record piece {
+      part: part,
+      place: place,
+      hidden: bool,
+      round: option<f32>,
+      picture: option<picture>,
+   }
+
+   record imported-design {
+      design: string,
+      pictures: list<tuple<string, string>>,
+   }
+
    resource look;
 
    themes: func() -> result<list<theme>, look-error>;
@@ -67,6 +133,11 @@ interface appearance {
    fonts: func() -> result<list<string>, look-error>;
    set-fonts: func(main: string, mono: string) -> result<look, look-error>;
    arrange: func(arrangement: arrangement) -> result<look, look-error>;
+   set-server-bar: func(bar: server-bar) -> result<look, look-error>;
+   set-layout: func(pieces: list<piece>) -> result<look, look-error>;
+   edit-layout: async func(pieces: list<piece>) -> result<option<list<piece>>, look-error>;
+   export-design: async func(name: string, design: string, pictures: list<string>) -> result<bool, look-error>;
+   import-design: async func() -> result<option<imported-design>, look-error>;
    pick-picture: async func() -> result<option<string>, look-error>;
    import-font: async func() -> result<bool, look-error>;
    set-face: async func(face: face) -> result<_, look-error>;

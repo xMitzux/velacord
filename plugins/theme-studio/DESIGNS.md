@@ -1,6 +1,6 @@
 # Designs in Theme Studio
 
-Theme Studio has seven designs of its own. The color palettes below were made by other people for their own Discord themes. Only the colors were taken over, no code, pictures or fonts.
+Theme Studio has eight designs of its own. The color palettes below were made by other people for their own Discord themes. Only the colors were taken over, no code, pictures or fonts.
 
 | Design | Made by | License | Source |
 | --- | --- | --- | --- |

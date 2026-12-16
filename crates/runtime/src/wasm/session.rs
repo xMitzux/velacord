@@ -80,6 +80,7 @@ pub struct Session {
    jobs:              Mutex<VecDeque<Job>>,
    in_flight:         AtomicUsize,
    scheduled:         AtomicBool,
+   tidies:            AtomicBool,
 }
 
 impl Session {
@@ -93,11 +94,17 @@ impl Session {
          jobs: Mutex::new(VecDeque::new()),
          in_flight: AtomicUsize::new(0),
          scheduled: AtomicBool::new(false),
+         tidies: AtomicBool::new(false),
       }
    }
 
    pub(crate) fn start(&self, live: Live) {
+      self.tidies.store(live.instance.stopping.is_some(), Ordering::Release);
       *lock(&self.live) = Some(live);
+   }
+
+   pub(crate) fn wants_to_tidy_up(&self) -> bool {
+      self.tidies.load(Ordering::Acquire)
    }
 
    pub(crate) fn close(&self) {

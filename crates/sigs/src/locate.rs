@@ -3,6 +3,7 @@ pub mod autocomplete;
 #[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
+pub mod blob_mask;
 pub mod blur;
 #[cfg(desktop_locators)]
 pub mod body_layout;
@@ -81,6 +82,7 @@ pub mod profile_roles;
 pub mod rail;
 #[cfg(desktop_locators)]
 pub mod rail_entries;
+pub mod rail_pill;
 #[cfg(desktop_locators)]
 pub mod reactions;
 #[cfg(desktop_locators)]
@@ -1458,11 +1460,12 @@ pub const LOCATORS: &[Locator] = &[
             let offset =
                |at: Option<usize>| at.map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"));
             Ok(format!(
-               "draw {}, entry {entry}, quads +{:#x}, shadows {}, clips {}",
+               "draw {}, entry {entry}, quads +{:#x}, shadows {}, clips {}, layers {}",
                hookable(ix, found.draw)?,
                found.quads,
                offset(found.shadows),
                offset(found.clips),
+               offset(found.layers.map(|layers| layers.list)),
             ))
          })
       },
@@ -1869,6 +1872,30 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "server list names",
+      families: DESKTOP,
+      run:      |ix| rail::tips(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list drop zones",
+      families: DESKTOP,
+      run:      |ix| rail::drop_zone(ix).map(|found| format!("{found:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server icon shape",
+      families: DESKTOP,
+      run:      |ix| blob_mask::blob_mask(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list unread mark",
+      families: DESKTOP,
+      run:      |ix| rail_pill::pill(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "picture fit",
       families: DESKTOP,
       run:      |ix| {
@@ -1877,6 +1904,20 @@ pub const LOCATORS: &[Locator] = &[
             .fit
             .map(|fit| format!("{fit:#x}"))
             .ok_or_else(|| "no fit field".to_owned())
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "deferred element",
+      families: DESKTOP,
+      run:      |ix| modal::deferred(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "loaded pictures",
+      families: DESKTOP,
+      run:      |ix| {
+         image::forget_media(ix, &gpui::app_borrow(ix)?).map(|found| format!("{found:#x}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -1938,6 +1979,15 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          side_panel::side_panel(ix, gpui::gpui(ix)?.div_new).map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "page",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = side_panel::page(ix, gpui::gpui(ix)?.div_new)?;
+         hookable(ix, found)
       },
    },
    #[cfg(desktop_locators)]

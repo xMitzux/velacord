@@ -41,6 +41,25 @@ fn locate(ix: &crate::located::LazyIndex<'_>) -> Option<Field> {
    Some(field)
 }
 
+pub unsafe fn owner(state: *mut c_void, accounts: &[u64]) -> Option<u64> {
+   let field = LOCATED.get().copied().flatten()?;
+   if state.is_null() {
+      return None;
+   }
+   let words = field.tag.min(field.value) / size_of::<u64>();
+   let mut found = None;
+   for word in 0..words {
+      let value = unsafe { ptr::read(state.cast::<u64>().add(word)) };
+      if accounts.contains(&value) {
+         if found.is_some_and(|found| found != value) {
+            return None;
+         }
+         found = Some(value);
+      }
+   }
+   found
+}
+
 pub unsafe fn apply(state: *mut c_void) {
    let Some(Some(field)) = LOCATED.get() else {
       return;

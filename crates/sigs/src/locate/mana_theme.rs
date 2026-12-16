@@ -889,6 +889,14 @@ pub struct SceneDraw {
    pub shadows: Option<usize>,
    #[serde(default)]
    pub clips:   Option<usize>,
+   #[serde(default)]
+   pub layers:  Option<SceneLayers>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SceneLayers {
+   pub list: usize,
+   pub size: usize,
 }
 
 pub fn scene_draw(ix: &Index<'_>) -> Found<SceneDraw> {
@@ -989,13 +997,54 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    } else {
       (draw.start, None)
    };
+   let layers = scene_layers(ix, &draw, quads);
    Ok(SceneDraw {
       draw: draw.start,
       entry,
       quads,
       shadows,
       clips,
+      layers,
    })
+}
+
+fn scene_layers(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> Option<SceneLayers> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return None;
+   }
+   let body = ix.image.read(draw.start, draw.end - draw.start)?;
+   let layers = layers_in(body, draw.start as u64).filter(|layers| quads + 0x18 <= layers.size)?;
+   let ptr = isize::try_from(layers.list + 8).ok()?;
+   reads_arg_field(ix.isa, &draw.steps(), ix.isa.arg(1)?, &[ptr]).then_some(layers)
+}
+
+fn layers_in(code: &[u8], ip: u64) -> Option<SceneLayers> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+
+   let mut found = Decoder::with_ip(64, code, ip, DecoderOptions::NONE)
+      .into_iter()
+      .filter(|ins| {
+         ins.mnemonic() == Mnemonic::Imul
+            && ins.op_count() == 3
+            && ins.op1_kind() == OpKind::Memory
+            && ins.memory_index() == Register::None
+            && ins.op2_kind() == OpKind::Immediate32to64
+      })
+      .filter_map(|ins| {
+         let size = usize::try_from(ins.immediate(2)).ok()?;
+         let list = usize::try_from(ins.memory_displacement64()).ok()?.checked_sub(0x10)?;
+         (size.is_multiple_of(8) && list.is_multiple_of(8) && list + 0x18 <= size)
+            .then_some(SceneLayers { list, size })
+      })
+      .collect::<Vec<_>>();
+   found.dedup();
+   one("Scene layers", &found).ok()
 }
 
 fn strides_quads(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> bool {
@@ -1423,6 +1472,7 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
       clips: None,
       quads,
       shadows: None,
+      layers: scene_layers(ix, &draw, quads),
    })
 }
 
@@ -1638,4 +1688,37 @@ fn find_arm64_quads_offset(ix: &Index<'_>, func: Func<'_>) -> Option<usize> {
       }
    }
    None
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      SceneLayers,
+      layers_in,
+   };
+
+   const LAYERS: [u8; 18] = [
+      0x4C, 0x8B, 0x87, 0xA0, 0x08, 0x00, 0x00, 0x4C, 0x69, 0x8F, 0xA8, 0x08, 0x00, 0x00, 0xC8, 0x09, 0x00, 0x00,
+   ];
+
+   #[test]
+   fn layer_list_comes_from_its_length_times_the_scene_size() {
+      let expected = SceneLayers {
+         list: 0x898,
+         size: 0x9C8,
+      };
+      assert_eq!(layers_in(&LAYERS, 0), Some(expected));
+      assert_eq!(layers_in(&LAYERS.repeat(2), 0), Some(expected));
+   }
+
+   #[test]
+   fn unclear_layer_lists_are_not_used() {
+      let mut other = LAYERS;
+      other[10] = 0x90;
+      assert_eq!(layers_in(&[LAYERS, other].concat(), 0), None);
+      let mut outside = LAYERS;
+      outside[11] = 0x10;
+      assert_eq!(layers_in(&outside, 0), None);
+      assert_eq!(layers_in(&LAYERS[..7], 0), None);
+   }
 }

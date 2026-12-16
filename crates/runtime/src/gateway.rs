@@ -116,6 +116,19 @@ struct Queued {
    data:  String,
    at:    Instant,
    done:  Vec<usize>,
+   only:  Option<u64>,
+}
+
+fn account_of(store: *mut c_void) -> Option<u64> {
+   let signed_in = crate::store::accounts(&crate::state()?.files_dir());
+   crate::platform()?.store_owner(store, &signed_in)
+}
+
+fn meant_for(only: Option<u64>, account: Option<u64>) -> bool {
+   match (only, account) {
+      (Some(only), Some(account)) => only == account,
+      _ => true,
+   }
 }
 
 pub const BLOCKED_SEND_OPS: [u32; 2] = [2, 6];
@@ -482,6 +495,10 @@ pub fn listened(event: EventId) -> bool {
 }
 
 pub fn enqueue(event: EventId, data: String) {
+   enqueue_for(event, data, None);
+}
+
+pub fn enqueue_for(event: EventId, data: String, only: Option<u64>) {
    QUEUE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -490,18 +507,25 @@ pub fn enqueue(event: EventId, data: String) {
          data,
          at: Instant::now(),
          done: Vec::new(),
+         only,
       });
    QUEUED.store(true, Ordering::Release);
 }
 
 fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; REST_WORDS]) {
+   let aimed = QUEUE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .any(|queued| queued.only.is_some() && !queued.done.contains(&store.addr()));
+   let account = aimed.then(|| account_of(store)).flatten();
    let due = {
       let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
       queue.retain(|queued| queued.at.elapsed() < QUEUE_TTL);
       QUEUED.store(!queue.is_empty(), Ordering::Release);
       queue
          .iter_mut()
-         .filter(|queued| !queued.done.contains(&store.addr()))
+         .filter(|queued| !queued.done.contains(&store.addr()) && meant_for(queued.only, account))
          .map(|queued| {
             queued.done.push(store.addr());
             (queued.event, queued.data.clone())
@@ -792,4 +816,17 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
    outcome
       .inspect_err(|_| log::error!("a gateway hook panicked, the event went through unmodified"))
       .ok()
+}
+
+#[cfg(test)]
+mod account_tests {
+   use super::meant_for;
+
+   #[test]
+   fn a_change_for_one_account_skips_the_others() {
+      assert!(meant_for(Some(11), Some(11)));
+      assert!(!meant_for(Some(11), Some(22)));
+      assert!(meant_for(Some(11), None));
+      assert!(meant_for(None, Some(22)));
+   }
 }

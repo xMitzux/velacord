@@ -39,6 +39,7 @@ static COVERED: OnceLock<CoveredFn> = OnceLock::new();
 static FLAG: OnceLock<CodePatch> = OnceLock::new();
 static LAST_WIDTH: AtomicU32 = AtomicU32::new(0);
 static STRETCH: AtomicU32 = AtomicU32::new(OWN_WIDTH.to_bits());
+static FORCED: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 
@@ -175,6 +176,14 @@ pub fn stretch(factor: f32) {
    }
 }
 
+pub fn force(width: Option<f32>) {
+   FORCED.store(width.unwrap_or(0.0).to_bits(), Ordering::Release);
+}
+
+fn forced() -> Option<f32> {
+   Some(f32::from_bits(FORCED.load(Ordering::Acquire))).filter(|width| *width > 0.0)
+}
+
 fn stretch_factor() -> f32 {
    f32::from_bits(STRETCH.load(Ordering::Acquire))
 }
@@ -199,7 +208,7 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
    let rail = RAIL.get().map_or(0.0, |rail| unsafe { rail() });
    let full = if stretched() { (rail + (own - rail) * stretch_factor()).round() } else { own };
    LAST_WIDTH.store(full.to_bits(), Ordering::Release);
-   full
+   forced().unwrap_or(full)
 }
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {
@@ -225,7 +234,7 @@ unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, 
 }
 
 unsafe extern "C" fn covered_detour(root: *const c_void, extra: *const c_void) -> bool {
-   if COLLAPSED.load(Ordering::Acquire) || stretched() {
+   if COLLAPSED.load(Ordering::Acquire) || stretched() || forced().is_some() {
       return true;
    }
    let covered = *COVERED.wait();

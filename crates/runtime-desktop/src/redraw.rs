@@ -378,14 +378,24 @@ impl AppGuard {
          if entities.is_empty() {
             return (dead, false);
          }
+         let notified = self.update(|app| {
+            for id in entities {
+               (layout.notify)(app, id.generation, id.idx);
+            }
+         });
+         (dead, notified)
+      }
+   }
+
+   fn update(&self, change: impl FnOnce(*mut c_void)) -> bool {
+      let layout = self.layout;
+      unsafe {
          let depth = self.app.cast::<usize>().byte_add(layout.app.update_depth);
          let Some(next) = depth.read().checked_add(1) else {
-            return (dead, false);
+            return false;
          };
          depth.write(next);
-         for id in entities {
-            (layout.notify)(self.app, id.generation, id.idx);
-         }
+         change(self.app);
          (layout.finish_update)(self.app);
          let arg = match layout.app.post_update_arg {
             PostUpdateArg::App => self.app,
@@ -398,7 +408,7 @@ impl AppGuard {
             },
          };
          (layout.post_update)(arg);
-         (dead, true)
+         true
       }
    }
 }
@@ -454,6 +464,19 @@ fn drain() {
       let rows = crate::members::rows_cache::flush();
       if !rows.is_empty() {
          queue().pending.extend(rows.into_iter().map(|(generation, idx)| EntityId { generation, idx }));
+      }
+   }
+
+   #[cfg(x86_desktop)]
+   if crate::picture_cache::waiting() {
+      match AppGuard::acquire(layout, app) {
+         Borrow::Ready(app) => {
+            app.update(crate::picture_cache::free);
+         },
+         Borrow::Busy => {
+            wake.retry();
+         },
+         Borrow::Gone => {},
       }
    }
 

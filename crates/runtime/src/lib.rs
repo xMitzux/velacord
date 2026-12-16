@@ -84,6 +84,15 @@ pub use platform::{
    Holding,
    IconSpec,
    Arrangement,
+   Edge,
+   Dock,
+   Hold,
+   ImportedDesign,
+   ScreenPart,
+   ScreenPiece,
+   ScreenPlace,
+   ServerBar,
+   Spot,
    Look,
    Picture,
    LookError,
@@ -1196,6 +1205,7 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
    update::discard_staged(&state.home, name)?;
    native::forget(name);
    if let Some(host) = wasm_owner(name) {
+      host.let_tidy_up(name);
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;
       repos::record(name, None);

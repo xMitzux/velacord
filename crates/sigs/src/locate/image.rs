@@ -20,6 +20,7 @@ use crate::{
          Val,
       },
    },
+   locate::gpui::AppBorrow,
 };
 
 const MIN_PATH_SITES: usize = 8;
@@ -38,6 +39,57 @@ pub struct ImgBuilders {
    pub takes_cx:  bool,
    #[serde(default)]
    pub fit:       Option<usize>,
+}
+
+#[cfg(desktop_locators)]
+pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<usize> {
+   const REACH: usize = 12;
+   let arg = |index| ix.isa.arg(index).ok_or("no argument register");
+   let (urls, count, cx) = (arg(0)?, arg(1)?, arg(2)?);
+   let mut found = Vec::new();
+   for task in ix.source("desktop-shared/src/media.rs").iter() {
+      let steps = task.flat_steps();
+      for (at, step) in steps.iter().enumerate() {
+         if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Inc)) {
+            continue;
+         }
+         let Some((owner, offset, 8)) = super::x86_memory(ix, step) else {
+            continue;
+         };
+         if usize::try_from(offset) != Ok(app.update_depth) {
+            continue;
+         }
+         let (mut list, mut length, mut given) = (None, None, false);
+         let mut calls = Vec::new();
+         for step in steps[at + 1..].iter().take(REACH) {
+            match step.op {
+               Op::Call(to) => calls.push(to),
+               Op::Load { reg, base, offset, size: 8 } if calls.is_empty() && reg == urls => {
+                  list = Some((base, offset));
+               },
+               Op::Load { reg, base, offset, size: 8 } if calls.is_empty() && reg == count => {
+                  length = Some((base, offset - 8));
+               },
+               Op::Move { dst, src } if calls.is_empty() && dst == cx => given = src == owner,
+               _ => {},
+            }
+         }
+         if let [forget, finish, ..] = calls[..]
+            && given
+            && list.is_some()
+            && list == length
+            && finish == app.finish_update
+         {
+            found.push(forget);
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [forget] => Ok(forget),
+      _ => Err(format!("{} functions forget loaded media", found.len())),
+   }
 }
 
 pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {

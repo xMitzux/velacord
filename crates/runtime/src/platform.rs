@@ -645,9 +645,114 @@ impl Default for Arrangement {
    }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+   #[default]
+   Left,
+   Right,
+   Top,
+   Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServerBar {
+   pub place:    Edge,
+   pub icons:    f32,
+   pub spacing:  f32,
+   pub round:    bool,
+   pub centered: bool,
+   pub search:   bool,
+}
+
+impl Default for ServerBar {
+   fn default() -> Self {
+      Self {
+         place:    Edge::Left,
+         icons:    1.0,
+         spacing:  10.0,
+         round:    false,
+         centered: false,
+         search:   false,
+      }
+   }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScreenPart {
+   Servers,
+   Channels,
+   Chat,
+   Members,
+   Panel,
+   TitleBar,
+   MessageBox,
+}
+
+impl ScreenPart {
+   pub const ALL: [Self; 7] = [
+      Self::Servers,
+      Self::Channels,
+      Self::Chat,
+      Self::Members,
+      Self::Panel,
+      Self::TitleBar,
+      Self::MessageBox,
+   ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hold {
+   #[default]
+   Fill,
+   Start,
+   Center,
+   End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dock {
+   pub edge:   Edge,
+   pub hold:   Hold,
+   pub size:   f32,
+   pub length: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spot {
+   pub across: f32,
+   pub down:   f32,
+   pub wide:   f32,
+   pub tall:   f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ScreenPlace {
+   #[default]
+   Usual,
+   Docked(Dock),
+   Free(Spot),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenPiece {
+   pub part:    ScreenPart,
+   pub place:   ScreenPlace,
+   pub hidden:  bool,
+   pub round:   Option<f32>,
+   pub picture: Option<Picture>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedDesign {
+   pub design:   String,
+   pub pictures: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Look {
+   Layout(Vec<ScreenPiece>),
    Arrangement(Arrangement),
+   ServerBar(ServerBar),
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
@@ -781,6 +886,10 @@ pub trait Platform: Sync {
    fn staff(&self, image: &'static Image<'static>);
 
    fn gateway(&self, store: *mut c_void);
+
+   fn store_owner(&self, _store: *mut c_void, _accounts: &[u64]) -> Option<u64> {
+      None
+   }
 
    fn resend_voice_state(&self) -> bool {
       false
@@ -976,6 +1085,24 @@ pub trait Platform: Sync {
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn edit_layout(&self, _pieces: &[ScreenPiece]) -> Result<Option<Vec<ScreenPiece>>, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn export_design(
+      &self,
+      _from: &Path,
+      _name: &str,
+      _design: &str,
+      _pictures: &[String],
+   ) -> Result<bool, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn import_design(&self, _into: &Path) -> Result<Option<ImportedDesign>, LookError> {
       Err(LookError::NotOnThisPlatform)
    }
 

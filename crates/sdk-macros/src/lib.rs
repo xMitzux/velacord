@@ -487,6 +487,21 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "stopping-handler",
+         grant:   None,
+         methods: &["stopping"],
+         items:   quote! {
+            async fn stopping() {}
+         },
+         forward: quote! {
+            impl #handlers::stopping_handler::Guest for VelacordExports {
+               async fn stopping() {
+                  <#ty as Plugin>::stopping().await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],

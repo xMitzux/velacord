@@ -20,6 +20,7 @@
     "autocomplete",
     "avatar viewer",
     "server list entries",
+    "server list names",
     "scroll handle",
     "mention colors",
     "composer mention",
@@ -35,6 +36,9 @@
     "commands",
     "avatar viewer",
     "server list entries",
+    "server list names",
+    "server icon shape",
+    "server list unread mark",
     "native modal",
     "user volume",
     "mention colors",
@@ -44,7 +48,8 @@
     "voice name",
     "reaction pill",
     "role menu",
-    "installed build"
+    "installed build",
+    "loaded pictures"
   ],
   "linux-x86_64": [
     "header tooltip",
@@ -58,12 +63,14 @@
     "autocomplete",
     "avatar viewer",
     "server list entries",
+    "server list names",
     "video HTTP source check",
     "mention colors",
     "mention avatar",
     "voice name",
     "reaction pill",
     "role menu",
-    "installed build"
+    "installed build",
+    "loaded pictures"
   ]
 }

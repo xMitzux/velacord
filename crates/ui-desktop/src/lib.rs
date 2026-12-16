@@ -183,6 +183,10 @@ trait DesktopHost {
       None
    }
 
+   fn save_path(_pick: &Pick, _name: &str) -> Option<PathBuf> {
+      None
+   }
+
    fn notify(_title: &str, _body: &str) {}
 
    fn notify_caps() -> NotifyCaps {
@@ -323,6 +327,15 @@ impl Pick {
       label:      "Pictures",
       extensions: &["png", "jpg", "jpeg", "webp"],
    };
+   pub const DESIGN: Self = Self {
+      title:      "Open a Velacord Design",
+      label:      "Velacord Designs",
+      extensions: &["velatheme"],
+   };
+   pub const SAVE_DESIGN: Self = Self {
+      title: "Save Your Design",
+      ..Self::DESIGN
+   };
    pub const ANY: Self = Self {
       title:      "Choose a File for the Command",
       label:      "All Files",
@@ -347,6 +360,11 @@ impl Pick {
 #[must_use]
 pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
    Os::pick_path(pick)
+}
+
+#[must_use]
+pub fn save_path(pick: &Pick, name: &str) -> Option<PathBuf> {
+   Os::save_path(pick, name)
 }
 
 #[must_use]

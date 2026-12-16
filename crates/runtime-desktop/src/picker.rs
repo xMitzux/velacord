@@ -99,7 +99,7 @@ unsafe extern "C" fn insert_detour(
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let out = unsafe { orig(out, window, bounds, behavior) };
    if !bounds.is_null() {
-      crate::arrange::measure(unsafe { bounds.read_unaligned() }, u64::from(behavior));
+      crate::arrange::measure(window.addr(), unsafe { bounds.read_unaligned() }, u64::from(behavior));
    }
    if PICKING.load(Ordering::Relaxed) && !out.is_null() {
       let hit = unsafe { out.read_unaligned() };

@@ -1,6 +1,7 @@
 mod color;
 mod design;
 mod kit;
+mod layout;
 
 use std::cell::RefCell;
 
@@ -13,24 +14,35 @@ use design::{
    WIDTH_LEAST,
    WIDTH_MOST,
    GAP_MOST,
+   ICONS_LEAST,
+   ICONS_MOST,
+   Place as Spot,
+   SPACING_MOST,
    PRESETS,
-   Preset,
    ROUND_MOST,
    ZOOM_MOST,
 };
 use exports::velacord::plugin::ui_handler::Event;
 use velacord::plugin::{
    appearance::{
+      self,
       Arrangement,
+      Edge,
       Look,
       LookError,
       Picture,
+      ServerBar,
       Side,
       Surfaces,
       arrange,
+      edit_layout,
+      export_design,
       fonts,
+      import_design,
       pick_picture,
       set_fonts,
+      set_layout,
+      set_server_bar,
       theme_css,
    },
    commands::{
@@ -71,7 +83,18 @@ use velacord::plugin::{
    },
 };
 
-use crate::color::Hsl;
+use crate::{
+   color::Hsl,
+   layout::{
+      CORNERS_MOST,
+      Hold,
+      Part,
+      Piece,
+      Position,
+      SHARE_LEAST,
+      SHARE_MOST,
+   },
+};
 
 const COMMAND: u32 = 1;
 const ROOT: u32 = 2;
@@ -99,6 +122,27 @@ const PANEL_SIDE: u32 = 23;
 const GAP: u32 = 24;
 const EDGES: u32 = 25;
 const WIDTH: u32 = 40;
+const ICONS: u32 = 41;
+const SPACING: u32 = 42;
+const SHAPE: u32 = 43;
+const ALIGN: u32 = 44;
+const SEARCH: u32 = 45;
+const EDIT: u32 = 46;
+const PART: u32 = 47;
+const PART_PLACE: u32 = 48;
+const PART_HOLD: u32 = 49;
+const PART_SHOWN: u32 = 50;
+const PART_SIZE: u32 = 51;
+const PART_LENGTH: u32 = 52;
+const PART_ACROSS: u32 = 53;
+const PART_DOWN: u32 = 54;
+const PART_WIDE: u32 = 55;
+const PART_TALL: u32 = 56;
+const PART_ROUND: u32 = 57;
+const PART_RESET: u32 = 58;
+const PICTURE_OF: u32 = 59;
+const EXPORT: u32 = 60;
+const IMPORT: u32 = 61;
 const FONT: u32 = 26;
 const CHOOSE_PICTURE: u32 = 27;
 const REMOVE_PICTURE: u32 = 28;
@@ -123,6 +167,19 @@ const LEFT: &str = "left";
 const RIGHT: &str = "right";
 const TOP: &str = "top";
 const BOTTOM: &str = "bottom";
+const START: &str = "start";
+const MIDDLE: &str = "middle";
+const ROUND_ICONS: &str = "round";
+const USUAL_ICONS: &str = "usual";
+const SHOWN: &str = "shown";
+const HIDDEN: &str = "hidden";
+const WITH_SEARCH: &str = "search";
+const WITHOUT_SEARCH: &str = "no-search";
+const USUAL: &str = "usual";
+const FREE: &str = "free";
+const DOCK: &str = "dock:";
+const WHOLE_WINDOW: &str = "window";
+const DOCK_MOST: f32 = 600.0;
 const DISCORD_FONT: &str = "discord";
 
 #[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -146,14 +203,18 @@ struct Studio {
    hex_shown: u32,
    readable:  Node,
    picture:   Node,
+   details:   Node,
+   detail:    Node,
    name:      Field,
    code:      Field,
 }
 
 struct Looks {
-   _colors:  Look,
+   _colors:  Option<Look>,
    _places:  Look,
+   _servers: Option<Look>,
    _font:    Option<Look>,
+   _layout:  Option<Look>,
 }
 
 struct State {
@@ -168,7 +229,10 @@ struct State {
    saved:    Vec<Saved>,
    families: Vec<String>,
    looks:    Option<Looks>,
-   steady:   Option<Background>,
+   steady:   Option<Design>,
+   part:     Part,
+   pictured: Option<Part>,
+   editing:  bool,
    studio:   Option<Studio>,
    command:  Option<Command>,
    drawing:  bool,
@@ -178,18 +242,21 @@ struct State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State {
-      design:  PRESETS[0].design(),
+      design:  Design::stock(),
       on:      false,
       before:  None,
       sliding: None,
       area:    Area::Chat,
-      sliders: color::to_hsl(PRESETS[0].design().color(Area::Chat)),
+      sliders: color::to_hsl(Design::stock().color(Area::Chat)),
       name:    String::new(),
       code:    String::new(),
       saved:   Vec::new(),
       families: Vec::new(),
       looks:   None,
       steady:  None,
+      part:    Part::Servers,
+      pictured: None,
+      editing: false,
       studio:  None,
       command: None,
       drawing: false,
@@ -246,14 +313,150 @@ fn side(right: bool) -> Side {
    }
 }
 
-fn arrangement(design: &Design, picture: Option<&Background>) -> Arrangement {
+fn shown_picture(picture: &Background) -> Picture {
+   Picture {
+      file:     picture.file.clone(),
+      strength: picture.strength / 100.0,
+      blur:     picture.blur,
+      zoom:     picture.zoom / 100.0,
+      across:   picture.across / 100.0,
+      down:     picture.down / 100.0,
+   }
+}
+
+fn kept_picture(picture: Picture) -> Background {
+   Background {
+      file:     picture.file,
+      strength: (picture.strength * 100.0).round(),
+      blur:     picture.blur.round(),
+      zoom:     (picture.zoom * 100.0).round(),
+      across:   (picture.across * 100.0).round(),
+      down:     (picture.down * 100.0).round(),
+   }
+}
+
+const fn edge(place: Spot) -> Edge {
+   match place {
+      Spot::Left => Edge::Left,
+      Spot::Right => Edge::Right,
+      Spot::Top => Edge::Top,
+      Spot::Bottom => Edge::Bottom,
+   }
+}
+
+const fn edge_back(edge: Edge) -> Spot {
+   match edge {
+      Edge::Left => Spot::Left,
+      Edge::Right => Spot::Right,
+      Edge::Top => Spot::Top,
+      Edge::Bottom => Spot::Bottom,
+   }
+}
+
+fn sent_piece(piece: &Piece) -> appearance::Piece {
+   appearance::Piece {
+      part:    match piece.part {
+         Part::Servers => appearance::Part::Servers,
+         Part::Channels => appearance::Part::Channels,
+         Part::Chat => appearance::Part::Chat,
+         Part::Members => appearance::Part::Members,
+         Part::Panel => appearance::Part::Panel,
+         Part::TitleBar => appearance::Part::TitleBar,
+         Part::MessageBox => appearance::Part::MessageBox,
+      },
+      place:   match piece.position {
+         Position::Usual => appearance::Place::Usual,
+         Position::Docked {
+            edge: side,
+            hold,
+            size,
+            length,
+         } => {
+            appearance::Place::Docked(appearance::Dock {
+               edge: edge(side),
+               hold: match hold {
+                  Hold::Fill => appearance::Hold::Fill,
+                  Hold::Start => appearance::Hold::Start,
+                  Hold::Center => appearance::Hold::Center,
+                  Hold::End => appearance::Hold::End,
+               },
+               size,
+               length,
+            })
+         },
+         Position::Free {
+            across,
+            down,
+            wide,
+            tall,
+         } => {
+            appearance::Place::Free(appearance::Spot {
+               across,
+               down,
+               wide,
+               tall,
+            })
+         },
+      },
+      hidden:  piece.hidden,
+      round:   piece.round,
+      picture: piece.picture.as_ref().map(shown_picture),
+   }
+}
+
+fn kept_piece(piece: appearance::Piece) -> Piece {
+   Piece {
+      part:     match piece.part {
+         appearance::Part::Servers => Part::Servers,
+         appearance::Part::Channels => Part::Channels,
+         appearance::Part::Chat => Part::Chat,
+         appearance::Part::Members => Part::Members,
+         appearance::Part::Panel => Part::Panel,
+         appearance::Part::TitleBar => Part::TitleBar,
+         appearance::Part::MessageBox => Part::MessageBox,
+      },
+      position: match piece.place {
+         appearance::Place::Usual => Position::Usual,
+         appearance::Place::Docked(dock) => {
+            Position::Docked {
+               edge:   edge_back(dock.edge),
+               hold:   match dock.hold {
+                  appearance::Hold::Fill => Hold::Fill,
+                  appearance::Hold::Start => Hold::Start,
+                  appearance::Hold::Center => Hold::Center,
+                  appearance::Hold::End => Hold::End,
+               },
+               size:   dock.size,
+               length: dock.length,
+            }
+         },
+         appearance::Place::Free(spot) => {
+            Position::Free {
+               across: spot.across,
+               down:   spot.down,
+               wide:   spot.wide,
+               tall:   spot.tall,
+            }
+         },
+      },
+      hidden:   piece.hidden,
+      round:    piece.round,
+      picture:  piece.picture.map(kept_picture),
+   }
+}
+
+fn sent_pieces(design: &Design) -> Vec<appearance::Piece> {
+   design.pieces.iter().map(sent_piece).collect()
+}
+
+fn arrangement(design: &Design) -> Arrangement {
    Arrangement {
-      servers:      side(design.servers_right),
+      servers:      side(design.servers_place() == Spot::Right),
       channels:     side(design.channels_right),
       members:      side(!design.members_left),
       panel_on_top: design.panel_on_top,
       channels_width: design.width / 100.0,
-      surfaces:     Some(Surfaces {
+      surfaces:     design.paints().then(|| Surfaces {
          gap:      design.gap,
          round:    design.edges,
          frame:    design.paint(Area::Frame),
@@ -267,23 +470,40 @@ fn arrangement(design: &Design, picture: Option<&Background>) -> Arrangement {
          profile:  design.paint(Area::Profile),
          call:     design.paint(Area::Call),
       }),
-      picture:      picture.map(|picture| {
-         Picture {
-            file:     picture.file.clone(),
-            strength: picture.strength / 100.0,
-            blur:     picture.blur,
-            zoom:     picture.zoom / 100.0,
-            across:   picture.across / 100.0,
-            down:     picture.down / 100.0,
-         }
-      }),
+      picture:      design.background.as_ref().map(shown_picture),
    }
 }
 
-fn looks(design: &Design, picture: Option<&Background>) -> Result<Looks, LookError> {
+fn server_bar(design: &Design) -> ServerBar {
+   let servers = design.servers;
+   ServerBar {
+      place:    edge(design.servers_place()),
+      icons:    servers.icons / 100.0,
+      spacing:  servers.spacing,
+      round:    servers.round,
+      centered: servers.centered,
+      search:   servers.search,
+   }
+}
+
+fn where_possible(look: Result<Look, LookError>) -> Result<Option<Look>, LookError> {
+   match look {
+      Ok(look) => Ok(Some(look)),
+      Err(LookError::NotOnThisPlatform) => Ok(None),
+      Err(err) => Err(err),
+   }
+}
+
+fn looks(design: &Design) -> Result<Looks, LookError> {
    Ok(Looks {
-      _colors: theme_css(&design.css())?,
-      _places: arrange(&arrangement(design, picture))?,
+      _colors: design.css().map(|css| theme_css(&css)).transpose()?,
+      _places: arrange(&arrangement(design))?,
+      _servers: where_possible(set_server_bar(server_bar(design)))?,
+      _layout:  if design.pieces.is_empty() {
+         None
+      } else {
+         where_possible(set_layout(&sent_pieces(design)))?
+      },
       _font:   if design.font.is_empty() {
          None
       } else {
@@ -294,12 +514,12 @@ fn looks(design: &Design, picture: Option<&Background>) -> Result<Looks, LookErr
 
 fn draw() {
    let fresh = STATE.with_borrow_mut(|state| {
-      if state.moving == 0 {
-         state.steady.clone_from(&state.design.background);
+      let mut shown = state.design.clone();
+      match &state.steady {
+         Some(steady) if state.moving != 0 => shown.keep_pictures_of(steady),
+         _ => state.steady = Some(shown.clone()),
       }
-      state
-         .on
-         .then(|| looks(&state.design, state.steady.as_ref()))
+      state.on.then(|| looks(&shown))
    });
    let Some(fresh) = fresh else {
       let old = STATE.with_borrow_mut(|state| state.looks.take());
@@ -482,8 +702,9 @@ fn report(result: Result<(), velacord::plugin::ui::UiError>) {
 fn slider_for(state: &State, tag: u32) -> Slider {
    let design = &state.design;
    let picture = |read: fn(&Background) -> f32, unset: f32| {
-      design.background.as_ref().map_or(unset, read)
+      design.picture(state.pictured).as_ref().map_or(unset, read)
    };
+   let piece = design.piece(state.part);
    match tag {
       HUE => slider(state.sliders.hue, 0.0, 360.0),
       SATURATION => slider(state.sliders.saturation, 0.0, 100.0),
@@ -492,7 +713,30 @@ fn slider_for(state: &State, tag: u32) -> Slider {
       ROUND => slider(design.round, 0.0, ROUND_MOST),
       GAP => slider(design.gap, 0.0, GAP_MOST),
       EDGES => slider(design.edges, 0.0, EDGES_MOST),
+      ICONS => slider(design.servers.icons, ICONS_LEAST, ICONS_MOST),
+      SPACING => slider(design.servers.spacing, 0.0, SPACING_MOST),
       WIDTH => slider(design.width, WIDTH_LEAST, WIDTH_MOST),
+      PART_SIZE | PART_LENGTH | PART_ACROSS | PART_DOWN | PART_WIDE | PART_TALL => {
+         let (size, length, free) = match piece.position {
+            Position::Docked { size, length, .. } => (size, length, [0.0; 4]),
+            Position::Free {
+               across,
+               down,
+               wide,
+               tall,
+            } => (0.0, 0.0, [across, down, wide, tall]),
+            Position::Usual => (0.0, 0.0, [0.0; 4]),
+         };
+         match tag {
+            PART_SIZE => slider(size, 0.0, DOCK_MOST),
+            PART_LENGTH => slider(length, SHARE_LEAST, SHARE_MOST),
+            PART_ACROSS => slider(free[0], 0.0, SHARE_MOST),
+            PART_DOWN => slider(free[1], 0.0, SHARE_MOST),
+            PART_WIDE => slider(free[2], SHARE_LEAST, SHARE_MOST),
+            _ => slider(free[3], SHARE_LEAST, SHARE_MOST),
+         }
+      },
+      PART_ROUND => slider(piece.round.unwrap_or(design.edges), 0.0, CORNERS_MOST),
       STRENGTH => slider(picture(|picture| picture.strength, 100.0), 0.0, 100.0),
       BLUR => slider(picture(|picture| picture.blur, 0.0), 0.0, BLUR_MOST),
       ZOOM => slider(picture(|picture| picture.zoom, 100.0), 100.0, ZOOM_MOST),
@@ -501,17 +745,71 @@ fn slider_for(state: &State, tag: u32) -> Slider {
    }
 }
 
+fn moved_to(design: &Design, part: Part) -> Option<&'static str> {
+   match design.piece(part).position {
+      Position::Usual => None,
+      Position::Docked { edge, .. } => Some(edge.key()),
+      Position::Free { .. } => Some(FREE),
+   }
+}
+
 fn side_for(design: &Design, tag: u32) -> Select {
    let sides = [(LEFT, "Left"), (RIGHT, "Right")];
-   let (places, second) = match tag {
-      SERVERS_SIDE => (sides, design.servers_right),
-      CHANNELS_SIDE => (sides, design.channels_right),
-      MEMBERS_SIDE => (sides, !design.members_left),
-      _ => ([(TOP, "Top"), (BOTTOM, "Bottom")], !design.panel_on_top),
+   let servers = design.servers;
+   let (places, chosen) = match tag {
+      SERVERS_SIDE => {
+         (
+            Spot::ALL.map(|spot| (spot.key(), spot.label())).to_vec(),
+            moved_to(design, Part::Servers).unwrap_or(servers.place.key()),
+         )
+      },
+      SHAPE => {
+         (
+            vec![(USUAL_ICONS, "Usual"), (ROUND_ICONS, "Circles")],
+            if servers.round { ROUND_ICONS } else { USUAL_ICONS },
+         )
+      },
+      ALIGN => {
+         (
+            vec![(START, "Start"), (MIDDLE, "Middle")],
+            if servers.centered { MIDDLE } else { START },
+         )
+      },
+      SEARCH => {
+         (
+            vec![(WITHOUT_SEARCH, "Off"), (WITH_SEARCH, "On")],
+            if servers.search { WITH_SEARCH } else { WITHOUT_SEARCH },
+         )
+      },
+      CHANNELS_SIDE => {
+         (
+            sides.to_vec(),
+            moved_to(design, Part::Channels).unwrap_or(if design.channels_right { RIGHT } else { LEFT }),
+         )
+      },
+      MEMBERS_SIDE => {
+         (
+            sides.to_vec(),
+            moved_to(design, Part::Members).unwrap_or(if design.members_left { LEFT } else { RIGHT }),
+         )
+      },
+      _ => {
+         (
+            vec![(TOP, "Top"), (BOTTOM, "Bottom")],
+            moved_to(design, Part::Panel).unwrap_or(if design.panel_on_top { TOP } else { BOTTOM }),
+         )
+      },
    };
+   choices(&places, chosen)
+}
+
+fn choices(places: &[(&str, &str)], chosen: &str) -> Select {
+   let known = places.iter().any(|(value, _)| *value == chosen);
+   let moved = (!known).then_some((chosen, "Moved by hand"));
    Select {
       entries:  places
          .iter()
+         .chain(&moved)
          .map(|(value, label)| {
             SelectEntry {
                value: (*value).to_owned(),
@@ -519,7 +817,7 @@ fn side_for(design: &Design, tag: u32) -> Select {
             }
          })
          .collect(),
-      selected: Some(places[usize::from(second)].0.to_owned()),
+      selected: Some(chosen.to_owned()),
    }
 }
 
@@ -551,12 +849,89 @@ fn font_picker(state: &State) -> Select {
    }
 }
 
-fn picture_line(design: &Design) -> Component {
+fn part_place(piece: &Piece) -> String {
+   match piece.position {
+      Position::Usual => USUAL.to_owned(),
+      Position::Docked { edge, .. } => format!("{DOCK}{}", edge.key()),
+      Position::Free { .. } => FREE.to_owned(),
+   }
+}
+
+fn part_picker(part: Part) -> Select {
+   choices(&Part::ALL.map(|part| (part.key(), part.label())), part.key())
+}
+
+fn pictured_picker(pictured: Option<Part>) -> Select {
+   let mut places = vec![(WHOLE_WINDOW, "The whole window")];
+   places.extend(Part::ALL.map(|part| (part.key(), part.label())));
+   choices(&places, pictured.map_or(WHOLE_WINDOW, Part::key))
+}
+
+fn details(state: &State) -> Option<Node> {
+   let piece = state.design.piece(state.part);
+   let card = kit::column(0, Space::Sm)?;
+   let places = [
+      (USUAL, "Not moved by hand"),
+      ("dock:left", "Docked to the left edge"),
+      ("dock:right", "Docked to the right edge"),
+      ("dock:top", "Docked to the top edge"),
+      ("dock:bottom", "Docked to the bottom edge"),
+      (FREE, "Anywhere, floating"),
+   ];
+   let place = Node::create_select(PART_PLACE, &choices(&places, &part_place(&piece))).ok()?;
+   labelled(&card, "Where it goes", &place);
+   let shown = choices(
+      &[(SHOWN, "Shown"), (HIDDEN, "Hidden")],
+      if piece.hidden { HIDDEN } else { SHOWN },
+   );
+   labelled(&card, "Show this area", &Node::create_segmented(PART_SHOWN, &shown).ok()?);
+   let mut sliders = Vec::new();
+   match piece.position {
+      Position::Usual => {},
+      Position::Docked { edge, hold, .. } => {
+         let (start, middle, end) = if matches!(edge, Spot::Left | Spot::Right) {
+            ("Top", "Middle", "Bottom")
+         } else {
+            ("Left", "Middle", "Right")
+         };
+         let holds = [
+            (Hold::Fill.key(), "Whole edge"),
+            (Hold::Start.key(), start),
+            (Hold::Center.key(), middle),
+            (Hold::End.key(), end),
+         ];
+         let along = Node::create_segmented(PART_HOLD, &choices(&holds, hold.key())).ok()?;
+         labelled(&card, "Where on that edge", &along);
+         sliders.push((PART_SIZE, "Thickness in pixels, 0 is Discord's own"));
+         if hold != Hold::Fill {
+            sliders.push((PART_LENGTH, "Length, 100 is the whole edge"));
+         }
+      },
+      Position::Free { .. } => {
+         sliders.extend([
+            (PART_ACROSS, "From the left, in percent of the window"),
+            (PART_DOWN, "From the top, in percent of the window"),
+            (PART_WIDE, "Width, in percent of the window"),
+            (PART_TALL, "Height, in percent of the window"),
+         ]);
+      },
+   }
+   sliders.push((PART_ROUND, "Round corners of this area"));
+   for (tag, label) in sliders {
+      labelled(&card, label, &Node::create_slider(tag, &slider_for(state, tag)).ok()?);
+   }
+   let buttons = kit::row(0, Space::Sm)?;
+   kit::add(&buttons, kit::button(PART_RESET, "Reset this area", ButtonStyle::Secondary));
+   card.insert(&buttons, None);
+   Some(card)
+}
+
+fn picture_line(state: &State) -> Component {
    kit::line(
-      if design.background.is_some() {
+      if state.design.picture(state.pictured).is_some() {
          "Your picture shows through every area that is not fully solid."
       } else {
-         "No picture yet. It stays on this PC and is never part of a shared code."
+         "No picture here yet. Pictures are never part of a shared code, only of a theme file."
       },
       TextStyle::Muted,
       None,
@@ -571,7 +946,7 @@ fn refresh(sliders: bool) {
       let color = state.design.color(state.area);
       report(studio.start.update_select(&start_picker(state)));
       report(studio.readable.update(&readable_line(&state.design)));
-      report(studio.picture.update(&picture_line(&state.design)));
+      report(studio.picture.update(&picture_line(state)));
       if studio.hex_shown != color {
          studio.hex.replace(hex_input(color));
          studio.hex_shown = color;
@@ -584,6 +959,11 @@ fn refresh(sliders: bool) {
             report(node.update_segmented(&side_for(&state.design, *tag)));
          }
          report(studio.font.update_select(&font_picker(state)));
+         if let Some(fresh) = details(state) {
+            studio.details.remove(&studio.detail);
+            studio.details.insert(&fresh, None);
+            studio.detail = fresh;
+         }
       }
       state.studio = Some(studio);
    });
@@ -610,7 +990,7 @@ async fn change(change: impl FnOnce(&mut State)) {
       state.before = Some((state.design.clone(), state.on));
       state.sliding = None;
       change(state);
-      state.on = true;
+      state.on = !state.design.changes_nothing();
       follow_area(state);
    });
    refresh(true);
@@ -678,6 +1058,25 @@ fn build(state: &State) -> Option<Studio> {
    look.insert(&quick, None);
    page.insert(&look, None);
 
+   let by_hand = kit::card(Some("Move things by hand"), None)?;
+   kit::add(
+      &by_hand,
+      kit::text(
+         "Drag every area where you want it, dock it to an edge or change its size.",
+         TextStyle::Muted,
+      ),
+   );
+   let editing = kit::row(0, Space::Sm)?;
+   kit::add(&editing, kit::button(EDIT, "Edit with the mouse", ButtonStyle::Primary));
+   by_hand.insert(&editing, None);
+   let parts = Node::create_select(PART, &part_picker(state.part)).ok()?;
+   labelled(&by_hand, "Or change one area here", &parts);
+   let details_place = kit::column(0, Space::None)?;
+   let detail = details(state)?;
+   details_place.insert(&detail, None);
+   by_hand.insert(&details_place, None);
+   page.insert(&by_hand, None);
+
    let colors = kit::card(Some("Colors"), None)?;
    let areas = Node::create_select(AREA, &area_picker(state.area)).ok()?;
    labelled(&colors, "What do you want to color?", &areas);
@@ -695,8 +1094,16 @@ fn build(state: &State) -> Option<Studio> {
    colors.insert(&fixing, None);
    page.insert(&colors, None);
 
+   let servers = kit::card(Some("Server bar"), None)?;
+   builder.side(state, &servers, "Place", SERVERS_SIDE)?;
+   builder.slider(state, &servers, "Size of the icons, 100 is Discord's own", ICONS)?;
+   builder.side(state, &servers, "Shape of the icons", SHAPE)?;
+   builder.slider(state, &servers, "Space between icons", SPACING)?;
+   builder.side(state, &servers, "Where the icons sit", ALIGN)?;
+   builder.side(state, &servers, "Search field, only at the top or bottom", SEARCH)?;
+   page.insert(&servers, None);
+
    let places = kit::card(Some("Where things go"), None)?;
-   builder.side(state, &places, "Server bar", SERVERS_SIDE)?;
    builder.side(state, &places, "Channel list", CHANNELS_SIDE)?;
    builder.side(state, &places, "Member list", MEMBERS_SIDE)?;
    builder.side(state, &places, "Your panel", PANEL_SIDE)?;
@@ -705,8 +1112,10 @@ fn build(state: &State) -> Option<Studio> {
    builder.slider(state, &places, "Round corners of the areas", EDGES)?;
    page.insert(&places, None);
 
-   let background = kit::card(Some("Background picture"), None)?;
-   let picture = Node::create(0, &picture_line(&state.design)).ok()?;
+   let background = kit::card(Some("Pictures"), None)?;
+   let pictured = Node::create_select(PICTURE_OF, &pictured_picker(state.pictured)).ok()?;
+   labelled(&background, "Picture for", &pictured);
+   let picture = Node::create(0, &picture_line(state)).ok()?;
    background.insert(&picture, None);
    let picking = kit::row(0, Space::Sm)?;
    kit::add(&picking, kit::button(CHOOSE_PICTURE, "Choose picture", ButtonStyle::Primary));
@@ -732,6 +1141,21 @@ fn build(state: &State) -> Option<Studio> {
    kit::add(&saving, kit::button(SAVE, "Save", ButtonStyle::Primary));
    kit::add(&saving, kit::button(DELETE, "Delete chosen theme", ButtonStyle::Danger));
    keep.insert(&saving, None);
+   kit::add(
+      &keep,
+      kit::text(
+         "A theme file holds everything, also your pictures. Send it to a friend, they open it here.",
+         TextStyle::Muted,
+      ),
+   );
+   let files = kit::row(0, Space::Sm)?;
+   kit::add(&files, kit::button(EXPORT, "Save as file", ButtonStyle::Secondary));
+   kit::add(&files, kit::button(IMPORT, "Open a file", ButtonStyle::Secondary));
+   keep.insert(&files, None);
+   kit::add(
+      &keep,
+      kit::text("A code is short and fits in a message. It holds no pictures.", TextStyle::Muted),
+   );
    let code = Field::new(code_input()?)?;
    keep.insert(&code.place, None);
    let sharing = kit::row(0, Space::Sm)?;
@@ -760,6 +1184,8 @@ fn build(state: &State) -> Option<Studio> {
       hex_shown,
       readable,
       picture,
+      details: details_place,
+      detail,
       name,
       code,
    })
@@ -797,7 +1223,10 @@ async fn start_from(choice: String) {
    }
    let design = STATE.with_borrow(|state| {
       if let Some(name) = choice.strip_prefix(PRESET) {
-         return PRESETS.iter().find(|preset| preset.name == name).map(Preset::design);
+         let preset = PRESETS.iter().find(|preset| preset.name == name)?;
+         let mut design = state.design.clone();
+         design.dress_like(preset);
+         return Some(design);
       }
       let name = choice.strip_prefix(OWN)?;
       let saved = state.saved.iter().find(|saved| saved.name == name)?;
@@ -877,7 +1306,7 @@ fn forget_pictures() {
       saved
          .chain(before)
          .chain([state.design.clone()])
-         .filter_map(|design| design.background.map(|picture| picture.file))
+         .flat_map(|design| design.picture_files())
          .collect::<Vec<_>>()
    });
    for file in storage::list_files() {
@@ -891,10 +1320,11 @@ async fn choose_picture() {
    match pick_picture().await {
       Ok(Some(file)) => {
          change(|state| {
-            if state.design.background.is_none() {
-               state.design.let_picture_through();
+            let part = state.pictured;
+            if state.design.picture(part).is_none() {
+               state.design.let_picture_through(part);
             }
-            state.design.background = Some(Background::new(file));
+            state.design.set_picture(part, Some(Background::new(file)));
          })
          .await;
          forget_pictures();
@@ -909,26 +1339,198 @@ async fn choose_picture() {
 }
 
 async fn remove_picture() {
-   if STATE.with_borrow(|state| state.design.background.is_none()) {
+   if STATE.with_borrow(|state| state.design.picture(state.pictured).is_none()) {
       toast("There is no picture to remove");
       return;
    }
-   change(|state| state.design.background = None).await;
+   change(|state| state.design.set_picture(state.pictured, None)).await;
 }
 
 fn move_area(design: &mut Design, tag: u32, place: &str) {
+   let moved = match tag {
+      SERVERS_SIDE => Some(Part::Servers),
+      CHANNELS_SIDE => Some(Part::Channels),
+      MEMBERS_SIDE => Some(Part::Members),
+      PANEL_SIDE => Some(Part::Panel),
+      _ => None,
+   };
+   if let Some(part) = moved {
+      design.change_piece(part, |piece| piece.position = Position::Usual);
+   }
    match tag {
-      SERVERS_SIDE => design.servers_right = place == RIGHT,
+      SERVERS_SIDE => {
+         if let Some(place) = Spot::from_key(place) {
+            design.servers.place = place;
+         }
+      },
+      SHAPE => design.servers.round = place == ROUND_ICONS,
+      ALIGN => design.servers.centered = place == MIDDLE,
+      SEARCH => design.servers.search = place == WITH_SEARCH,
       CHANNELS_SIDE => design.channels_right = place == RIGHT,
       MEMBERS_SIDE => design.members_left = place == LEFT,
       _ => design.panel_on_top = place == TOP,
    }
 }
 
+const fn first_spot(part: Part) -> [f32; 4] {
+   match part {
+      Part::Servers => [25.0, 88.0, 50.0, 9.0],
+      Part::Channels | Part::Members => [4.0, 12.0, 20.0, 70.0],
+      Part::Chat => [25.0, 10.0, 50.0, 75.0],
+      Part::Panel => [38.0, 88.0, 24.0, 8.0],
+      Part::TitleBar => [0.0, 0.0, 100.0, 4.0],
+      Part::MessageBox => [30.0, 85.0, 40.0, 8.0],
+   }
+}
+
+fn place_part(piece: &mut Piece, choice: &str) {
+   if let Some(edge) = choice.strip_prefix(DOCK).and_then(Spot::from_key) {
+      let (hold, size, length) = match piece.position {
+         Position::Docked {
+            hold, size, length, ..
+         } => (hold, size, length),
+         _ => (Hold::Fill, 0.0, 60.0),
+      };
+      piece.position = Position::Docked {
+         edge,
+         hold,
+         size,
+         length,
+      };
+   } else if choice == FREE {
+      let [across, down, wide, tall] = first_spot(piece.part);
+      piece.position = Position::Free {
+         across,
+         down,
+         wide,
+         tall,
+      };
+   } else {
+      piece.position = Position::Usual;
+   }
+}
+
+fn resize_part(piece: &mut Piece, tag: u32, value: f32) {
+   if tag == PART_ROUND {
+      piece.round = Some(value);
+      return;
+   }
+   match &mut piece.position {
+      Position::Usual => {},
+      Position::Docked { size, length, .. } => {
+         match tag {
+            PART_SIZE => *size = value,
+            PART_LENGTH => *length = value,
+            _ => {},
+         }
+      },
+      Position::Free {
+         across,
+         down,
+         wide,
+         tall,
+      } => {
+         match tag {
+            PART_ACROSS => *across = value,
+            PART_DOWN => *down = value,
+            PART_WIDE => *wide = value,
+            PART_TALL => *tall = value,
+            _ => {},
+         }
+      },
+   }
+}
+
+async fn change_part(with: impl FnOnce(&mut Piece)) {
+   change(|state| state.design.change_piece(state.part, with)).await;
+}
+
+async fn edit_by_hand() {
+   let pieces = STATE.with_borrow_mut(|state| {
+      if state.editing {
+         return None;
+      }
+      state.editing = true;
+      Some(sent_pieces(&state.design))
+   });
+   let Some(pieces) = pieces else {
+      return;
+   };
+   let studio = STATE.with_borrow_mut(|state| state.studio.take());
+   drop(studio);
+   let edited = edit_layout(pieces).await;
+   STATE.with_borrow_mut(|state| state.editing = false);
+   match edited {
+      Ok(Some(pieces)) => {
+         let pieces = pieces.into_iter().map(kept_piece).collect();
+         change(|state| state.design.set_pieces(pieces)).await;
+      },
+      Ok(None) => {},
+      Err(LookError::NotOnThisPlatform) => toast("Editing with the mouse isn't possible on this system yet"),
+      Err(LookError::Failed(why)) => {
+         warn("editing with the mouse", &why);
+         toast("The editor couldn't be opened");
+      },
+   }
+   open();
+}
+
+fn file_name(state: &State) -> String {
+   let typed = state.name.trim();
+   if !typed.is_empty() {
+      return typed.chars().take(NAME_LENGTH).collect();
+   }
+   own_theme(state).map_or_else(|| "My theme".to_owned(), |saved| saved.name.clone())
+}
+
+async fn save_file() {
+   let (name, code, pictures) = STATE.with_borrow(|state| {
+      (
+         file_name(state),
+         state.design.code_with_background(),
+         state.design.picture_files(),
+      )
+   });
+   match export_design(name, code, pictures).await {
+      Ok(true) => toast("Saved. Send this file to a friend, they open it in Theme Studio"),
+      Ok(false) => {},
+      Err(LookError::NotOnThisPlatform) => toast("Theme files only work in the desktop app"),
+      Err(LookError::Failed(why)) => {
+         warn("saving a theme file", &why);
+         toast(&why);
+      },
+   }
+}
+
+async fn open_file() {
+   let found = match import_design().await {
+      Ok(Some(found)) => found,
+      Ok(None) => return,
+      Err(LookError::NotOnThisPlatform) => {
+         toast("Theme files only work in the desktop app");
+         return;
+      },
+      Err(LookError::Failed(why)) => {
+         warn("opening a theme file", &why);
+         toast(&why);
+         return;
+      },
+   };
+   match Design::from_code(&found.design) {
+      Some(mut design) => {
+         design.rename_pictures(&found.pictures);
+         change(|state| state.design = design).await;
+         toast("Theme opened. Type a name and press Save to keep it");
+      },
+      None => toast("This file holds no theme that works here. Is your Velacord up to date?"),
+   }
+   forget_pictures();
+}
+
 async fn use_code() {
    let design = STATE.with_borrow(|state| {
       let mut design = Design::from_code(&state.code)?;
-      design.background.clone_from(&state.design.background);
+      design.keep_pictures_of(&state.design);
       Some(design)
    });
    let Some(design) = design else {
@@ -972,7 +1574,9 @@ fn turn_off() {
    let was_on = STATE.with_borrow_mut(|state| {
       let was_on = state.on;
       if was_on {
-         state.before = Some((state.design.clone(), true));
+         state.before = Some((std::mem::replace(&mut state.design, Design::stock()), true));
+         state.sliding = None;
+         follow_area(state);
       }
       state.on = false;
       was_on
@@ -996,7 +1600,6 @@ async fn slide(tag: u32, text: &str) {
          state.before = Some((state.design.clone(), state.on));
          state.sliding = sliding;
       }
-      state.on = true;
       match tag {
          HUE => state.sliders.hue = value,
          SATURATION => state.sliders.saturation = value,
@@ -1006,15 +1609,24 @@ async fn slide(tag: u32, text: &str) {
          GAP => state.design.set_gap(value),
          EDGES => state.design.set_edges(value),
          WIDTH => state.design.set_width(value),
+         ICONS => state.design.servers.set_icons(value),
+         SPACING => state.design.servers.set_spacing(value),
+         PART_SIZE | PART_LENGTH | PART_ACROSS | PART_DOWN | PART_WIDE | PART_TALL | PART_ROUND => {
+            state
+               .design
+               .change_piece(state.part, |piece| resize_part(piece, tag, value));
+         },
          _ => {
-            if let Some(picture) = &mut state.design.background {
+            if let Some(mut picture) = state.design.picture(state.pictured) {
                picture.set(tag, value);
+               state.design.set_picture(state.pictured, Some(picture));
             }
          },
       }
       if matches!(tag, HUE | SATURATION | LIGHTNESS) {
          state.design.set_color(state.area, color::from_hsl(state.sliders));
       }
+      state.on = !state.design.changes_nothing();
    });
    refresh(false);
    if matches!(tag, STRENGTH | BLUR | ZOOM | ACROSS | DOWN) {
@@ -1040,10 +1652,11 @@ struct ThemeStudio;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
+   min_velacord: "2026.12.16.2030",
    grants: [],
-   description: "Make your own Discord theme: colors, background picture, font and where the lists go. Every change shows right away, also with /theme",
-   warning: "Saves your themes and a copy of your background picture on this PC and sends nothing. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.1.0",
+   description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
+   warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
+   version: "0.2.0",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {
@@ -1051,7 +1664,7 @@ impl Plugin for ThemeStudio {
       define(&[Spec {
          key:         OPEN_KEY.to_owned(),
          title:       "Open Theme Studio".to_owned(),
-         description: Some("Change colors, picture, font and where things go".to_owned()),
+         description: Some("Change colors, pictures, font and where things go".to_owned()),
          kind:        Kind::Button(None),
       }]);
       let command = register(COMMAND, "theme", "Open Theme Studio", None)
@@ -1103,12 +1716,49 @@ impl Plugin for ThemeStudio {
             }
          },
          (
-            HUE | SATURATION | LIGHTNESS | SOLID | ROUND | GAP | EDGES | WIDTH | STRENGTH | BLUR | ZOOM
-            | ACROSS | DOWN,
+            HUE | SATURATION | LIGHTNESS | SOLID | ROUND | GAP | EDGES | WIDTH | ICONS | SPACING | STRENGTH | BLUR | ZOOM
+            | ACROSS | DOWN | PART_SIZE | PART_LENGTH | PART_ACROSS | PART_DOWN | PART_WIDE | PART_TALL | PART_ROUND,
             Event::Input(value),
          ) => slide(tag, &value).await,
-         (SERVERS_SIDE | CHANNELS_SIDE | MEMBERS_SIDE | PANEL_SIDE, Event::Input(place)) => {
-            change(|state| move_area(&mut state.design, tag, &place)).await;
+         (SERVERS_SIDE | SHAPE | ALIGN | SEARCH | CHANNELS_SIDE | MEMBERS_SIDE | PANEL_SIDE, Event::Input(place)) => {
+            if STATE.with_borrow(|state| side_for(&state.design, tag).selected.as_ref() != Some(&place)) {
+               change(|state| move_area(&mut state.design, tag, &place)).await;
+            }
+         },
+         (EDIT, Event::Press) => edit_by_hand().await,
+         (EXPORT, Event::Press) => save_file().await,
+         (IMPORT, Event::Press) => open_file().await,
+         (PART, Event::Input(key)) => {
+            if let Some(part) = Part::from_key(&key) {
+               STATE.with_borrow_mut(|state| state.part = part);
+               refresh(true);
+            }
+         },
+         (PICTURE_OF, Event::Input(key)) => {
+            STATE.with_borrow_mut(|state| state.pictured = Part::from_key(&key));
+            refresh(true);
+         },
+         (PART_PLACE, Event::Input(choice)) => {
+            change_part(|piece| place_part(piece, &choice)).await;
+         },
+         (PART_SHOWN, Event::Input(choice)) => {
+            change_part(|piece| piece.hidden = choice == HIDDEN).await;
+         },
+         (PART_HOLD, Event::Input(choice)) => {
+            change_part(|piece| {
+               if let (Position::Docked { hold, .. }, Some(wanted)) = (&mut piece.position, Hold::from_key(&choice)) {
+                  *hold = wanted;
+               }
+            })
+            .await;
+         },
+         (PART_RESET, Event::Press) => {
+            change_part(|piece| {
+               piece.position = Position::Usual;
+               piece.hidden = false;
+               piece.round = None;
+            })
+            .await;
          },
          (FONT, Event::Input(font)) => {
             change(|state| {

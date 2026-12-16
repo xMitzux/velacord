@@ -152,7 +152,7 @@ pub type ElementIdBuf = Scratch<0x30>;
 pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
-pub struct RawAnyElement([u8; layout::ANY_ELEMENT]);
+pub struct RawAnyElement(pub(crate) [u8; layout::ANY_ELEMENT]);
 
 #[repr(C)]
 pub struct RcInner {
@@ -898,6 +898,10 @@ pub fn layout() -> Option<&'static GpuiLayout> {
    SYMBOLS.get().map(|sym| &sym.layout)
 }
 
+pub fn caller_loc() -> Option<*const c_void> {
+   SYMBOLS.get().map(|sym| sym.caller_loc)
+}
+
 pub fn alloc_or_oom_addr() -> Option<usize> {
    SYMBOLS.get().map(|sym| sym.alloc_or_oom as usize)
 }
@@ -913,6 +917,10 @@ impl Style {
          ptr,
          at: &layout()?.style,
       })
+   }
+
+   pub const fn start(&self) -> *mut u8 {
+      self.ptr
    }
 
    pub fn read(&self, field: usize) -> u8 {
@@ -2231,17 +2239,56 @@ const fn shared_app() -> Option<*mut c_void> {
 }
 
 pub fn image_behind(source: &str, opacity: f32) -> Option<RawAnyElement> {
+   image_over(source, opacity, [W_FULL; 2], 0.0)
+}
+
+pub fn image_over(source: &str, opacity: f32, size: [u64; 2], round: f32) -> Option<RawAnyElement> {
    const COVER: u8 = 2;
    let fit = IMG.get()?.fit?;
    let mut built = raw_image(source)?;
    unsafe { built.as_mut_ptr().cast::<u8>().add(fit).write(COVER) };
    image_done(built, |s| {
-      s.lengths(&s.at.size, W_FULL);
+      s.length(s.at.size[0], size[0]);
+      s.length(s.at.size[1], size[1]);
+      s.lengths(&s.at.corner_radii, gpui_px(round));
       s.set(s.at.position, 1);
       s.length(s.at.inset[0], gpui_px(0.0));
       s.length(s.at.inset[3], gpui_px(0.0));
       s.float(s.at.opacity, opacity);
    })
+}
+
+pub fn image_within(
+   source: &str,
+   opacity: f32,
+   size: [u64; 2],
+   [left, top, wide, tall]: [u64; 4],
+) -> Option<RawAnyElement> {
+   const COVER: u8 = 2;
+   const OVERFLOW_HIDDEN: u8 = 2;
+   let fit = IMG.get()?.fit?;
+   let mut built = raw_image(source)?;
+   unsafe { built.as_mut_ptr().cast::<u8>().add(fit).write(COVER) };
+   let mut image = image_done(built, |s| {
+      s.length(s.at.size[0], wide);
+      s.length(s.at.size[1], tall);
+      s.set(s.at.position, 1);
+      s.length(s.at.inset[0], top);
+      s.length(s.at.inset[3], left);
+      s.float(s.at.opacity, opacity);
+   })?;
+   let mut frame = raw_div()?;
+   style_div(&mut frame, |s| {
+      s.length(s.at.size[0], size[0]);
+      s.length(s.at.size[1], size[1]);
+      s.set(s.at.position, 1);
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+   });
+   push_any(&mut frame, &mut image);
+   div_any(frame)
 }
 
 pub fn color_behind(hsla: [f32; 4], inset: [f32; 4], round: f32) -> Option<RawAnyElement> {

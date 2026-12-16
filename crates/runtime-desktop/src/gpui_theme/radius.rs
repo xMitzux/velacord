@@ -4,7 +4,10 @@ use std::sync::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::SceneDraw;
+use phoenix_sigs::locate::mana_theme::{
+   SceneDraw,
+   SceneLayers,
+};
 
 use crate::gpui_theme::{
    geometry::{
@@ -56,6 +59,8 @@ const CLIP: Layout = Layout {
    radii: &[(16, 0), (48, 32)],
 };
 const MAX_PRIMITIVES: usize = 65_536;
+const MAX_LAYERS: usize = 256;
+const MAX_DEPTH: usize = 4;
 
 struct GeometryGuard {
    saved: Vec<(*mut u8, [f32; 4])>,
@@ -63,7 +68,7 @@ struct GeometryGuard {
 
 impl Drop for GeometryGuard {
    fn drop(&mut self) {
-      for &(at, orig) in &self.saved {
+      for &(at, orig) in self.saved.iter().rev() {
          unsafe {
             write4(std::slice::from_raw_parts_mut(at, 16), 0, orig);
          }
@@ -82,6 +87,29 @@ const unsafe fn vec_at(scene: usize, at: usize) -> Option<(usize, usize, usize)>
       let words = addr as *const usize;
       Some((words.read(), words.add(1).read(), words.add(2).read()))
    }
+}
+
+unsafe fn for_each_layer(
+   scene: usize,
+   layers: SceneLayers,
+   depth: usize,
+   visit: &mut impl FnMut(usize),
+) -> Option<()> {
+   let (cap, ptr, len) = unsafe { vec_at(scene, layers.list)? };
+   if depth == 0
+      || ptr == 0
+      || len > cap
+      || len > MAX_LAYERS
+      || !ptr.is_multiple_of(std::mem::align_of::<usize>())
+   {
+      return None;
+   }
+   let end = ptr.checked_add(len.checked_mul(layers.size)?)?;
+   for layer in (ptr..end).step_by(layers.size) {
+      visit(layer);
+      unsafe { for_each_layer(layer, layers, depth - 1, visit) };
+   }
+   Some(())
 }
 
 unsafe fn scale_list(
@@ -120,23 +148,66 @@ unsafe fn scale_list(
 }
 
 unsafe fn fill_windows(scene: usize, quads: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) -> Option<()> {
-   let surfaces = crate::arrange::surfaces()?;
+   let surfaces = crate::arrange::surfaces();
+   let areas = crate::arrange::picture_areas();
+   let over = crate::mana_theme::over_gradient();
+   if surfaces.is_none() && areas.is_empty() && over.is_none() {
+      return None;
+   }
    let (cap, ptr, len) = unsafe { vec_at(scene, quads)? };
    if ptr == 0 || len > cap || len > MAX_PRIMITIVES {
       return None;
    }
    let base = ptr as *mut u8;
    let items = unsafe { std::slice::from_raw_parts_mut(base, len.checked_mul(QUAD_SIZE)?) };
-   windows::fill(items, &surfaces, &mut |at, color| {
-      saved.push((base.wrapping_add(at), color));
-   });
+   let mut save = |at, color| saved.push((base.wrapping_add(at), color));
+   if let Some(surfaces) = surfaces {
+      windows::fill(items, &surfaces, &mut save);
+   }
+   if let Some(over) = over {
+      let tinted = crate::arrange::tinted_areas().into_iter().flatten().collect::<Vec<_>>();
+      if over.accent.is_some() || !tinted.is_empty() {
+         windows::tint(items, over.accent, &tinted, crate::layout::window_size()[0], &mut save);
+      }
+   }
+   if !areas.is_empty() {
+      windows::uncover(items, &areas, crate::layout::window_size()[0], &mut save);
+   }
    Some(())
+}
+
+unsafe fn tint_layer(scene: usize, quads: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) -> Option<()> {
+   let accent = crate::mana_theme::over_gradient()?.accent?;
+   let (cap, ptr, len) = unsafe { vec_at(scene, quads)? };
+   if ptr == 0 || len > cap || len > MAX_PRIMITIVES {
+      return None;
+   }
+   let base = ptr as *mut u8;
+   let items = unsafe { std::slice::from_raw_parts_mut(base, len.checked_mul(QUAD_SIZE)?) };
+   let mut save = |at, color| saved.push((base.wrapping_add(at), color));
+   windows::tint(items, Some(accent), &[], crate::layout::window_size()[0], &mut save);
+   Some(())
+}
+
+unsafe fn scale_shapes(scene: usize, found: &SceneDraw, scale: f32, saved: &mut Vec<(*mut u8, [f32; 4])>) {
+   unsafe {
+      scale_list(scene, found.quads, &QUAD, scale, saved);
+      if let Some(shadows) = found.shadows {
+         scale_list(scene, shadows, &SHADOW, scale, saved);
+      }
+      if let Some(clips) = found.clips {
+         scale_list(scene, clips, &CLIP, scale, saved);
+      }
+   }
 }
 
 unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    let scale = crate::mana_theme::radius_scale()
       .filter(|scale| scale.is_finite() && (scale - 1.0).abs() > 0.001);
-   if scale.is_none() && crate::arrange::surfaces().is_none() {
+   if scale.is_none() && crate::arrange::surfaces().is_none()
+      && crate::arrange::picture_areas().is_empty()
+      && crate::mana_theme::over_gradient().is_none()
+   {
       return None;
    }
    let found = SCENE.get()?;
@@ -147,13 +218,16 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       unsafe {
          fill_windows(scene, found.quads, &mut guard.saved);
-         let Some(scale) = scale else { return };
-         scale_list(scene, found.quads, &QUAD, scale, &mut guard.saved);
-         if let Some(shadows) = found.shadows {
-            scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);
+         if let Some(scale) = scale {
+            scale_shapes(scene, found, scale, &mut guard.saved);
          }
-         if let Some(clips) = found.clips {
-            scale_list(scene, clips, &CLIP, scale, &mut guard.saved);
+         if let Some(layers) = found.layers {
+            for_each_layer(scene, layers, MAX_DEPTH, &mut |layer| {
+               tint_layer(layer, found.quads, &mut guard.saved);
+               if let Some(scale) = scale {
+                  scale_shapes(layer, found, scale, &mut guard.saved);
+               }
+            });
          }
       }
    }))
@@ -161,17 +235,45 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    (!guard.saved.is_empty()).then_some(guard)
 }
 
-#[cfg(windows)]
 thread_local! {
    static SCALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(windows)]
-unsafe fn scale_once(scene: usize) -> Option<GeometryGuard> {
-   if SCALED.get() == scene {
-      return None;
+struct Pass {
+   _guard: Option<GeometryGuard>,
+   outer:  usize,
+}
+
+impl Pass {
+   unsafe fn enter(scene: usize) -> Self {
+      let outer = SCALED.get();
+      if outer != 0 && unsafe { is_part(outer, scene) } {
+         return Self {
+            _guard: None,
+            outer,
+         };
+      }
+      let guard = unsafe { scale_scene_radii(scene) };
+      SCALED.set(scene);
+      Self {
+         _guard: guard,
+         outer,
+      }
    }
-   unsafe { scale_scene_radii(scene) }
+}
+
+impl Drop for Pass {
+   fn drop(&mut self) {
+      SCALED.set(self.outer);
+   }
+}
+
+unsafe fn is_part(scene: usize, inner: usize) -> bool {
+   let mut part = scene == inner;
+   if !part && let Some(layers) = SCENE.get().and_then(|found| found.layers) {
+      unsafe { for_each_layer(scene, layers, MAX_DEPTH, &mut |layer| part |= layer == inner) };
+   }
+   part
 }
 
 #[cfg(all(any(x86_desktop, arm64_desktop), target_os = "linux"))]
@@ -201,7 +303,7 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return DrawRet(0, 0);
       };
-      let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _pass = unsafe { super::Pass::enter(a1) };
       let _draw = super::NativeDraw::enter(a0);
       unsafe { orig(a0, a1, a2, a3, a4, a5) }
    }
@@ -232,7 +334,7 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return 0;
       };
-      let _guard = unsafe { super::scale_once(a1) };
+      let _pass = unsafe { super::Pass::enter(a1) };
       let _draw = super::NativeDraw::enter(a0);
       unsafe { orig(a0, a1, a2, a3) }
    }
@@ -241,11 +343,8 @@ mod abi {
       let Some(orig) = ORIG_ENTRY.get().copied() else {
          return 0;
       };
-      let _guard = unsafe { super::scale_scene_radii(a1) };
-      let outer = super::SCALED.replace(a1);
-      let ret = unsafe { orig(a0, a1, a2, a3) };
-      super::SCALED.set(outer);
-      ret
+      let _pass = unsafe { super::Pass::enter(a1) };
+      unsafe { orig(a0, a1, a2, a3) }
    }
 }
 
@@ -266,7 +365,7 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return;
       };
-      let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _pass = unsafe { super::Pass::enter(a1) };
       let _draw = super::NativeDraw::enter(a0);
       unsafe { orig(a0, a1) };
    }
@@ -291,6 +390,9 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
             found.draw,
             found.quads
          );
+         if found.layers.is_none() {
+            log::warn!("desktop themes: accent and corners stay usual inside messages, layer list not found");
+         }
       },
       Err(err) => log::warn!("desktop themes: hooking renderer draw: {err}"),
    }
@@ -323,9 +425,43 @@ mod tests {
          CLIP,
          GeometryGuard,
          QUAD,
+         SceneLayers,
+         for_each_layer,
          scale_list,
       },
    };
+
+   const LAYERS: SceneLayers = SceneLayers { list: 8, size: 32 };
+
+   fn layers_of(scene: &[usize; 4], depth: usize) -> Vec<usize> {
+      let mut seen = Vec::new();
+      unsafe { for_each_layer(scene.as_ptr() as usize, LAYERS, depth, &mut |layer| seen.push(layer)) };
+      seen
+   }
+
+   #[test]
+   fn every_layer_is_visited_once_with_the_layers_inside_it() {
+      let inner = [[7_usize, 0, 0, 0], [8, 0, 0, 0]];
+      let outer = [[5, 4, inner.as_ptr() as usize, 2], [6, 0, 0, 0]];
+      let scene = [1, 2, outer.as_ptr() as usize, 2];
+      let marks = |depth| {
+         layers_of(&scene, depth)
+            .into_iter()
+            .map(|layer| unsafe { (layer as *const usize).read() })
+            .collect::<Vec<_>>()
+      };
+      assert_eq!(marks(4), [5, 7, 8, 6]);
+      assert_eq!(marks(1), [5, 6]);
+   }
+
+   #[test]
+   fn broken_layer_lists_are_left_alone() {
+      let layer = [5_usize, 0, 0, 0];
+      let at = layer.as_ptr() as usize;
+      for scene in [[1, 1, at, 2], [1, 1, 0, 1], [1, 1, at + 1, 1], [1, 900, at, 900]] {
+         assert!(layers_of(&scene, 4).is_empty());
+      }
+   }
 
    #[test]
    fn clip_shapes_follow_the_scaled_card() {

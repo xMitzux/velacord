@@ -24,7 +24,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 - **404 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
 - **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
-- **Theme Studio:** your own colors, background picture and font, and you choose on which side the bars and lists go. Type /theme, every change shows right away. Your picture and your themes stay on your PC.
+- **Theme Studio:** your own colors, pictures and font. Drag the server bar, lists, panel and chat where you want them, also to the bottom or the middle. Type /theme, every change shows right away. Your pictures and themes stay on your PC until you save a theme as a file and send it to someone.
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins.

@@ -6,12 +6,17 @@ use std::{
    },
 };
 
-use phoenix_runtime::Arrangement;
+use phoenix_runtime::{
+   Arrangement,
+   ScreenPiece,
+   ServerBar,
+};
 
 use crate::{
    arrange,
    gpui_font,
    gpui_theme,
+   layout,
    mana_theme,
 };
 
@@ -29,6 +34,8 @@ struct Theme {
 
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 static ARRANGED: Mutex<Option<Owner>> = Mutex::new(None);
+static SERVER_BAR: Mutex<Option<Owner>> = Mutex::new(None);
+static LAYOUT: Mutex<Option<Owner>> = Mutex::new(None);
 static FONTS: Mutex<Option<Owner>> = Mutex::new(None);
 
 pub fn themes_dir() -> PathBuf {
@@ -93,7 +100,35 @@ pub fn arrange(owner: Owner, arrangement: &Arrangement) {
    arrange::apply(arrangement);
 }
 
+pub fn set_server_bar(owner: Owner, bar: &ServerBar) -> bool {
+   let mut held = SERVER_BAR.lock().unwrap_or_else(PoisonError::into_inner);
+   let drawn = arrange::set_server_bar(bar);
+   *held = Some(owner);
+   drawn
+}
+
+pub fn set_layout(owner: Owner, pieces: &[ScreenPiece]) -> bool {
+   let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
+   let drawn = layout::set(pieces);
+   *held = Some(owner);
+   drawn
+}
+
 pub fn release(owner: &Owner) {
+   {
+      let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
+      if held.as_ref() == Some(owner) {
+         *held = None;
+         layout::set(&[]);
+      }
+   }
+   {
+      let mut held = SERVER_BAR.lock().unwrap_or_else(PoisonError::into_inner);
+      if held.as_ref() == Some(owner) {
+         *held = None;
+         arrange::set_server_bar(&ServerBar::default());
+      }
+   }
    {
       let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
       if arranged.as_ref() == Some(owner) {

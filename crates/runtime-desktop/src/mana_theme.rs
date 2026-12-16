@@ -94,6 +94,36 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
    ]
 };
 
+const PAGE_TOKENS: [&str; 3] = ["background-base-lowest", "background-base-lower", "background-base-low"];
+const CARD_TOKENS: [&str; 2] = ["background-surface-high", "background-surface-higher"];
+
+static PAGES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CARDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+pub fn page_colors() -> [u32; 3] {
+   std::array::from_fn(|at| PAGES[at].load(Ordering::Relaxed))
+}
+
+pub fn card_colors() -> [u32; 2] {
+   std::array::from_fn(|at| CARDS[at].load(Ordering::Relaxed))
+}
+
+fn forget_backgrounds() {
+   for color in PAGES.iter().chain(&CARDS) {
+      color.store(0, Ordering::Relaxed);
+   }
+}
+
+fn remember_backgrounds(hooks: &Hooks, table: &mut AlignedBuf) {
+   for (names, colors) in [(&PAGE_TOKENS[..], &PAGES[..]), (&CARD_TOKENS[..], &CARDS[..])] {
+      for (name, color) in names.iter().zip(colors) {
+         let found = lookup_token_mut(hooks.get_mut, table, name)
+            .map_or(0, |ptr| Color::from_rgba_u32(unsafe { ptr.read() }).to_argb_u32());
+         color.store(found, Ordering::Relaxed);
+      }
+   }
+}
+
 thread_local! {
    static IN_DETOUR: Cell<bool> = const { Cell::new(false) };
 }
@@ -156,6 +186,21 @@ impl AlignedBuf {
    }
 }
 
+const OVER_GRADIENT: &str = "velacord-over-gradient";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverGradient {
+   pub accent: Option<u32>,
+   pub panel:  Option<u32>,
+   pub field:  Option<u32>,
+}
+
+static OVER: Mutex<Option<OverGradient>> = Mutex::new(None);
+
+pub fn over_gradient() -> Option<OverGradient> {
+   *OVER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(PartialEq)]
 struct CachedSpec {
    dark:   ResolvedPalette,
@@ -173,6 +218,23 @@ impl CachedSpec {
          light,
          shader: spec.has_shader,
          params: spec.reads_params(),
+      })
+   }
+
+   fn over_gradient(&self, base_mode: ThemeMode) -> Option<OverGradient> {
+      let tokens = &self.for_mode(base_mode).tokens;
+      if self.shader || !tokens.contains_key(OVER_GRADIENT) {
+         return None;
+      }
+      let color = |name: &str| {
+         tokens
+            .get(name)
+            .map(|color| u32::from_be_bytes([color.a, color.r, color.g, color.b]))
+      };
+      Some(OverGradient {
+         accent: color("switch-background-selected-default"),
+         panel:  color("background-base-low"),
+         field:  color("chat-background-default"),
       })
    }
 
@@ -1013,6 +1075,7 @@ fn store_palette_cache(pal: VelacordPalette) {
 fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
    let fallback = VelacordPalette::default();
    let mut table = colors.clone();
+   remember_backgrounds(hooks, &mut table);
    let mut pick = |names: &[&str], default: Color| -> Color {
       for name in names {
          if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
@@ -1177,6 +1240,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       let base_mode = base.base_mode;
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
+      let gradient = kept_gradient(hooks, state.active_spec.as_ref(), base_mode, base.orig_gradient_tag);
       let radius_bits = sync_radius_scale(radius);
       let radius_changed = radius_bits != state.flushed_radius_bits;
       if hits == 0 && !state.patched_installed && !radius_changed {
@@ -1192,7 +1256,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          for word in nudged.words.iter_mut().take(hooks.colors_size / 8) {
             *word ^= 0x0000_0001_0000_0001;
          }
-         let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
+         let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged, gradient);
          state.flushed_radius_bits = radius_bits;
          state.patched_installed = true;
          drop(state);
@@ -1200,7 +1264,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          return install_theme(hooks, app, theme);
       }
       let patched = if hits > 0 {
-         make_patched_theme(hooks, &mut state, &base_raw, &colors)
+         make_patched_theme(hooks, &mut state, &base_raw, &colors, gradient)
       } else {
          let orig_grad = base.orig_gradient_tag;
          let orig_static = base.orig_static_colors_ptr;
@@ -1297,7 +1361,12 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
       return;
    }
    let mut snapshot = snapshot_base_raw(hooks, incoming);
-   let patched = make_patched_theme(hooks, &mut state, &snapshot, &table);
+   let gradient = state
+      .active_spec
+      .as_ref()
+      .and_then(|spec| spec.over_gradient(base_mode))
+      .map(|_| incoming[hooks.layout.gradient_tag]);
+   let patched = make_patched_theme(hooks, &mut state, &snapshot, &table, gradient);
    drop(state);
    unsafe {
       (hooks.drop_in_place)(snapshot.as_mut_ptr());
@@ -1340,6 +1409,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
          state.active_colors = None;
          state.patched_installed = false;
          store_palette_cache(VelacordPalette::default());
+         forget_backgrounds();
          sync_radius_scale(None);
          state.base.take()
       };
@@ -1396,8 +1466,9 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
+      let gradient = kept_gradient(hooks, state.active_spec.as_ref(), base_mode, orig_grad);
       let patched = if hits > 0 {
-         Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
+         Some(make_patched_theme(hooks, &mut state, &base_raw, &colors, gradient))
       } else if own_ptr {
          Some(make_restored_theme(
             hooks,
@@ -1514,11 +1585,20 @@ fn bump_pre_filter_arc(hooks: &Hooks, raw: &[u8]) {
    }
 }
 
+fn kept_gradient(hooks: &Hooks, spec: Option<&CachedSpec>, base_mode: ThemeMode, gradient: u8) -> Option<u8> {
+   let over = spec
+      .filter(|_| gradient != hooks.layout.gradient_none)
+      .and_then(|spec| spec.over_gradient(base_mode));
+   *OVER.lock().unwrap_or_else(PoisonError::into_inner) = over;
+   over.map(|_| gradient)
+}
+
 fn make_patched_theme(
    hooks: &Hooks,
    state: &mut ThemeState,
    base_raw: &AlignedBuf,
    colors: &AlignedBuf,
+   gradient: Option<u8>,
 ) -> AlignedBuf {
    let mut patched = clone_base_raw(hooks, base_raw);
    let published = publish_color_table(state, colors);
@@ -1527,6 +1607,9 @@ fn make_patched_theme(
    write_usize(bytes, hooks.layout.colors_ref + 8, published as usize);
    write_u64(bytes, hooks.layout.pre_filter, u64::MAX);
    write_usize(bytes, hooks.layout.pre_filter + 8, 0);
+   if let Some(gradient) = gradient {
+      bytes[hooks.layout.gradient_tag] = gradient;
+   }
    patched
 }
 

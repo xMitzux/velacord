@@ -280,6 +280,15 @@ const fn platform(message: String) -> Error {
 
 pub struct Host;
 
+fn answered(dialogs: [Command; 2]) -> Option<PathBuf> {
+   let output = dialogs
+      .into_iter()
+      .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())?;
+   let path = String::from_utf8(output.stdout).ok()?;
+   let path = path.trim_end_matches('\n');
+   (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+}
+
 impl DesktopHost for Host {
    fn alert(title: &str, body: &str) {
       let shown = dialog("zenity", &[
@@ -389,12 +398,29 @@ impl DesktopHost for Host {
          ".",
          &format!("{patterns}|{}", pick.label),
       ]);
-      let output = [zenity, kdialog]
-         .into_iter()
-         .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())?;
-      let path = String::from_utf8(output.stdout).ok()?;
-      let path = path.trim_end_matches('\n');
-      (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+      answered([zenity, kdialog])
+   }
+
+   fn save_path(pick: &Pick, name: &str) -> Option<PathBuf> {
+      let patterns = pick.patterns().join(" ");
+      let mut zenity = Command::new("zenity");
+      zenity.args([
+         "--file-selection".to_owned(),
+         "--save".to_owned(),
+         "--confirm-overwrite".to_owned(),
+         format!("--title={}", pick.title),
+         format!("--filename={name}"),
+         format!("--file-filter={} | {patterns}", pick.label),
+      ]);
+      let mut kdialog = Command::new("kdialog");
+      kdialog.args([
+         "--title",
+         pick.title,
+         "--getsavefilename",
+         &format!("./{name}"),
+         &format!("{patterns}|{}", pick.label),
+      ]);
+      answered([zenity, kdialog])
    }
 
    fn notify(title: &str, body: &str) {

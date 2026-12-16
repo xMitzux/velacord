@@ -9,6 +9,7 @@ use crate::{
 };
 
 const CHAT: &str = "ui/chat_column.rs";
+const PAGE: &str = "ui/page.rs";
 const PANEL: &str = "ui/side_panel.rs";
 const REACH: usize = 16;
 
@@ -38,6 +39,14 @@ pub fn side_panel(ix: &Index<'_>, div_new: usize) -> Found<SidePanel> {
       row,
       panel,
    })
+}
+
+pub fn page(ix: &Index<'_>, div_new: usize) -> Found<usize> {
+   let pages = divs(ix, PAGE, div_new)
+      .into_iter()
+      .map(|(func, _)| func)
+      .collect::<Vec<_>>();
+   crate::one("page", &pages)
 }
 
 fn divs(ix: &Index<'_>, file: &str, div_new: usize) -> Vec<(usize, Vec<usize>)> {
