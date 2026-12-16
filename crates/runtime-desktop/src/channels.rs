@@ -186,6 +186,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    unsafe {
       redraw::observe_app(app);
       redraw::capture(Target::Channels, window);
+      redraw::remember_list_window(window);
    }
    LEADING.set(None);
    if !(CHANNELS.active() || lists::marking(SideList::Channels)) || item.is_null() || frame.is_null()

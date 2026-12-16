@@ -68,6 +68,10 @@ unsafe extern "C" fn row_detour(
    let user = (a5 != 0)
       .then(|| unsafe { (a5 as *const u8).add(ROW_USER).cast::<u64>().read_unaligned() })
       .filter(|&user| user >= SMALLEST_ID);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   unsafe {
+      crate::redraw::capture_known(crate::redraw::Target::Voice, &[a1, a2, a3, a4, a5, a6, a7, a8, a9]);
+   }
    let before = USER.replace(user);
    let result = unsafe { row(a1, a2, a3, a4, a5, a6, a7, a8, a9) };
    USER.set(before);

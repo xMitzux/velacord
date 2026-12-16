@@ -18,6 +18,7 @@ All notable changes to Velacord. Versions are named after their build date.
 - **Forum posts:** with a Theme Studio design, messages no longer show through the bar at the top of the post.
 - **Velacord windows:** the bar at the top of a forum post no longer shows on top of them, and clicks no longer go through to it.
 - **Gradient themes:** your own color for menus, settings, profile card or calls only changes that part. The gradient stays everywhere else.
+- **Role Color Everywhere:** names in voice channels change color right away when someone gets or loses a role, or when a role is changed or deleted. Before, the old color often stayed until you switched servers, and some people had no color at all.
 - **Accent color and corners** now reach reactions and other parts inside messages too.
 - **Show Hidden Channels:** with two signed-in accounts, the channels of one account no longer end up in the other.
 
@@ -27,6 +28,8 @@ All notable changes to Velacord. Versions are named after their build date.
 - In a server bar at the top or bottom, the server name shows above the icon only on Windows.
 - On Macs, your accent color and corners don't reach reactions and other parts inside messages yet.
 - With a picture behind the chat, messages show through the bar at the top of a forum post.
+- **Role Color Everywhere:** mentions in chat don't get the role color on the current Discord version. Voice channels only work on Windows, role headers in the member list on Windows and Linux. On Macs the plugin does nothing yet. The plugin's description now says so too.
+- The older Discord version 2.0.101321 was not tested with Update 12. There, the bar of a forum post can still show on top of Velacord's windows.
 
 ## Security Sounds 1.0.3
 

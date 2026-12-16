@@ -60,17 +60,77 @@ type RgbFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
 const MAX_ENTRIES: usize = 8192;
 const MAX_LINKS: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Look {
    tint:   Option<u32>,
    stops:  Vec<u32>,
    avatar: Option<std::sync::Arc<str>>,
 }
 
-#[derive(Clone)]
 enum Entry {
-   Pending,
+   Pending { round: u64, shown: Option<Look> },
+   Old(Look),
    Ready(Look),
+}
+
+#[derive(Default)]
+struct Looks {
+   entries: HashMap<u64, Entry>,
+   round:   u64,
+}
+
+impl Looks {
+   fn ask(&mut self, user: u64) -> (Option<Look>, bool) {
+      match self.entries.get(&user) {
+         Some(Entry::Ready(look)) => return (Some(look.clone()), false),
+         Some(Entry::Pending { shown, .. }) => return (shown.clone(), false),
+         Some(Entry::Old(_)) | None => {},
+      }
+      if self.entries.len() >= MAX_ENTRIES {
+         self.entries.clear();
+      }
+      let shown = match self.entries.remove(&user) {
+         Some(Entry::Old(look)) => Some(look),
+         _ => None,
+      };
+      self.round += 1;
+      let round = self.round;
+      self.entries.insert(user, Entry::Pending {
+         round,
+         shown: shown.clone(),
+      });
+      (shown, true)
+   }
+
+   fn round_of(&self, user: u64) -> Option<u64> {
+      match self.entries.get(&user) {
+         Some(Entry::Pending { round, .. }) => Some(*round),
+         _ => None,
+      }
+   }
+
+   fn answer(&mut self, user: u64, asked: u64, look: Look) -> bool {
+      let Some(Entry::Pending { round, shown }) = self.entries.get(&user) else {
+         return false;
+      };
+      if *round != asked {
+         return false;
+      }
+      let changed = shown.as_ref().map_or(look != Look::default(), |shown| *shown != look);
+      self.entries.insert(user, Entry::Ready(look));
+      changed
+   }
+
+   fn outdate(&mut self, user: u64) {
+      let shown = match self.entries.remove(&user) {
+         Some(Entry::Ready(look) | Entry::Old(look)) => Some(look),
+         Some(Entry::Pending { shown, .. }) => shown,
+         None => None,
+      };
+      if let Some(look) = shown {
+         self.entries.insert(user, Entry::Old(look));
+      }
+   }
 }
 
 static ORIGINAL: OnceLock<ColorFn> = OnceLock::new();
@@ -79,10 +139,12 @@ static RGB: OnceLock<RgbFn> = OnceLock::new();
 static LAYOUT: OnceLock<MentionColor> = OnceLock::new();
 static PAIR: OnceLock<PairFn> = OnceLock::new();
 static USER_MENTION: OnceLock<UserMentionFn> = OnceLock::new();
-static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static CACHE: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 static SETTLED: Condvar = Condvar::new();
 const HEADER_WAIT: Duration = Duration::from_millis(25);
+const RETRY_BUSY: Duration = Duration::from_millis(100);
+const MOST_RETRIES: u8 = 100;
 
 thread_local! {
    static LAST: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
@@ -247,6 +309,12 @@ fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) 
 }
 
 fn redraw() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   {
+      use crate::redraw::Target;
+      crate::redraw::invalidate_or_fallback(&[Target::Messages, Target::Channels, Target::Voice, Target::Members]);
+   }
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
    crate::accessories::redraw();
 }
 
@@ -258,10 +326,8 @@ pub fn redecorate(user: Option<u64>) {
    {
       let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
       match user {
-         Some(user) => {
-            cache.remove(&user);
-         },
-         None => cache.clear(),
+         Some(user) => cache.outdate(user),
+         None => cache.entries.clear(),
       }
    }
    redraw();
@@ -284,47 +350,81 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
 }
 
 fn render_requests(rx: &mpsc::Receiver<u64>) {
+   let mut tries = HashMap::<u64, u8>::new();
    while let Ok(user) = rx.recv() {
       let mut changed = false;
+      let mut retry = Vec::new();
       for user in batch(user, rx) {
          if !active() {
             break;
          }
-         let rendered = phoenix_runtime::wasm_decorate(Decoration::MentionName, user);
-         let tinted = rendered.iter().find(|rendered| rendered.tint.is_some());
-         let tint = tinted.and_then(|rendered| rendered.tint);
-         let stops = tinted
-            .map(|rendered| {
-               rendered
-                  .pieces
-                  .iter()
-                  .filter(|piece| piece.text.is_empty() && piece.icons.is_empty())
-                  .filter_map(|piece| piece.color)
-                  .collect()
-            })
-            .unwrap_or_default();
-         let avatar = rendered
-            .iter()
-            .flat_map(|rendered| &rendered.pieces)
-            .flat_map(|piece| &piece.icons)
-            .find_map(|glyph| glyph.uri.as_deref().map(std::sync::Arc::<str>::from));
-         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-         if matches!(cache.get(&user), Some(Entry::Pending)) {
-            changed |= tint.is_some() || avatar.is_some();
-            cache.insert(
-               user,
-               Entry::Ready(Look {
-                  tint,
-                  stops,
-                  avatar,
-               }),
-            );
+         let Some(round) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).round_of(user) else {
+            continue;
+         };
+         let (rendered, busy) = phoenix_runtime::wasm_decorate_tried(Decoration::MentionName, user);
+         if busy {
+            let tried = tries.entry(user).or_insert(0);
+            *tried += 1;
+            if *tried <= MOST_RETRIES {
+               retry.push(user);
+               continue;
+            }
          }
+         tries.remove(&user);
+         changed |= CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .answer(user, round, look_from(&rendered));
       }
       SETTLED.notify_all();
       if changed {
          redraw();
       }
+      if !retry.is_empty() {
+         ask_again(retry);
+      }
+   }
+}
+
+fn ask_again(users: Vec<u64>) {
+   let spawned = std::thread::Builder::new()
+      .name("velacord-mention-colors-retry".to_owned())
+      .spawn(move || {
+         std::thread::sleep(RETRY_BUSY);
+         if let Some(tx) = WORKER.get() {
+            for user in users {
+               if tx.send(user).is_err() {
+                  return;
+               }
+            }
+         }
+      });
+   if let Err(err) = spawned {
+      log::warn!("mention colors: no thread to ask again: {err}");
+   }
+}
+
+fn look_from(rendered: &[phoenix_runtime::Rendered]) -> Look {
+   let tinted = rendered.iter().find(|rendered| rendered.tint.is_some());
+   let stops = tinted
+      .map(|rendered| {
+         rendered
+            .pieces
+            .iter()
+            .filter(|piece| piece.text.is_empty() && piece.icons.is_empty())
+            .filter_map(|piece| piece.color)
+            .collect()
+      })
+      .unwrap_or_default();
+   let avatar = rendered
+      .iter()
+      .flat_map(|rendered| &rendered.pieces)
+      .flat_map(|piece| &piece.icons)
+      .find_map(|glyph| glyph.uri.as_deref().map(std::sync::Arc::<str>::from));
+   Look {
+      tint: tinted.and_then(|rendered| rendered.tint),
+      stops,
+      avatar,
    }
 }
 
@@ -345,21 +445,11 @@ fn avatar_of(user: u64) -> Option<std::sync::Arc<str>> {
 }
 
 fn look_of(user: u64) -> Option<Look> {
-   let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-   match cache.get(&user) {
-      Some(Entry::Ready(look)) => return Some(look.clone()),
-      Some(Entry::Pending) => return None,
-      None => {},
-   }
-   if cache.len() >= MAX_ENTRIES {
-      cache.clear();
-   }
-   cache.insert(user, Entry::Pending);
-   drop(cache);
-   if let Some(tx) = worker() {
+   let (shown, ask) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask(user);
+   if ask && let Some(tx) = worker() {
       let _ = tx.send(user);
    }
-   None
+   shown
 }
 
 fn color_now(id: u64) -> Option<u32> {
@@ -369,10 +459,10 @@ fn color_now(id: u64) -> Option<u32> {
    let deadline = Instant::now() + HEADER_WAIT;
    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
    loop {
-      match cache.get(&id) {
-         Some(Entry::Pending) => {},
+      match cache.entries.get(&id) {
+         Some(Entry::Pending { .. }) => {},
          Some(Entry::Ready(look)) => return look.tint,
-         None => return None,
+         Some(Entry::Old(_)) | None => return None,
       }
       let left = deadline.saturating_duration_since(Instant::now());
       if left.is_zero() {
@@ -645,4 +735,40 @@ unsafe extern "C" fn extras_detour(
       }
    }
    unsafe { original(out, builder, model, start, end, theme, font) }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn red() -> Look {
+      Look {
+         tint: Some(0xFFFF_0000),
+         ..Look::default()
+      }
+   }
+
+   #[test]
+   fn a_taken_color_asks_for_a_redraw() {
+      let mut looks = Looks::default();
+      assert_eq!(looks.ask(7), (None, true));
+      assert_eq!(looks.ask(7), (None, false));
+      assert!(looks.answer(7, 1, red()));
+      looks.outdate(7);
+      assert_eq!(looks.ask(7), (Some(red()), true));
+      assert!(looks.answer(7, 2, Look::default()));
+      assert_eq!(looks.ask(7), (Some(Look::default()), false));
+   }
+
+   #[test]
+   fn a_late_answer_never_replaces_a_newer_question() {
+      let mut looks = Looks::default();
+      looks.ask(7);
+      let old = looks.round_of(7).unwrap();
+      looks.outdate(7);
+      looks.ask(7);
+      assert!(!looks.answer(7, old, red()));
+      let new = looks.round_of(7).unwrap();
+      assert!(looks.answer(7, new, red()));
+   }
 }

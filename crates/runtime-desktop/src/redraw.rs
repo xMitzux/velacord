@@ -8,6 +8,10 @@ use std::{
       MutexGuard,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
    },
 };
 
@@ -35,6 +39,7 @@ pub enum Target {
    Members,
    Dms,
    Channels,
+   Voice,
    ServerRail,
    ServerTooltip(u64),
    View(usize),
@@ -316,6 +321,19 @@ pub fn invalidate_or_fallback(targets: &[Target]) {
 pub fn invalidate_composers_or_fallback() {
    if !invalidate_with(Queue::invalidate_composers) {
       crate::accessories::invalidate_discord_windows();
+   }
+}
+
+static LIST_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+pub fn remember_list_window(window: *mut c_void) {
+   LIST_WINDOW.store(window.addr(), Ordering::Relaxed);
+}
+
+pub unsafe fn capture_known(target: Target, args: &[usize]) {
+   let window = LIST_WINDOW.load(Ordering::Relaxed);
+   if window != 0 && args.contains(&window) {
+      unsafe { capture(target, ptr::with_exposed_provenance_mut(window)) };
    }
 }
 
