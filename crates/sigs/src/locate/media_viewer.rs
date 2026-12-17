@@ -460,7 +460,8 @@ pub struct ImageViewer {
 pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
    const INDEX_BEFORE_ZOOM: isize = 0x40;
    let view = image_view(ix)?;
-   let viewer = ix.isa.arg(1).ok_or("no second argument register")?;
+   let place = usize::from(matches!(ix.isa, crate::index::Isa::X86_64 { .. }));
+   let viewer = ix.isa.arg(place).ok_or("no viewer argument register")?;
    let steps = seeded_steps(ix, ix.func(view)?.flat_steps(), &[(viewer, 0)]);
    let regs = regs_of(ix, &steps);
    let mut zooms = Vec::new();
