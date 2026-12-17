@@ -2,6 +2,16 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 14
+
+### Velacord badge
+- **Easier question:** Velacord asks once if you want to show your Velacord badge. The text is shorter and says in plain words what happens if you say yes or no. Your Discord ID is only saved on velacord.dev after you say yes.
+- **7 days instead of 60:** if you stop using Velacord, your ID is deleted from velacord.dev after 7 days. If you come back later and your badge is still turned on, it shows again by itself.
+- **Turning it off works for everyone:** when you turn your badge off, your ID is deleted right away, like before. Other people now stop seeing the badge within a few minutes. Before, they could see it until they restarted Discord.
+
+### Known gaps
+- If you uninstall Velacord without turning the badge off first, your ID stays on velacord.dev for up to 7 days.
+
 ## Beta, Update 13
 
 ### Linux after signing in
@@ -44,6 +54,7 @@ All notable changes to Velacord. Versions are named after their build date.
 - After "Hide on this device", "Hide media" or "Reveal all spoilers" the message only changes with the next thing that happens on Discord, such as a new message. On a quiet account that can take a while.
 - **Hidden Chats:** the decoy screen, "Lock when minimized" and "Capture protection" only work on Windows. The settings now say so. The panic hotkey still hides your chats on Linux.
 - This update was not tried on a Mac.
+- Custom RPC and the other activity plugins are built for Linux now, but we have not seen them running there while signed in.
 
 ## Game Activity Toggle 1.1.0
 

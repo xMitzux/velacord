@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "global-badges"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "velacord-sdk",
 ]

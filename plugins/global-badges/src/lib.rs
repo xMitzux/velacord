@@ -102,7 +102,7 @@ const HELLO_KEY: &str = "velacordhello";
 const BYE_API: &str = "https://velacord.dev/api/bye";
 const TOKEN_KEY: &str = "velacordtoken";
 const MEMBER_BADGE: &str = "user";
-const MEMBERS_TTL: u64 = 30 * 60 * 1000;
+const MEMBERS_TTL: u64 = 5 * 60 * 1000;
 const HELLO_TTL: u64 = 12 * 60 * 60 * 1000;
 const SIGN_IN_WAIT: u32 = 5_000;
 const NAP: u32 = 60_000;
@@ -748,6 +748,7 @@ async fn keep_members_fresh() {
       } else if !tokens().is_empty() {
          say_goodbye().await;
       }
+      recheck_shown_members();
       sleep(NAP).await;
    }
 }
@@ -841,6 +842,48 @@ fn known_member(state: &mut State, id: u64) -> bool {
    known.is_some_and(|(member, _)| member)
 }
 
+fn keep_answer(
+   members: &mut BTreeMap<String, (bool, u64)>,
+   asked: &[u64],
+   found: Option<&HashSet<String>>,
+   at: u64,
+) -> Vec<u64> {
+   if members.len() >= MEMBERS_LIMIT {
+      members.clear();
+   }
+   let mut changed = Vec::new();
+   for id in asked {
+      let key = id.to_string();
+      let was = members.get(&key).is_some_and(|(member, _)| *member);
+      let (member, until) = match found {
+         Some(found) => (found.contains(&key), at + MEMBERS_TTL),
+         None => (was, at + RETRY_DELAY),
+      };
+      if member != was {
+         changed.push(*id);
+      }
+      members.insert(key, (member, until));
+   }
+   changed
+}
+
+fn recheck_shown_members() {
+   let due = STATE.with_borrow(|state| {
+      let at = now();
+      state
+         .members
+         .iter()
+         .filter(|(_, (member, until))| *member && at >= *until)
+         .filter_map(|(key, _)| key.parse::<u64>().ok())
+         .collect::<Vec<_>>()
+   });
+   STATE.with_borrow_mut(|state| {
+      for id in due {
+         known_member(state, id);
+      }
+   });
+}
+
 async fn ask_members() {
    loop {
       let batch = STATE.with_borrow_mut(|state| {
@@ -864,22 +907,9 @@ async fn ask_members() {
       .filter(|response| response.status == 200)
       .and_then(|response| Members::parse(&String::from_utf8_lossy(&response.body)))
       .map(|list| list.users.into_iter().map(|id| id.trim().to_owned()).collect::<HashSet<_>>());
-      let until = now() + if found.is_some() { MEMBERS_TTL } else { RETRY_DELAY };
-      let found = found.unwrap_or_default();
-      STATE.with_borrow_mut(|state| {
-         if state.members.len() >= MEMBERS_LIMIT {
-            state.members.clear();
-         }
-         for id in &batch {
-            let key = id.to_string();
-            let member = found.contains(&key);
-            if member || !state.members.get(&key).is_some_and(|(was, _)| *was) {
-               state.members.insert(key, (member, until));
-            }
-         }
-      });
-      for id in batch.iter().filter(|id| found.contains(&id.to_string())) {
-         redraw(Some(*id));
+      let changed = STATE.with_borrow_mut(|state| keep_answer(&mut state.members, &batch, found.as_ref(), now()));
+      for id in changed {
+         redraw(Some(id));
       }
    }
 }
@@ -924,7 +954,7 @@ fn show_custom() -> bool {
 
 struct GlobalBadges;
 
-#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.6", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
+#[velacord_sdk::plugin(settings: Options, tags: Hook, grants: [discord_write, http], description: "Shows the Velacord and community badges other people have. Your own badge is off until you turn it on", version: "0.8.7", author: "Velacord", warning: "Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC")]
 impl Plugin for GlobalBadges {
    async fn init() -> Result<(), String> {
       read_cache();
@@ -1080,5 +1110,43 @@ impl Plugin for GlobalBadges {
             })
          },
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::collections::{
+      BTreeMap,
+      HashSet,
+   };
+
+   use super::{
+      MEMBERS_TTL,
+      RETRY_DELAY,
+      keep_answer,
+   };
+
+   #[test]
+   fn a_badge_goes_away_when_it_was_turned_off() {
+      let mut members = BTreeMap::from([("7".to_owned(), (true, 100))]);
+      let changed = keep_answer(&mut members, &[7], Some(&HashSet::new()), 200);
+      assert_eq!(changed, vec![7]);
+      assert_eq!(members["7"], (false, 200 + MEMBERS_TTL));
+   }
+
+   #[test]
+   fn a_badge_stays_when_the_server_does_not_answer() {
+      let mut members = BTreeMap::from([("7".to_owned(), (true, 100))]);
+      let changed = keep_answer(&mut members, &[7], None, 200);
+      assert!(changed.is_empty());
+      assert_eq!(members["7"], (true, 200 + RETRY_DELAY));
+   }
+
+   #[test]
+   fn a_new_badge_shows_up() {
+      let mut members = BTreeMap::new();
+      let changed = keep_answer(&mut members, &[7, 8], Some(&HashSet::from(["7".to_owned()])), 200);
+      assert_eq!(changed, vec![7]);
+      assert_eq!(members["8"], (false, 200 + MEMBERS_TTL));
    }
 }

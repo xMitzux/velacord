@@ -48,7 +48,7 @@ All release files are on [velacord-releases](https://github.com/xMitzux/velacord
 The code is right here. Plugins run in a sandbox with the permissions listed on their page. Velacord itself does not send your messages, your token or your files anywhere. Some plugins use another service to do their job, for example Translate sends the text you translate to Google or Kagi. [PLUGIN-DATA.md](PLUGIN-DATA.md) lists what each plugin sends, downloads or keeps.
 
 **What about the Velacord badge?**
-It comes with the Global Badges plugin and is off by default. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 60 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
+It comes with the Global Badges plugin and is off until you turn it on. Velacord asks you once, and your ID is only sent after you say yes. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 7 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
 
 **Can I get banned for using it?**
 Using any client mod is against Discord's Terms of Service. We have not heard of bans for using Velacord, but use it at your own risk.

@@ -21,8 +21,6 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-latest
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
     env:
       VELACORD_VERSION: ${{ inputs.version }}
     defaults:

@@ -2291,15 +2291,17 @@ fn ask_badge() {
 
 fn choose_badge() -> Option<bool> {
    let picked = phoenix_runtime::platform()?.choose(
-      Some("Show that you use Velacord?"),
+      Some("Do you want to show your Velacord badge?"),
       Some(
-         "Other Velacord users would see a Velacord badge next to your name.\n\n\
-          If you show it, velacord.dev stores your Discord ID. It is deleted when you turn the badge \
-          off, or 60 days after you last used Velacord. A short hash of your IP address is kept for \
-          one day to stop abuse.\n\n\
-          If you don't, your ID is not stored. Global Badges still looks up the IDs of people on \
-          your screen on velacord.dev to show their badges. Turn the plugin off if you don't want \
-          that.",
+         "It is a small icon next to your name. Other people with Velacord can see it and know that \
+          you use Velacord too.\n\n\
+          If you say yes, your Discord ID is saved on velacord.dev. A scrambled form of your IP \
+          address is kept there for one day to stop abuse.\n\n\
+          If you say no, your ID is not saved there.\n\n\
+          You can change this any time in the settings of Global Badges. Turn the badge off and your \
+          ID is deleted right away. If you stop using Velacord, it is deleted after 7 days.\n\n\
+          To show you the badges of others, Global Badges looks up the people on your screen on \
+          velacord.dev. Turn the plugin off if you don't want that.",
       ),
       &[ChoiceSpec::new("Show my badge", false), ChoiceSpec::new("No thanks", false)],
    );
