@@ -257,11 +257,13 @@ async fn learn_from_cache() {
    let mut learned = 0usize;
    loop {
       let found = rows(
-         "SELECT k, json_extract(t, '$.name'), json_type(t, '$.topic'), json_extract(t, '$.topic'), \
+         "SELECT k, json_extract(t, '$.name'), COALESCE(json_type(t, '$.topic'), 'text'), \
+          COALESCE(json_extract(t, '$.topic'), \
+          (SELECT json_extract(CAST(s.v AS TEXT), '$') FROM channel_topics s WHERE s.k = c.k)), \
           json_type(t, '$.rate_limit_per_user'), json_extract(t, '$.rate_limit_per_user'), \
           json_type(t, '$.nsfw'), json_extract(t, '$.nsfw'), \
           json_array_length(t, '$.permission_overwrites'), json_extract(t, '$.type') \
-          FROM (SELECT k, CAST(v AS TEXT) AS t FROM channels WHERE k > ? ORDER BY k LIMIT ?)",
+          FROM (SELECT k, CAST(v AS TEXT) AS t FROM channels WHERE k > ? ORDER BY k LIMIT ?) c",
          vec![cursor.clone(), LEARN_CHUNK.to_string()],
       )
       .await;
@@ -680,7 +682,7 @@ struct ChannelHistory;
    grants: [gateway],
    description: "Keeps a history of renamed, created and deleted channels and of changed topics, slow mode and permissions",
    warning: "Saves channel changes with server and channel names on this PC, for 30 days unless you change it",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

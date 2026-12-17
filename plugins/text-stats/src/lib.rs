@@ -173,10 +173,17 @@ fn measure(text: &str) -> Numbers {
       })
       .filter(|word| word.chars().any(char::is_alphanumeric))
       .collect();
+   let plain = tokens
+      .iter()
+      .filter(|token| !token.starts_with('<') && !token.starts_with("http"))
+      .flat_map(|token| token.chars().chain(Some(' ')))
+      .collect::<String>();
    let mut sentences = 0;
    let mut in_end = false;
-   for letter in text.chars() {
-      if matches!(letter, '.' | '!' | '?' | '。' | '！' | '？') {
+   let mut letters = plain.chars().peekable();
+   while let Some(letter) = letters.next() {
+      let inside = letter == '.' && letters.peek().is_some_and(|next| next.is_alphanumeric());
+      if !inside && matches!(letter, '.' | '!' | '?' | '。' | '！' | '？') {
          if !in_end {
             sentences += 1;
          }
@@ -337,7 +344,7 @@ struct TextStats;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Counts the characters, words and sentences of a message and shows its reading time and likely language, from the message menu",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

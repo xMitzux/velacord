@@ -7,9 +7,15 @@ use std::sync::{
 use phoenix_runtime::StreamRefusal;
 use phoenix_sigs::locate::go_live;
 
-use crate::discord::{
-   RawVec,
-   host_allocator,
+use crate::{
+   client_commands::{
+      alive,
+      live_clients,
+   },
+   discord::{
+      RawVec,
+      host_allocator,
+   },
 };
 
 type StartFn = unsafe extern "C" fn(*mut u8, *const usize, *mut RawVec) -> *mut u8;
@@ -60,22 +66,6 @@ pub fn ready() -> bool {
    CALLS.get().is_some() && host_allocator().0.is_some()
 }
 
-fn alive(arc: usize) -> bool {
-   let Some(header) = phoenix_hook::x86::read_memory(arc, 16).filter(|bytes| bytes.len() == 16) else {
-      return false;
-   };
-   let strong = header[..8].try_into().map_or(0, usize::from_le_bytes);
-   let weak = header[8..].try_into().map_or(0, usize::from_le_bytes);
-   (1..=u32::MAX as usize).contains(&strong) && (1..=u32::MAX as usize).contains(&weak)
-}
-
-pub fn clients() -> Vec<usize> {
-   crate::client_commands::client_handles()
-      .into_iter()
-      .filter(|&arc| alive(arc))
-      .collect()
-}
-
 fn word(answer: &Answer, at: usize) -> usize {
    answer.0[at..at + 8].try_into().map_or(0, usize::from_le_bytes)
 }
@@ -102,7 +92,7 @@ pub fn start(window: isize) -> Result<(), StreamRefusal> {
    let (Some(alloc), _) = host_allocator() else {
       return Err(StreamRefusal::Unavailable);
    };
-   let clients = clients();
+   let clients = live_clients();
    if clients.is_empty() {
       log::warn!("go live: no account client yet");
       return Err(StreamRefusal::Unavailable);
@@ -164,7 +154,7 @@ pub fn stop(key: &str) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .filter(|&arc| alive(arc))
-      .or_else(|| clients().first().copied())
+      .or_else(|| live_clients().first().copied())
    else {
       return;
    };

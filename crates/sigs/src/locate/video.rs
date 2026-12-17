@@ -26,6 +26,7 @@ use crate::{
 };
 
 const URI_SINK: [u8; 5] = [0xbf, 1, 0, 0, 0];
+const URI_SOURCE: [u8; 5] = [0xbf, 2, 0, 0, 0];
 
 pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
    let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
@@ -43,10 +44,11 @@ pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
                   return None;
                };
                let call = rest.iter().position(flow::calls)?;
-               (kind.op == (Op::Imm { reg: arg0, value: 1 })
-                  && rest[call].op == Op::Other
+               (rest[call].op == Op::Other
                   && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0)
-                  && ix.image.read(kind.at, URI_SINK.len()) == Some(&URI_SINK[..]))
+                  && [URI_SINK, URI_SOURCE]
+                     .iter()
+                     .any(|asks| ix.image.read(kind.at, asks.len()) == Some(&asks[..])))
                .then_some(kind.at + 1)
             })
             .collect::<Vec<_>>()

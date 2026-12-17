@@ -33,6 +33,7 @@ use phoenix_sigs::locate::mention_color::{
    LINKS_LEN,
    LINKS_PTR,
    MentionColor,
+   TextRun,
    USER_LINK,
    mention_color,
 };
@@ -41,6 +42,7 @@ use crate::cache::batch;
 
 type ColorFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, *const u8, *const u8) -> *mut u8;
 type SpanAtFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+type RunStyleFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize, usize) -> usize;
 type PairFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
 type UserMentionFn = unsafe extern "C" fn(
    *mut u8,
@@ -135,6 +137,7 @@ impl Looks {
 
 static ORIGINAL: OnceLock<ColorFn> = OnceLock::new();
 static SPAN_AT: OnceLock<SpanAtFn> = OnceLock::new();
+static RUN_STYLE: OnceLock<(RunStyleFn, TextRun)> = OnceLock::new();
 static RGB: OnceLock<RgbFn> = OnceLock::new();
 static LAYOUT: OnceLock<MentionColor> = OnceLock::new();
 static PAIR: OnceLock<PairFn> = OnceLock::new();
@@ -161,9 +164,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = RGB.set(unsafe { std::mem::transmute::<usize, RgbFn>(found.rgb) });
    let _ = LAYOUT.set(found);
-   match found.span_at {
-      Some(span_at) => install_text(image, found.func, span_at),
-      None => log::warn!("mention colors: the span lookup is inlined, mentions keep their own text color"),
+   match (found.span_at, found.run) {
+      (Some(span_at), _) => install_text(image, found.func, span_at),
+      (None, Some(run)) => install_runs(image, found.func, run),
+      (None, None) => log::warn!("mention colors: the span lookup is inlined, mentions keep their own text color"),
    }
    install_groups(image, ix);
    install_composer(image, ix);
@@ -182,6 +186,29 @@ fn install_text(image: &Image<'static>, func: usize, span_at: usize) {
       return;
    };
    let _ = SPAN_AT.set(original);
+   if install_color(image, func) {
+      log::info!("mention colors: hooked @ {func:#x}, spans @ {span_at:#x}");
+   }
+}
+
+fn install_runs(image: &Image<'static>, func: usize, run: TextRun) {
+   let Some(original) = (unsafe {
+      crate::hook::<RunStyleFn>(
+         image,
+         run.style,
+         run_style_detour as *const () as usize,
+         "mention colors: text run hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = RUN_STYLE.set((original, run));
+   if install_color(image, func) {
+      log::info!("mention colors: hooked @ {func:#x}, text runs @ {:#x}", run.style);
+   }
+}
+
+fn install_color(image: &Image<'static>, func: usize) -> bool {
    let Some(original) = (unsafe {
       crate::hook::<ColorFn>(
          image,
@@ -190,10 +217,9 @@ fn install_text(image: &Image<'static>, func: usize, span_at: usize) {
          "mention colors: hook failed",
       )
    }) else {
-      return;
+      return false;
    };
-   let _ = ORIGINAL.set(original);
-   log::info!("mention colors: hooked @ {func:#x}, spans @ {span_at:#x}");
+   ORIGINAL.set(original).is_ok()
 }
 
 type GroupFn =
@@ -605,6 +631,17 @@ unsafe extern "C" fn span_at_detour(out: *mut u8, model: *const u8, pos: usize) 
    let original = SPAN_AT.get().copied().expect("mention colors span original");
    LAST.with(|last| last.set((out as usize, model as usize, pos)));
    unsafe { original(out, model, pos) }
+}
+
+unsafe extern "C" fn run_style_detour(out: *mut u8, span: *const u8, flat: usize, theme: usize, fallback: usize) -> usize {
+   let (original, run) = RUN_STYLE.wait();
+   if !span.is_null() {
+      let held = |offset: isize| unsafe { span.offset(offset).cast::<usize>().read_unaligned() };
+      LAST.set((span as usize, held(run.model), held(run.start)));
+   }
+   let result = unsafe { original(out, span, flat, theme, fallback) };
+   LAST.set((0, 0, 0));
+   result
 }
 
 type ExtrasFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize) -> *mut u8;

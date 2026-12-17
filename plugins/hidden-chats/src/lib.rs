@@ -3,6 +3,7 @@ mod dialog;
 mod traces;
 
 use std::{
+   any::Any,
    cell::{
       Cell,
       RefCell,
@@ -78,7 +79,7 @@ use velacord::plugin::{
       CaptureShield,
       Cover,
       CoverLook,
-      GlobalShortcut,
+      SystemError,
       LoadingCover,
       add_global_shortcut,
       bring_to_front,
@@ -99,6 +100,7 @@ use velacord::plugin::{
       MenuTarget,
       Shortcut,
       add_menu_action,
+      add_shortcut,
       current_place,
       toast,
    },
@@ -222,7 +224,7 @@ struct State {
    hooks:            Vec<Subscription>,
    interceptors:     Vec<Interceptor>,
    menus:            Vec<Action>,
-   shortcuts:        Vec<GlobalShortcut>,
+   shortcuts:        Vec<Box<dyn Any>>,
    shield:           Option<CaptureShield>,
    cover:            Option<Cover>,
 }
@@ -304,13 +306,13 @@ fn define_settings() {
       text(
          UNLOCK_HOTKEY,
          "Protection hotkey",
-         "Press once to turn protection on (instantly, no PIN). Press again to enter your PIN and turn it off. Works while Discord is in the background. Format like Control+Alt+G.",
+         "Press once to turn protection on (instantly, no PIN). Press again to enter your PIN and turn it off. On Windows it also works while Discord is in the background. Format like Control+Alt+G.",
          DEFAULT_UNLOCK,
       ),
       text(
          PANIC_HOTKEY,
          "Panic hotkey",
-         "Turns protection on, leaves any protected chat and shows the decoy.",
+         "Turns protection on, leaves any protected chat and shows the decoy (the decoy needs Windows).",
          DEFAULT_PANIC,
       ),
       switch(
@@ -337,20 +339,20 @@ fn define_settings() {
       switch(
          LOCK_WHEN_HIDDEN,
          "Lock when minimized",
-         "Turn protection on as soon as Discord is minimized. Off by default.",
+         "Windows only. Turn protection on as soon as Discord is minimized. Off by default.",
          false,
       ),
       switch(
          CAPTURE_PROTECTION,
          "Capture protection",
-         "While protection is off, Discord shows up black in screenshots, recordings, screen shares and remote desktop tools. Off by default.",
+         "Windows only. While protection is off, Discord shows up black in screenshots, recordings, screen shares and remote desktop tools. Off by default.",
          false,
       ),
       Spec {
          key:         DECOY.to_owned(),
          title:       "Decoy".to_owned(),
          description: Some(
-            "What the panic hotkey shows. To close it, type your PIN (nothing is shown) and press Enter."
+            "Windows only. What the panic hotkey shows. On other systems it only turns protection on. To close it, type your PIN (nothing is shown) and press Enter."
                .to_owned(),
          ),
          kind:        Kind::Select(Select {
@@ -769,7 +771,20 @@ fn parse_hotkey(text: &str) -> Option<Shortcut> {
    (!shortcut.key.is_empty()).then_some(shortcut)
 }
 
+fn add_hotkey(tag: u32, shortcut: &Shortcut) -> Result<Box<dyn Any>, String> {
+   match add_global_shortcut(tag, shortcut) {
+      Ok(hotkey) => Ok(Box::new(hotkey)),
+      Err(SystemError::NotOnThisPlatform) => {
+         add_shortcut(tag, shortcut)
+            .map(|hotkey| Box::new(hotkey) as Box<dyn Any>)
+            .map_err(|err| err.name().to_owned())
+      },
+      Err(err) => Err(err.name().to_owned()),
+   }
+}
+
 fn bind_hotkeys() {
+   STATE.with_borrow_mut(|state| state.shortcuts.clear());
    let mut failed = Vec::new();
    let mut held = Vec::new();
    for (hook, key, default) in [
@@ -780,10 +795,10 @@ fn bind_hotkeys() {
       if accelerator.is_empty() {
          continue;
       }
-      match parse_hotkey(&accelerator).map(|shortcut| add_global_shortcut(hook.into(), &shortcut)) {
+      match parse_hotkey(&accelerator).map(|shortcut| add_hotkey(hook.into(), &shortcut)) {
          Some(Ok(shortcut)) => held.push(shortcut),
          Some(Err(err)) => {
-            write(Level::Info, &format!("hotkey {accelerator}: {}", err.name()));
+            write(Level::Info, &format!("hotkey {accelerator}: {err}"));
             failed.push(accelerator);
          },
          None => failed.push(accelerator),
@@ -791,7 +806,7 @@ fn bind_hotkeys() {
    }
    STATE.with_borrow_mut(|state| state.shortcuts = held);
    if !failed.is_empty() {
-      toast(&format!("Hidden Chats: the hotkey {} is already taken", failed.join(", ")));
+      toast(&format!("Hidden Chats: the hotkey {} is not available", failed.join(", ")));
    }
 }
 
@@ -1143,9 +1158,9 @@ struct HiddenChats;
    tags: Hook,
    platform: "desktop",
    grants: [rewrite, discord_write, navigation],
-   description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and a decoy screen.",
+   description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and, on Windows, a decoy screen.",
    warning: "Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -1223,6 +1238,7 @@ impl Plugin for HiddenChats {
    async fn setting_changed(key: String, _value: Value) {
       if matches!(key.as_str(), UNLOCK_HOTKEY | PANIC_HOTKEY) {
          define_settings();
+         bind_hotkeys();
       }
    }
 

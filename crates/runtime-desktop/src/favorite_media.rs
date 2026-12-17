@@ -64,6 +64,7 @@ type RenderFn = unsafe extern "C" fn(
    usize,
 ) -> usize;
 type ClickFn = unsafe extern "C" fn(usize, u8, *const usize) -> usize;
+type CapturedClickFn = unsafe extern "C" fn(usize, *const usize) -> usize;
 type VideoRenderFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
 type FinishFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type ChildrenFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
@@ -84,6 +85,7 @@ static ACCESSORY: OnceLock<AccessoryFn> = OnceLock::new();
 static ANIMATED: OnceLock<AnimatedFn> = OnceLock::new();
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
 static CLICK: OnceLock<ClickFn> = OnceLock::new();
+static CAPTURED_CLICK: OnceLock<CapturedClickFn> = OnceLock::new();
 static VIDEO_RENDER: OnceLock<VideoRenderFn> = OnceLock::new();
 static FINISH: OnceLock<FinishFn> = OnceLock::new();
 static COVER: OnceLock<CoverFn> = OnceLock::new();
@@ -133,16 +135,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = RENDER.set(orig);
    }
-   if let Some(orig) = unsafe {
-      crate::hook_sret(
-         image,
-         found.clickable,
-         clickable as *const () as usize,
-         "favorite media click",
-      )
-   } {
-      let _ = CLICK.set(orig);
-   }
+   install_click(image, &found);
    install_video(image, &found);
    install_poster(image, &found);
    if let Some(orig) = unsafe {
@@ -179,6 +172,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
    if ready() {
       log::info!("favorite media: native star hooks installed");
+   }
+}
+
+fn install_click(image: &Image<'static>, found: &FavoriteMedia) {
+   const WHAT: &str = "favorite media click";
+   if found.click_item.is_some() {
+      let detour = captured_click as *const () as usize;
+      if let Some(orig) = unsafe { crate::hook_sret(image, found.clickable, detour, WHAT) } {
+         let _ = CAPTURED_CLICK.set(orig);
+      }
+   } else {
+      let detour = clickable as *const () as usize;
+      if let Some(orig) = unsafe { crate::hook_sret(image, found.clickable, detour, WHAT) } {
+         let _ = CLICK.set(orig);
+      }
    }
 }
 
@@ -233,7 +241,7 @@ pub fn ready() -> bool {
       && ANIMATED.get().is_some()
       && ACCESSORY.get().is_some()
       && RENDER.get().is_some()
-      && CLICK.get().is_some()
+      && (CLICK.get().is_some() || CAPTURED_CLICK.get().is_some())
 }
 
 pub fn enable(on: bool) {
@@ -304,13 +312,27 @@ impl<'a> Favorite<'a> {
       out
    }
 
-   unsafe fn write(&self, at: *mut u8, layout: &GifLayout, clone: StringFn) {
+   unsafe fn write(&self, at: *mut u8, layout: &GifLayout, clone: Option<StringFn>) {
+      let texts = [
+         (Some(layout.url), &self.key),
+         (Some(layout.src), &self.src),
+         (layout.gif_src, &self.src),
+      ];
+      let mut owned = [[0; 3]; 3];
+      for ((field, text), owned) in texts.iter().zip(&mut owned) {
+         if field.is_some() {
+            let Some(copy) = (unsafe { own(text, clone) }) else {
+               return;
+            };
+            *owned = copy;
+         }
+      }
       unsafe {
          at.write_bytes(0, layout.size);
-         clone(at.add(layout.url), self.key.as_ptr(), self.key.len());
-         clone(at.add(layout.src), self.src.as_ptr(), self.src.len());
-         if let Some(gif_src) = layout.gif_src {
-            clone(at.add(gif_src), self.src.as_ptr(), self.src.len());
+         for ((field, _), owned) in texts.iter().zip(owned) {
+            if let Some(field) = field {
+               at.add(*field).cast::<[usize; 3]>().write_unaligned(owned);
+            }
          }
          at.add(layout.width)
             .cast::<u32>()
@@ -321,6 +343,19 @@ impl<'a> Favorite<'a> {
          at.add(layout.video).write(u8::from(self.video));
       }
    }
+}
+
+unsafe fn own(text: &[u8], clone: Option<StringFn>) -> Option<[usize; 3]> {
+   if let Some(clone) = clone {
+      let mut out = MaybeUninit::<[usize; 3]>::uninit();
+      return Some(unsafe {
+         clone(out.as_mut_ptr().cast(), text.as_ptr(), text.len());
+         out.assume_init()
+      });
+   }
+   let copy = gpui::host_alloc(text.len().max(1), 1).filter(|copy| !copy.is_null())?;
+   unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), copy, text.len()) };
+   Some([text.len().max(1), copy as usize, text.len()])
 }
 
 fn key(url: &[u8]) -> u64 {
@@ -441,13 +476,15 @@ unsafe fn populate(vector: *mut u8, found: &FavoriteMedia) {
    let Some((items, len)) = (unsafe { raw_slice(vector, 1024) }) else {
       return;
    };
-   let clone: StringFn = unsafe { std::mem::transmute(found.string_from_slice) };
+   let clone = found
+      .string_from_slice
+      .map(|clone| unsafe { std::mem::transmute::<usize, StringFn>(clone) });
    for index in 0..len {
       unsafe { populate_item(items.add(index * found.item_size), found, clone) };
    }
 }
 
-unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: StringFn) {
+unsafe fn populate_item(item: *mut u8, found: &FavoriteMedia, clone: Option<StringFn>) {
    let (favorite, promoted, width, height) = unsafe {
       (
          item.add(found.favorite),
@@ -521,6 +558,23 @@ extern "C" fn clickable(builder: usize, clickable: u8, captures: *const usize) -
       clickable
    };
    unsafe { CLICK.wait()(builder, clickable, captures) }
+}
+
+extern "C" fn captured_click(builder: usize, captures: *const usize) -> usize {
+   if !captures.is_null()
+      && ENABLED.load(Ordering::Acquire)
+      && let Some(found) = FOUND.get()
+      && let Some(item) = found.click_item
+   {
+      unsafe {
+         let flag = captures.read() as *mut u8;
+         let item = captures.byte_add(item).read() as *const u8;
+         if !flag.is_null() && flag.read() == 0 && promoted_image(item, found) {
+            flag.write(1);
+         }
+      }
+   }
+   unsafe { CAPTURED_CLICK.wait()(builder, captures) }
 }
 
 extern "C" fn render(

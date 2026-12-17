@@ -350,6 +350,10 @@ mod linux {
             return;
          },
       };
+      if patch.shipped == patch.patched {
+         log::info!("desktop video: Discord already looks for an HTTP source");
+         return;
+      }
       if !supports_video_tls() {
          log::warn!("desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback");
          return;
@@ -636,13 +640,17 @@ mod linux {
       }
 
       fn request_frames() {
-         let Some(frame) = FRAME.get() else {
-            return;
-         };
          let windows = WINDOWS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+         if windows.is_empty() {
+            crate::redraw::invalidate_all();
+            return;
+         }
+         let Some(frame) = FRAME.get() else {
+            return;
+         };
          for window in windows {
             request_frame(frame, window);
          }

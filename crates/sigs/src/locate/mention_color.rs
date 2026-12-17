@@ -1,5 +1,14 @@
 use std::collections::HashMap;
 
+use iced_x86::{
+   Decoder,
+   DecoderOptions,
+   Instruction,
+   Mnemonic,
+   OpKind,
+   Register,
+};
+
 use crate::{
    Found,
    index::{
@@ -131,6 +140,8 @@ pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
    only(found, "mention extras")
 }
 
+const CALLS_BETWEEN_READS: usize = 2;
+
 fn picture_scale(steps: &[Step], calls: &[(usize, usize)]) -> Option<PictureScale> {
    let key_before = |at: usize| {
       steps[at.saturating_sub(2)..at].iter().find_map(|step| match step.op {
@@ -138,11 +149,13 @@ fn picture_scale(steps: &[Step], calls: &[(usize, usize)]) -> Option<PictureScal
          _ => None,
       })
    };
-   if let [.., (_, fixed), (first, read), (second, again)] = *calls
-      && read == again
-      && let (Some(screen), Some(zoom)) = (key_before(first), key_before(second))
+   if let [earlier @ .., (second, read)] = calls
+      && let Some(at) = earlier.iter().rposition(|(_, target)| target == read)
+      && earlier.len() - at <= CALLS_BETWEEN_READS
+      && let Some(&(_, fixed)) = at.checked_sub(1).and_then(|at| earlier.get(at))
+      && let (Some(screen), Some(zoom)) = (key_before(earlier[at].0), key_before(*second))
    {
-      return Some(PictureScale::Parts { fixed, read, screen, zoom });
+      return Some(PictureScale::Parts { fixed, read: *read, screen, zoom });
    }
    calls.last().map(|&(_, scale)| PictureScale::Whole(scale))
 }
@@ -163,7 +176,12 @@ const COPIES_ITEM: usize = 3;
 
 fn is_inline(func: &Func<'_>) -> bool {
    let steps = func.steps();
-   let moves = steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb)))
+   let through_imports = steps
+      .iter()
+      .filter(|step| step.op == Op::Other && matches!(step.native, Native::X86(iced_x86::Mnemonic::Call)))
+      .count();
+   let moves = through_imports >= COPIES_ITEM
+      || steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb)))
       || func.calls().iter().any(|target| func.calls().iter().filter(|other| *other == target).count() >= COPIES_ITEM);
    steps.len() <= 160
       && moves
@@ -229,7 +247,16 @@ pub struct MentionColor {
    pub kind:  isize,
    pub color: isize,
    pub span_at: Option<usize>,
+   #[serde(default)]
+   pub run:   Option<TextRun>,
    pub rgb:   usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct TextRun {
+   pub style: usize,
+   pub model: isize,
+   pub start: isize,
 }
 
 pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
@@ -267,7 +294,163 @@ pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
          }
       }
    }
-   only(found, "mention text color")
+   let mut found = only(found, "mention text color")?;
+   if found.span_at.is_none() {
+      found.run = text_run(ix, &trees, found.func).ok();
+   }
+   Ok(found)
+}
+
+const SPAN_BYTES: u64 = 0x68;
+const SPANS: i64 = 0x20;
+const SPANS_LEN: i64 = 0x28;
+const LOOP_INSNS: usize = 90;
+const ARG_INSNS: usize = 12;
+const ENTRY_INSNS: usize = 60;
+
+fn text_run(ix: &Index<'_>, trees: &Funcs<'_>, color: usize) -> Found<TextRun> {
+   let mut found = Vec::new();
+   for tree in trees.iter() {
+      let mut styles = tree.calls();
+      styles.sort_unstable();
+      styles.dedup();
+      styles.retain(|&style| {
+         ix.function(style).is_some_and(|func| {
+            func.start == style
+               && func.calls().contains(&color)
+               && func.callers().iter().all(|caller| caller.start == tree.start)
+         })
+      });
+      for style in styles {
+         let calls = tree
+            .steps()
+            .iter()
+            .filter(|step| step.op == Op::Call(style))
+            .map(|step| step.at)
+            .collect::<Vec<_>>();
+         if let [call] = calls[..]
+            && let Some((model, start)) = run_slots(ix, tree.start, tree.end, call)
+         {
+            crate::locate::entry_hookable(ix, style)?;
+            found.push(TextRun { style, model, start });
+         }
+      }
+   }
+   only(found, "mention text run")
+}
+
+fn slot(insn: &Instruction, operand: u32) -> Option<(Register, i64)> {
+   (insn.op_kind(operand) == OpKind::Memory
+      && insn.memory_index() == Register::None
+      && insn.memory_base().is_gpr64())
+   .then(|| (insn.memory_base(), insn.memory_displacement64().cast_signed()))
+}
+
+fn writes(insn: &Instruction, register: Register) -> bool {
+   insn.op_count() > 0
+      && insn.op_kind(0) == OpKind::Register
+      && insn.op0_register().full_register() == register
+      && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+}
+
+fn stores(insn: &Instruction, at: (Register, i64)) -> bool {
+   let Some((base, offset)) = insn.op_count().gt(&0).then(|| slot(insn, 0)).flatten() else {
+      return false;
+   };
+   let size = insn.memory_size().size().max(1) as i64;
+   base == at.0
+      && offset < at.1 + 8
+      && at.1 < offset + size
+      && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Call | Mnemonic::Jmp)
+}
+
+fn run_slots(ix: &Index<'_>, start: usize, end: usize, call: usize) -> Option<(isize, isize)> {
+   let spans = Register::RAX + u32::from(ix.isa.arg(1)?);
+   let code = ix.image.read(start, end.checked_sub(start)?)?;
+   let insns = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .collect::<Vec<_>>();
+   let call = insns.iter().position(|insn| insn.ip() == call as u64)?;
+   let span = insns[call.saturating_sub(ARG_INSNS)..call]
+      .iter()
+      .rev()
+      .find(|insn| writes(insn, spans))
+      .filter(|insn| insn.mnemonic() == Mnemonic::Lea)
+      .and_then(|insn| slot(insn, 1))?;
+   let frame = span.0;
+   let first = call.saturating_sub(LOOP_INSNS);
+   let (counted, model) = (first..call).rev().find_map(|at| {
+      let insn = &insns[at];
+      let (base, offset) = slot(insn, 1).filter(|_| insn.mnemonic() == Mnemonic::Mov)?;
+      (offset == SPANS_LEN && base != frame).then_some((at, base))
+   })?;
+   let looped = &insns[counted..call];
+   let strided = looped
+      .iter()
+      .any(|insn| insn.mnemonic() == Mnemonic::Imul && insn.op_count() == 3 && insn.immediate(2) == SPAN_BYTES);
+   let listed = looped
+      .iter()
+      .any(|insn| insn.mnemonic() == Mnemonic::Mov && slot(insn, 1) == Some((model, SPANS)));
+   let copied = looped.iter().any(|insn| {
+      insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RDI && slot(insn, 1) == Some(span)
+   });
+   if !strided || !listed || !copied {
+      return None;
+   }
+   let added = looped.iter().position(|insn| {
+      insn.mnemonic() == Mnemonic::Add
+         && insn.op_kind(1) == OpKind::Memory
+         && insn.memory_index() != Register::None
+         && insn.op0_register().is_gpr64()
+   })?;
+   let sum = looped[added].op0_register();
+   let compare = looped.get(added + 1).filter(|insn| insn.mnemonic() == Mnemonic::Cmp)?;
+   if compare.op_kind(1) != OpKind::Register
+      || compare.op1_register() != sum
+      || looped.get(added + 2)?.mnemonic() != Mnemonic::Jb
+   {
+      return None;
+   }
+   let compared = counted + added + 1;
+   let (held, stored) = if compare.op_kind(0) == OpKind::Register {
+      let register = compare.op0_register();
+      let at = (first..counted).rev().find(|&at| {
+         let insn = &insns[at];
+         insn.mnemonic() == Mnemonic::Mov
+            && insn.op_kind(1) == OpKind::Register
+            && insn.op1_register() == register
+            && slot(insn, 0).is_some_and(|(base, _)| base == frame)
+      })?;
+      if insns[at..compared].iter().any(|insn| writes(insn, register)) {
+         return None;
+      }
+      (slot(&insns[at], 0)?, at)
+   } else {
+      let held = slot(compare, 0)?;
+      (held, (first..counted).rev().find(|&at| stores(&insns[at], held))?)
+   };
+   if held.0 != frame || insns[stored + 1..call].iter().any(|insn| stores(insn, held)) {
+      return None;
+   }
+   let home = insns[..ENTRY_INSNS.min(insns.len())]
+      .iter()
+      .take_while(|insn| !writes(insn, spans))
+      .find_map(|insn| {
+         (insn.mnemonic() == Mnemonic::Mov
+            && insn.op_kind(1) == OpKind::Register
+            && insn.op1_register() == spans)
+            .then(|| slot(insn, 0))
+            .flatten()
+      })?;
+   let reloaded = insns[..counted]
+      .iter()
+      .rev()
+      .find(|insn| writes(insn, model))
+      .is_some_and(|insn| insn.mnemonic() == Mnemonic::Mov && slot(insn, 1) == Some(home));
+   if home.0 != frame || !reloaded || insns.iter().filter(|insn| stores(insn, home)).count() != 1 {
+      return None;
+   }
+   Some(((home.1 - span.1) as isize, (held.1 - span.1) as isize))
 }
 
 fn is_pair(func: &Func<'_>) -> bool {
@@ -324,6 +507,7 @@ fn shape(func: &Func<'_>, span_at: Option<usize>) -> Option<MentionColor> {
       kind,
       color: color?,
       span_at,
+      run: None,
       rgb: pair,
    })
 }

@@ -91,6 +91,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
    let mut copy = false;
+   unsafe { crate::redraw::observe_app(app) };
    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
       let (ptr, len, control, alt, shift, platform, held) = unsafe {
          (
@@ -124,7 +125,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       if crate::composer_keys::wanted()
          && let Some(pressed) = unsafe { crate::composer_keys::pressed(event, layout, ctrl) }
          && matches!(
-            unsafe { crate::composer_keys::handle(window, &pressed) },
+            unsafe { crate::composer_keys::handle(window, app, &pressed) },
             crate::composer_keys::Outcome::Swallow
          )
       {

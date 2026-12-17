@@ -166,9 +166,10 @@ fn staff_roles(guild: u64, server: &Value) -> Vec<StaffRole> {
 
 async fn staff_people(guild: u64, roles: &[StaffRole]) -> Vec<Person> {
    let found = rows(
-      "SELECT json_extract(CAST(v AS TEXT), '$.roles'), json_extract(CAST(v AS TEXT), '$.nick'), \
-       json_extract(CAST(v AS TEXT), '$.user.global_name'), json_extract(CAST(v AS TEXT), '$.user.username'), \
-       json_extract(CAST(v AS TEXT), '$.user.bot') FROM members WHERE k LIKE ?",
+      "SELECT json_extract(CAST(m.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.nick'), \
+       json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS TEXT), '$.username'), \
+       json_extract(CAST(u.v AS TEXT), '$.bot') FROM members m LEFT JOIN users u ON u.k = substr(m.k, 22) \
+       WHERE m.k LIKE ?",
       vec![format!("{guild:020}:%")],
    )
    .await;
@@ -221,12 +222,11 @@ fn person_line(person: &Person) -> Option<Node> {
 
 async fn owner_name(guild: u64, owner: u64) -> String {
    let row = first_row(
-      "SELECT json_extract(CAST(v AS TEXT), '$.nick'), json_extract(CAST(v AS TEXT), '$.user.global_name'), \
-       json_extract(CAST(v AS TEXT), '$.user.username') FROM members WHERE k = ? LIMIT 1",
+      "SELECT json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k = ? LIMIT 1",
       vec![format!("{guild:020}:{owner:020}")],
    )
    .await;
-   if let Some(name) = cell_text(row.first()).or_else(|| cell_text(row.get(1))).or_else(|| cell_text(row.get(2))) {
+   if let Some(name) = cell_text(row.first()) {
       return name;
    }
    let row = first_row(
@@ -336,7 +336,7 @@ struct ServerStaff;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a Server team row to the server menu that shows the owner, admins and moderators, so you know who to ask for help",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

@@ -19,6 +19,7 @@ use crate::{
 
 const ENTRY_STRIDE_SHIFT: u32 = 4;
 const HEAD_INSNS: usize = 96;
+const JUMP_INSNS: usize = 12;
 const CASE_INSNS: usize = 14;
 const MOST_CASES: usize = 40;
 const SCAN_INSNS: usize = 16;
@@ -124,7 +125,7 @@ fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
       (none == Register::None).then_some((frame, at))
    });
    let table = insns
-      .windows(6)
+      .windows(JUMP_INSNS)
       .find_map(|window| {
          let [lea, movsxd, add, rest @ ..] = window else {
             return None;

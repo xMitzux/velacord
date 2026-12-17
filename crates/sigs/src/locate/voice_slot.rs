@@ -2,6 +2,7 @@ use iced_x86::{
    Code,
    Decoder,
    DecoderOptions,
+   FlowControl,
    Instruction,
    OpKind,
    Register,
@@ -9,7 +10,10 @@ use iced_x86::{
 
 use crate::{
    Found,
-   index::Index,
+   index::{
+      Index,
+      Isa,
+   },
    locate::CodePatch,
 };
 
@@ -25,6 +29,11 @@ pub struct VoiceSlot {
 }
 
 pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
+   let named_in = match ix.isa {
+      Isa::X86_64 { win64: true } => Register::RDX,
+      Isa::X86_64 { win64: false } => Register::RSI,
+      _ => return Err("voice panel slots are only located on x86".to_owned()),
+   };
    let mut found = Vec::new();
    for func in ix.literal(VOICE_PANEL).iter().filter(|func| func.start == render) {
       let Some(code) = func.end.checked_sub(func.start).and_then(|len| ix.image.read(func.start, len)) else {
@@ -34,12 +43,17 @@ pub fn voice_slot(ix: &Index<'_>, render: usize) -> Found<VoiceSlot> {
          .into_iter()
          .collect::<Vec<_>>();
       for (at, insn) in code.iter().enumerate() {
-         if insn.code() != Code::Call_rel32_64 {
+         let imported = insn.code() == Code::Call_rm64 && insn.is_ip_rel_memory_operand();
+         if insn.code() != Code::Call_rel32_64 && !imported {
             continue;
          }
-         let named = code[at.saturating_sub(LOOK_BACK)..at].iter().any(|prev| {
+         let before = code[at.saturating_sub(LOOK_BACK)..at]
+            .iter()
+            .rev()
+            .take_while(|prev| !matches!(prev.flow_control(), FlowControl::Call | FlowControl::IndirectCall));
+         let named = before.into_iter().any(|prev| {
             prev.code() == Code::Lea_r64_m
-               && prev.op0_register() == Register::RDX
+               && prev.op0_register() == named_in
                && prev.is_ip_rel_memory_operand()
                && ix
                   .image

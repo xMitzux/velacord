@@ -8,7 +8,11 @@ use velacord::plugin::{
       Subscription,
       subscribe,
    },
-   host::current_user,
+   host::{
+      Platform,
+      current_user,
+      running_on,
+   },
    log::{
       Level,
       write,
@@ -109,6 +113,7 @@ fn toggle() {
       Err(err) => {
          write(Level::Warn, &format!("FakeLive failed: {}", err.name()));
          toast(match err {
+            StreamError::Unavailable if !on_windows() => "FakeLive only works on Windows",
             StreamError::Unavailable => "FakeLive isn't available in this Discord version yet",
             StreamError::NoWindow => "FakeLive couldn't open the window it streams",
             StreamError::Refused if voice.is_some() => "Discord didn't start FakeLive. Try again in a moment",
@@ -116,6 +121,10 @@ fn toggle() {
          });
       },
    }
+}
+
+fn on_windows() -> bool {
+   matches!(running_on(), Platform::Windows)
 }
 
 fn parse_hotkey(text: &str) -> Option<Shortcut> {
@@ -198,12 +207,16 @@ struct FakeLive;
    platform: "desktop",
    grants: [gateway],
    warning: "While it is on, others see you streaming, but they only see your text. The hotkey works in all apps, also in games, and is active right after you install the plugin",
-   description: "Go live in your voice channel without sharing anything: everyone sees you streaming, but whoever opens the stream only sees your own text. Start and stop with a global hotkey that also works in games.",
-   version: "1.0.1",
+   description: "Go live in your voice channel without sharing anything: everyone sees you streaming, but whoever opens the stream only sees your own text. Start and stop with a global hotkey that also works in games. Windows only.",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for FakeLive {
    async fn init() -> Result<(), String> {
+      if !on_windows() {
+         toast("FakeLive only works on Windows");
+         return Ok(());
+      }
       let all = Filter {
          channel: None,
          guild:   None,

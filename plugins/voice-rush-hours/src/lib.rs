@@ -163,13 +163,13 @@ fn average(people: u32, samples: u32) -> f32 {
    if samples == 0 { 0.0 } else { people as f32 / samples as f32 }
 }
 
-fn bar(label: &str, value: f32, top: f32) -> Option<Node> {
-   Node::create_progress(0, &Progress {
+fn add_bar(card: &Node, label: &str, value: f32, top: f32) {
+   kit::add(card, kit::text(label, TextStyle::Body));
+   let progress = Progress {
       value: if top > 0.0 { (value / top).clamp(0.0, 1.0) } else { 0.0 },
       label: label.to_owned(),
-   })
-   .ok()
-   .or_else(|| kit::text(label, TextStyle::Body))
+   };
+   kit::add(card, Node::create_progress(0, &progress).ok());
 }
 
 fn people_words(value: f32) -> String {
@@ -247,13 +247,13 @@ fn build(guild: u64, name: &str) -> Option<Node> {
    let top_hour = hours.iter().copied().fold(0.0f32, f32::max);
    let card = kit::card(Some("By hour, on average"), Some(GREEN))?;
    for (hour, value) in hours.iter().enumerate() {
-      kit::add(&card, bar(&format!("{hour:02}:00 \u{b7} {}", people_words(*value)), *value, top_hour));
+      add_bar(&card, &format!("{hour:02}:00 \u{b7} {}", people_words(*value)), *value, top_hour);
    }
    column.insert(&card, None);
    let top_day = days.iter().copied().fold(0.0f32, f32::max);
    let card = kit::card(Some("By weekday, on average"), Some(BLUE))?;
    for (day, value) in days.iter().enumerate() {
-      kit::add(&card, bar(&format!("{} \u{b7} {}", WEEKDAYS[day], people_words(*value)), *value, top_day));
+      add_bar(&card, &format!("{} \u{b7} {}", WEEKDAYS[day], people_words(*value)), *value, top_day);
    }
    column.insert(&card, None);
    kit::add(
@@ -316,7 +316,7 @@ struct VoiceRushHours;
    grants: [gateway],
    description: "Adds a Voice rush hours row to the server menu that shows at which hours and weekdays people usually hang out in voice there",
    warning: "Saves how many people are in voice in your servers at each hour, on this PC. No names are saved",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

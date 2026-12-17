@@ -62,9 +62,9 @@ pub fn tips(ix: &Index<'_>) -> Found<RailTips> {
             .map(|access| (access.base, access.offset, access.size))
             .collect::<Vec<_>>();
          touched.iter().any(|&(base, offset, size)| {
-            (offset, size) == (TIP_SIDE, 1)
-               && touched.contains(&(base, TIP_SIDE + 1, 1))
-               && touched.contains(&(base, TIP_BOUNDS, 4))
+            size == 1
+               && touched.contains(&(base, offset + 1, 1))
+               && (0..4).all(|edge| touched.contains(&(base, offset - TIP_SIDE + TIP_BOUNDS + edge * 4, 4)))
          })
       })
       .map(|func| {

@@ -181,7 +181,7 @@ fn define_settings() {
       select(
          RESTART_ABOVE_MB,
          "Restart limit",
-         "If the Discord window still uses more than this many MB after a cleanup, Discord restarts quietly in the background (it lands in the tray like at startup; at most once an hour, never during a voice call). Freshly started it uses about 500 MB. 0 = off.",
+         "If the Discord window still uses more than this many MB after a cleanup, Discord restarts quietly in the background (Windows only, it lands in the tray like at startup; at most once an hour, never during a voice call). Freshly started it uses about 500 MB. 0 = off.",
          &[("0", "0"), ("800", "800"), ("1000", "1000"), ("1500", "1500"), ("2000", "2000")],
          "1000",
       ),
@@ -415,7 +415,7 @@ struct RamSaver;
    platform: "desktop",
    grants: [gateway],
    description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    warning: "Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off",
 )]

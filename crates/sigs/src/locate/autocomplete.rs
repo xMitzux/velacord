@@ -100,13 +100,15 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       copies(ix, &steps, &regs)
          .into_iter()
          .filter_map(|copy| {
-            let Val::Spilled { slot, bias: 0 } = copy.dest else {
-               return None;
-            };
             let Val::Stack(src) = copy.src else {
                return None;
             };
-            saved_out.contains(&slot).then_some((copy.len, src))
+            let out = match copy.dest {
+               Val::Spilled { slot, bias: 0 } => saved_out.contains(&slot),
+               Val::Unknown => returned(ix, &steps, copy.step),
+               _ => false,
+            };
+            out.then_some((copy.len, src))
          })
          .collect(),
       "autocomplete return copy",
@@ -167,6 +169,34 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
       insert,
       absent,
    })
+}
+
+fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
+   const EPILOGUE: usize = 12;
+   let Some(first) = ix.isa.arg(0) else {
+      return false;
+   };
+   let Some(out) = steps[..copy]
+      .iter()
+      .rev()
+      .find(|step| step.writes & 1 << first != 0)
+      .and_then(|step| match step.op {
+         Op::Move { dst, src } if dst == first => Some(src),
+         _ => None,
+      })
+   else {
+      return false;
+   };
+   let mut after = steps[copy + 1..].iter().take(EPILOGUE);
+   after.next().is_some_and(|step| {
+      step.op
+         == Op::Move {
+            dst: ix.isa.ret(),
+            src: out,
+         }
+   }) && after
+      .find(|step| !matches!(step.native, Native::X86(Mnemonic::Add | Mnemonic::Pop)))
+      .is_some_and(|step| step.op == Op::Ret)
 }
 
 fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
@@ -785,7 +815,11 @@ fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<us
       let code = ix.image.read(step.at, usize::from(step.len))?;
       Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
    };
-   let loads = |at: usize, tag: Reg| matches!(steps[at].op, Op::Load { reg, offset: 0, size: 8, .. } if reg == tag);
+   let loads = |at: usize, tag: Reg| {
+      matches!(steps[at].op,
+         Op::Load { reg, offset: 0, size: 8, .. } | Op::LoadIndexed { reg, offset: 0, size: 8, .. }
+         if reg == tag)
+   };
    let reg = |r: Register| Reg::try_from(r.number()).ok();
    let prev = je.checked_sub(1)?;
    let last = decode(&steps[prev])?;

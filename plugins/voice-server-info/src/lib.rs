@@ -22,7 +22,6 @@ use velacord::plugin::{
       write,
    },
    types::Place,
-   ui::toast,
 };
 use velacord_sdk::Event;
 
@@ -175,7 +174,7 @@ struct VoiceServerInfo;
    tags: Hook,
    grants: [gateway],
    description: "Shows which Discord voice server and region your call runs on with /voiceserver",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for VoiceServerInfo {
@@ -252,14 +251,11 @@ impl Plugin for VoiceServerInfo {
    async fn command(_tag: Hook, _args: String, _place: Place) -> Outcome {
       let (supported, seen) = STATE.with_borrow(|state| (state.supported, state.seen.clone()));
       if !supported {
-         toast("This Discord version doesn't share voice server details");
          return Outcome::Reply("This Discord version doesn't share voice server details with plugins.".to_owned());
       }
       let Some(seen) = seen else {
-         toast("Join a voice call first");
          return Outcome::Reply("You're not in a voice call yet. Join one and try again.".to_owned());
       };
-      toast("Voice server shown");
       Outcome::Reply(format!(
          "Voice server: {}\nRegion: {}\nSince: {}",
          seen.host,

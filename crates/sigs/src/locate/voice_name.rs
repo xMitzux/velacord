@@ -1,6 +1,10 @@
 use crate::{
    Found,
-   index::Index,
+   index::{
+      Func,
+      Index,
+      Op,
+   },
 };
 
 const NAME_LEAF: &[u8] = b"voice-user-name-leaf";
@@ -20,7 +24,7 @@ const LAYOUT_SLOT: usize = 3;
 const RENDER_SLOT: usize = 4;
 const CALLS_AFTER: usize = 8;
 
-fn name_model(ix: &Index<'_>, row: &crate::index::Func<'_>, site: usize) -> Option<(usize, usize)> {
+fn name_model(ix: &Index<'_>, row: &Func<'_>, site: usize) -> Option<(usize, usize)> {
    let builders = row
       .calls_at()
       .into_iter()
@@ -69,13 +73,27 @@ fn name_model(ix: &Index<'_>, row: &crate::index::Func<'_>, site: usize) -> Opti
    None
 }
 
+fn calls_returning(func: &Func<'_>) -> Vec<usize> {
+   let returned = func
+      .steps()
+      .iter()
+      .find(|step| step.op == Op::Ret)
+      .map_or(func.end, |step| step.at);
+   func
+      .calls_at()
+      .into_iter()
+      .filter(|&(at, _)| at < returned)
+      .map(|(_, callee)| callee)
+      .collect()
+}
+
 fn style_model(ix: &Index<'_>, calls: &[usize]) -> Option<usize> {
    calls.windows(3).find_map(|window| {
       let &[before, _, model] = window else {
          return None;
       };
       let model = ix.func(model).ok()?;
-      let inner = model.calls();
+      let inner = calls_returning(&model);
       (inner.len() == 4 && inner.first() == Some(&before)).then_some(model.start)
    })
 }

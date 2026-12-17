@@ -15,6 +15,7 @@ use crate::{
       Index,
       Isa,
       Op,
+      flow,
    },
    layout,
 };
@@ -41,10 +42,16 @@ pub struct EffectedLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Scope {
+   Getter(usize),
+   Thread(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Blur {
    pub into_any:    usize,
    pub constructor: usize,
-   pub scope:       usize,
+   pub scope:       Scope,
    pub layout:      EffectedLayout,
 }
 
@@ -117,13 +124,9 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
 }
 
 fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
-   let data = ix
-      .image
-      .segments
-      .iter()
-      .find(|segment| segment.contains(name))
-      .map(|segment| segment.addr..segment.addr + segment.bytes.len())
-      .ok_or("Effected type name is outside every segment")?;
+   if !ix.image.segments.iter().any(|segment| segment.contains(name)) {
+      return Err("Effected type name is outside every segment".to_owned());
+   }
    let reaches = |entry: usize| {
       entry == request_layout
          || ix.image.read(entry, 5).is_some_and(|bytes| {
@@ -134,10 +137,25 @@ fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
                   .and_then(|rel: isize| (entry + 5).checked_add_signed(rel))
                   == Some(request_layout)
          })
+         || ix.image.read(entry, 6).is_some_and(|bytes| {
+            bytes[..2] == [0xFF, 0x25]
+               && i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])
+                  .try_into()
+                  .ok()
+                  .and_then(|rel: isize| (entry + 6).checked_add_signed(rel))
+                  .and_then(|slot| ix.image.read_usize(slot))
+                  == Some(request_layout)
+         })
    };
    let mut previous = None;
    let mut found = Vec::new();
-   for (_, table) in ix.each_load(data) {
+   let tables = ix
+      .image
+      .segments
+      .iter()
+      .filter(|segment| !ix.image.is_code(segment.addr))
+      .flat_map(|segment| ix.each_load(segment.addr..segment.addr + segment.bytes.len()));
+   for (_, table) in tables {
       if previous.replace(table) == Some(table) || table % 8 != 0 {
          continue;
       }
@@ -155,6 +173,8 @@ fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
          found.push(table);
       }
    }
+   found.sort_unstable();
+   found.dedup();
    crate::one("Drawable<Effected> vtable", &found)
 }
 
@@ -187,7 +207,7 @@ fn moved_size(ix: &Index<'_>, into_any: usize) -> Found<usize> {
             && steps[at + 1..]
                .iter()
                .take(3)
-               .any(|next| matches!(next.op, Op::Call(_))))
+               .any(flow::calls))
          .then(|| usize::try_from(value).ok())
          .flatten()
       })
@@ -262,13 +282,14 @@ pub fn constructor(
    arg0: Register,
    scope_getter: impl Fn(usize) -> bool,
    read_u64: impl Fn(usize) -> Option<u64>,
-) -> Found<(EffectedLayout, usize)> {
+) -> Found<(EffectedLayout, Scope)> {
    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
    let mut out = None::<Register>;
    let mut calls = 0;
    let mut sret = None::<Slot>;
    let mut child_tmp = None::<Slot>;
-   let mut getter = None::<usize>;
+   let mut getter = None::<Scope>;
+   let mut thread = None::<(Register, i64)>;
    let mut just_got = false;
    let mut held = HashMap::<Register, Held>::new();
    let mut minus_one = Vec::<Slot>::new();
@@ -283,7 +304,7 @@ pub fn constructor(
       if mnemonic == Mnemonic::Call {
          let target = usize::try_from(insn.near_branch_target()).unwrap_or(0);
          if scope_getter(target) {
-            getter = Some(target);
+            getter = Some(Scope::Getter(target));
             just_got = true;
          } else {
             just_got = false;
@@ -296,7 +317,42 @@ pub fn constructor(
          sret = None;
          calls += 1;
          held.clear();
+         thread = None;
          continue;
+      }
+      if let Some((base, at)) = thread
+         && getter.is_none()
+         && insn.op0_kind() == OpKind::Register
+         && insn.op0_register().is_xmm()
+         && insn.memory_size().size() == 16
+         && insn.memory_base() == base
+         && insn.memory_index() == Register::None
+      {
+         getter = Some(Scope::Thread(at + insn.memory_displacement64().cast_signed()));
+         held.insert(insn.op0_register(), Held::Scope);
+         continue;
+      }
+      if insn.op0_kind() == OpKind::Register && insn.op0_register().is_gpr() {
+         let to = insn.op0_register();
+         thread = match (mnemonic, thread) {
+            (Mnemonic::Mov, _)
+               if insn.op1_kind() == OpKind::Memory
+                  && insn.segment_prefix() == Register::FS
+                  && insn.memory_base() == Register::None
+                  && insn.memory_index() == Register::None
+                  && insn.memory_displacement64() == 0 =>
+            {
+               Some((to, 0))
+            },
+            (Mnemonic::Lea, Some((base, at)))
+               if insn.memory_base() == base && insn.memory_index() == Register::None =>
+            {
+               Some((to, at + insn.memory_displacement64().cast_signed()))
+            },
+            (Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push, kept) => kept,
+            (_, Some((base, _))) if base.full_register() == to.full_register() => None,
+            (_, kept) => kept,
+         };
       }
       let to_out = insn.op0_kind() == OpKind::Memory
          && insn.memory_index() == Register::None
@@ -493,7 +549,7 @@ mod tests {
          read(ONES),
       )
       .unwrap();
-      assert_eq!(getter, GETTER);
+      assert_eq!(getter, Scope::Getter(GETTER));
       assert_eq!(
          validate(EffectedLayout { size: 0x98, ..layout }).unwrap(),
          EffectedLayout {

@@ -3,9 +3,10 @@
 mod accessories;
 mod arrange;
 mod picture;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod clipboard;
 #[cfg(x86_desktop)]
 mod picture_cache;
-#[cfg(windows)]
 mod audio;
 mod avatar_viewer;
 mod backdrop;
@@ -97,14 +98,13 @@ mod pending_delete;
 mod reactions;
 mod ready;
 mod recovery;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod resend;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod redraw;
 #[cfg(windows)]
 mod restart;
 mod roles;
-#[cfg(windows)]
 mod rich_presence;
 mod rows;
 mod safe_mode;
@@ -445,6 +445,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("picture_memory", || picture_cache::install(&ix));
    modal::install(&image, &ix);
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("clipboard", || clipboard::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -520,7 +522,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("stream", || stream::install(&image, &ix));
    #[cfg(windows)]
    feature("go_live", || go_live::install(&ix));
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    feature("resend", || resend::install(&ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
@@ -1460,7 +1462,6 @@ impl Platform for Desktop {
       })
    }
 
-   #[cfg(windows)]
    fn play_sound(
       &self,
       plugin: &str,
@@ -1470,7 +1471,6 @@ impl Platform for Desktop {
       audio::play(plugin, sound, volume)
    }
 
-   #[cfg(windows)]
    fn speak(
       &self,
       plugin: &str,
@@ -1481,28 +1481,22 @@ impl Platform for Desktop {
       audio::speak(plugin, text, volume, rate)
    }
 
-   #[cfg(windows)]
    fn stop_audio(&self, plugin: &str) {
       audio::stop(plugin);
    }
 
-   #[cfg(windows)]
    fn open_in_client(&self, link: &str) -> Result<(), phoenix_runtime::NavigationRefusal> {
       let exe = std::env::current_exe().map_err(|err| {
          log::warn!("navigation: no client path: {err}");
          phoenix_runtime::NavigationRefusal::Failed
       })?;
-      std::process::Command::new(exe)
-         .args(["--url", "--", link])
-         .spawn()
-         .map(drop)
+      system::open_in_client(&exe, link)
          .map_err(|err| {
             log::warn!("navigation: could not hand {link} to the client: {err}");
             phoenix_runtime::NavigationRefusal::Failed
          })
    }
 
-   #[cfg(windows)]
    fn show_activity(
       &self,
       plugin: &str,
@@ -1512,7 +1506,6 @@ impl Platform for Desktop {
       rich_presence::show(plugin, application, activity)
    }
 
-   #[cfg(windows)]
    fn clear_activity(&self, plugin: &str) {
       rich_presence::clear(plugin);
    }
@@ -1553,12 +1546,12 @@ impl Platform for Desktop {
       unsafe { staff::owner(store, accounts) }
    }
 
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    fn resend_voice_state(&self) -> bool {
       resend::voice_state()
    }
 
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    fn resend_presence(&self) -> bool {
       resend::presence()
    }

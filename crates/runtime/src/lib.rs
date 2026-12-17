@@ -925,7 +925,11 @@ pub fn offer_pending_restart() {
    if names.is_empty() {
       return;
    }
-   let names = names.into_iter().collect::<Vec<_>>().join(", ");
+   let names = names
+      .iter()
+      .map(|name| display::display_name(name))
+      .collect::<Vec<_>>()
+      .join(", ");
    std::thread::spawn(move || {
       let Some(platform) = platform() else {
          return;

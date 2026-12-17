@@ -91,10 +91,10 @@ fn prune(channel_id: u64, user_id: Option<u64>) {
 struct TypingIndicator;
 
 #[velacord_sdk::plugin(
-   platform: "windows",
+   platform: "desktop",
    grants: [gateway],
-   description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (desktop app on Windows)",
-   version: "1.0.1",
+   description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (desktop app)",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

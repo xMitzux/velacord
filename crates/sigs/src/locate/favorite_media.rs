@@ -8,6 +8,8 @@ use iced_x86::{
 };
 
 mod flow;
+pub mod tile;
+mod unnamed;
 
 use self::flow::{
    Abi,
@@ -38,13 +40,15 @@ use crate::{
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FavoriteMedia {
    pub build:               usize,
-   pub string_from_slice:   usize,
+   pub string_from_slice:   Option<usize>,
    pub accessory:           usize,
    pub gif_format:          u8,
    pub animated_call:       usize,
    pub embed_animated_call: usize,
    pub render:              usize,
    pub clickable:           usize,
+   #[serde(default)]
+   pub click_item:          Option<usize>,
    pub animation:           usize,
    pub item_size:           usize,
    pub url:                 usize,
@@ -212,20 +216,28 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       height,
       gif,
    } = serde_fields(ix)
-      .or_else(|serde| debug_fields(ix).map_err(|debug| format!("{serde}; {debug}")))?;
+      .or_else(|serde| debug_fields(ix).map_err(|debug| format!("{serde}; {debug}")))
+      .or_else(|named| unnamed::fields(ix, abi).map_err(|err| format!("{named}; {err}")))?;
 
-   let (build, attachment, test) = media_builder(ix, &gif)?;
-   let string_from_slice = string_constructor(ix, attachment)?;
-   let animated_call = animated_check(build, test)?;
-   let embed_animated_call = embed_animated_check(ix, build, test)?;
+   let (build, attachment, test) = media_builder(ix, abi, &gif)?;
+   let string_from_slice = string_constructor(ix, abi, attachment).ok();
+   let animated_call = animated_check(ix, abi, build, test)?;
+   let embed_animated_call = embed_animated_check(ix, abi, build, test)?;
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated).ok();
    let render = attachment_renderer(ix, animation)?;
    let poster = video
       .as_ref()
       .and_then(|video| poster_star(ix, abi, render, video).ok());
-   let clickable = clickable_wrapper(ix, abi, render)?;
    let item_size = item_stride(ix, abi, build)?;
+   let (clickable, click_item) = match clickable_wrapper(ix, abi, render) {
+      Ok(wrapper) => (wrapper, None),
+      Err(wrapper) => {
+         let (click, item) = captured_click(ix, abi, render, favorite..item_size)
+            .map_err(|captured| format!("{wrapper}; {captured}"))?;
+         (click, Some(item))
+      },
+   };
    let image_kind = media_kind(ix, b"image", b"Image")?;
    validate_ranges(item_size, &mut [
       (url, 24),
@@ -244,6 +256,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       embed_animated_call,
       render,
       clickable,
+      click_item,
       animation,
       item_size,
       url,
@@ -746,6 +759,145 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
    only(found, "attachment media click wrappers")
 }
 
+fn captured_click(
+   ix: &Index<'_>,
+   abi: Abi,
+   render: usize,
+   tail: std::ops::Range<usize>,
+) -> Found<(usize, usize)> {
+   let render = ix
+      .function(render)
+      .ok_or("attachment renderer is not a function")?;
+   let found = render
+      .calls()
+      .into_iter()
+      .filter_map(|callee| {
+         let func = ix.function(callee).filter(|func| func.size() <= 1024)?;
+         let body = Body::new(ix, abi, func)?;
+         let code = &body.code;
+         let invert = code.iter().position(|insn| {
+            insn.mnemonic() == Mnemonic::Xor
+               && insn.op0_kind() == OpKind::Register
+               && insn.op0_register().size() == 1
+               && insn.try_immediate(1).is_ok_and(|imm| imm == 1)
+         })?;
+         let flag = code[invert].op0_register().full_register();
+         let loaded = code[..invert].iter().rev().take(6).any(|insn| {
+            insn.op0_kind() == OpKind::Register
+               && insn.op0_register().full_register() == flag
+               && insn.op1_kind() == OpKind::Memory
+               && insn.memory_size().size() == 1
+         });
+         let flow = body.flow(ix);
+         let call = flow.calls.iter().find(|call| call.index > invert)?;
+         let Some(Val::Frame(captures)) = call.int(1) else {
+            return None;
+         };
+         let target = call.target.filter(|&target| tests_captured_flag(ix, abi, target))?;
+         let setup = &code[invert + 1..call.index];
+         let stored = setup.iter().any(|insn| {
+            insn.mnemonic() == Mnemonic::Mov
+               && insn.op0_kind() == OpKind::Memory
+               && insn.memory_size().size() == 1
+               && insn.op1_kind() == OpKind::Register
+               && insn.op1_register().full_register() == flag
+         });
+         if !loaded || !stored {
+            return None;
+         }
+         let item = only(
+            captured_items(&body, invert..call.index, captures, &tail),
+            "captured media items",
+         )
+         .ok()?;
+         Some((target, item))
+      })
+      .collect();
+   only(found, "captured media clicks")
+}
+
+fn captured_items(
+   body: &Body,
+   setup: std::ops::Range<usize>,
+   captures: i64,
+   tail: &std::ops::Range<usize>,
+) -> Vec<usize> {
+   let code = &body.code;
+   let base = setup
+      .clone()
+      .filter(|&at| code[at].mnemonic() == Mnemonic::Lea && body.slot(at) == Some(captures))
+      .map(|at| code[at].op0_register().full_register())
+      .collect::<Vec<_>>();
+   setup
+      .clone()
+      .filter_map(|at| {
+         let insn = &code[at];
+         if insn.mnemonic() != Mnemonic::Mov
+            || insn.op0_kind() != OpKind::Memory
+            || insn.op1_kind() != OpKind::Register
+            || insn.memory_size().size() != 8
+            || insn.memory_index() != Register::None
+         {
+            return None;
+         }
+         let word = match body.slot(at) {
+            Some(slot) => slot - captures,
+            None if base.contains(&insn.memory_base().full_register()) => {
+               insn.memory_displacement64().cast_signed()
+            },
+            None => return None,
+         };
+         let word = usize::try_from(word).ok().filter(|&word| word < 0x40)?;
+         let held = insn.op1_register().full_register();
+         let reads_tail = code[setup.end..]
+            .iter()
+            .take_while(|insn| {
+               !(insn.op0_kind() == OpKind::Register
+                  && insn.op0_register().full_register() == held
+                  && insn.mnemonic() != Mnemonic::Cmp)
+            })
+            .any(|insn| {
+               insn.op1_kind() == OpKind::Memory
+                  && insn.memory_base().full_register() == held
+                  && usize::try_from(insn.memory_displacement64())
+                     .is_ok_and(|at| tail.contains(&at))
+            });
+         reads_tail.then_some(word)
+      })
+      .collect()
+}
+
+fn tests_captured_flag(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
+   let Some(code) = ix
+      .function(func)
+      .filter(|found| found.start == func)
+      .and_then(|func| decode(ix, func))
+   else {
+      return false;
+   };
+   let head = &code[..code.iter().position(flow::is_call).unwrap_or(code.len())];
+   head.iter().enumerate().any(|(at, load)| {
+      load.mnemonic() == Mnemonic::Mov
+         && load.op0_kind() == OpKind::Register
+         && load.op0_register().is_gpr64()
+         && load.op1_kind() == OpKind::Memory
+         && load.memory_base() == abi.reg(1)
+         && load.memory_index() == Register::None
+         && load.memory_displacement64() == 0
+         && head.get(at + 1).is_some_and(|test| {
+            test.mnemonic() == Mnemonic::Cmp
+               && test.op0_kind() == OpKind::Memory
+               && test.memory_size().size() == 1
+               && test.memory_base() == load.op0_register()
+               && test.memory_displacement64() == 0
+               && test.try_immediate(1).is_ok_and(|imm| imm <= 1)
+         })
+         && head.get(at + 2).is_some_and(|branch| {
+            matches!(branch.mnemonic(), Mnemonic::Jne | Mnemonic::Je)
+         })
+   })
+}
+
 fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
    let (ints, play) = match ix.isa {
       Isa::X86_64 { win64: true } => (17, 0x68),
@@ -824,7 +976,33 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
       .any(|at| ix.image.read(at, prefix.len()) == Some(prefix))
 }
 
-fn media_builder<'a>(ix: &'a Index<'a>, gif: &GifLayout) -> Found<(Func<'a>, Func<'a>, usize)> {
+fn format_checks(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Vec<(usize, usize)> {
+   const FORMAT: &[u8] = b"gif";
+   let Some(body) = Body::new(ix, abi, func) else {
+      return Vec::new();
+   };
+   body
+      .flow(ix)
+      .calls
+      .iter()
+      .filter(|call| {
+         matches!(call.int(2), Some(Val::Addr(at))
+            if usize::try_from(at)
+               .is_ok_and(|at| ix.image.read(at, FORMAT.len()) == Some(FORMAT)))
+            && call.int(3) == Some(Val::Imm(FORMAT.len() as u64))
+      })
+      .filter_map(|call| {
+         let site = usize::try_from(body.code[call.index].ip()).ok()?;
+         Some((site, call.target?))
+      })
+      .collect()
+}
+
+fn media_builder<'a>(
+   ix: &'a Index<'a>,
+   abi: Abi,
+   gif: &GifLayout,
+) -> Found<(Func<'a>, Func<'a>, usize)> {
    let checks = ix
       .literal(b"gif")
       .filter(|func| loads_prefix(ix, func, b"gif"));
@@ -855,12 +1033,19 @@ fn media_builder<'a>(ix: &'a Index<'a>, gif: &GifLayout) -> Found<(Func<'a>, Fun
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   let build = attachment
+   let lists = attachment
       .callers()
-      .filter(|func| {
-         loads_prefix(ix, func, b".gif") && func.calls().iter().any(|c| tests.contains(c))
-      })
-      .one("media list builder")?;
+      .filter(|func| loads_prefix(ix, func, b".gif"));
+   let is_tested = |func: &Func<'_>| func.calls().iter().any(|c| tests.contains(c));
+   if !lists.iter().any(is_tested) {
+      let build = lists.one("media list builder")?;
+      let checks = format_checks(ix, abi, build)
+         .into_iter()
+         .map(|(_, target)| target)
+         .collect();
+      return Ok((build, attachment, only(checks, "inlined animated format check")?));
+   }
+   let build = lists.filter(is_tested).one("media list builder")?;
    let calls = build.calls();
    let test = tests
       .into_iter()
@@ -887,27 +1072,45 @@ fn fills_favorite(ix: &Index<'_>, func: &Func<'_>, gif: &GifLayout) -> bool {
    })
 }
 
-fn animated_check(build: Func<'_>, test: usize) -> Found<usize> {
-   let sites = build
+fn check_sites(ix: &Index<'_>, abi: Abi, func: Func<'_>, test: usize) -> Vec<usize> {
+   let named = format_checks(ix, abi, func)
+      .into_iter()
+      .filter(|&(_, target)| target == test)
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   if !named.is_empty() {
+      return named;
+   }
+   func
       .steps()
       .iter()
       .filter(|s| s.op == Op::Call(test))
       .map(|s| s.at)
-      .collect::<Vec<_>>();
-   crate::one("builder call to the animated format check", &sites)
+      .collect()
 }
 
-fn embed_animated_check(ix: &Index<'_>, build: Func<'_>, test: usize) -> Found<usize> {
-   let sites = build
-      .calls()
-      .into_iter()
-      .filter(|&callee| callee != test && callee != build.start)
-      .filter_map(|callee| ix.function(callee))
-      .flat_map(|func| func.steps())
-      .filter(|s| s.op == Op::Call(test))
-      .map(|s| s.at)
-      .collect();
-   only(sites, "embed calls to the animated format check")
+fn animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
+   crate::one(
+      "builder call to the animated format check",
+      &check_sites(ix, abi, build, test),
+   )
+}
+
+fn embed_animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
+   let sites = |private: bool| {
+      build
+         .calls()
+         .into_iter()
+         .filter(|&callee| callee != test && callee != build.start)
+         .filter_map(|callee| ix.function(callee))
+         .filter(|func| {
+            !private || func.callers().iter().all(|caller| caller.start == build.start)
+         })
+         .flat_map(|func| check_sites(ix, abi, func, test))
+         .collect::<Vec<_>>()
+   };
+   let what = "embed calls to the animated format check";
+   only(sites(false), what).or_else(|_| only(sites(true), what))
 }
 
 pub const POSTER_ELEMENT_CAP: usize = 0x200;
@@ -1344,7 +1547,19 @@ fn element_size(ix: &Index<'_>, push: usize) -> Found<usize> {
       .ok_or_else(|| "component element size is unknown".to_owned())
 }
 
-fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
+fn string_constructor(ix: &Index<'_>, abi: Abi, attachment: Func<'_>) -> Found<usize> {
+   let copies = Body::new(ix, abi, attachment)
+      .ok_or("attachment favorite builder is unreadable")?
+      .flow(ix)
+      .calls
+      .iter()
+      .filter(|call| {
+         matches!(call.int(0), Some(Val::Frame(_)))
+            && call.int(1) == Some(Val::Arg(1))
+            && call.int(2) == Some(Val::Arg(2))
+      })
+      .filter_map(|call| call.target)
+      .collect::<Vec<_>>();
    let direct = returning_calls(attachment);
    let calls = direct
       .iter()
@@ -1355,6 +1570,7 @@ fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
    let twice = direct
       .iter()
       .copied()
+      .filter(|callee| copies.contains(callee))
       .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)
       .collect();
    only(twice, "twice-called String constructor")
@@ -1366,34 +1582,37 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
       .iter()
       .filter_map(|reg| u8::try_from(reg.number()).ok())
       .collect::<Vec<_>>();
-   let mut sizes = Vec::new();
-   for func in build
+   let strides = |func: Func<'_>| {
+      let steps = func.steps();
+      decode(ix, func)
+         .into_iter()
+         .flatten()
+         .filter(|insn| {
+            insn.mnemonic() == Mnemonic::Imul
+               && matches!(
+                  insn.op2_kind(),
+                  OpKind::Immediate32 | OpKind::Immediate32to64
+               )
+         })
+         .map(|insn| insn.immediate32())
+         .filter(|&size| {
+            size > 128
+               && steps.iter().any(|s| {
+                  matches!(s.op, Op::Imm { reg, value } if value == u64::from(size) && args.contains(&reg))
+               })
+         })
+         .map(|size| size as usize)
+         .collect::<Vec<_>>()
+   };
+   let mut sizes = build
       .calls()
       .into_iter()
       .filter_map(|callee| ix.function(callee))
-   {
-      if func.size() > 160 {
-         continue;
-      }
-      let steps = func.steps();
-      for insn in decode(ix, func).into_iter().flatten() {
-         if insn.mnemonic() != Mnemonic::Imul
-            || !matches!(
-               insn.op2_kind(),
-               OpKind::Immediate32 | OpKind::Immediate32to64
-            )
-         {
-            continue;
-         }
-         let size = insn.immediate32();
-         if size > 128
-            && steps.iter().any(|s| {
-               matches!(s.op, Op::Imm { reg, value } if value == u64::from(size) && args.contains(&reg))
-            })
-         {
-            sizes.push(size as usize);
-         }
-      }
+      .filter(|func| func.size() <= 160)
+      .flat_map(strides)
+      .collect::<Vec<_>>();
+   if sizes.is_empty() {
+      sizes = strides(build);
    }
    only(sizes, "media vector strides")
 }

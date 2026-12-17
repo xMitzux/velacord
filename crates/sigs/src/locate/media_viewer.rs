@@ -7,7 +7,18 @@ use crate::{
       Reg,
       Step,
       Value,
+      flow::{
+         self,
+         Val,
+      },
    },
+   locate::{
+      arg_offset,
+      copies,
+      regs_of,
+      seeded_steps,
+   },
+   only,
 };
 
 const OPS: &str = "ops/media_viewer.rs";
@@ -27,6 +38,9 @@ pub struct AvatarViewer {
 }
 
 pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
+   if ix.text(ITEM_FIELD).is_empty() {
+      return unnamed(ix);
+   }
    let [copy, save] = fields(ix, ITEM_FIELD, [ITEM_FIELD, b"can_save"])?;
    let [hide_options] = fields(ix, START_FIELD, [b"hide_media_options"])?;
    if save != copy + 1 {
@@ -44,6 +58,174 @@ pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
       copy,
       save,
    })
+}
+
+fn unnamed(ix: &Index<'_>) -> Found<AvatarViewer> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the viewer's item fields have no names in this build".to_owned());
+   }
+   let build = build(ix)?;
+   let steps = build.flat_steps();
+   let item = item_size(ix, &steps)?;
+   let hide_options = set_flag(ix, steps.clone())?;
+   let items = items(ix, &steps, hide_options)?;
+   let (copy, clone) = copy_flag(ix, item)?;
+   let save = copy + 1;
+   if !reads_save(ix, clone, save) {
+      return Err(format!("the save button does not read +{save:#x} of its item"));
+   }
+   crate::locate::entry_hookable(ix, build.start)?;
+   Ok(AvatarViewer {
+      build: build.start,
+      items,
+      hide_options,
+      copy,
+      save,
+   })
+}
+
+fn item_size(ix: &Index<'_>, steps: &[Step]) -> Found<isize> {
+   const LEAST: usize = 0x100;
+   let regs = regs_of(ix, steps);
+   let sizes = copies(ix, steps, &regs)
+      .into_iter()
+      .filter(|copy| copy.len >= LEAST && matches!(copy.src, Val::Stack(_)))
+      .map(|copy| copy.len)
+      .collect::<Vec<_>>();
+   let size = only(sizes, "ViewerItem size")?;
+   isize::try_from(size).map_err(|err| err.to_string())
+}
+
+fn set_flag(ix: &Index<'_>, steps: Vec<Step>) -> Found<isize> {
+   let out = ix.isa.arg(0).ok_or("no return slot")?;
+   let steps = seeded_steps(ix, steps, &[(out, 0)]);
+   let flags = steps
+      .iter()
+      .zip(regs_of(ix, &steps))
+      .filter_map(|(step, regs)| {
+         let Op::Store {
+            value,
+            base,
+            offset,
+            size: size @ 1..=2,
+         } = step.op
+         else {
+            return None;
+         };
+         let at = arg_offset(regs[usize::from(base)])? + offset;
+         Some((flow::imm_of(value, &regs)?, at, size))
+      })
+      .flat_map(|(value, at, size)| {
+         value
+            .to_le_bytes()
+            .into_iter()
+            .take(usize::from(size))
+            .zip(at..)
+            .filter(|&(byte, _)| byte != 0)
+      })
+      .collect::<Vec<_>>();
+   let (value, at) = only(flags, "ViewerStart flag")?;
+   if value == 1 { Ok(at) } else { Err(format!("the ViewerStart flag is {value:#x}")) }
+}
+
+fn loading<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> Found<(Func<'ix>, Vec<usize>)> {
+   let sites = ix
+      .text(text)
+      .into_iter()
+      .flat_map(|hit| ix.loads_of(hit..hit + 1))
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   let starts = sites
+      .iter()
+      .filter_map(|&site| ix.function(site))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let start = only(starts, &format!("user of {}", String::from_utf8_lossy(text)))?;
+   Ok((ix.func(start)?, sites))
+}
+
+fn byte_at(step: &Step, regs: &flow::Regs) -> Option<isize> {
+   let (base, offset) = match step.op {
+      Op::CmpMem {
+         base,
+         offset,
+         size: 1,
+         ..
+      }
+      | Op::TestMem {
+         base,
+         offset,
+         size: 1,
+         ..
+      }
+      | Op::Load {
+         base,
+         offset,
+         size: 1,
+         ..
+      } => (base, offset),
+      _ => return None,
+   };
+   match regs[usize::from(base)] {
+      Val::Stack(at) => Some(at + offset),
+      _ => None,
+   }
+}
+
+fn copy_flag(ix: &Index<'_>, item: isize) -> Found<(isize, usize)> {
+   const ARM: usize = 12;
+   let second = ix.isa.arg(1).ok_or("no second argument register")?;
+   let (func, sites) = loading(ix, b"media-viewer-copy-image")?;
+   let steps = func.flat_steps();
+   let regs = regs_of(ix, &steps);
+   let first = steps
+      .iter()
+      .position(|step| sites.contains(&step.at))
+      .ok_or("the copy button does not decode")?;
+   let gate = (0..first)
+      .rev()
+      .find_map(|at| {
+         let flag = byte_at(&steps[at], &regs[at])?;
+         let branch = at + 1 + steps[at + 1..].iter().take(2).position(|step| {
+            matches!(step.op, Op::Branch(target) if target > steps[first].at)
+         })?;
+         let call = branch
+            + steps[branch..]
+               .iter()
+               .take(ARM)
+               .position(|step| matches!(step.op, Op::Call(_)))?;
+         let (Op::Call(clone), Val::Stack(from)) =
+            (steps[call].op, regs[call][usize::from(second)])
+         else {
+            return None;
+         };
+         (0..item).contains(&(flag - from)).then_some((flag - from, clone))
+      });
+   gate.ok_or_else(|| "the copy button checks no flag of its item".to_owned())
+}
+
+fn reads_save(ix: &Index<'_>, clone: usize, save: isize) -> bool {
+   let Some(second) = ix.isa.arg(1) else {
+      return false;
+   };
+   let Ok((func, _)) = loading(ix, b"media-viewer-save") else {
+      return false;
+   };
+   let steps = func.flat_steps();
+   let regs = regs_of(ix, &steps);
+   let cloned = steps
+      .iter()
+      .zip(&regs)
+      .filter(|(step, _)| step.op == Op::Call(clone))
+      .filter_map(|(_, regs)| match regs[usize::from(second)] {
+         Val::Stack(at) => Some(at + save),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   steps
+      .iter()
+      .zip(&regs)
+      .any(|(step, regs)| byte_at(step, regs).is_some_and(|at| cloned.contains(&at)))
 }
 
 fn build<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
@@ -92,13 +274,15 @@ fn names_avatar(ix: &Index<'_>, steps: &[Step]) -> bool {
    });
    copied
       || steps.windows(2).any(|pair| {
-         matches!(
-            (pair[0].op, pair[1].op),
-            (
-               Op::Store { value: Value::Imm(AVAT), base, offset, size: 4 },
-               Op::Store { value: Value::Imm(AR), base: next, offset: after, size: 2 },
-            ) if next == base && after == offset + 4
-         )
+         [[0, 1], [1, 0]].into_iter().any(|[head, tail]| {
+            matches!(
+               (pair[head].op, pair[tail].op),
+               (
+                  Op::Store { value: Value::Imm(AVAT), base, offset, size: 4 },
+                  Op::Store { value: Value::Imm(AR), base: next, offset: after, size: 2 },
+               ) if next == base && after == offset + 4
+            )
+         })
       })
 }
 

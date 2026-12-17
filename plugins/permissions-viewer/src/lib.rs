@@ -778,20 +778,18 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
          "Discord hasn't loaded this member yet. Open the member list or their profile first.",
       )?;
 
-   let source = if THREADS.contains(&channel_value.r#type.unwrap_or(0)) {
-      channel_value.parent_id.unwrap_or(channel_id)
-   } else {
-      channel_id
+   let parent = match channel_value.parent_id {
+      Some(parent) if THREADS.contains(&channel_value.r#type.unwrap_or(0)) => {
+         row_value("channels", &format!("{}:{}", pad(guild_id), pad(parent))).await?
+      },
+      _ => None,
    };
-
-   let overwrites = row_value(
-      "channel_overwrites",
-      &format!("{}:{}", pad(guild_id), pad(source)),
-   )
-   .await?
-   .filter(|value| value.kind() == velacord::plugin::json::Kind::Array)
-   .map(|value| value.items())
-   .unwrap_or_default();
+   let overwrites = parent
+      .or_else(|| Value::parse(&channel_raw))
+      .and_then(|channel| channel.get("permission_overwrites"))
+      .filter(|value| value.kind() == velacord::plugin::json::Kind::Array)
+      .map(|value| value.items())
+      .unwrap_or_default();
 
    let permissions = compute(
       guild_id,
@@ -857,7 +855,7 @@ struct PermissionsViewer;
    grants: [gateway],
    tags: Hook,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {

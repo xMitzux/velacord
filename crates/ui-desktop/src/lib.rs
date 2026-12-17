@@ -293,7 +293,20 @@ fn open_page(url: &str) {
    }
 }
 
+static CLIPBOARD_WRITER: OnceLock<fn(&str) -> bool> = OnceLock::new();
+
+pub fn set_clipboard_writer(writer: fn(&str) -> bool) {
+   let _ = CLIPBOARD_WRITER.set(writer);
+}
+
 pub fn copy(text: &str) -> Result<(), Error> {
+   if CLIPBOARD_WRITER.get().is_some_and(|writer| writer(text)) {
+      return Ok(());
+   }
+   Os::copy(text)
+}
+
+pub fn copy_with_tools(text: &str) -> Result<(), Error> {
    Os::copy(text)
 }
 

@@ -192,6 +192,24 @@ pub fn client_handles() -> Vec<usize> {
    ordered
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub fn alive(arc: usize) -> bool {
+   let Some(header) = phoenix_hook::x86::read_memory(arc, 16).filter(|bytes| bytes.len() == 16) else {
+      return false;
+   };
+   let strong = header[..8].try_into().map_or(0, usize::from_le_bytes);
+   let weak = header[8..].try_into().map_or(0, usize::from_le_bytes);
+   (1..=u32::MAX as usize).contains(&strong) && (1..=u32::MAX as usize).contains(&weak)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn live_clients() -> Vec<usize> {
+   client_handles()
+      .into_iter()
+      .filter(|&arc| alive(arc))
+      .collect()
+}
+
 pub fn user_in(arc: usize) -> Option<u64> {
    let files = phoenix_runtime::state()?.files_dir();
    let main = phoenix_runtime::store::main_account(&files).and_then(|main| main.parse::<u64>().ok());

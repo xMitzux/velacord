@@ -1705,13 +1705,20 @@ fn sets_tooltip(ix: &Index<'_>, func: usize) -> bool {
    let calls = steps
       .iter()
       .enumerate()
-      .filter(|(_, step)| matches!(step.op, Op::Call(_)))
+      .filter(|(_, step)| match step.op {
+         Op::Call(_) => true,
+         Op::Jump(target) => !(func.start..func.end).contains(&target),
+         _ => false,
+      })
       .map(|(at, _)| at)
       .collect::<Vec<_>>();
    let [call] = calls[..] else {
       return false;
    };
    let zeroed = |reg: Reg| regs[call][usize::from(reg)] == Val::Imm(0);
+   if let Some(a4) = ix.isa.arg(4) {
+      return zeroed(a2) && zeroed(a3) && zeroed(a4);
+   }
    let stacked = steps[..call].iter().zip(&regs).any(|(step, state)| {
       matches!(
          step.op,

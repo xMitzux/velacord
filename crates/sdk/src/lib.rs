@@ -135,6 +135,8 @@ names! {
    }
 }
 
+pub const MEDIA_HIDDEN: &str = "velacord_media_hidden";
+
 #[must_use]
 pub fn quick_reactions(count: u8) -> String {
    format!("quick-reactions-{count}")

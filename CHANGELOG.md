@@ -2,6 +2,49 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 13
+
+### Linux after signing in
+- We signed in on Linux and went through the plugins there, with more than 330 of them turned on at the same time. Most of them work as they do on Windows.
+- **Everything shows right away:** colors, badges and buttons from plugins now appear as soon as you change them. On X11 they often waited until you moved the mouse.
+- **More plugins do their job on Linux:** faces on reactions, plugin rows in the menu of a role, styled names in voice channels, pictures in mentions, server names in a server bar at the top or bottom, plugin panels above your name and blurred messages.
+- **Sounds and speech:** Custom Sounds, Read Aloud, Voice Narrator and the other plugins that play or say something now do so on Linux and macOS. On Linux speech needs Speech Dispatcher or eSpeak, which most desktops already have. If it is missing, the plugin tells you.
+- **Copy and paste:** plugins use Discord's own clipboard on Linux, so you no longer need wl-copy, xclip or xsel. Clean Paste, Paste Guard and the other paste plugins now work there.
+- **Jumps:** plugins that take you to a message, channel or person work on Linux and macOS.
+- **Custom RPC** and the other plugins that show an activity work on Linux and macOS.
+- **RAM Saver** frees memory on Linux. Restarting Discord in the background stays Windows only.
+- **Typing Indicator** is no longer limited to Windows.
+- **Hidden Chats:** the hotkeys work on Linux and macOS while Discord is open in front of you.
+
+### Fixed
+- **Server List Indicators** showed "? on" on every system. It now counts your online friends and servers again, and the number changes by itself.
+- **Permissions Viewer** and **Channel History** stopped reading channels after Discord changed where it keeps them. Both work again.
+- **Who Reacted** showed no or wrong faces on the current Discord version.
+- **Member list:** names no longer disappear behind badges and tags. The tags get shorter instead.
+- **Plugins you turn on later** now know your own status and who is online at that moment. Before, some of them only worked after a restart.
+- **Bypass Status** lost track of your status after a Discord update. It works again and needs one permission less.
+- **Member Count** writes big numbers the way your language does again, like 6.492 in German. It now only needs to read from Discord, not write.
+- **Server Tooltip Details:** long lines no longer run out of the box. They break into several lines.
+- **Location Guard, Mass Ping Guard and Message Signature** did not know which server you were writing in, so they stayed quiet on servers. They now work there too.
+- **Hide Media, Hide on this device and Reveal All Spoilers** did nothing if Discord was quiet for a minute. The change now waits until Discord passes it on.
+- **Message Logger** no longer brings back pictures you hid with Hide Media.
+- **Favorite Anything:** the star on pictures is back. Videos have none on a computer, and the description now says so.
+- **Role Color Everywhere:** mentions in chat have the person's role color again. A mention you are still typing keeps its normal color.
+- **Text Statistics** no longer counts dots in links and numbers as sentences.
+- **Hidden Chats:** a new hotkey works right after you change it, without a restart.
+- The question to restart Discord shows the plugin's real name.
+- **Voice Server Info:** /voiceserver shows its answer once, not twice.
+- **Server Activity, Voice Rush Hours and Online Patterns:** every bar now has its label. Before, you saw bars without knowing which day or hour they stood for.
+- **Server Staff** shows names instead of "Unknown member".
+- **Theme Studio:** when you open the layout editor, the member list has its frame right away.
+
+### Known gaps
+- Linux was tested on Ubuntu 24.04 with X11. Other distributions and Wayland after signing in are not tested yet.
+- **Fake Live** and **StreamProof** only work on Windows. Fake Live now says so instead of blaming the Discord version.
+- After "Hide on this device", "Hide media" or "Reveal all spoilers" the message only changes with the next thing that happens on Discord, such as a new message. On a quiet account that can take a while.
+- **Hidden Chats:** the decoy screen, "Lock when minimized" and "Capture protection" only work on Windows. The settings now say so. The panic hotkey still hides your chats on Linux.
+- This update was not tried on a Mac.
+
 ## Game Activity Toggle 1.1.0
 
 - **New in the catalog:** a gamepad button in your panel. It opens a small menu where you pick what others should not see: games, music, videos, streams, your custom status or everything else. Press "Hide now" and it is gone for others, press "Show again" and it comes back.

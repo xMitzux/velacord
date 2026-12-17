@@ -5,7 +5,6 @@ use std::{
 
 use velacord::plugin::{
    discord::get,
-   discord_write::command,
    host::{
       defer,
       now,
@@ -150,10 +149,11 @@ fn tooltip_row(guild: u64) -> Option<Rendered> {
 }
 
 async fn localize() {
-   let language = command("get_locale".to_owned(), "{}".to_owned())
+   let language = get("/users/@me".to_owned())
       .await
       .ok()
-      .and_then(|answer| Value::parse(&answer))
+      .filter(|answer| answer.status == 200)
+      .and_then(|answer| Value::parse(&answer.body))
       .and_then(|answer| answer.get("locale"))
       .and_then(|value| value.text())
       .unwrap_or_default();
@@ -212,9 +212,9 @@ struct MemberCount;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write],
+   grants: [discord_read],
    description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
    tags: Hook,

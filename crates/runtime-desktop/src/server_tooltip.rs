@@ -45,6 +45,8 @@ type RenderFn = unsafe extern "C" fn(
 const FONT_PX: f32 = 16.0;
 const FONT_WEIGHT: f32 = 600.0;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const LINE_CHARS: usize = 24;
+const BETWEEN: &str = " · ";
 
 type Rows = Vec<Vec<Piece>>;
 
@@ -209,7 +211,77 @@ pub fn set_rendered(guild: u64, rows: Rows, generation: u64) {
    store(guild, rows, generation, None);
 }
 
+fn fits(line: &str, more: &str, between: &str) -> bool {
+   line.chars().count() + between.chars().count() + more.chars().count() <= LINE_CHARS
+}
+
+fn words(part: &str) -> Vec<String> {
+   let mut words: Vec<String> = Vec::new();
+   let mut open = false;
+   for word in part.split(' ') {
+      match words.last_mut().filter(|held| open && fits(held, word, " ")) {
+         Some(held) => {
+            held.push(' ');
+            held.push_str(word);
+         },
+         None => {
+            words.push(word.to_owned());
+            open = word.starts_with('(');
+         },
+      }
+      open &= !word.ends_with(')');
+   }
+   words
+}
+
+fn lines(text: &str) -> Vec<String> {
+   let mut lines: Vec<String> = Vec::new();
+   for part in text.split(BETWEEN) {
+      if let Some(line) = lines.last_mut().filter(|line| fits(line, part, BETWEEN)) {
+         line.push_str(BETWEEN);
+         line.push_str(part);
+         continue;
+      }
+      let mut line = String::new();
+      for word in words(part) {
+         if line.is_empty() {
+            line = word;
+         } else if fits(&line, &word, " ") {
+            line.push(' ');
+            line.push_str(&word);
+         } else {
+            lines.push(std::mem::replace(&mut line, word));
+         }
+      }
+      lines.push(line);
+   }
+   lines
+}
+
+fn broken(rows: Rows) -> Rows {
+   rows
+      .into_iter()
+      .flat_map(|row| {
+         match row.as_slice() {
+            [only] if only.icons.is_empty() && only.text.chars().count() > LINE_CHARS => {
+               lines(&only.text)
+                  .into_iter()
+                  .map(|text| {
+                     vec![Piece {
+                        text,
+                        ..only.clone()
+                     }]
+                  })
+                  .collect()
+            },
+            _ => vec![row],
+         }
+      })
+      .collect()
+}
+
 fn store(guild: u64, rows: Rows, generation: u64, seen: Option<u64>) {
+   let rows = broken(rows);
    let changed = CACHE.write().is_ok_and(|mut cache| {
       if GENERATION.load(Ordering::Acquire) != generation
          || seen.is_some_and(|seen| cache.revision(guild) != Some(seen))
@@ -344,4 +416,22 @@ extern "C" fn render(
       });
    }
    returned
+}
+
+#[cfg(test)]
+mod tests {
+   use super::lines;
+
+   #[test]
+   fn long_tooltip_lines_break_between_parts() {
+      assert_eq!(
+         lines("Joined 14 months ago (14 October 2025) · Boost level 2 · 7 boosts"),
+         ["Joined 14 months ago", "(14 October 2025)", "Boost level 2 · 7 boosts"]
+      );
+      assert_eq!(lines("Joined today · 2 boosts"), ["Joined today · 2 boosts"]);
+      assert_eq!(
+         lines("You are SomebodyWithAVeryLongNickname here"),
+         ["You are", "SomebodyWithAVeryLongNickname", "here"]
+      );
+   }
 }

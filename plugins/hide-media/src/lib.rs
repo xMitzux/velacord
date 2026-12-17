@@ -52,6 +52,7 @@ use velacord::plugin::{
 use velacord_sdk::{
    Api,
    Event,
+   MEDIA_HIDDEN,
 };
 
 const HIDDEN_KEY: &str = "hidden";
@@ -136,12 +137,8 @@ fn hide(message: &Message) -> Result<(), &'static str> {
    let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
       return Err("Couldn't read this message");
    };
-   let json = message.json();
-   let original = json.to_text();
-   if json.get("channel_id").is_none() {
-      json.set("channel_id", &format!("\"{channel}\""));
-   }
-   strip(&json);
+   let original = message.json().to_text();
+   let emptied = format!(r#"{{"id":"{id}","channel_id":"{channel}","attachments":[],"embeds":[]}}"#);
    let saved = STATE.with_borrow_mut(|state| {
       state.hidden.insert(id);
       while state.hidden.len() > MOST_REMEMBERED {
@@ -153,7 +150,7 @@ fn hide(message: &Message) -> Result<(), &'static str> {
       state.originals.insert(id, original);
       save_hidden(&state.hidden)
    });
-   if let Err(err) = enqueue(Event::MessageUpdate.name(), &json.to_text()) {
+   if let Err(err) = enqueue(Event::MessageUpdate.name(), &emptied) {
       write(Level::Warn, &format!("hide-media: hiding now failed: {err:?}"));
       return Err("Couldn't hide the media right now. It stays hidden the next time this chat loads");
    }
@@ -221,7 +218,7 @@ struct HideMedia;
    tags: Hook,
    grants: [rewrite, discord_write],
    description: "Hides the pictures, videos, files and link previews of single messages on your screen, from the message menu",
-   version: "1.0.1",
+   version: "1.0.2",
    warning: "Saves the IDs of the messages whose media you hide on this PC",
    author: "Velacord",
 )]
@@ -262,6 +259,7 @@ impl Plugin for HideMedia {
       }
       let json = payload.json();
       if strip(&json) {
+         json.set(MEDIA_HIDDEN, "true");
          let _ = set_raw_json(payload, &json.to_text());
       }
       Verdict::Keep

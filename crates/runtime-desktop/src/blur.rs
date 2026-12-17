@@ -5,7 +5,10 @@ use std::{
 
 use phoenix_sigs::{
    layout,
-   locate::blur::EffectedLayout,
+   locate::blur::{
+      EffectedLayout,
+      Scope,
+   },
 };
 
 use crate::{
@@ -21,9 +24,35 @@ type RawEffected = Scratch<{ layout::EFFECTED_CAP }>;
 type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawEffected) -> *mut RawAnyElement;
 type ScopeFn = unsafe extern "C" fn() -> *const [u8; 16];
 
+enum ScopeAt {
+   Getter(ScopeFn),
+   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+   Thread(isize),
+}
+
+impl ScopeAt {
+   unsafe fn read(&self) -> [u8; 16] {
+      match self {
+         Self::Getter(getter) => unsafe { getter().read_unaligned() },
+         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+         Self::Thread(offset) => {
+            let thread: *const u8;
+            unsafe {
+               std::arch::asm!(
+                  "mov {}, fs:[0]",
+                  out(reg) thread,
+                  options(nostack, preserves_flags, readonly)
+               );
+               thread.offset(*offset).cast::<[u8; 16]>().read_unaligned()
+            }
+         },
+      }
+   }
+}
+
 struct Symbols {
    into_any: IntoAnyFn,
-   scope:    ScopeFn,
+   scope:    ScopeAt,
    layout:   EffectedLayout,
 }
 
@@ -55,10 +84,28 @@ pub fn install(ix: &LazyIndex<'_>) {
          return;
       },
    };
+   let scope = match found.scope {
+      Scope::Getter(getter) => {
+         ScopeAt::Getter(unsafe { std::mem::transmute::<usize, ScopeFn>(getter) })
+      },
+      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+      Scope::Thread(offset) => {
+         let Ok(offset) = isize::try_from(offset) else {
+            log::warn!("blur: the scope is {offset:#x} from the thread");
+            return;
+         };
+         ScopeAt::Thread(offset)
+      },
+      #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+      Scope::Thread(offset) => {
+         log::warn!("blur: the scope is {offset:#x} from the thread, which is only read on Linux");
+         return;
+      },
+   };
    let symbols = unsafe {
       Symbols {
          into_any: std::mem::transmute::<usize, IntoAnyFn>(into_any),
-         scope:    std::mem::transmute::<usize, ScopeFn>(found.scope),
+         scope,
          layout:   found.layout,
       }
    };
@@ -88,7 +135,7 @@ fn effected(element: RawAnyElement, blur_px: f32, backdrop_px: f32) -> Result<Ra
    }
    let at = &symbols.layout;
    let mut raw = RawEffected::zeroed();
-   let scope = unsafe { (symbols.scope)().read_unaligned() };
+   let scope = unsafe { symbols.scope.read() };
    raw.put(at.scope, scope);
    raw.put(at.mask, u64::MAX);
    raw.put(at.child, element);

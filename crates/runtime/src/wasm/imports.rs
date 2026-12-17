@@ -541,7 +541,12 @@ struct Hook {
 static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 pub const KEPT_EVENT: &str = "READY_SUPPLEMENTAL";
+static PRESENCES: Mutex<BTreeMap<String, Json>> = Mutex::new(BTreeMap::new());
 const LIST_EVENT: &str = "GUILD_MEMBER_LIST_UPDATE";
+const PRESENCE_EVENT: &str = "PRESENCE_UPDATE";
+const READY_EVENT: &str = "READY";
+const SESSIONS_EVENT: &str = "SESSIONS_REPLACE";
+const PRESENCES_KEPT: usize = 2000;
 const LISTS_KEPT: usize = 48;
 const LISTS_BYTES: usize = 24 * 1024 * 1024;
 
@@ -554,12 +559,57 @@ struct Kept {
 
 #[must_use]
 pub fn may_keep(name: &str) -> bool {
-   name == KEPT_EVENT || name == LIST_EVENT
+   matches!(
+      name,
+      KEPT_EVENT | LIST_EVENT | PRESENCE_EVENT | READY_EVENT | SESSIONS_EVENT
+   )
 }
 
 #[must_use]
 pub fn keeps(name: &str, json: &str) -> bool {
-   name == KEPT_EVENT || (name == LIST_EVENT && json.contains("\"SYNC\""))
+   match name {
+      KEPT_EVENT | READY_EVENT | SESSIONS_EVENT => true,
+      LIST_EVENT => json.contains("\"SYNC\""),
+      PRESENCE_EVENT => !json.contains("\"guild_id\":\""),
+      _ => false,
+   }
+}
+
+fn user_key(presence: &Json) -> Option<String> {
+   let user = presence.get("user").and_then(|user| user.get("id"));
+   match user.or_else(|| presence.get("user_id"))? {
+      Json::String(id) => Some(id.clone()),
+      Json::Number(id) => Some(id.to_string()),
+      _ => None,
+   }
+}
+
+fn remember_presence(presence: &Json) {
+   let Some(user) = user_key(presence) else {
+      return;
+   };
+   let mut presences = lock(&PRESENCES);
+   if presences.len() < PRESENCES_KEPT || presences.contains_key(&user) {
+      let mut presence = presence.clone();
+      if let Some(fields) = presence.as_object_mut() {
+         fields.insert("user_id".to_owned(), Json::String(user.clone()));
+      }
+      presences.insert(user, presence);
+   }
+}
+
+fn with_presences(ready: &Json, presences: &BTreeMap<String, Json>) -> Option<Json> {
+   if presences.is_empty() {
+      return None;
+   }
+   let mut ready = ready.clone();
+   let friends = ready
+      .get_mut("merged_presences")?
+      .get_mut("friends")?
+      .as_array_mut()?;
+   friends.retain(|friend| user_key(friend).is_none_or(|user| !presences.contains_key(&user)));
+   friends.extend(presences.values().cloned());
+   Some(ready)
 }
 
 fn synced_list(json: &Json) -> Option<String> {
@@ -582,16 +632,48 @@ fn synced_list(json: &Json) -> Option<String> {
    ))
 }
 
+fn ready_sessions(ready: &str) -> Option<Json> {
+   #[derive(serde::Deserialize)]
+   struct Ready {
+      sessions: Json,
+   }
+   serde_json::from_str::<Ready>(ready)
+      .ok()
+      .map(|ready| ready.sessions)
+      .filter(Json::is_array)
+}
+
+fn store_ready(json: &str) {
+   if let Some(event) = crate::gateway::event(SESSIONS_EVENT)
+      && let Some(sessions) = ready_sessions(json)
+   {
+      store_newest(event, 0, &Doc::shared(sessions));
+   }
+}
+
+fn store_newest(event: EventId, bytes: usize, doc: &Arc<Mutex<Doc>>) {
+   let mut kept = lock(&KEPT);
+   kept.retain(|kept| kept.event != event);
+   kept.push(Kept {
+      event,
+      list: None,
+      bytes,
+      doc: Arc::clone(doc),
+   });
+}
+
 fn store(event: EventId, name: &str, bytes: usize, doc: &Arc<Mutex<Doc>>) -> bool {
+   if name == SESSIONS_EVENT {
+      store_newest(event, bytes, doc);
+      return false;
+   }
+   if name == PRESENCE_EVENT {
+      remember_presence(&lock(doc).parsed);
+      return false;
+   }
    if name == KEPT_EVENT {
-      let mut kept = lock(&KEPT);
-      kept.retain(|kept| kept.list.is_some());
-      kept.push(Kept {
-         event,
-         list: None,
-         bytes,
-         doc: Arc::clone(doc),
-      });
+      lock(&PRESENCES).clear();
+      store_newest(event, bytes, doc);
       return true;
    }
    let Some(list) = synced_list(&lock(doc).parsed) else {
@@ -652,7 +734,12 @@ impl Guest {
          lock(&KEPT)
             .iter()
             .filter(|kept| kept.event == event && matches(&filter, &lock(&kept.doc).parsed))
-            .map(|kept| Arc::clone(&kept.doc))
+            .map(|kept| {
+               let fresh = (name == KEPT_EVENT)
+                  .then(|| with_presences(&lock(&kept.doc).parsed, &lock(&PRESENCES)))
+                  .flatten();
+               fresh.map_or_else(|| Arc::clone(&kept.doc), Doc::shared)
+            })
             .collect::<Vec<_>>()
       };
       lock(&HOOKS).push(Hook {
@@ -1037,7 +1124,10 @@ fn written(json: &Json) -> Option<String> {
 }
 
 pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
-   let keep = keeps(name, json);
+   let keep = name != READY_EVENT && keeps(name, json);
+   if name == READY_EVENT {
+      store_ready(json);
+   }
    if !keep && !hooked(event, false) {
       return;
    }
@@ -1057,6 +1147,10 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
 }
 
 pub fn keep(event: EventId, name: &str, json: &str) {
+   if name == READY_EVENT {
+      store_ready(json);
+      return;
+   }
    if !keeps(name, json) {
       return;
    }
@@ -1152,10 +1246,10 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
       .iter()
       .map(|send| (send.session.clone(), send.tag))
       .collect::<Vec<_>>();
-   let place = Place {
-      channel: channel.and_then(|channel| channel.parse().ok()),
-      guild:   None,
-   };
+   if sends.is_empty() {
+      return Some(text);
+   }
+   let place = super::commands::place(channel.and_then(|channel| channel.parse().ok()));
    let mut current = text;
    for (session, tag) in sends {
       let Some(session) = session.upgrade() else {
@@ -3011,7 +3105,10 @@ fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
 
 #[cfg(test)]
 mod tests {
-   use std::sync::Arc;
+   use std::{
+      collections::BTreeMap,
+      sync::Arc,
+   };
 
    use super::{
       Draft,
@@ -3023,8 +3120,11 @@ mod tests {
       Vouched,
       button_ids,
       keeps,
+      ready_sessions,
       remember,
       synced_list,
+      user_key,
+      with_presences,
       written,
    };
 
@@ -3179,6 +3279,38 @@ mod tests {
    }
 
    #[test]
+   fn late_plugins_get_the_newest_presence_of_each_friend() {
+      let parse = |text: &str| serde_json::from_str::<Json>(text).unwrap();
+      let ready = parse(
+         r#"{"merged_presences":{"guilds":[],"friends":[{"user_id":"1","status":"online"},{"user_id":"2","status":"dnd"}]}}"#,
+      );
+      let mut presences = BTreeMap::new();
+      assert_eq!(with_presences(&ready, &presences), None);
+      for (user, status) in [("1", "offline"), ("3", "idle")] {
+         let presence = parse(&format!(r#"{{"user_id":"{user}","status":"{status}"}}"#));
+         assert_eq!(user_key(&presence).as_deref(), Some(user));
+         presences.insert(user.to_owned(), presence);
+      }
+      let fresh = with_presences(&ready, &presences).unwrap();
+      let states = fresh["merged_presences"]["friends"]
+         .as_array()
+         .unwrap()
+         .iter()
+         .map(|friend| format!("{} {}", friend["user_id"].as_str().unwrap(), friend["status"].as_str().unwrap()))
+         .collect::<Vec<_>>();
+      assert_eq!(states, ["2 dnd", "1 offline", "3 idle"]);
+   }
+
+   #[test]
+   fn own_sessions_come_out_of_ready() {
+      let ready = r#"{"v":9,"guilds":[{"id":"1"}],"sessions":[{"session_id":"all","status":"dnd"}]}"#;
+      let sessions = ready_sessions(ready).unwrap();
+      assert_eq!(sessions[0]["status"], "dnd");
+      assert_eq!(ready_sessions(r#"{"v":9}"#), None);
+      assert_eq!(ready_sessions(r#"{"sessions":{}}"#), None);
+   }
+
+   #[test]
    fn only_member_list_syncs_are_kept_one_per_list_and_range() {
       let sync = r#"{"guild_id":"1","id":"everyone","ops":[{"op":"SYNC","range":[0,99],"items":[]}]}"#;
       let update = r#"{"guild_id":"1","id":"everyone","ops":[{"op":"UPDATE","index":3,"item":{}}]}"#;
@@ -3186,6 +3318,7 @@ mod tests {
       assert!(!keeps("GUILD_MEMBER_LIST_UPDATE", update));
       assert!(keeps("READY_SUPPLEMENTAL", "{}"));
       assert!(!keeps("PRESENCE_UPDATE", sync));
+      assert!(keeps("PRESENCE_UPDATE", r#"{"user":{"id":"1"},"status":"idle"}"#));
       let parse = |text: &str| serde_json::from_str::<Json>(text).unwrap();
       assert_eq!(synced_list(&parse(update)), None);
       let first = synced_list(&parse(sync)).unwrap();

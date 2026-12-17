@@ -5,7 +5,6 @@ use std::{
 
 use exports::velacord::plugin::gateway_send_handler::Verdict as SendVerdict;
 use velacord::plugin::{
-   discord_write::command,
    gateway::{
       Filter,
       Payload,
@@ -214,16 +213,6 @@ fn set_status(status: Option<String>) {
    }
 }
 
-async fn read_status() {
-   let Ok(settings) = command("get_settings".to_owned(), "{}".to_owned()).await else {
-      return;
-   };
-   let found = Value::parse(&settings).and_then(|value| {
-      status_from(&value).or_else(|| value.get("ok").and_then(|ok| status_from(&ok)))
-   });
-   set_status(found);
-}
-
 fn sessions_status(value: &Value) -> Option<String> {
    let sessions = value.items();
    sessions
@@ -406,12 +395,12 @@ const fn child_label(target: MenuTarget, on: bool) -> &'static str {
 struct BypassStatus;
 
 #[velacord_sdk::plugin(
-   grants: [gateway, gateway_send, discord_write],
+   grants: [gateway, gateway_send],
    settings: Options,
    tags: Hook,
    description: "Still alerts you about chosen people, channels and servers while you are on do not disturb",
    warning: "Saves the IDs of the people, channels and servers you pick on this PC",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for BypassStatus {
@@ -459,7 +448,6 @@ impl Plugin for BypassStatus {
          state.send = send;
          state.menus = menus;
       });
-      read_status().await;
       Ok(())
    }
 
@@ -476,7 +464,6 @@ impl Plugin for BypassStatus {
             let json = payload.json();
             let from_sessions = json.get("sessions").and_then(|sessions| sessions_status(&sessions));
             set_status(from_sessions);
-            read_status().await;
          },
          _ => {},
       }

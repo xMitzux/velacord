@@ -20,6 +20,8 @@ pub mod chat;
 #[cfg(desktop_locators)]
 pub mod clickable;
 #[cfg(desktop_locators)]
+pub mod clipboard;
+#[cfg(desktop_locators)]
 pub mod commands;
 #[cfg(desktop_locators)]
 pub mod composer;
@@ -1422,6 +1424,20 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "GPUI linux clipboard",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf
+            && matches!(ix.isa, crate::index::Isa::X86_64 { win64: false })
+         {
+            clipboard::clipboard(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("Linux x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "mana theme",
       families: DESKTOP,
       run:      |ix| {
@@ -1584,6 +1600,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "user panel slot",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, Isa::X86_64 { .. }) {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let panel = user_panel::user_panels(ix, modal::div_id(ix)?)?;
+         let found = voice_slot::voice_slot(ix, panel.render)?;
+         Ok(format!("{:#x}, {} a call", found.slot, if found.gate.is_some() { "opened without" } else { "needs" }))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sound volume",
       families: DESKTOP,
       run:      |ix| {
@@ -1598,9 +1627,8 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          mention_color::mention_color(ix).and_then(|found| {
-            found
-               .span_at
-               .map(|_| format!("{found:x?}"))
+            (found.span_at.is_some() || found.run.is_some())
+               .then(|| format!("{found:x?}"))
                .ok_or_else(|| "the span lookup is inlined, mention text keeps its color".to_owned())
          })
       },
@@ -1782,7 +1810,9 @@ pub const LOCATORS: &[Locator] = &[
             return Ok("x86-64 only".to_owned());
          }
          let found = favorite_media::favorite_media(ix)?;
-         hookable(ix, found.build)?;
+         for func in [found.build, found.render, found.clickable, found.accessory] {
+            hookable(ix, func)?;
+         }
          if let Some(video) = &found.video {
             hookable(ix, video.render)?;
          }
@@ -1917,7 +1947,7 @@ pub const LOCATORS: &[Locator] = &[
       name:     "loaded pictures",
       families: DESKTOP,
       run:      |ix| {
-         image::forget_media(ix, &gpui::app_borrow(ix)?).map(|found| format!("{found:#x}"))
+         image::forget_media(ix, &gpui::app_borrow(ix)?).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

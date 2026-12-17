@@ -9,10 +9,7 @@ use crate::{
    Picker,
    wasm::{
       Guest,
-      bindings::velacord::plugin::{
-         messages,
-         types::Place,
-      },
+      bindings::velacord::plugin::messages,
       imports::next_id,
       lock,
       session::Session,
@@ -87,11 +84,12 @@ fn hooks(picker: Picker) -> Vec<(Weak<Session>, u32)> {
 
 #[must_use]
 pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
-   let place = Place {
-      channel,
-      guild: None,
-   };
-   hooks(Picker::Emoji).into_iter().find_map(|(session, tag)| {
+   let hooks = hooks(Picker::Emoji);
+   if hooks.is_empty() {
+      return None;
+   }
+   let place = super::commands::place(channel);
+   hooks.into_iter().find_map(|(session, tag)| {
       session
          .upgrade()?
          .blocking(async |accessor, exports| {
@@ -106,11 +104,12 @@ pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
 
 #[must_use]
 pub fn sticker(sticker: u64, channel: Option<u64>) -> bool {
-   let place = Place {
-      channel,
-      guild: None,
-   };
-   hooks(Picker::Sticker).into_iter().any(|(session, tag)| {
+   let hooks = hooks(Picker::Sticker);
+   if hooks.is_empty() {
+      return false;
+   }
+   let place = super::commands::place(channel);
+   hooks.into_iter().any(|(session, tag)| {
       session.upgrade().is_some_and(|session| {
          session
             .blocking(async |accessor, exports| {

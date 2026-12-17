@@ -141,7 +141,7 @@ type ShapeFn = unsafe extern "C" fn(
    usize,
    usize,
    usize,
-   usize,
+   f32,
    usize,
    usize,
    usize,
@@ -177,7 +177,7 @@ fn remember_gradient(color: u32, stops: Vec<u32>) {
 }
 
 fn install_shape(image: &Image<'static>, shape: Option<usize>, line: Option<usize>) {
-   if !cfg!(windows) {
+   if !cfg!(any(windows, target_os = "linux")) {
       return;
    }
    let Some(shape) = shape else {
@@ -393,9 +393,11 @@ unsafe fn shaped(
    size: f32,
    runs: usize,
    count: usize,
-   rest: [usize; 6],
+   a7: usize,
+   a8: f32,
+   rest: [usize; 4],
 ) -> usize {
-   let [a7, a8, a9, a10, a11, a12] = rest;
+   let [a9, a10, a11, a12] = rest;
    let wanted = runs != 0
       && (1..=MOST_RUNS).contains(&count)
       && GRADIENTS.lock().is_ok_and(|known| !known.is_empty());
@@ -442,7 +444,7 @@ unsafe extern "C" fn shape_detour(
    runs: usize,
    count: usize,
    a7: usize,
-   a8: usize,
+   a8: f32,
    a9: usize,
    a10: usize,
    a11: usize,
@@ -450,8 +452,8 @@ unsafe extern "C" fn shape_detour(
 ) -> usize {
    let shape = *SHAPE.get().expect("a detour only runs once hooked");
    unsafe {
-      shaped(shape, out, this, text, size, runs, count, [
-         a7, a8, a9, a10, a11, a12,
+      shaped(shape, out, this, text, size, runs, count, a7, a8, [
+         a9, a10, a11, a12,
       ])
    }
 }
@@ -465,7 +467,7 @@ unsafe extern "C" fn line_detour(
    runs: usize,
    count: usize,
    a7: usize,
-   a8: usize,
+   a8: f32,
    a9: usize,
    a10: usize,
    a11: usize,
@@ -473,8 +475,8 @@ unsafe extern "C" fn line_detour(
 ) -> usize {
    let line = *LINE.get().expect("a detour only runs once hooked");
    unsafe {
-      shaped(line, out, this, text, size, runs, count, [
-         a7, a8, a9, a10, a11, a12,
+      shaped(line, out, this, text, size, runs, count, a7, a8, [
+         a9, a10, a11, a12,
       ])
    }
 }

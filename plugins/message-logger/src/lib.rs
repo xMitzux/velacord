@@ -81,6 +81,7 @@ use velacord_sdk::{
    Api,
    Decoration,
    Event,
+   MEDIA_HIDDEN,
 };
 
 #[derive(velacord_sdk::Settings)]
@@ -438,8 +439,12 @@ fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
    use velacord::plugin::json::Value;
 
    let json = message.json();
+   let media_hidden = json.get(MEDIA_HIDDEN).is_some();
    let copy = if let Some(copy) = previous.and_then(Value::parse) {
       for (key, value) in json.entries() {
+         if media_hidden && ["attachments", "embeds", MEDIA_HIDDEN].contains(&key.as_str()) {
+            continue;
+         }
          copy.set(&key, &value.to_text());
       }
       copy
@@ -1176,7 +1181,7 @@ struct MessageLogger;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history, warns you about ghost pings and lists everything on a logs page",
-   version: "0.6.2",
+   version: "0.6.3",
    author: "Velacord",
    warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,
@@ -1288,7 +1293,10 @@ impl Plugin for MessageLogger {
             }
             let at = now();
             let mut removed = Vec::new();
-            if let Some(old) = &old {
+            let media_hidden = payload.json().get(MEDIA_HIDDEN).is_some();
+            if let Some(old) = &old
+               && !media_hidden
+            {
                let kept = message
                   .attachments()
                   .iter()
@@ -1353,16 +1361,18 @@ impl Plugin for MessageLogger {
             STATE.with_borrow_mut(|state| {
                let entry = state.slot(id);
                entry.content = content;
-               entry.attachments = message
-                  .attachments()
-                  .iter()
-                  .filter_map(|attachment| {
-                     Some(AttachmentData {
-                        id:       attachment.id()?,
-                        filename: attachment.filename().unwrap_or_default(),
+               if !media_hidden {
+                  entry.attachments = message
+                     .attachments()
+                     .iter()
+                     .filter_map(|attachment| {
+                        Some(AttachmentData {
+                           id:       attachment.id()?,
+                           filename: attachment.filename().unwrap_or_default(),
+                        })
                      })
-                  })
-                  .collect();
+                     .collect();
+               }
                entry.channel = Some(channel);
                entry.guild = message.guild().or(entry.guild);
                entry.author = author;

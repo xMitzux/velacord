@@ -42,7 +42,25 @@ pub struct ImgBuilders {
 }
 
 #[cfg(desktop_locators)]
-pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<usize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum ForgetMedia {
+   Whole(usize),
+   Inlined(ForgetSteps),
+}
+
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ForgetSteps {
+   pub decoded:   usize,
+   pub empty_set: Option<usize>,
+   pub fill:      usize,
+   pub fetched:   usize,
+   pub tell:      usize,
+   pub drop_set:  usize,
+}
+
+#[cfg(desktop_locators)]
+pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
    const REACH: usize = 12;
    let arg = |index| ix.isa.arg(index).ok_or("no argument register");
    let (urls, count, cx) = (arg(0)?, arg(1)?, arg(2)?);
@@ -80,7 +98,9 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<usize> {
             && list == length
             && finish == app.finish_update
          {
-            found.push(forget);
+            found.push(ForgetMedia::Whole(forget));
+         } else {
+            found.extend(forget_steps(ix, &steps, at, owner, app).map(ForgetMedia::Inlined));
          }
       }
    }
@@ -90,6 +110,149 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<usize> {
       [forget] => Ok(forget),
       _ => Err(format!("{} functions forget loaded media", found.len())),
    }
+}
+
+#[cfg(desktop_locators)]
+fn forget_steps(
+   ix: &Index<'_>,
+   steps: &[Step],
+   entered: usize,
+   owner: Reg,
+   app: &AppBorrow,
+) -> Option<ForgetSteps> {
+   const BEFORE: usize = 8;
+   const REACH: usize = 64;
+   let (first, second, third) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?);
+   let kept = steps[entered.saturating_sub(BEFORE)..entered]
+      .iter()
+      .rev()
+      .find_map(|step| match step.op {
+         Op::Move { dst, src } if src == owner => Some(dst),
+         _ => None,
+      })?;
+   let steps = &steps[entered..steps.len().min(entered + REACH)];
+   let regs = super::regs_of(ix, steps);
+   let calls = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| match step.op {
+         Op::Call(to) => Some((at, to)),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   let last = calls.iter().position(|&(_, to)| to == app.finish_update)?;
+   let (&(decoded_at, decoded), seed_at, rest) = match &calls[..=last] {
+      [decoded, rest @ ..] if rest.len() == 5 => (decoded, None, rest),
+      [decoded, (seed, _), rest @ ..] if rest.len() == 5 => (decoded, Some(*seed), rest),
+      _ => return None,
+   };
+   let &[
+      (fill_at, fill),
+      (fetched_at, fetched),
+      (tell_at, tell),
+      (drop_at, drop_set),
+      (finish_at, _),
+   ] = rest
+   else {
+      return None;
+   };
+   let stack = |at: usize| match regs[at][usize::from(first)] {
+      Val::Stack(slot) => Some(slot),
+      _ => None,
+   };
+   let set = stack(fill_at)?;
+   let moved = stack(fetched_at)?;
+   let hands = |to: usize, arg: Reg, value: Reg| {
+      steps[..to]
+         .iter()
+         .rev()
+         .find(|step| step.writes & 1 << arg != 0)
+         .is_some_and(|step| step.op == Op::Move { dst: arg, src: value })
+   };
+   let mut held = HashMap::<Reg, (Reg, isize)>::new();
+   for step in &steps[..decoded_at] {
+      let origin = match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } => Some((reg, (base, offset))),
+         Op::Move { dst, src } => held.get(&src).map(|&from| (dst, from)),
+         _ => None,
+      };
+      held.retain(|&reg, _| step.writes & 1 << reg == 0);
+      held.extend(origin);
+   }
+   let list = held.get(&first)?;
+   let length = held.get(&second)?;
+   if stack(tell_at)? != moved
+      || stack(drop_at)? != moved
+      || (list.0, list.1 + 8) != *length
+      || !hands(decoded_at, third, owner)
+      || !hands(fetched_at, second, kept)
+      || !hands(tell_at, second, kept)
+      || !hands(finish_at, first, kept)
+      || steps[..finish_at].iter().any(|step| step.writes & 1 << kept != 0)
+   {
+      return None;
+   }
+   let empty_set = match seed_at {
+      Some(seed_at) => Some(empty_set(ix, &steps[seed_at..fill_at], &regs[seed_at..fill_at], set)?),
+      None => None,
+   };
+   Some(ForgetSteps {
+      decoded,
+      empty_set,
+      fill,
+      fetched,
+      tell,
+      drop_set,
+   })
+}
+
+#[cfg(desktop_locators)]
+fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) -> Option<usize> {
+   const KEYS: isize = 0x20;
+   let keyed = steps
+      .iter()
+      .zip(regs)
+      .filter_map(|(step, regs)| match step.op {
+         Op::Store {
+            base,
+            offset,
+            size: 8,
+            ..
+         } => match regs[usize::from(base)] {
+            Val::Stack(slot) => Some(slot + offset - set),
+            _ => None,
+         },
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   if keyed != [KEYS, KEYS + 8] {
+      return None;
+   }
+   let mut blank = steps
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Global {
+            target,
+            store: false,
+         }
+         | Op::VecGlobal { target, .. } => Some(target),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   blank.sort_unstable();
+   let &[empty_set, rest] = blank.as_slice() else {
+      return None;
+   };
+   let group = ix.image.read_usize(empty_set)?;
+   (rest == empty_set + 0x10
+      && ix.image.read(group, 0x10) == Some(&[0xFF; 0x10][..])
+      && ix.image.read(empty_set + 8, 0x18) == Some(&[0; 0x18][..]))
+   .then_some(empty_set)
 }
 
 pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {

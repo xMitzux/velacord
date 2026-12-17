@@ -55,7 +55,7 @@ struct Options {
    #[setting(
       key = "chatMentions",
       title = "Voice channels and mentions",
-      description = "Show role colors in voice channels. Mentions in chat only get them on older Discord versions",
+      description = "Show role colors in voice channels and on mentions in chat. A mention you are still typing keeps its normal color",
       default = true
    )]
    chat_mentions: bool,
@@ -340,8 +340,8 @@ struct RoleColorEverywhere;
    grants: [gateway],
    settings: Options,
    tags: Hook,
-   description: "Shows role colors for people in voice channels (Windows) and on role headers in the member list (Windows and Linux)",
-   version: "1.0.2",
+   description: "Shows role colors for people in voice channels, on mentions in chat and on role headers in the member list (Windows and Linux)",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

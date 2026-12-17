@@ -368,6 +368,10 @@ pub mod linux {
       unsafe { dispatcher(implementation, proxy, opcode, message, args) }
    }
 
+   pub fn window_focused() -> Option<bool> {
+      input::any_focused()
+   }
+
    pub fn query_window_input(target: &str) -> Option<String> {
       let window = if let Some(addr) = target.strip_prefix("wayland:") {
          input::Window::Wayland(addr.parse().ok()?)
@@ -479,6 +483,11 @@ pub mod linux {
             focused: !state.focus_seen || state.focus == Some(window),
             scale,
          }
+      }
+
+      pub fn any_focused() -> Option<bool> {
+         let state = state();
+         state.focus_seen.then_some(state.focus.is_some())
       }
 
       pub fn keyboard_focus(surface: Option<usize>) {

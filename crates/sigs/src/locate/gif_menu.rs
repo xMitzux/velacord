@@ -316,12 +316,18 @@ fn debug_fields(ix: &Index<'_>) -> Found<(usize, usize, usize, usize, usize)> {
    ))
 }
 
+fn tile_fields(ix: &Index<'_>, render: usize) -> Found<(usize, usize, usize, usize, usize)> {
+   let tile = favorite_media::tile::tile_fields(ix, render)?;
+   Ok((tile.url, tile.src, tile.gif_src, tile.width, tile.height))
+}
+
 pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
    let [out, first, _, fourth] = args(ix)?;
-   let (url, src, gif_src, width, height) =
-      serde_fields(ix).or_else(|serde| debug_fields(ix).map_err(|debug| format!("{serde}; {debug}")))?;
-
    let (menu_name, render) = loaded_once(ix, RESULT_MENU, "GIF tile render")?;
+   let (url, src, gif_src, width, height) = serde_fields(ix)
+      .or_else(|serde| tile_fields(ix, render).map_err(|tile| format!("{serde}; {tile}")))
+      .or_else(|err| debug_fields(ix).map_err(|debug| format!("{err}; {debug}")))?;
+
    let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
    let regs = regs_of(ix, &steps);
    let lea = steps
@@ -334,18 +340,19 @@ pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
       .ok_or("GIF tile render: no url clone before the menu")?;
    let url_val = unspilled(&steps, &regs, url_clone, val(&regs[url_clone], first));
    let url_offset = isize::try_from(url).map_err(|err| err.to_string())?;
-   let clone = if arg_offset(url_val) == Some(url_offset) {
-      borrowed_clone(ix, render, |clone| copies_size(ix, clone, width, height))?
-   } else {
-      let url_at = slot(url_val)
-         .filter(|&at| arg_offset(Val::Stack(at)).is_none())
-         .ok_or("GIF tile render: the url is not a local")?;
+   let local = slot(url_val).filter(|&at| arg_offset(Val::Stack(at)).is_none());
+   let clone = if let Some(url_at) = local {
       let gif = url_at - url_offset;
       calls(&steps[..url_clone])
          .into_iter()
          .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
          .map(|(_, callee)| callee)
          .ok_or("GIF tile render: no GifItem clone")?
+   } else {
+      borrowed_clone(ix, render, |clone| {
+         Ok(copies_size(ix, clone, width, height)?
+            && favorite_media::tile::clones_strings(ix, clone, [url, src, gif_src])?)
+      })?
    };
 
    if !copies_size(ix, clone, width, height)? {
@@ -417,22 +424,51 @@ fn borrowed_clone(
       let Some(lent) = slot(unspilled(&steps, &regs, call, val(&regs[call], fourth))) else {
          continue;
       };
+      let copied = copies(ix, &steps[..call], &regs[..call]);
       let mut cloned = vec![lent];
-      for copy in copies(ix, &steps[..call], &regs[..call]) {
-         if slot(copy.dest) == Some(lent) {
-            cloned.extend(slot(copy.src));
+      for _ in 0..3 {
+         for copy in &copied {
+            let (Some(dest), Some(src)) = (slot(copy.dest), slot(copy.src)) else {
+               continue;
+            };
+            let from = cloned
+               .iter()
+               .find(|&&held| [0, 8].contains(&(dest - held)))
+               .map(|held| src - (dest - held));
+            cloned.extend(from.filter(|from| !cloned.contains(from)));
          }
       }
       for (at, callee) in calls(&steps[..call]).into_iter().rev() {
-         if slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) && is_clone(callee)? {
-            found.push(callee);
-            break;
+         if !slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) {
+            continue;
          }
+         let Some(clone) = [Some(callee), forwarded(ix, callee)]
+            .into_iter()
+            .flatten()
+            .find_map(|func| is_clone(func).map(|is| is.then_some(func)).transpose())
+            .transpose()?
+         else {
+            continue;
+         };
+         found.push(clone);
+         break;
       }
    }
    found.sort_unstable();
    found.dedup();
    only(found, "GIF tile render callers' GifItem clone")
+}
+
+fn forwarded(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
+   const MOST: usize = 64;
+   let [out, ..] = args(ix).ok()?;
+   let func = ix.func(wrapper).ok().filter(|func| func.size() <= MOST)?;
+   let steps = seeded_steps(ix, func.flat_steps(), &[(out, 0)]);
+   let regs = regs_of(ix, &steps);
+   let [(at, callee)] = calls(&steps)[..] else {
+      return None;
+   };
+   (arg_offset(val(&regs[at], out)) == Some(0)).then_some(callee)
 }
 
 fn copies_size(ix: &Index<'_>, clone: usize, width: usize, height: usize) -> Found<bool> {

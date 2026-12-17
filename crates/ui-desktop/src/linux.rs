@@ -4,6 +4,7 @@ use std::{
    io::{
       BufRead as _,
       BufReader,
+      Read as _,
       Write as _,
    },
    path::PathBuf,
@@ -19,8 +20,10 @@ use std::{
       Once,
       OnceLock,
       PoisonError,
+      mpsc,
    },
    thread,
+   time::Duration,
 };
 
 use crate::{
@@ -35,6 +38,8 @@ use crate::{
 };
 
 const PROGRESS_SERVERS: [&str; 3] = ["Plasma", "dunst", "swaync"];
+
+const CLIPBOARD_WAIT: Duration = Duration::from_millis(400);
 
 struct Shown {
    id:      u32,
@@ -236,6 +241,57 @@ fn pipe_to(mut command: Command, text: &str) -> bool {
    child.wait().is_ok_and(|status| status.success()) && written
 }
 
+fn installed(program: &str) -> bool {
+   env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+fn clipboard_readers() -> Vec<Command> {
+   let mut readers = Vec::with_capacity(3);
+   if env::var_os("WAYLAND_DISPLAY").is_some() {
+      readers.push(("wl-paste", ["--no-newline", "--type", "text"].as_slice()));
+   }
+   readers.push(("xclip", &["-selection", "clipboard", "-t", "UTF8_STRING", "-o"]));
+   readers.push(("xsel", &["--clipboard", "--output"]));
+   readers
+      .into_iter()
+      .filter(|(program, _)| installed(program))
+      .map(|(program, args)| {
+         let mut reader = Command::new(program);
+         reader.args(args);
+         reader
+      })
+      .collect()
+}
+
+fn read_from(mut command: Command) -> Option<String> {
+   let mut child = command
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null())
+      .spawn()
+      .ok()?;
+   let mut out = child.stdout.take()?;
+   let (sender, receiver) = mpsc::channel();
+   thread::Builder::new()
+      .name("velacord-clipboard".to_owned())
+      .spawn(move || {
+         let mut text = Vec::new();
+         let read = out.read_to_end(&mut text).is_ok();
+         if sender.send(read.then_some(text)).is_err() {
+            log::info!("desktop ui: the clipboard answered too late");
+         }
+      })
+      .ok()?;
+   let text = receiver.recv_timeout(CLIPBOARD_WAIT).ok().flatten();
+   if text.is_none()
+      && let Err(err) = child.kill()
+   {
+      log::info!("desktop ui: clipboard reader: {err}");
+   }
+   let done = child.wait().is_ok_and(|status| status.success());
+   String::from_utf8(text?).ok().filter(|text| done && !text.is_empty())
+}
+
 fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
    let mut child = command.spawn().map_err(|err| {
       Error::Platform {
@@ -373,6 +429,14 @@ impl DesktopHost for Host {
       Err(Error::Platform {
          message: "no clipboard tool worked (wl-copy, xclip, xsel)".to_owned(),
       })
+   }
+
+   fn clipboard_text() -> Option<String> {
+      clipboard_readers().into_iter().next().and_then(read_from)
+   }
+
+   fn reads_clipboard() -> bool {
+      !clipboard_readers().is_empty()
    }
 
    fn open(target: &str) -> Result<(), Error> {

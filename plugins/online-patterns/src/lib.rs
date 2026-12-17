@@ -508,13 +508,8 @@ fn tab_content(user: u64) -> Option<Node> {
       let label = format!("{}  {} a day", hour_label(hour), per_day(*minutes, observed_days));
       #[expect(clippy::cast_precision_loss, reason = "a bar length")]
       let value = *minutes as f32 / peak as f32;
-      match Node::create_progress(0, &Progress {
-         value,
-         label: label.clone(),
-      }) {
-         Ok(bar) => card.insert(&bar, None),
-         Err(_) => kit::add(&card, kit::text(&label, TextStyle::Body)),
-      }
+      kit::add(&card, kit::text(&label, TextStyle::Body));
+      kit::add(&card, Node::create_progress(0, &Progress { value, label }).ok());
    }
    root.insert(&card, None);
    kit::add(
@@ -584,7 +579,7 @@ struct OnlinePatterns;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds an Online times tab to your friends' profiles showing at which hours they are usually online",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    warning: "Saves on this PC at which times your friends were online, for the last 28 days",
    enabled: false,

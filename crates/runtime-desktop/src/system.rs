@@ -1,6 +1,32 @@
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
+use std::process::Stdio;
+use std::{
+   io,
+   path::Path,
+   process::Command,
+};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 use phoenix_runtime::MemoryUse;
 use phoenix_runtime::UiRefusal;
+
+#[cfg(target_os = "linux")]
+#[path = "system/linux.rs"]
+mod linux;
+#[cfg(any(target_os = "linux", test))]
+#[path = "system/proc.rs"]
+mod proc;
+
+#[cfg(target_os = "linux")]
+pub use linux::{
+   idle_ms,
+   memory_use,
+   running_programs,
+   trim_memory,
+};
+
+#[cfg(target_os = "linux")]
+pub use crate::shortcuts::linux::window_focused;
 
 #[cfg(windows)]
 mod windows {
@@ -334,12 +360,12 @@ pub const fn window_minimized() -> Option<bool> {
    None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn idle_ms() -> Option<u32> {
    None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn running_programs(_names: &[String]) -> Vec<String> {
    Vec::new()
 }
@@ -349,19 +375,58 @@ pub const fn hide_from_capture(_on: bool) -> Result<(), UiRefusal> {
    Err(UiRefusal::NotOnThisPlatform)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn window_focused() -> Option<bool> {
    None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn memory_use() -> Option<MemoryUse> {
    None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn trim_memory() -> Result<(), UiRefusal> {
    Err(UiRefusal::NotOnThisPlatform)
+}
+
+#[cfg(windows)]
+pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
+   Command::new(exe).args(["--url", "--", link]).spawn().map(drop)
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
+   let mut open = Command::new("/usr/bin/open");
+   if let Some(app) = exe.ancestors().find(|dir| dir.extension().is_some_and(|kind| kind == "app")) {
+      open.arg("-a").arg(app);
+   }
+   reaped(open.arg(link))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn open_in_client(exe: &Path, link: &str) -> io::Result<()> {
+   reaped(
+      Command::new(exe)
+         .args(["--url", "--", link])
+         .env_remove("LD_PRELOAD")
+         .stdin(Stdio::null())
+         .stdout(Stdio::null())
+         .stderr(Stdio::null()),
+   )
+}
+
+#[cfg(not(windows))]
+fn reaped(command: &mut Command) -> io::Result<()> {
+   let mut child = command.spawn()?;
+   std::thread::Builder::new()
+      .name("velacord-child".to_owned())
+      .spawn(move || {
+         if let Err(err) = child.wait() {
+            log::warn!("waiting for a helper: {err}");
+         }
+      })
+      .map(drop)
 }
 
 #[cfg(windows)]

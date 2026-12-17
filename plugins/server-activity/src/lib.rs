@@ -354,21 +354,15 @@ fn messages_word(count: u64) -> String {
    }
 }
 
-fn bar(label: &str, count: u64, most: u64) -> Option<Node> {
+fn add_bar(card: &Node, label: &str, count: u64, most: u64) {
    let share = if most == 0 { 0.0 } else { count as f32 / most as f32 };
    let line = format!("{label} \u{b7} {}", messages_word(count));
-   Node::create_progress(0, &Progress {
+   kit::add(card, kit::text(&line, TextStyle::Body));
+   let progress = Progress {
       value: share.clamp(0.0, 1.0),
-      label: line.clone(),
-   })
-   .ok()
-   .or_else(|| {
-      let filled = (share * 20.0).round() as usize;
-      kit::text(
-         &format!("{line}  {}", "\u{2588}".repeat(filled.max(usize::from(count > 0)))),
-         TextStyle::Body,
-      )
-   })
+      label: line,
+   };
+   kit::add(card, Node::create_progress(0, &progress).ok());
 }
 
 fn ranked_card(title: &str, accent: u32, rows: &[(String, u64)]) -> Option<Node> {
@@ -378,7 +372,7 @@ fn ranked_card(title: &str, accent: u32, rows: &[(String, u64)]) -> Option<Node>
    }
    let most = rows.iter().map(|(_, count)| *count).max().unwrap_or(0);
    for (label, count) in rows {
-      kit::add(&card, bar(label, *count, most));
+      add_bar(&card, label, *count, most);
    }
    Some(card)
 }
@@ -543,7 +537,7 @@ struct ServerActivity;
    grants: [gateway],
    description: "Adds a Server activity row to the server menu that shows the busiest channels, people and hours, counted while Discord is open",
    warning: "Saves how many messages people write in your servers on this PC, not the text",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

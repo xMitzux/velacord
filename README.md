@@ -38,7 +38,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 | macOS | `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh \| sh` |
 | Linux (experimental) | `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh \| sh` |
 
-Linux needs an x86-64 PC and the new Discord app. We tested it up to the login screen, not after signing in. The first start takes about half a minute until Discord's window shows up.
+Linux needs an x86-64 PC and the new Discord app. We tested it signed in on Ubuntu 24.04 with X11. The first start takes about half a minute until Discord's window shows up.
 
 All release files are on [velacord-releases](https://github.com/xMitzux/velacord-releases/releases/latest), together with what Velacord installs, where, and how to remove it.
 

@@ -760,7 +760,7 @@ pub fn set_members(shown: bool) {
    if !shown {
       forget(ScreenPart::Members);
    }
-   if active() {
+   if used() {
       settle();
    }
 }

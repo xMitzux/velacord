@@ -508,10 +508,23 @@ pub fn run(name: &str, input: Input<'_>, channel: Option<u64>) -> Option<Command
    })
 }
 
-fn place(channel: Option<u64>) -> Place {
-   let guild = channel
-      .and_then(|channel| crate::store::channel_guild(&crate::state()?.files_dir(), channel));
-   Place { channel, guild }
+static LAST_GUILD: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+fn guild_of(channel: u64) -> Option<u64> {
+   let known = *lock(&LAST_GUILD);
+   if let Some((_, guild)) = known.filter(|(last, _)| *last == channel) {
+      return Some(guild);
+   }
+   let guild = crate::store::channel_guild(&crate::state()?.files_dir(), channel)?;
+   *lock(&LAST_GUILD) = Some((channel, guild));
+   Some(guild)
+}
+
+pub(crate) fn place(channel: Option<u64>) -> Place {
+   Place {
+      channel,
+      guild: channel.and_then(guild_of),
+   }
 }
 
 fn line(invocation: &Invocation) -> String {

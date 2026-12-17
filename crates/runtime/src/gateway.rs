@@ -109,7 +109,8 @@ pub fn call_handler_through(handler: usize, trampoline: usize) {
 }
 static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
-const QUEUE_TTL: Duration = Duration::from_secs(60);
+const DELIVERED_TTL: Duration = Duration::from_secs(60);
+const WAITING_TTL: Duration = Duration::from_secs(30 * 60);
 
 struct Queued {
    event: EventId,
@@ -117,6 +118,10 @@ struct Queued {
    at:    Instant,
    done:  Vec<usize>,
    only:  Option<u64>,
+}
+
+fn fresh(delivered: bool, age: Duration) -> bool {
+   age < if delivered { DELIVERED_TTL } else { WAITING_TTL }
 }
 
 fn account_of(store: *mut c_void) -> Option<u64> {
@@ -521,7 +526,7 @@ fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; RE
    let account = aimed.then(|| account_of(store)).flatten();
    let due = {
       let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
-      queue.retain(|queued| queued.at.elapsed() < QUEUE_TTL);
+      queue.retain(|queued| fresh(!queued.done.is_empty(), queued.at.elapsed()));
       QUEUED.store(!queue.is_empty(), Ordering::Release);
       queue
          .iter_mut()
@@ -828,5 +833,18 @@ mod account_tests {
       assert!(!meant_for(Some(11), Some(22)));
       assert!(meant_for(Some(11), None));
       assert!(meant_for(None, Some(22)));
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn waiting_changes_outlive_delivered_ones() {
+      assert!(fresh(false, Duration::from_secs(600)));
+      assert!(!fresh(false, Duration::from_secs(1801)));
+      assert!(fresh(true, Duration::from_secs(59)));
+      assert!(!fresh(true, Duration::from_secs(60)));
    }
 }

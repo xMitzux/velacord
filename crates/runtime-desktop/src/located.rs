@@ -284,8 +284,11 @@ pub static APP_BORROW: Locator<gpui::AppBorrow> =
 #[cfg(all(target_os = "linux", x86_desktop))]
 pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
    Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static LINUX_CLIPBOARD: Locator<locate::clipboard::Clipboard> =
+   Locator::new("clipboard::clipboard", |ix| locate::clipboard::clipboard(ix));
 #[cfg(x86_desktop)]
-pub static FORGET_MEDIA: Locator<usize> = Locator::new("image::forget_media", |ix| {
+pub static FORGET_MEDIA: Locator<locate::image::ForgetMedia> = Locator::new("image::forget_media", |ix| {
    locate::image::forget_media(ix, &APP_BORROW.get(ix)?)
 });
 pub static TEXT_FIELDS: Locator<TextFields> =
@@ -471,6 +474,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &FORGET_MEDIA,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &LINUX_CLIPBOARD,
       &MESSAGE_CONTEXT_MENU,
       &TARGET_MENUS,
       &DM_ROW,

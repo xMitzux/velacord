@@ -298,18 +298,23 @@ fn invalidate_with(enqueue: impl FnOnce(&mut Queue) -> Enqueue) -> bool {
    }
 }
 
+#[cfg(target_os = "linux")]
+pub fn invalidate_all() {
+   if !invalidate_with(|queue| queue.enqueue_matching(|_| true)) {
+      log::debug!("targeted GPUI redraw: nothing on screen to repaint");
+   }
+}
+
 pub fn retry_soon() {
    if let Some(wake) = WAKE.get() {
       let _ = wake.retry();
    }
 }
 
-pub fn kick() {
-   let Some(wake) = WAKE.get() else { return };
+pub fn kick() -> bool {
+   let Some(wake) = WAKE.get() else { return false };
    let mut queue = queue();
-   if !mem::replace(&mut queue.wake_pending, true) {
-      post(wake, &mut queue);
-   }
+   mem::replace(&mut queue.wake_pending, true) || post(wake, &mut queue)
 }
 
 pub fn invalidate_or_fallback(targets: &[Target]) {
@@ -482,6 +487,19 @@ fn drain() {
       let rows = crate::members::rows_cache::flush();
       if !rows.is_empty() {
          queue().pending.extend(rows.into_iter().map(|(generation, idx)| EntityId { generation, idx }));
+      }
+   }
+
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   if crate::clipboard::waiting() {
+      match AppGuard::acquire(layout, app) {
+         Borrow::Ready(app) => unsafe { crate::clipboard::flush(app.app) },
+         Borrow::Busy => {
+            if !wake.retry() {
+               crate::clipboard::give_up();
+            }
+         },
+         Borrow::Gone => crate::clipboard::give_up(),
       }
    }
 

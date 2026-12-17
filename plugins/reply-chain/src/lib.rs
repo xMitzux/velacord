@@ -304,7 +304,10 @@ fn show(entries: &[Entry], ending: &Ending, guild: Option<u64>) -> Option<()> {
    let mounted = open_dialog(
       &Dialog {
          title:    "Reply chain".to_owned(),
-         subtitle: Some(format!("{} messages, oldest first", entries.len())),
+         subtitle: Some(match entries.len() {
+            1 => "1 message".to_owned(),
+            count => format!("{count} messages, oldest first"),
+         }),
          size:     DialogSize::Medium,
       },
       &root,
@@ -358,7 +361,7 @@ struct ReplyChain;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a Show reply chain message action that lays out the whole conversation a reply belongs to, oldest first, with a jump button for each message",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

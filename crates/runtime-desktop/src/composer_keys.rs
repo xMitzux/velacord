@@ -37,8 +37,30 @@ pub fn keys(on: bool) -> Result<(), UiRefusal> {
    Ok(())
 }
 
+fn reads_clipboard() -> bool {
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   if crate::clipboard::available() {
+      return true;
+   }
+   phoenix_ui_desktop::can_read_clipboard()
+}
+
+#[cfg_attr(
+   not(all(target_os = "linux", x86_desktop)),
+   expect(unused_variables, reason = "only Linux reads the clipboard through Discord")
+)]
+unsafe fn clipboard_text(app: *mut c_void) -> Option<String> {
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   match unsafe { crate::clipboard::read(app) } {
+      crate::clipboard::Read::Text(text) => return Some(text),
+      crate::clipboard::Read::Other => return None,
+      crate::clipboard::Read::Unavailable => {},
+   }
+   phoenix_ui_desktop::clipboard_text()
+}
+
 pub fn pastes(on: bool) -> Result<(), UiRefusal> {
-   if on && !(available() && phoenix_ui_desktop::can_read_clipboard()) {
+   if on && !(available() && reads_clipboard()) {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
    PASTES.store(on, Ordering::Release);
@@ -96,13 +118,13 @@ pub enum Outcome {
    Swallow,
 }
 
-pub unsafe fn handle(window: *const c_void, pressed: &Pressed) -> Outcome {
+pub unsafe fn handle(window: *const c_void, app: *mut c_void, pressed: &Pressed) -> Outcome {
    if !wanted() || !unsafe { crate::ctrl_enter::message_box_focused(window) } {
       return Outcome::Pass;
    }
    if PASTES.load(Ordering::Acquire)
       && is_paste(pressed)
-      && let Some(text) = phoenix_ui_desktop::clipboard_text()
+      && let Some(text) = unsafe { clipboard_text(app) }
    {
       match composer::paste(&text) {
          Paste::Keep => {},

@@ -887,7 +887,80 @@ fn people_items(user_id: u64, list: SideList) -> Option<Vec<RenderedAccessory>> 
    if let Some(marks) = lists::marks(list, user_id) {
       items.extend(marks.iter().map(crate::accessories::mark_item));
    }
+   fit(&mut items);
    (!items.is_empty()).then_some(items)
+}
+
+const LIST_ROOM: f32 = 120.0;
+const LIST_ICON: f32 = 20.0;
+const LIST_GAP: f32 = 14.0;
+const LETTER: f32 = 8.0;
+const CAPITAL: f32 = 10.0;
+const SHORT_TAG: usize = 3;
+const LEAST_LETTERS: usize = 3;
+
+fn letter(c: char) -> f32 {
+   if c.is_uppercase() { CAPITAL } else { LETTER }
+}
+
+fn text_room(text: &str) -> f32 {
+   LIST_GAP + text.chars().map(letter).sum::<f32>()
+}
+
+fn fit(items: &mut Vec<RenderedAccessory>) {
+   fn short(text: &str) -> bool {
+      !text.chars().any(char::is_lowercase) || text.chars().count() <= SHORT_TAG
+   }
+   fn cut(text: &mut String, room: &mut f32) {
+      if text.is_empty() || short(text) {
+         return;
+      }
+      let full = text_room(text);
+      if full <= *room {
+         *room -= full;
+         return;
+      }
+      let mut used = LIST_GAP + LETTER;
+      let kept = text
+         .chars()
+         .take_while(|c| {
+            used += letter(*c);
+            used <= *room
+         })
+         .collect::<String>();
+      if kept.chars().count() < LEAST_LETTERS {
+         text.clear();
+      } else {
+         *text = format!("{}\u{2026}", kept.trim_end());
+         *room = 0.0;
+      }
+   }
+   let fixed = |text: &str, icons: usize| {
+      let tag = if text.is_empty() || !short(text) { 0.0 } else { text_room(text) };
+      tag + LIST_ICON * icons as f32
+   };
+   let mut room = LIST_ROOM
+      - items
+         .iter()
+         .map(|item| {
+            if item.pieces.is_empty() {
+               fixed(&item.text, item.icons.len())
+            } else {
+               item.pieces.iter().map(|piece| fixed(&piece.text, piece.icons.len())).sum()
+            }
+         })
+         .sum::<f32>();
+   for item in items.iter_mut() {
+      if item.pieces.is_empty() {
+         cut(&mut item.text, &mut room);
+      } else {
+         for piece in &mut item.pieces {
+            cut(&mut piece.text, &mut room);
+         }
+         item.pieces.retain(|piece| !piece.text.is_empty() || !piece.icons.is_empty());
+      }
+   }
+   items.retain(|item| !item.text.is_empty() || !item.icons.is_empty() || !item.pieces.is_empty());
 }
 
 fn decorate(row: *mut c_void, user_id: u64, lead: f32, list: SideList) {
@@ -1243,8 +1316,8 @@ pub mod rows_cache {
    const ENTRY: usize = 168;
    const ENTRY_WIDTH: usize = 160;
    const STATE_FLAG: usize = 16;
-   const STATE_CTRL: usize = 0x5F8;
-   const STATE_MASK: usize = 0x600;
+   const STATE_CTRL: usize = if cfg!(target_os = "linux") { 0x608 } else { 0x5F8 };
+   const STATE_MASK: usize = STATE_CTRL + 8;
    const MOST_HOLDERS: usize = 8;
 
    type RowFn = unsafe extern "C" fn(usize, *const usize, usize, usize) -> usize;
@@ -1405,5 +1478,31 @@ pub mod rows_cache {
          crate::redraw::retry_soon();
       }
       rows
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn text(text: &str) -> RenderedAccessory {
+      RenderedAccessory {
+         text: text.to_owned(),
+         ..RenderedAccessory::default()
+      }
+   }
+
+   fn fitted(texts: &[&str]) -> Vec<String> {
+      let mut items = texts.iter().map(|item| text(item)).collect();
+      fit(&mut items);
+      items.into_iter().map(|item| item.text).collect()
+   }
+
+   #[test]
+   fn list_names_keep_room_next_to_badges() {
+      assert_eq!(fitted(&["xmitzux"]), ["xmitzux"]);
+      assert_eq!(fitted(&["xmitzux", "OWNER"]), ["xmit\u{2026}", "OWNER"]);
+      assert_eq!(fitted(&["a_rather_long_username"]), ["a_rather_lon\u{2026}"]);
+      assert_eq!(fitted(&["long_name", "MOD"]), ["long_n\u{2026}", "MOD"]);
    }
 }

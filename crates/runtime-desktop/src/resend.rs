@@ -82,7 +82,7 @@ pub fn voice_state() -> bool {
       return false;
    };
    let mut sent = false;
-   for (index, arc) in crate::go_live::clients().into_iter().enumerate() {
+   for (index, arc) in crate::client_commands::live_clients().into_iter().enumerate() {
       let Some(channel) = voice_channel(arc, calls.voice_state) else {
          continue;
       };
@@ -107,7 +107,7 @@ pub fn presence() -> bool {
       log::warn!("resend: the presence resend is not located");
       return false;
    };
-   let clients = crate::go_live::clients();
+   let clients = crate::client_commands::live_clients();
    if clients.is_empty() {
       log::warn!("resend: no account client yet, no presence sent");
       return false;

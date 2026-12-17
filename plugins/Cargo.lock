@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "bypass-status"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "channel-history"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "fake-live"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "favorite-anything"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1021,7 +1021,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hidden-chats"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "hmac-sha256",
  "velacord-sdk",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "hide-media"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "member-count"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "message-logger"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "online-patterns"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "permissions-viewer"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "ram-saver"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "reply-chain"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "role-color-everywhere"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "server-activity"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "server-list-indicators"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2332,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "server-staff"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "text-stats"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "typing-indicator"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -3019,14 +3019,14 @@ dependencies = [
 
 [[package]]
 name = "voice-rush-hours"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
 
 [[package]]
 name = "voice-server-info"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]

@@ -404,7 +404,7 @@ fn offer_restart(owner: &str) {
    if RESTART_OFFERED.swap(true, Ordering::AcqRel) {
       return;
    }
-   let owner = owner.to_owned();
+   let owner = crate::display::display_name(owner);
    std::thread::spawn(move || {
       let Some(platform) = crate::platform() else {
          return;

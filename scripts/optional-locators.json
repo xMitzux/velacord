@@ -1,15 +1,10 @@
 {
   "windows-x86_64": [
     "commands",
-    "favorite poster",
-    "gif item",
-    "avatar viewer",
-    "favorite media",
-    "mention colors"
+    "favorite poster"
   ],
   "macos-x86_64": [
     "hitbox behavior",
-    "header tooltip",
     "go live",
     "state resend",
     "commands",
@@ -18,16 +13,10 @@
     "favorite poster",
     "gif item",
     "autocomplete",
-    "avatar viewer",
-    "server list entries",
-    "server list names",
     "scroll handle",
-    "mention colors",
     "composer mention",
     "member header",
-    "voice name",
-    "reaction pill",
-    "role menu"
+    "voice name"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -52,25 +41,9 @@
     "loaded pictures"
   ],
   "linux-x86_64": [
-    "header tooltip",
     "go live",
-    "state resend",
     "commands",
-    "render blur",
-    "favorite media",
     "favorite poster",
-    "gif item",
-    "autocomplete",
-    "avatar viewer",
-    "server list entries",
-    "server list names",
-    "video HTTP source check",
-    "mention colors",
-    "mention avatar",
-    "voice name",
-    "reaction pill",
-    "role menu",
-    "installed build",
-    "loaded pictures"
+    "installed build"
   ]
 }

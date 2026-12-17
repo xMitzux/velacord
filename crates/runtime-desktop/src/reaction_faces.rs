@@ -25,9 +25,9 @@ type RenderFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type ListFn = unsafe extern "C" fn(usize, usize) -> usize;
 type BuildFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
-const VARIANT_AT: usize = 120;
-const CUSTOM_AT: usize = 128;
-const NAME_AT: usize = 152;
+const VARIANT_BEFORE_COUNT: usize = 56;
+const CUSTOM_BEFORE_COUNT: usize = 48;
+const NAME_BEFORE_COUNT: usize = 24;
 const CUSTOM: u64 = 0x8000_0000_0000_0000;
 const UNICODE: u64 = 0x8000_0000_0000_0001;
 const SMALLEST_ID: u64 = 1 << 32;
@@ -51,6 +51,7 @@ enum Entry {
 }
 
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
+static COUNT_AT: OnceLock<usize> = OnceLock::new();
 static LIST: OnceLock<ListFn> = OnceLock::new();
 static BUILDERS: [OnceLock<BuildFn>; 2] = [OnceLock::new(), OnceLock::new()];
 static CACHE: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -72,6 +73,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("reaction faces: no call at {:#x}", found.inner);
       return;
    };
+   if found.count < VARIANT_BEFORE_COUNT {
+      log::warn!("reaction faces: no emoji before the count at +{:#x}", found.count);
+      return;
+   }
+   let _ = COUNT_AT.set(found.count);
    let _ = LIST.set(unsafe { std::mem::transmute::<usize, ListFn>(list) });
    let Some(render) = (unsafe {
       crate::hook::<RenderFn>(
@@ -172,14 +178,20 @@ unsafe extern "C" fn inner_detour(node: usize, list: usize) -> usize {
 }
 
 unsafe fn key_of(reaction: usize) -> Option<Key> {
-   let field = |at: usize| unsafe { ((reaction + at) as *const u64).read_unaligned() };
-   match field(VARIANT_AT) {
+   let count = reaction + COUNT_AT.get()?;
+   let field = |before: usize| {
+      let raw = Os::read_memory(count - before, size_of::<u64>())?;
+      Some(u64::from_le_bytes(raw.try_into().ok()?))
+   };
+   match field(VARIANT_BEFORE_COUNT)? {
       CUSTOM => {
-         Some(field(CUSTOM_AT))
+         field(CUSTOM_BEFORE_COUNT)
             .filter(|&id| id >= SMALLEST_ID)
             .map(Key::Custom)
       },
-      UNICODE => unsafe { smol_str(reaction + NAME_AT) }.map(|name| Key::Unicode(plain(&name))),
+      UNICODE => {
+         unsafe { smol_str(count - NAME_BEFORE_COUNT) }.map(|name| Key::Unicode(plain(&name)))
+      },
       _ => None,
    }
 }

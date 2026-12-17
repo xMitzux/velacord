@@ -13,7 +13,7 @@ use crate::{
 const GATEWAY_SEND: &[u8] = b"op 3 presence update";
 const JOIN_SKIPPED: &[u8] = b"voice: another account took the voice slot during the join; not sending it";
 const PRESENCE_FAILED: &[u8] = b"presence failed";
-const MOST_VOICE: usize = 0x200;
+const MOST_VOICE: usize = 0x300;
 const MOST_PRESENCE: usize = 0x400;
 const LEAST_STATE: isize = 0x100;
 const MOST_STATE: isize = 0x10_0000;
@@ -27,8 +27,8 @@ pub struct Resend {
 }
 
 pub fn resend(ix: &Index<'_>) -> Found<Resend> {
-   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      return Err("state resends are only located in Windows x64 builds".to_owned());
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("state resends are only located in x86-64 builds".to_owned());
    }
    let send = ix.literal(GATEWAY_SEND).one("gateway command send")?;
    let (voice, voice_state) = voice(ix, &send)?;

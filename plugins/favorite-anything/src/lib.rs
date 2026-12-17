@@ -15,8 +15,8 @@ struct FavoriteAnything;
 #[velacord_sdk::plugin(
    platform: ["android", "ios", "windows-x86_64", "linux-x86_64"],
    grants: [],
-   description: "Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer)",
-   version: "0.4.2",
+   description: "Adds the GIF favorite star to images and image links (Windows, x86-64 Linux, Android and iOS media viewer). Videos only get it on phones",
+   version: "0.4.3",
    author: "Velacord",
 )]
 impl Plugin for FavoriteAnything {

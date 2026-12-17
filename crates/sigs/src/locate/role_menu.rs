@@ -7,7 +7,10 @@ use iced_x86::{
 
 use crate::{
    Found,
-   index::Index,
+   index::{
+      Index,
+      Isa,
+   },
 };
 
 const COPY_ROLE_ID: &[u8] = b"Copy Role ID";
@@ -18,7 +21,18 @@ pub struct RoleMenu {
    pub opened: usize,
 }
 
+const fn sets_float(code: Code) -> bool {
+   matches!(
+      code,
+      Code::Movaps_xmm_xmmm128 | Code::Movss_xmm_xmmm32 | Code::Movd_xmm_rm32
+   )
+}
+
 pub fn role_menu(ix: &Index<'_>) -> Found<RoleMenu> {
+   let position = match ix.isa {
+      Isa::X86_64 { win64: false } => [Register::XMM0, Register::XMM1],
+      _ => [Register::XMM2, Register::XMM3],
+   };
    let mut found = Vec::new();
    for builder in ix.literal(COPY_ROLE_ID).iter() {
       for site in ix.call_sites(builder.start) {
@@ -33,16 +47,17 @@ pub fn role_menu(ix: &Index<'_>) -> Found<RoleMenu> {
             .take(AFTER)
             .collect::<Vec<_>>();
          let opened = code.iter().enumerate().skip(1).find_map(|(at, insn)| {
-            if insn.code() != Code::Call_rel32_64 {
+            let slot = insn.code() == Code::Call_rm64 && insn.is_ip_rel_memory_operand();
+            if insn.code() != Code::Call_rel32_64 && !slot {
                return None;
             }
             let before = &code[at.saturating_sub(4)..at];
-            let floats = |reg| {
+            let placed = position.iter().all(|&reg| {
                before
                   .iter()
-                  .any(|prev| prev.code() == Code::Movaps_xmm_xmmm128 && prev.op0_register() == reg)
-            };
-            (floats(Register::XMM2) && floats(Register::XMM3)).then(|| insn.ip() as usize)
+                  .any(|prev| sets_float(prev.code()) && prev.op0_register() == reg)
+            });
+            placed.then(|| insn.ip() as usize)
          });
          found.extend(opened);
       }
