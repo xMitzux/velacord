@@ -54,6 +54,9 @@ const SHADOW: Layout = Layout {
    size:  112,
    radii: &[(24, 8), (88, 72)],
 };
+const SHADOW_BLUR: usize = 4;
+const SHADOW_SHAPE: usize = 72;
+const FLAT_BLUR: f32 = 6.0;
 const CLIP: Layout = Layout {
    size:  64,
    radii: &[(16, 0), (48, 32)],
@@ -147,14 +150,29 @@ unsafe fn scale_list(
    Some(())
 }
 
-unsafe fn fill_windows(scene: usize, quads: usize, saved: &mut Vec<(*mut u8, [f32; 4])>) -> Option<()> {
+unsafe fn flat_shadows(scene: usize, shadows: Option<usize>) -> Vec<[f32; 4]> {
+   let Some((cap, ptr, len)) = shadows.and_then(|at| unsafe { vec_at(scene, at) }) else {
+      return Vec::new();
+   };
+   if ptr == 0 || len == 0 || len > cap || len > MAX_PRIMITIVES {
+      return Vec::new();
+   }
+   let items = unsafe { std::slice::from_raw_parts(ptr as *const u8, len * SHADOW.size) };
+   items
+      .chunks_exact(SHADOW.size)
+      .filter(|shadow| read4(shadow, SHADOW_BLUR)[0] <= FLAT_BLUR)
+      .map(|shadow| read4(shadow, SHADOW_SHAPE))
+      .collect()
+}
+
+unsafe fn fill_windows(scene: usize, found: &SceneDraw, saved: &mut Vec<(*mut u8, [f32; 4])>) -> Option<()> {
    let surfaces = crate::arrange::surfaces();
    let areas = crate::arrange::picture_areas();
    let over = crate::mana_theme::over_gradient();
    if surfaces.is_none() && areas.is_empty() && over.is_none() {
       return None;
    }
-   let (cap, ptr, len) = unsafe { vec_at(scene, quads)? };
+   let (cap, ptr, len) = unsafe { vec_at(scene, found.quads)? };
    if ptr == 0 || len > cap || len > MAX_PRIMITIVES {
       return None;
    }
@@ -162,6 +180,7 @@ unsafe fn fill_windows(scene: usize, quads: usize, saved: &mut Vec<(*mut u8, [f3
    let items = unsafe { std::slice::from_raw_parts_mut(base, len.checked_mul(QUAD_SIZE)?) };
    let mut save = |at, color| saved.push((base.wrapping_add(at), color));
    if let Some(surfaces) = surfaces {
+      windows::clear_hovers(items, || unsafe { flat_shadows(scene, found.shadows) }, &mut save);
       windows::fill(items, &surfaces, &mut save);
    }
    if let Some(over) = over {
@@ -217,7 +236,7 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
    let mut guard = GeometryGuard { saved: Vec::new() };
    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       unsafe {
-         fill_windows(scene, found.quads, &mut guard.saved);
+         fill_windows(scene, found, &mut guard.saved);
          if let Some(scale) = scale {
             scale_shapes(scene, found, scale, &mut guard.saved);
          }

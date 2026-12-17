@@ -1164,7 +1164,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "join-then-dm-alert"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "message-vault"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "show-hidden-channels"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "theme-studio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "voice-timeline"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "velacord-sdk",
 ]

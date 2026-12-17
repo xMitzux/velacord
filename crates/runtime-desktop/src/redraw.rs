@@ -39,6 +39,7 @@ pub enum Target {
    Members,
    Dms,
    Channels,
+   Panel,
    Voice,
    ServerRail,
    ServerTooltip(u64),

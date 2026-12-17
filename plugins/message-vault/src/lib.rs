@@ -217,6 +217,10 @@ pub(crate) fn tracked_servers() -> HashSet<u64> {
       .unwrap_or_default()
 }
 
+pub(crate) fn tracks_dms() -> bool {
+   switch("trackDms", true)
+}
+
 pub(crate) fn set_tracked_servers(servers: &HashSet<u64>) {
    let mut list = servers.iter().copied().collect::<Vec<_>>();
    list.sort_unstable();
@@ -228,7 +232,7 @@ pub(crate) fn set_tracked_servers(servers: &HashSet<u64>) {
 
 fn load_options() -> Options {
    Options {
-      track_dms:    switch("trackDms", true),
+      track_dms:    tracks_dms(),
       servers:      tracked_servers(),
       max:          words("maxStored").parse().unwrap_or(1000),
       cache_images: switch("cacheImages", true),
@@ -842,8 +846,9 @@ async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
             Some(guild) => {
                cell_text(
                   first_row(
-                     "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? \
-                      LIMIT 1",
+                     "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
+                      json_extract(CAST(v AS TEXT), '$.name')) \
+                      FROM guilds WHERE k = ? LIMIT 1",
                      format!("{guild:020}"),
                   )
                   .await
@@ -860,12 +865,19 @@ async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
    })
 }
 
+fn lacks_label(kept: &Kept) -> bool {
+   match &kept.label {
+      None => true,
+      Some(label) => kept.guild.is_some() && label.starts_with('#'),
+   }
+}
+
 async fn resolve_labels() {
    let missing = with_vault(|vault| {
       let mut seen = HashSet::new();
       vault
          .iter()
-         .filter(|entry| entry.label.is_none() && seen.insert(entry.channel))
+         .filter(|entry| lacks_label(entry) && seen.insert(entry.channel))
          .map(|entry| (entry.channel, entry.guild))
          .collect::<Vec<_>>()
    })
@@ -880,9 +892,9 @@ async fn resolve_labels() {
       };
       LABELS.with_borrow_mut(|labels| labels.insert(channel, label.clone()));
       with_vault(|vault| {
-         for entry in vault.iter_mut().filter(|entry| entry.channel == channel && entry.label.is_none()) {
+         for entry in vault.iter_mut().filter(|entry| entry.channel == channel && lacks_label(entry)) {
+            changed |= entry.label.as_ref() != Some(&label);
             entry.label = Some(label.clone());
-            changed = true;
          }
       });
    }
@@ -973,7 +985,7 @@ struct MessageVault;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_read, http],
    description: "Stores messages deleted around you in a private local database and lets you browse, search and export them from a dedicated panel. Everything stays on your machine.",
-   version: "1.2.3",
+   version: "1.2.4",
    author: "Velacord",
    warning: "Saves deleted and edited messages on this PC, from DMs and the servers you pick. Pictures in those chats are downloaded from Discord as they arrive. A link preview picture you open can load from its original site, which then sees your IP address",
    enabled: false,
@@ -983,6 +995,7 @@ impl Plugin for MessageVault {
       seed_servers();
       define_settings();
       OPTIONS.set(load_options());
+      view::sync_saving();
       let all = Filter {
          channel: None,
          guild:   None,
@@ -1073,6 +1086,7 @@ impl Plugin for MessageVault {
 
    async fn setting_changed(_key: String, _value: SettingValue) {
       OPTIONS.set(load_options());
+      view::sync_saving();
    }
 
    async fn setting_pressed(key: String) {

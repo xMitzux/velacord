@@ -239,7 +239,7 @@ fn text_bytes<'a>(text: usize) -> Option<&'a [u8]> {
    }
 }
 
-fn hsla_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
+pub fn hsla_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
    if s <= 0.0 {
       return [l, l, l];
    }
@@ -264,7 +264,7 @@ fn hsla_to_rgb([h, s, l]: [f32; 3]) -> [f32; 3] {
    [channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0)]
 }
 
-fn rgb_to_hsla([r, g, b]: [f32; 3]) -> [f32; 3] {
+pub fn rgb_to_hsla([r, g, b]: [f32; 3]) -> [f32; 3] {
    let max = r.max(g).max(b);
    let min = r.min(g).min(b);
    let l = (max + min) / 2.0;

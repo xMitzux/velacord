@@ -46,7 +46,7 @@ const WHOLE: f32 = 100.0;
 const THIRD: f32 = 100.0 / 3.0;
 const ABSOLUTE: u8 = 1;
 const SETTLE: Duration = Duration::from_millis(30);
-const SLOTS: usize = PARTS + 2;
+const SLOTS: usize = PARTS + 3;
 const SAME_PX: f32 = 0.5;
 const SAME_WINDOW: Duration = Duration::from_secs(1);
 const MOST_REDRAWS: u8 = 12;
@@ -562,6 +562,7 @@ struct Measured {
    earlier: Option<Rect>,
    parts:   [Option<Rect>; PARTS],
    body:    Option<Rect>,
+   bar:     Option<Rect>,
    starts:  [Option<[f32; 2]>; SLOTS],
    seen:    [u64; SLOTS],
    frame:   u64,
@@ -573,6 +574,7 @@ static LOOKS: Mutex<[Option<Look>; PARTS]> = Mutex::new([None; PARTS]);
 static USED: AtomicBool = AtomicBool::new(false);
 static MOVED: AtomicBool = AtomicBool::new(false);
 static PICTURED: AtomicBool = AtomicBool::new(false);
+static BARRED: AtomicBool = AtomicBool::new(false);
 static PLACED: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(1);
 static FOLLOWED: AtomicU64 = AtomicU64::new(0);
@@ -586,6 +588,7 @@ static MEASURED: Mutex<Measured> = Mutex::new(Measured {
    earlier: None,
    parts:   [None; PARTS],
    body:    None,
+   bar:     None,
    starts:  [None; SLOTS],
    seen:    [0; SLOTS],
    frame:   1,
@@ -816,6 +819,15 @@ pub fn watch_body(div: &mut RawDiv) {
    watch(div, PARTS + 1);
 }
 
+pub fn watch_bar(div: &mut RawDiv) {
+   BARRED.store(true, Ordering::Release);
+   watch(div, PARTS + 2);
+}
+
+pub fn bar() -> Option<Rect> {
+   MEASURED.lock().unwrap_or_else(PoisonError::into_inner).bar
+}
+
 pub fn body_origin() -> Option<[f32; 2]> {
    MEASURED
       .lock()
@@ -873,7 +885,7 @@ const unsafe fn ignore(
 }
 
 pub fn measure(window: usize, [left, top, wide, tall]: [f32; 4]) -> bool {
-   if wide < MARKER_PX - 1.0 || !used() {
+   if wide < MARKER_PX - 1.0 || !(used() || BARRED.load(Ordering::Acquire)) {
       return false;
    }
    let slot = (wide - MARKER_PX).round();
@@ -912,7 +924,8 @@ pub fn measure(window: usize, [left, top, wide, tall]: [f32; 4]) -> bool {
    };
    let held = match slot {
       PARTS => &mut measured.window,
-      slot if slot > PARTS => &mut measured.body,
+      slot if slot == PARTS + 1 => &mut measured.body,
+      slot if slot > PARTS => &mut measured.bar,
       slot => &mut measured.parts[slot],
    };
    if held.is_some_and(|held| held.like(&rect)) {

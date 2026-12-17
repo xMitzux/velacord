@@ -25,6 +25,8 @@ const SAME: f32 = 0.002;
 const TITLE_BAR: f32 = 0.1;
 const STAGE: [f32; 2] = [0.4, 0.25];
 const MOST_OF: [f32; 2] = [0.6, 0.3];
+const HOVER: [f32; 2] = [0.35, 0.8];
+const SHADOW_SHIFT: f32 = 6.0;
 const BACKING: f32 = 254.0 / 255.0;
 
 pub fn card_mark(profile: u32) -> u32 {
@@ -157,6 +159,48 @@ pub(super) fn tint(
          quad[KIND..KIND + 4].fill(0);
          write4(quad, COLOR, argb_to_hsla(*own));
       }
+   }
+}
+
+pub(super) fn clear_hovers(
+   quads: &mut [u8],
+   shadows: impl FnOnce() -> Vec<[f32; 4]>,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) {
+   let [_, _, card] = crate::mana_theme::page_colors();
+   let [_, hover] = crate::mana_theme::card_colors();
+   if card != 0 && card < SOLID && hover >= SOLID {
+      see_through(quads, &shadows(), card, hover, save);
+   }
+}
+
+fn see_through(
+   quads: &mut [u8],
+   shadows: &[[f32; 4]],
+   card: u32,
+   hover: u32,
+   save: &mut impl FnMut(usize, [f32; 4]),
+) {
+   let [hue, saturation, lightness, _] = argb_to_hsla(hover);
+   let alpha = (f32::from(card.to_be_bytes()[0]) / 255.0 + HOVER[0]).min(HOVER[1]);
+   for (index, quad) in quads.chunks_exact_mut(QUAD_SIZE).enumerate() {
+      let color = read4(quad, COLOR);
+      if quad[KIND..KIND + 4] != [0; 4] || !same(color, [hue, saturation, lightness, 1.0]) {
+         continue;
+      }
+      let [x, y, w, h] = read4(quad, BOUNDS);
+      let under = |shadow: &[f32; 4]| {
+         let [left, top, wide, tall] = *shadow;
+         (wide - w).abs() <= 1.0
+            && (tall - h).abs() <= 1.0
+            && (left - x).abs() <= SHADOW_SHIFT
+            && (top - y).abs() <= SHADOW_SHIFT
+      };
+      if !shadows.iter().any(under) {
+         continue;
+      }
+      save(index * QUAD_SIZE + COLOR, color);
+      write4(quad, COLOR, [hue, saturation, lightness, alpha]);
    }
 }
 
@@ -430,6 +474,28 @@ mod tests {
       uncover(&mut all, &[[0.0, 50.0, 150.0, 200.0]], 500.0, &mut |_, _| {});
       let left = all.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)[3]).collect::<Vec<_>>();
       assert_eq!(left, [1.0, 0.0, BACKING, 1.0]);
+   }
+
+   #[test]
+   fn hovered_cards_stay_see_through_and_menus_stay_solid() {
+      let hover = argb_to_hsla(0xFF20_3040);
+      let menu = [400.0, 100.0, 200.0, 300.0];
+      let quads = [
+         quad(INSIDE, hover),
+         quad(menu, hover),
+         quad([410.0, 120.0, 180.0, 40.0], hover),
+         quad([60.0, 60.0, 50.0, 20.0], [0.1, 0.5, 0.5, 1.0]),
+      ]
+      .concat();
+      let alphas = |card| {
+         let mut all = quads.clone();
+         see_through(&mut all, &[[60.0, 61.0, 50.0, 20.0]], card, 0xFF20_3040, &mut |_, _| {});
+         all.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)[3]).collect::<Vec<_>>()
+      };
+      let seen = alphas(0x6610_1010);
+      assert!((seen[0] - 0.75).abs() < SAME, "{seen:?}");
+      assert_eq!(seen[1..], [1.0, 1.0, 1.0]);
+      assert!((alphas(0x0010_1010)[0] - 0.35).abs() < SAME);
    }
 
    #[test]

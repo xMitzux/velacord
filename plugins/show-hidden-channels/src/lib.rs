@@ -183,11 +183,13 @@ fn absorb_guild(guild: &Value, me: Option<u64>, extra_members: Vec<Value>) -> Op
 }
 
 fn can_view(guild: u64, me: u64, overwrites: &[Value]) -> Option<bool> {
-   let info = STATE.with_borrow(|state| state.guilds.get(&guild).cloned())?;
-   if info.owner? == me {
-      return Some(true);
-   }
-   sees(&info, guild, me, info.mine.get(&me)?, overwrites)
+   STATE.with_borrow(|state| {
+      let info = state.guilds.get(&guild)?;
+      if info.owner? == me {
+         return Some(true);
+      }
+      sees(info, guild, me, info.mine.get(&me)?, overwrites)
+   })
 }
 
 fn sees(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value]) -> Option<bool> {
@@ -271,9 +273,26 @@ fn remember_original(me: u64, channel: u64, guild: u64, original: &str) {
       return;
    };
    saved.set("guild_id", &quoted(&guild.to_string()));
+   if original_of(me, channel).is_some_and(|known| same_but_newer(&known, &saved)) {
+      return;
+   }
    if storage::set(&original_key(me, channel), &saved.to_text()).is_err() {
       write(Level::Warn, "show-hidden-channels: could not keep a channel's original data");
    }
+}
+
+fn same_but_newer(known: &Value, next: &Value) -> bool {
+   let bare = |channel: &Value| {
+      let mut fields = channel
+         .entries()
+         .into_iter()
+         .filter(|(key, _)| key != "last_message_id" && key != "last_pin_timestamp")
+         .map(|(key, value)| (key, value.to_text()))
+         .collect::<Vec<_>>();
+      fields.sort();
+      fields
+   };
+   bare(known) == bare(next)
 }
 
 fn original_of(me: u64, channel: u64) -> Option<Value> {
@@ -789,7 +808,7 @@ struct ShowHiddenChannels;
    min_velacord: "2026.12.16.2030",
    description: "Shows the channels a server hides from you, marked with a lock. Open one to see which roles and members can always get in",
    warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]

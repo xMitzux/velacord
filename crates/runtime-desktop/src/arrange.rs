@@ -1621,24 +1621,80 @@ pub fn picture_areas() -> Areas {
    areas
 }
 
-fn backing(part: ScreenPart) -> [f32; 4] {
+fn backing(frame: u32) -> [f32; 4] {
    const NEARLY_SOLID: u32 = 0xFE00_0000;
-   let own = surfaces().map_or(0, |surfaces| {
-      let color = match part {
-         ScreenPart::Servers => surfaces.servers,
-         ScreenPart::Channels => surfaces.channels,
-         ScreenPart::Members => surfaces.members,
-         ScreenPart::Panel => surfaces.panel,
-         _ => surfaces.chat,
-      };
-      if color >> 24 > 0 { color } else { surfaces.frame }
-   });
-   if own & !SOLID != 0 {
-      return argb_to_hsla(own & !SOLID | NEARLY_SOLID);
+   if frame != 0 {
+      return argb_to_hsla(frame & !SOLID | NEARLY_SOLID);
    }
    let [hue, saturation, lightness, _] =
       crate::mana_theme::color_to_hsla(crate::mana_theme::velacord_palette().bg_surface, None);
    [hue, saturation, lightness, 254.0 / 255.0]
+}
+
+fn window_behind([left, top]: [f32; 2], [wide, tall]: [f32; 2], place: Option<[f32; 4]>) -> [f32; 4] {
+   let [across, down, broad, high] = place.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+   [
+      across.mul_add(wide, -left),
+      down.mul_add(tall, -top),
+      broad * wide,
+      high * tall,
+   ]
+}
+
+fn lay_under(div: &mut RawDiv, corner: [f32; 2], size: [f32; 2], round: f32) {
+   let frame = surfaces().map_or(0, |surfaces| surfaces.frame);
+   if let Some(mut behind) = shield(backing(frame), size, round) {
+      push_any(div, &mut behind);
+   }
+   let Some(shown) = crate::picture::shown(None) else {
+      return;
+   };
+   let place = window_behind(corner, layout::window_size(), shown.window_place());
+   if let Some(mut picture) = image_within(&shown.url, shown.strength, size.map(gpui_px), place.map(gpui_px)) {
+      push_any(div, &mut picture);
+   }
+   if frame & SOLID != 0
+      && let Some(mut tint) = shield(argb_to_hsla(frame), size, round)
+   {
+      push_any(div, &mut tint);
+   }
+}
+
+const BAR_SHADOW_PX: f32 = 2.0;
+
+pub fn chat_backdrop() -> Option<RawAnyElement> {
+   let surfaces = surfaces()?;
+   let mut root = raw_div()?;
+   style_div(&mut root, |style| style.lengths(&style.at.size, crate::gpui::fraction(1.0)));
+   layout::watch_bar(&mut root);
+   if let Some(bar) = layout::bar() {
+      let corner = [bar.left, bar.top];
+      let size = [bar.wide, bar.tall + BAR_SHADOW_PX];
+      lay_under(&mut root, corner, size, 0.0);
+      if surfaces.chat >> 24 > 0
+         && let Some(mut tint) = shield(argb_to_hsla(surfaces.chat), size, 0.0)
+      {
+         push_any(&mut root, &mut tint);
+      }
+      if layout::piece(ScreenPart::Chat).is_some_and(|piece| piece.pictured)
+         && let Some(chat) = layout::rect_of(ScreenPart::Chat)
+         && let Some(shown) = crate::picture::shown(Some(ScreenPart::Chat))
+      {
+         let [left, top, wide, tall] =
+            shown.place([chat.wide, chat.tall]).unwrap_or([0.0, 0.0, chat.wide, chat.tall]);
+         let place = [left + chat.left - bar.left, top + chat.top - bar.top, wide, tall];
+         if let Some(mut picture) =
+            image_within(&shown.url, shown.strength, size.map(gpui_px), place.map(gpui_px))
+         {
+            push_any(&mut root, &mut picture);
+         }
+      }
+   }
+   div_any(root)
+}
+
+pub fn frame_color() -> Option<[f32; 4]> {
+   surfaces().map(|surfaces| backing(surfaces.frame))
 }
 
 fn shield(color: [f32; 4], size: [f32; 2], round: f32) -> Option<RawAnyElement> {
@@ -1665,11 +1721,8 @@ fn shape(div: &mut RawDiv, part: ScreenPart) {
    let edge = if part == ScreenPart::Panel { PANEL_MARGIN } else { 0.0 };
    let [wide, tall] = [2.0f32.mul_add(-edge, rect.wide), rect.tall - edge];
    let round = piece.round.map(|round| limited(round, wide.min(tall) / 2.0));
-   if layout::is_free(part)
-      && part != ScreenPart::MessageBox
-      && let Some(mut behind) = shield(backing(part), [wide, tall], round.unwrap_or(0.0))
-   {
-      push_any(div, &mut behind);
+   if layout::is_free(part) && part != ScreenPart::MessageBox {
+      lay_under(div, [rect.left + edge, rect.top], [wide, tall], round.unwrap_or(0.0));
    }
    if let Some(round) = round {
       style_div(div, |style| style.lengths(&style.at.corner_radii, gpui_px(round)));

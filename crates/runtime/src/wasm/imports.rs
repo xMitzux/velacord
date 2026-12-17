@@ -1180,7 +1180,7 @@ pub fn keep(event: EventId, name: &str, json: &str) {
       return;
    };
    if store(event, name, json.len(), &Doc::shared(parsed)) {
-      log::info!("gateway: kept {name} ({} bytes) before plugins were ready", json.len());
+      log::info!("gateway: kept {name} ({} bytes), no plugin uses it right now", json.len());
    }
 }
 

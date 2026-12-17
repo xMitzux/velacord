@@ -16,6 +16,7 @@ use crate::{
    rows,
    set_tracked_servers,
    tracked_servers,
+   tracks_dms,
    velacord::plugin::{
       host::now,
       types::{
@@ -60,6 +61,7 @@ const MORE: u32 = 23;
 const EXPORT: u32 = 24;
 const WIPE: u32 = 25;
 const CLEAR_IMAGES: u32 = 26;
+const SERVERS: u32 = 27;
 const CHIPS: u32 = 30;
 const PICK_ROOT: u32 = 40;
 const PICK_ALL: u32 = 41;
@@ -90,6 +92,7 @@ struct Vault {
    holder:      Node,
    list:        Option<Node>,
    counter:     Node,
+   saving:      Node,
    chips:       Vec<Node>,
    footer:      Node,
    export:      Node,
@@ -393,6 +396,36 @@ fn entry_node(kept: &Kept, index: u32, vault: &Vault) -> Option<Node> {
    Some(card)
 }
 
+fn saving_text(dms: bool, servers: usize) -> String {
+   let servers = match servers {
+      0 => None,
+      1 => Some("1 server".to_owned()),
+      count => Some(format!("{count} servers")),
+   };
+   match (dms, servers) {
+      (true, Some(servers)) => format!("Saving from your DMs and {servers}."),
+      (true, None) => "Saving from your DMs only. No server is picked yet.".to_owned(),
+      (false, Some(servers)) => format!("Saving from {servers}. DMs are off."),
+      (false, None) => "Nothing is saved right now. Pick a server or turn on Track DMs.".to_owned(),
+   }
+}
+
+fn saving_line() -> Component {
+   kit::line(
+      &saving_text(tracks_dms(), tracked_servers().len()),
+      TextStyle::Muted,
+      None,
+   )
+}
+
+pub fn sync_saving() {
+   VAULT.with_borrow(|vault| {
+      if let Some(vault) = vault {
+         let _ = vault.saving.update(&saving_line());
+      }
+   });
+}
+
 fn empty_node(text: &str) -> Option<Node> {
    let column = stack(Space::Sm, Align::Center, false, true)?;
    kit::add(&column, kit::text("🗑️", TextStyle::Heading));
@@ -511,6 +544,11 @@ pub fn open_vault(place: &Place) {
          chips.push(node);
       }
       root.insert(&chip_row, None);
+      let saving_row = stack(Space::Sm, Align::Center, true, false)?;
+      let saving = Node::create(0, &saving_line()).ok()?;
+      saving_row.insert(&saving, None);
+      kit::add(&saving_row, button(SERVERS, "Choose servers", ButtonStyle::Pill));
+      root.insert(&saving_row, None);
       let holder = kit::scroll()?;
       root.insert(&holder, None);
       let counter = kit::text("", TextStyle::Muted)?;
@@ -534,6 +572,7 @@ pub fn open_vault(place: &Place) {
          holder,
          list: None,
          counter,
+         saving,
          chips,
          footer,
          export,
@@ -683,6 +722,13 @@ fn picker_header(tracked: usize, total: usize) -> Component {
    )
 }
 
+fn server_toggle(server: &Server, on: bool) -> Component {
+   Component::Toggle(Toggle {
+      label: server.name.clone(),
+      on,
+   })
+}
+
 fn build_picker_list(picker: &mut Picker) -> Option<Node> {
    let list = stack(Space::Xs, Align::Stretch, false, true)?;
    let query = picker.query.trim().to_lowercase();
@@ -698,10 +744,7 @@ fn build_picker_list(picker: &mut Picker) -> Option<Node> {
       }
       let toggle = Node::create(
          PICK_ROWS + u32::try_from(index).unwrap_or(0),
-         &Component::Toggle(Toggle {
-            label: server.name.clone(),
-            on:    picker.tracked.contains(&server.id),
-         }),
+         &server_toggle(server, picker.tracked.contains(&server.id)),
       )
       .ok()?;
       row.insert(&toggle, None);
@@ -709,7 +752,12 @@ fn build_picker_list(picker: &mut Picker) -> Option<Node> {
       picker.shown.push((index, toggle));
    }
    if picker.shown.is_empty() {
-      kit::add(&list, kit::text("No servers match.", TextStyle::Muted));
+      let empty = if picker.servers.is_empty() {
+         "Your servers aren't loaded yet. Close this and open it again in a moment."
+      } else {
+         "No servers match."
+      };
+      kit::add(&list, kit::text(empty, TextStyle::Muted));
    }
    Some(list)
 }
@@ -735,8 +783,10 @@ fn redraw_picker() {
 
 async fn servers() -> Vec<Server> {
    let found = rows(
-      "SELECT k, json_extract(CAST(v AS TEXT), '$.name'), json_extract(CAST(v AS TEXT), \
-       '$.icon') FROM guilds",
+      "SELECT k, COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
+       json_extract(CAST(v AS TEXT), '$.name')), \
+       COALESCE(json_extract(CAST(v AS TEXT), '$.properties.icon'), \
+       json_extract(CAST(v AS TEXT), '$.icon')) FROM guilds",
       Vec::new(),
    )
    .await;
@@ -776,8 +826,8 @@ pub async fn open_servers() {
       kit::add(
          &root,
          kit::text(
-            "Deleted messages are only stored for the servers you switch on here. DMs are \
-             handled by the toggle above.",
+            "Deleted messages are only stored for the servers you switch on here. DMs have \
+             their own switch in the plugin settings.",
             TextStyle::Muted,
          ),
       );
@@ -822,15 +872,21 @@ pub async fn open_servers() {
 fn set_all(on: bool) {
    let tracked = PICKER.with_borrow_mut(|picker| {
       let picker = picker.as_mut()?;
-      picker.tracked = if on {
-         picker.servers.iter().map(|server| server.id).collect()
+      if picker.servers.is_empty() {
+         return None;
+      }
+      if on {
+         picker
+            .tracked
+            .extend(picker.servers.iter().map(|server| server.id));
       } else {
-         HashSet::new()
-      };
+         picker.tracked.clear();
+      }
       Some(picker.tracked.clone())
    });
    if let Some(tracked) = tracked {
       set_tracked_servers(&tracked);
+      sync_saving();
       redraw_picker();
    }
 }
@@ -838,11 +894,14 @@ fn set_all(on: bool) {
 fn toggle_server(index: usize, on: bool) {
    let tracked = PICKER.with_borrow_mut(|picker| {
       let picker = picker.as_mut()?;
-      let id = picker.servers.get(index)?.id;
+      let server = picker.servers.get(index)?;
       if on {
-         picker.tracked.insert(id);
+         picker.tracked.insert(server.id);
       } else {
-         picker.tracked.remove(&id);
+         picker.tracked.remove(&server.id);
+      }
+      if let Some((_, toggle)) = picker.shown.iter().find(|(shown, _)| *shown == index) {
+         let _ = toggle.update(&server_toggle(server, on));
       }
       let _ = picker
          .header
@@ -851,6 +910,7 @@ fn toggle_server(index: usize, on: bool) {
    });
    if let Some(tracked) = tracked {
       set_tracked_servers(&tracked);
+      sync_saving();
    }
 }
 
@@ -866,6 +926,7 @@ pub async fn event(tag: u32, event: Event) {
       },
       (tag, Event::Press) if (CHIPS..CHIPS + 4).contains(&tag) => set_scope(tag - CHIPS),
       (MORE, Event::Press) => change(|vault| vault.limit += PAGE),
+      (SERVERS, Event::Press) => open_servers().await,
       (EXPORT, Event::Press) => export(),
       (WIPE, Event::Press) => {
          if confirm("Really wipe every stored deleted message?").await {
@@ -898,5 +959,17 @@ pub async fn event(tag: u32, event: Event) {
       },
       (tag, Event::Press) if (ROWS..PICK_ROWS).contains(&tag) => row_action(tag),
       _ => {},
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::saving_text;
+
+   #[test]
+   fn the_vault_says_what_it_saves() {
+      assert_eq!(saving_text(true, 0), "Saving from your DMs only. No server is picked yet.");
+      assert_eq!(saving_text(true, 1), "Saving from your DMs and 1 server.");
+      assert_eq!(saving_text(false, 4), "Saving from 4 servers. DMs are off.");
    }
 }

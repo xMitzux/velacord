@@ -994,6 +994,14 @@ impl Style {
       self.put(field, value);
    }
 
+   pub fn read_solid_background(&self) -> Option<[f32; 4]> {
+      let field = self.at.background;
+      if field + 0x48 > self.at.bytes || self.read_length(field) != 0 {
+         return None;
+      }
+      Some(unsafe { self.ptr.add(field + 8).cast::<[f32; 4]>().read_unaligned() })
+   }
+
    pub fn solid_background(&self, hsla: [f32; 4]) {
       let field = self.at.background;
       if field + 0x48 <= self.at.bytes {

@@ -72,6 +72,7 @@ const IN_PRESSED_ACCENT: [&str; 6] = [
 ];
 const SOLID_IN_WINDOWS: [&str; 2] = ["background-base-lowest", "background-base-lower"];
 const PAGE: &str = "background-base-lower";
+const CARDS: &str = "background-base-low";
 const FAINT: &str = "01";
 const NEARLY_SOLID: &str = "fe";
 const OVER_GRADIENT: &str = "velacord-over-gradient";
@@ -612,6 +613,17 @@ const fn not_black(color: u32) -> u32 {
    if color == BLACK { ALMOST_BLACK } else { color }
 }
 
+const fn one_step_off(color: u32) -> u32 {
+   let mut moved = 0;
+   let mut shift = 0;
+   while shift < 24 {
+      let part = color >> shift & 0xFF;
+      moved |= if part < 0xFE { part + 2 } else { part - 2 } << shift;
+      shift += 8;
+   }
+   moved
+}
+
 fn with_alpha(color: u32, solid: f32) -> String {
    format!("{}{:02x}", hex(not_black(color)), alpha(solid))
 }
@@ -923,7 +935,7 @@ impl Design {
       };
       let lines = [
          (Area::Menus, "background-surface-high", menus),
-         (Area::Menus, "background-surface-higher", menus),
+         (Area::Menus, "background-surface-higher", one_step_off(menus)),
          (Area::Menus, "background-surface-highest", highest),
          (Area::Settings, "modal-background", settings),
          (Area::Settings, "modal-footer-background", settings),
@@ -952,7 +964,7 @@ impl Design {
          (Area::Menus, "control-critical-secondary-text-active", danger),
       ];
       let clear = [
-         ("background-base-low", Area::Panel),
+         (CARDS, Area::Panel),
          ("chat-background-default", Area::Box),
          ("channeltextarea-background", Area::Box),
       ];
@@ -998,6 +1010,10 @@ impl Design {
       }
       for (name, area) in clear {
          add(area, name, with_alpha(self.color(area), self.solid(area)));
+      }
+      if self.is_own(Area::Chat) && !self.is_own(Area::Panel) && self.solid(Area::Chat) < 100.0 {
+         let cards = with_alpha(self.color(Area::Panel), self.solid(Area::Chat));
+         css.push_str(&format!(" --{CARDS}: {cards};"));
       }
       css.push_str(&format!(" --radius-scale: {:.2}; }}", self.round / 100.0));
       Some(css)
@@ -1251,6 +1267,20 @@ mod tests {
       assert!(shared.picture_files().is_empty());
       assert_eq!(shared.pieces.len(), 5);
       assert!(!design.code().contains("background-"));
+   }
+
+   #[test]
+   fn cards_let_the_picture_through_like_the_chat() {
+      let mut design = Design::stock();
+      assert!(!design.css().unwrap_or_default().contains("--background-base-low:"));
+      design.background = Some(Background::new("background-22222222.jpg".to_owned()));
+      design.let_picture_through(None);
+      let cards = with_alpha(design.color(Area::Panel), design.solid(Area::Chat));
+      assert!(design.css().unwrap_or_default().contains(&format!("--background-base-low: {cards};")));
+      design.set_color(Area::Panel, 0x10_3040);
+      let css = design.css().unwrap_or_default();
+      assert_eq!(css.matches("--background-base-low:").count(), 1);
+      assert!(css.contains("--background-base-low: #103040"));
    }
 
    #[test]

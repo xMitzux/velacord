@@ -26,6 +26,7 @@ mod hide_composer_buttons;
 mod lag_check;
 mod member_count;
 mod message_latency;
+mod message_logger;
 mod more_quick_reactions;
 mod new_guild_settings;
 mod no_accidental_calls;

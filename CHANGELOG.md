@@ -2,6 +2,32 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 18
+
+### Message Vault
+- **Pick your servers:** the list of servers stayed empty after a Discord change. It shows all your servers again, with a search and a switch for each one.
+- **Easier to find:** open Message Vault and press Choose servers. The line next to it says what is being saved right now.
+- The switches now move when you click them.
+- If you pressed All or None while the list was empty, your choice was cleared. Please check it once.
+- Messages from servers show the server name next to the channel again.
+
+### Show Hidden Channels
+- **Cleans up after itself:** when you turn the plugin off, remove it or start in safe mode, Velacord hides the channels again, also after a restart. Before, thousands of them could stay in your channel list.
+- It saves less often, because it skips channels that didn't really change.
+
+### Theme Studio
+- **Forum posts:** the bar at the top of a post now shows your picture or color. Messages no longer shine through it.
+- **Free areas:** an area you placed over another one now shows your picture behind it instead of a flat color.
+- **Friends page:** the Active Now cards are now as see-through as the chat, and only get a little darker when you move the mouse over them.
+
+### Fixed
+- **Spotify Controls:** the progress bar redraws only its own part of the window, twice a second instead of five times.
+- **Voice Timeline:** server names show up again.
+- **Join Then DM Alert:** the message now says more clearly that someone wrote to you for the first time, and when they joined.
+
+### Known gaps
+- The fix for the bar in forum posts doesn't work on Macs with an Apple chip yet.
+
 ## Beta, Update 17
 
 ### Uninstall Velacord inside Discord

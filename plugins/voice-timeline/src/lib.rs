@@ -740,7 +740,9 @@ async fn title_for(channel: u64) -> Option<(String, Option<String>)> {
       Some(guild) => {
          cell_text(
             query_row(
-               "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM guilds WHERE k = ? LIMIT 1",
+               "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.properties.name'), \
+                json_extract(CAST(v AS TEXT), '$.name')) \
+                FROM guilds WHERE k = ? LIMIT 1",
                vec![format!("{guild:020}")],
             )
             .await
@@ -1533,7 +1535,7 @@ struct VoiceTimeline;
    grants: [gateway],
    description: "Records every voice call you join with detailed timeline events: who joined, left, muted, deafened, streamed, or turned their camera on. Click the chat icon for a full session history, or use the Timeline button in the call panel while in a call to peek at the live timeline.",
    warning: "Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left",
-   version: "1.2.3",
+   version: "1.2.4",
    author: "Velacord",
 )]
 impl Plugin for VoiceTimeline {

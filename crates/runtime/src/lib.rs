@@ -37,6 +37,7 @@ pub mod account;
 pub mod arguments;
 mod atomic_file;
 pub mod badge_exit;
+pub mod hidden_channels;
 pub mod console;
 pub mod debug;
 pub mod delays;

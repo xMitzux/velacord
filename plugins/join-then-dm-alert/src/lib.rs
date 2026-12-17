@@ -303,17 +303,20 @@ async fn on_direct(json: &Value) {
       .or_else(|| text_of(author.get("username")))
       .unwrap_or_else(|| "Someone".to_owned());
    let server = server_name(guild).await;
-   let title = format!("{name} joined {server} {} and messaged you", ago(at.saturating_sub(joined)));
-   let body = "People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.";
+   let title = format!("{name} sent you a first message");
+   let body = format!(
+      "Joined {server} {}. People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.",
+      ago(at.saturating_sub(joined))
+   );
    match text_of(author.get("avatar")) {
       Some(hash) => notify_picture(
          &title,
-         Some(body),
+         Some(&body),
          false,
          &format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=128"),
          PictureShape::Circle,
       ),
-      None => notify(&title, Some(body), false),
+      None => notify(&title, Some(&body), false),
    }
 }
 
@@ -353,7 +356,7 @@ struct JoinThenDmAlert;
    settings: Options,
    description: "Warns you when a stranger messages you right after joining a server you share, a typical scam pattern",
    warning: "Keeps the IDs of people it already warned you about on your PC, so it warns only once",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for JoinThenDmAlert {

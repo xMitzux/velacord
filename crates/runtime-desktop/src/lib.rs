@@ -89,6 +89,8 @@ mod voice_colors;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
+#[cfg(x86_desktop)]
+mod post_bar;
 mod modal;
 mod notices;
 mod observers;
@@ -527,6 +529,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("resend", || resend::install(&ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("post_bar", || post_bar::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -1596,6 +1600,7 @@ impl Platform for Desktop {
          std::thread::spawn(ask_badge);
          phoenix_runtime::badge_exit::check();
       }
+      phoenix_runtime::hidden_channels::check();
       std::thread::spawn(discord_version::check);
       match phoenix_ui_desktop::claim_links() {
          Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},

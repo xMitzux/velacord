@@ -25,7 +25,6 @@ use std::{
 use phoenix_hook::image::Image;
 
 use crate::{
-   accessories,
    gpui::{
       RawDiv,
       RcFnVtbl,
@@ -223,6 +222,10 @@ unsafe extern "C" fn detour(
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let args = [a0, a1, a2, a3, a4, a5, a6, a7];
    let app = args.get(APP_ARG.load(Ordering::Acquire)).copied().unwrap_or(0);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   unsafe {
+      crate::redraw::capture_known(crate::redraw::Target::Panel, &args);
+   }
    let outer = IN_PANEL.replace(true);
    let cards = CARDS.take();
    PLACED.set(false);
@@ -403,7 +406,7 @@ pub fn inside() -> bool {
 }
 
 static STAMPS: Mutex<Vec<(u64, f32, u64)>> = Mutex::new(Vec::new());
-const TICK_MS: u64 = 200;
+const TICK_MS: u64 = 500;
 const MOST_AHEAD_MS: u64 = 1500;
 
 fn playing(panel: &Panel) -> bool {
@@ -442,6 +445,13 @@ fn stamp(panel: &Panel) {
    }
 }
 
+fn redraw() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Panel]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   crate::accessories::invalidate_discord_windows();
+}
+
 fn ensure_ticker() {
    static STARTED: AtomicBool = AtomicBool::new(false);
    if STARTED.swap(true, Ordering::AcqRel) {
@@ -458,7 +468,7 @@ fn ensure_ticker() {
                .iter()
                .any(|panel| panel.progress.is_some() && playing(panel));
             if moving {
-               accessories::invalidate_discord_windows();
+               redraw();
             }
          }
       });
@@ -475,7 +485,7 @@ pub fn set(panel: Panel) {
       Err(at) => panels.insert(at, panel),
    }
    drop(panels);
-   accessories::invalidate_discord_windows();
+   redraw();
 }
 
 pub fn remove(ids: &[u64]) {
@@ -484,7 +494,7 @@ pub fn remove(ids: &[u64]) {
    panels.retain(|panel| !ids.contains(&panel.id));
    if panels.len() != before {
       drop(panels);
-      accessories::invalidate_discord_windows();
+      redraw();
    }
 }
 
