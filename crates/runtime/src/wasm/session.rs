@@ -128,6 +128,13 @@ impl Session {
       self.schedule();
    }
 
+   pub(crate) fn run_first(self: &Arc<Self>, job: Job) {
+      self.run(job);
+      if let Some(exec) = exec() {
+         exec.hurry(self);
+      }
+   }
+
    fn schedule(self: &Arc<Self>) {
       if !self.scheduled.swap(true, Ordering::AcqRel)
          && let Some(exec) = exec()
@@ -538,6 +545,15 @@ impl Exec {
    fn ready(&self, session: Arc<Session>) {
       lock(&self.ready).push_back(session);
       self.thread.unpark();
+   }
+
+   fn hurry(&self, session: &Arc<Session>) {
+      let mut ready = lock(&self.ready);
+      if let Some(at) = ready.iter().position(|waiting| Arc::ptr_eq(waiting, session))
+         && let Some(session) = ready.remove(at)
+      {
+         ready.push_front(session);
+      }
    }
 
    pub(crate) fn after(&self, wait: Duration, run: Box<dyn FnOnce() + Send>) {

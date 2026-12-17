@@ -21,10 +21,20 @@ interface types {
 interface host {
    use types.{platform, snowflake};
 
+   enum held { loading, sending }
+
+   record delay {
+      at: u64,
+      held: held,
+      ms: u32,
+      plugin: string,
+   }
+
    running-on: func() -> platform;
    velacord-version: func() -> string;
    current-user: func() -> option<snowflake>;
    now: func() -> u64;
+   delays: func() -> list<delay>;
    local-offset: func(at: u64) -> option<s32>;
    sleep: async func(ms: u32);
    defer: func(tag: u32, id: snowflake);

@@ -161,6 +161,7 @@ members  = [
   "keyboard-sounds",
   "keyword-notify",
   "keyword-speaker",
+  "lag-check",
   "last-message-jump",
   "last-seen",
   "leak-audit",

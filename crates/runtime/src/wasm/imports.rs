@@ -19,6 +19,7 @@ use std::{
    },
    time::{
       Duration,
+      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
@@ -54,6 +55,10 @@ use crate::{
    ShortcutSpec,
    Tweak,
    UiRefusal,
+   delays::{
+      self,
+      Step,
+   },
    discord::{
       Authorization,
       RequestAction,
@@ -193,6 +198,23 @@ impl host::Host for Guest {
 
    fn local_offset(&mut self, at: u64) -> Option<i32> {
       crate::markup::utc_offset(at)
+   }
+
+   fn delays(&mut self) -> Vec<host::Delay> {
+      delays::recent()
+         .into_iter()
+         .map(|delay| {
+            host::Delay {
+               at:     delay.at,
+               held:   match delay.step {
+                  Step::Loading => host::Held::Loading,
+                  Step::Sending => host::Held::Sending,
+               },
+               ms:     delay.ms,
+               plugin: crate::display::display_name(&delay.plugin),
+            }
+         })
+         .collect()
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
@@ -1256,12 +1278,14 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
          continue;
       };
       let input = current.clone();
+      let started = Instant::now();
       let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.messages.as_ref() else {
             return Ok(SendVerdict::Keep);
          };
          handler.call_on_send(accessor, tag, input, place).await
       });
+      delays::note(Step::Sending, &session.shared.name, started.elapsed());
       match verdict {
          Some(SendVerdict::Drop) => return None,
          Some(SendVerdict::Replace(text)) => {
@@ -1697,6 +1721,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
       let request = endpoint::request(method_enum, path);
       lock(&session.shared.answer).take();
       let (lease, body) = body_of(Arc::new(current.clone()), true);
+      let started = Instant::now();
       let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
             return Ok(RequestVerdict::Keep);
@@ -1709,6 +1734,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          accessor.with(|mut access| access.get().table.delete(body))?;
          verdict
       });
+      delays::note(Step::Sending, &session.shared.name, started.elapsed());
       lease.end();
       let text = match verdict {
          Some(RequestVerdict::Drop) => {
@@ -1812,7 +1838,8 @@ pub fn intercept_response(
       };
       let held = lease.clone();
       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
-      session.run(Box::new(move |accessor, exports| {
+      let started = Instant::now();
+      session.run_first(Box::new(move |accessor, exports| {
          Box::pin(async move {
             let view = accessor.with(|mut access| access.get().table.push(view))?;
             let borrowed = Resource::new_borrow(view.rep());
@@ -1843,6 +1870,7 @@ pub fn intercept_response(
          continue;
       }
       let replaced = rx.recv_timeout(crate::discord::TIMEOUT);
+      delays::note(Step::Loading, &session.shared.name, started.elapsed());
       lease.end();
       let Ok(replaced) = replaced else {
          draft.doc = None;

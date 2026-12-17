@@ -1219,6 +1219,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lag-check"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "last-message-jump"
 version = "1.0.0"
 dependencies = [
@@ -2907,7 +2914,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.0.0"
+version = "1.16.0"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2916,7 +2923,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.0.0"
+version = "1.16.0"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -2,6 +2,26 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 16
+
+### Faster messages
+- **Plugins no longer hold up Discord:** some plugins look at chats and messages while they load. Discord had to wait for them, and a slow plugin could slow down other things too. Now only the part a plugin is looking at waits, and everything else keeps loading.
+- Plugins that check a loading chat or DM now go first, before other plugin work in the background.
+- **Spotify Controls:** when the Spotify login ran out, it asked Discord for a new one about every second. Now it gets the new one right away. If Spotify doesn't answer, it waits 30 seconds and then longer each time.
+- **User Messages Pronouns:** it loaded a profile every 1.5 seconds in busy chats. Now it loads at most 40 an hour, starts with the newest people, and remembers them for a day while Discord is running.
+
+### New plugin: Lag Check
+- Messages slow or DMs not opening? Type /lag and press Check now. It tells you if it is Discord, your internet or a Velacord plugin, and names the plugin.
+- The check opens discord.com and discordstatus.com without your account. Both see your IP address, like with every website.
+- The times stay in memory only and are gone when you close Discord. Nothing is saved or sent to Velacord.
+
+### Fixed
+- **Spotify Controls and Spotify Share Commands:** after switching accounts they kept using the Spotify of the old account.
+- **Version number:** Velacord always showed 1.0.0 in the settings. It now shows the real version and the day it was built.
+
+### Known gaps
+- If your connection to Discord drops, messages still arrive late until Discord has reconnected. Velacord can't change that, but Lag Check shows it.
+
 ## Beta, Update 15
 
 ### Show Hidden Channels

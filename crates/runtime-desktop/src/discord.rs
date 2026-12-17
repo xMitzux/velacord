@@ -950,10 +950,13 @@ mod body_stream {
          AtomicPtr,
          Ordering,
       },
+      task::Context,
    };
 
    use phoenix_runtime::discord::{
+      Checked,
       InFlight,
+      check_response,
       run_response_hooks,
    };
 
@@ -986,6 +989,7 @@ mod body_stream {
       inner:     RawPinnedFuture,
       body:      Vec<u8>,
       in_flight: Option<InFlight>,
+      checked:   Option<Checked>,
       status:    i32,
       done:      bool,
    }
@@ -1003,6 +1007,7 @@ mod body_stream {
          inner,
          body: Vec::new(),
          in_flight: Some(in_flight),
+         checked: None,
          status,
          done: false,
       });
@@ -1036,8 +1041,36 @@ mod body_stream {
       }
    }
 
+   fn pending() -> Item {
+      let mut item = end();
+      item.tag = PENDING;
+      item
+   }
+
+   fn chunk(body: Vec<u8>) -> Item {
+      if body.is_empty() {
+         return end();
+      }
+      Item {
+         tag:   CHUNK,
+         bytes: make_owned_bytes(body),
+      }
+   }
+
+   unsafe fn poll_checked(checked: &Checked, cx: *mut c_void) -> Option<Vec<u8>> {
+      let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+      checked.poll(waker).map(|(_, body)| body)
+   }
+
    unsafe fn poll_next(this: *mut c_void, cx: *mut c_void) -> Item {
       let wrapped = unsafe { &mut *this.cast::<Wrapped>() };
+      if let Some(checked) = &wrapped.checked {
+         let Some(body) = (unsafe { poll_checked(checked, cx) }) else {
+            return pending();
+         };
+         wrapped.checked = None;
+         return chunk(body);
+      }
       if wrapped.done {
          return end();
       }
@@ -1049,6 +1082,14 @@ mod body_stream {
                wrapped.done = true;
                let original = mem::take(&mut wrapped.body);
                let status = wrapped.status;
+               if let Some(in_flight) = wrapped.in_flight.take_if(|one| one.waits_for_plugins()) {
+                  let checked = check_response(in_flight, status, original);
+                  let Some(body) = (unsafe { poll_checked(&checked, cx) }) else {
+                     wrapped.checked = Some(checked);
+                     return pending();
+                  };
+                  return chunk(body);
+               }
                let hooked = wrapped.in_flight.take().and_then(|in_flight| {
                   let body = original.clone();
                   panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1448,7 +1489,7 @@ fn observe(
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
    let sent = channel.map_or(RequestAction::Pass, |channel| {
-      let engine = phoenix_runtime::engine();
+      let engine = phoenix_runtime::engine_with_plugins();
       crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
    });
    let sent = match sent {

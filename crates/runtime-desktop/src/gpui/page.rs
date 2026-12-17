@@ -108,10 +108,11 @@ fn drawn_logo(b: &Builder, size: f32) -> RawDiv {
 fn hero(b: &Builder, all: &[PluginInfo], ctx: &plugins::Context) -> RawDiv {
    let total = all.len();
    let enabled = all.iter().filter(|plugin| plugin.state.is_on()).count();
+   let build = phoenix_runtime::update::VERSION.get(..10).unwrap_or(phoenix_runtime::update::VERSION);
    let counts = if total == 0 {
-      format!("v{RELEASE} Beta · No plugins installed yet")
+      format!("v{RELEASE} Beta · Build {build} · No plugins installed yet")
    } else {
-      format!("v{RELEASE} Beta · {enabled} of {total} plugins on")
+      format!("v{RELEASE} Beta · Build {build} · {enabled} of {total} plugins on")
    };
 
    let mut hero = b.card(10.0, 18.0, 12.0, 0.24);

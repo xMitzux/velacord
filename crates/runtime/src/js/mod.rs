@@ -118,6 +118,12 @@ const OVERRUNS: u32 = 3;
 
 static JOBS_LEFT: AtomicBool = AtomicBool::new(false);
 
+static ANY_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn any_loaded() -> bool {
+   ANY_LOADED.load(Ordering::Acquire)
+}
+
 #[must_use]
 pub fn jobs_left() -> bool {
    JOBS_LEFT.load(Ordering::Acquire)
@@ -624,6 +630,7 @@ impl Engine {
          loaded.state = loaded.header.initial_state(enable_new);
          let on = loaded.state.is_on();
          self.plugins.insert(name.to_owned(), loaded);
+         self.count_loaded();
          on
       };
       if !enabled {
@@ -647,6 +654,7 @@ impl Engine {
          None => {
             self.unload(name);
             self.plugins.remove(name);
+            self.count_loaded();
             Err(error)
          },
       }
@@ -669,6 +677,7 @@ impl Engine {
          crate::Uninstalled::RestoredBundled
       } else {
          self.plugins.remove(name);
+         self.count_loaded();
          self.with(|ctx| {
             if let Some(registry) = ctx.userdata::<Registry<'_>>() {
                registry.chosen.borrow_mut().remove(name);
@@ -683,6 +692,11 @@ impl Engine {
    pub fn hand_over(&mut self, name: &str) {
       self.unload(name);
       self.plugins.remove(name);
+      self.count_loaded();
+   }
+
+   fn count_loaded(&self) {
+      ANY_LOADED.store(!self.plugins.is_empty(), Ordering::Release);
    }
 
    pub fn reload(&mut self, name: &str) {

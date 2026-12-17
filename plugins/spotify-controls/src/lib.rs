@@ -4,6 +4,7 @@ use exports::velacord::plugin::ui_handler::Event;
 use velacord::plugin::{
    discord::get,
    host::{
+      current_user,
       defer,
       now,
       sleep,
@@ -36,6 +37,8 @@ const API: &str = "https://api.spotify.com/v1/me/player";
 const REFRESH_MS: u64 = 5_000;
 const IDLE_MS: u32 = 15_000;
 const NO_ACCOUNT_MS: u32 = 120_000;
+const TROUBLE_MS: u64 = 30_000;
+const TROUBLE_MAX_MS: u64 = 10 * 60_000;
 
 const PREVIOUS_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M6 5h2.5v14H6zM19 5v14l-9.5-7z"/></svg>"##;
 const NEXT_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M15.5 5H18v14h-2.5zM5 5v14l9.5-7z"/></svg>"##;
@@ -120,7 +123,9 @@ const RESTARTED_MS: u64 = 1500;
 struct State {
    held_until: u64,
    panel: Option<UserPanel>,
+   account: Option<u64>,
    token: Option<String>,
+   refused: Option<String>,
    track: Option<Track>,
    wake:  u64,
    said:  String,
@@ -135,6 +140,13 @@ enum Fetched {
    Nothing,
    Expired,
    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+   Done,
+   NoAccount,
+   Trouble,
 }
 
 fn clock(ms: u64) -> String {
@@ -233,13 +245,13 @@ async fn discord_json(path: &str) -> Option<Value> {
    Value::parse(&response.body)
 }
 
-async fn fresh_token() -> Option<String> {
+async fn fresh_token(refused: Option<&str>) -> Option<String> {
    let connections = discord_json("/users/@me/connections").await?;
    let spotify = connections
       .items()
       .into_iter()
       .find(|connection| text_of(connection.get("type")).as_deref() == Some("spotify"))?;
-   if let Some(token) = text_of(spotify.get("access_token")).filter(|token| !token.is_empty()) {
+   if let Some(token) = text_of(spotify.get("access_token")).filter(|token| !token.is_empty() && Some(token.as_str()) != refused) {
       return Some(token);
    }
    let id = text_of(spotify.get("id"))?;
@@ -248,11 +260,31 @@ async fn fresh_token() -> Option<String> {
    text_of(answer.get("access_token"))
 }
 
+fn refuse(token: String) {
+   STATE.with_borrow_mut(|state| {
+      state.token = None;
+      state.refused = Some(token);
+   });
+}
+
 async fn token() -> Option<String> {
+   let account = current_user();
+   STATE.with_borrow_mut(|state| {
+      if state.account != account {
+         state.account = account;
+         state.token = None;
+         state.refused = None;
+         state.track = None;
+      }
+   });
    if let Some(token) = STATE.with_borrow(|state| state.token.clone()) {
       return Some(token);
    }
-   let token = fresh_token().await?;
+   let refused = STATE.with_borrow(|state| state.refused.clone());
+   let token = fresh_token(refused.as_deref()).await?;
+   if current_user() != account {
+      return None;
+   }
    STATE.with_borrow_mut(|state| state.token = Some(token.clone()));
    Some(token)
 }
@@ -334,13 +366,13 @@ async fn read_player(token: &str) -> Fetched {
    }
 }
 
-async fn refresh() -> bool {
+async fn refresh() -> Read {
    for _ in 0..2 {
       let Some(token) = token().await else {
          note("no Spotify account to read from".to_owned());
          STATE.with_borrow_mut(|state| state.track = None);
          draw();
-         return false;
+         return Read::NoAccount;
       };
       match read_player(&token).await {
          Fetched::Playing(track) => {
@@ -361,31 +393,39 @@ async fn refresh() -> bool {
                state.track = Some(track);
             });
             draw();
-            return true;
+            return Read::Done;
          },
          Fetched::Nothing => {
             STATE.with_borrow_mut(|state| state.track = None);
             draw();
-            return true;
+            return Read::Done;
          },
-         Fetched::Expired => STATE.with_borrow_mut(|state| state.token = None),
-         Fetched::Failed => return true,
+         Fetched::Expired => refuse(token),
+         Fetched::Failed => return Read::Trouble,
       }
    }
-   true
+   Read::Trouble
 }
 
 async fn poll() {
+   let mut trouble = 0;
    loop {
-      if !refresh().await {
-         sleep(NO_ACCOUNT_MS).await;
-         continue;
+      match refresh().await {
+         Read::Done => trouble = 0,
+         Read::NoAccount => {
+            sleep(NO_ACCOUNT_MS).await;
+            continue;
+         },
+         Read::Trouble => {
+            trouble = if trouble == 0 { TROUBLE_MS } else { (trouble * 2).min(TROUBLE_MAX_MS) };
+            note(format!("trying again in {} seconds", trouble / 1000));
+         },
       }
       let playing = STATE.with_borrow(|state| state.track.as_ref().is_some_and(|track| track.playing));
       if !playing {
          let woke = STATE.with_borrow(|state| state.wake);
          let mut waited = 0;
-         while waited < IDLE_MS && STATE.with_borrow(|state| state.wake) == woke {
+         while waited < IDLE_MS.max(trouble as u32) && STATE.with_borrow(|state| state.wake) == woke {
             sleep(1000).await;
             waited += 1000;
          }
@@ -393,7 +433,7 @@ async fn poll() {
       }
       let started = now();
       let woke = STATE.with_borrow(|state| state.wake);
-      while now().saturating_sub(started) < REFRESH_MS && STATE.with_borrow(|state| state.wake) == woke {
+      while now().saturating_sub(started) < REFRESH_MS.max(trouble) && STATE.with_borrow(|state| state.wake) == woke {
          sleep(1000).await;
          let ended = STATE.with_borrow(|state| {
             state
@@ -401,7 +441,7 @@ async fn poll() {
                .as_ref()
                .is_some_and(|track| track.duration > 0 && track.position(now()) >= track.duration)
          });
-         if ended {
+         if ended && trouble == 0 {
             break;
          }
          draw();
@@ -499,7 +539,7 @@ async fn press(tag: Hook) {
       };
       status = spotify(method, &path, &token).await;
       if status == Some(401) {
-         STATE.with_borrow_mut(|state| state.token = None);
+         refuse(token);
          continue;
       }
       break;
@@ -539,7 +579,7 @@ struct SpotifyControls;
    grants: [discord_read, http],
    description: "Shows what you are playing on Spotify above your account panel, with buttons to control it",
    warning: "Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
 )]
 impl Plugin for SpotifyControls {

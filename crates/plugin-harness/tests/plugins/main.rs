@@ -23,6 +23,7 @@ mod global_badges;
 mod group_add_alert;
 mod hidden_text_detector;
 mod hide_composer_buttons;
+mod lag_check;
 mod member_count;
 mod message_latency;
 mod more_quick_reactions;

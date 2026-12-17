@@ -7,6 +7,7 @@ use velacord::plugin::{
       register,
    },
    discord::get,
+   host::current_user,
    http::{
       Method,
       Request,
@@ -35,6 +36,7 @@ enum Hook {
 
 #[derive(Default)]
 struct State {
+   account:  Option<u64>,
    token:    Option<String>,
    commands: Vec<Command>,
 }
@@ -71,14 +73,14 @@ async fn discord_json(path: &str) -> Option<Value> {
    Value::parse(&response.body)
 }
 
-async fn fresh_token() -> Result<String, Problem> {
+async fn fresh_token(refused: Option<&str>) -> Result<String, Problem> {
    let connections = discord_json("/users/@me/connections").await.ok_or(Problem::Failed)?;
    let spotify = connections
       .items()
       .into_iter()
       .find(|connection| text_of(connection.get("type")).as_deref() == Some("spotify"))
       .ok_or(Problem::NoAccount)?;
-   if let Some(token) = text_of(spotify.get("access_token")) {
+   if let Some(token) = text_of(spotify.get("access_token")).filter(|token| Some(token.as_str()) != refused) {
       return Ok(token);
    }
    let id = text_of(spotify.get("id")).ok_or(Problem::NoAccount)?;
@@ -108,14 +110,21 @@ async fn playing_with(token: &str) -> Result<Option<Value>, u16> {
 }
 
 async fn now_playing() -> Result<Value, Problem> {
-   let cached = STATE.with_borrow(|state| state.token.clone());
+   let account = current_user();
+   let cached = STATE.with_borrow_mut(|state| {
+      if state.account != account {
+         state.account = account;
+         state.token = None;
+      }
+      state.token.clone()
+   });
    let token = match cached {
       Some(token) => token,
-      None => fresh_token().await?,
+      None => fresh_token(None).await?,
    };
    let answer = match playing_with(&token).await {
       Err(401) => {
-         let token = fresh_token().await?;
+         let token = fresh_token(Some(&token)).await?;
          STATE.with_borrow_mut(|state| state.token = Some(token.clone()));
          playing_with(&token).await
       },
@@ -165,7 +174,7 @@ struct SpotifyShareCommands;
    tags: Hook,
    description: "Shares the Spotify song, album or artist you are listening to with /track, /album and /artist",
    warning: "Asks Spotify what you are playing when you use a command, through the Spotify account connected to Discord",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for SpotifyShareCommands {

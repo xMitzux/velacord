@@ -39,6 +39,7 @@ mod atomic_file;
 pub mod badge_exit;
 pub mod console;
 pub mod debug;
+pub mod delays;
 pub mod display;
 pub mod discord;
 pub mod favorites;
@@ -521,6 +522,11 @@ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
          .lock()
          .unwrap_or_else(std::sync::PoisonError::into_inner),
    )
+}
+
+#[must_use]
+pub fn engine_with_plugins() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
+   js::any_loaded().then(engine).flatten()
 }
 
 fn after_js_hooks(

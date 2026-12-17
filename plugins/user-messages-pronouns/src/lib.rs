@@ -41,9 +41,11 @@ use velacord_sdk::{
    Decoration,
 };
 
-const FRESH_MS: u64 = 6 * 60 * 60_000;
-const PAUSE_MS: u32 = 1_500;
-const QUEUE_LIMIT: usize = 60;
+const FRESH_MS: u64 = 24 * 60 * 60_000;
+const PAUSE_MS: u32 = 5_000;
+const HOUR_MS: u64 = 60 * 60_000;
+const PER_HOUR: usize = 40;
+const QUEUE_LIMIT: usize = 20;
 const REMEMBERED: usize = 5_000;
 const MUTED: u32 = 0xFF94_9BA4;
 
@@ -78,6 +80,7 @@ thread_local! {
    static KNOWN: RefCell<HashMap<u64, (String, u64)>> = RefCell::new(HashMap::new());
    static QUEUED: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
    static WAITING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static ASKED: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
    static WORKING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -127,6 +130,22 @@ fn queue(user: u64) {
    }
 }
 
+fn until_next() -> u64 {
+   let at = now();
+   ASKED.with_borrow_mut(|asked| {
+      while asked.front().is_some_and(|first| at.saturating_sub(*first) >= HOUR_MS) {
+         asked.pop_front();
+      }
+      match asked.front() {
+         Some(first) if asked.len() >= PER_HOUR => HOUR_MS - at.saturating_sub(*first),
+         _ => {
+            asked.push_back(at);
+            0
+         },
+      }
+   })
+}
+
 async fn look_up(user: u64) -> Option<u32> {
    match get(format!("/users/{user}/profile")).await {
       Ok(response) if response.status == 200 => {
@@ -157,20 +176,33 @@ async fn look_up(user: u64) -> Option<u32> {
 
 async fn work() {
    loop {
-      let next = QUEUED.with_borrow_mut(VecDeque::pop_front);
-      let Some(user) = next else {
+      if QUEUED.with_borrow(VecDeque::is_empty) {
          WORKING.set(false);
          return;
-      };
+      }
       if !Options::load().look_up {
          QUEUED.with_borrow_mut(VecDeque::clear);
          WAITING.with_borrow_mut(HashSet::clear);
          WORKING.set(false);
          return;
       }
+      let wait = until_next();
+      if wait > 0 {
+         sleep(wait.min(60_000) as u32).await;
+         continue;
+      }
+      let Some(user) = QUEUED.with_borrow_mut(VecDeque::pop_back) else {
+         continue;
+      };
+      let fresh = KNOWN.with_borrow(|known| known.get(&user).is_some_and(|(_, at)| now().saturating_sub(*at) <= FRESH_MS));
+      if fresh {
+         WAITING.with_borrow_mut(|waiting| waiting.remove(&user));
+         ASKED.with_borrow_mut(VecDeque::pop_back);
+         continue;
+      }
       let retry = look_up(user).await;
       if let Some(wait) = retry {
-         QUEUED.with_borrow_mut(|queued| queued.push_front(user));
+         QUEUED.with_borrow_mut(|queued| queued.push_back(user));
          sleep(wait).await;
       } else {
          WAITING.with_borrow_mut(|waiting| waiting.remove(&user));
@@ -186,8 +218,8 @@ struct UserMessagesPronouns;
    tags: Hook,
    grants: [discord_read],
    description: "Shows people's pronouns next to their name in chat, not only on their profile",
-   warning: "Asks Discord for the profile of people whose messages you see, one every 1.5 seconds, to read their pronouns. Turn off Look up pronouns to stop this",
-   version: "1.0.3",
+   warning: "Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Turn off Look up pronouns to stop this",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]

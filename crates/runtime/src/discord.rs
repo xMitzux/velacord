@@ -435,6 +435,13 @@ pub struct InFlight {
    logged: Option<u64>,
 }
 
+impl InFlight {
+   #[must_use]
+   pub fn waits_for_plugins(&self) -> bool {
+      !self.hooks.is_empty()
+   }
+}
+
 static IN_FLIGHT: LazyLock<Mutex<HashMap<u64, InFlight>>> = LazyLock::new(Mutex::default);
 static IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -608,6 +615,75 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
          );
          (status, original)
       })
+}
+
+#[derive(Default)]
+struct Reply {
+   answer: Option<(i32, Vec<u8>)>,
+   waker:  Option<Waker>,
+}
+
+struct Checking {
+   slot:      Arc<Mutex<Reply>>,
+   in_flight: Option<InFlight>,
+   status:    i32,
+   body:      Vec<u8>,
+   answer:    Option<(i32, Vec<u8>)>,
+}
+
+impl Checking {
+   fn run(mut self) {
+      if let Some(in_flight) = self.in_flight.take() {
+         self.answer = Some(run_response_hooks(in_flight, self.status, self.body.clone()));
+      }
+   }
+}
+
+impl Drop for Checking {
+   fn drop(&mut self) {
+      let original = (self.status, std::mem::take(&mut self.body));
+      let waker = {
+         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+         slot.answer = Some(self.answer.take().unwrap_or(original));
+         slot.waker.take()
+      };
+      if let Some(waker) = waker {
+         waker.wake();
+      }
+   }
+}
+
+pub struct Checked(Arc<Mutex<Reply>>);
+
+impl Checked {
+   #[must_use]
+   pub fn poll(&self, waker: &Waker) -> Option<(i32, Vec<u8>)> {
+      let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+      let answer = slot.answer.take();
+      if answer.is_none()
+         && !slot
+            .waker
+            .as_ref()
+            .is_some_and(|kept| kept.will_wake(waker))
+      {
+         slot.waker = Some(waker.clone());
+      }
+      answer
+   }
+}
+
+#[must_use]
+pub fn check_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> Checked {
+   let slot = Arc::new(Mutex::new(Reply::default()));
+   let checking = Checking {
+      slot: Arc::clone(&slot),
+      in_flight: Some(in_flight),
+      status,
+      body,
+      answer: None,
+   };
+   crate::wasm::session::detach(move || checking.run());
+   Checked(slot)
 }
 
 pub fn session_request(
@@ -792,6 +868,33 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   #[test]
+   fn a_checked_response_wakes_its_reader_and_keeps_the_original() {
+      struct Woken(AtomicUsize);
+
+      impl std::task::Wake for Woken {
+         fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+         }
+      }
+
+      let slot = Arc::new(Mutex::new(Reply::default()));
+      let checked = Checked(Arc::clone(&slot));
+      let woken = Arc::new(Woken(AtomicUsize::new(0)));
+      let waker = Waker::from(Arc::clone(&woken));
+      assert!(checked.poll(&waker).is_none());
+      drop(Checking {
+         slot,
+         in_flight: None,
+         status: 200,
+         body: b"[]".to_vec(),
+         answer: None,
+      });
+      assert_eq!(woken.0.load(Ordering::Acquire), 1);
+      assert_eq!(checked.poll(&waker), Some((200, b"[]".to_vec())));
+      assert!(checked.poll(&waker).is_none());
    }
 
    const BASE: &str = "https://discord.com/api/v9";

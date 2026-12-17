@@ -21,6 +21,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | GIF Provider Switcher | With Tenor or Giphy picked, sends your GIF searches and your language there and asks them for popular GIFs when you open the GIF picker. Tenor is the default. The keys for both are built into the plugin and the same for everyone. Klipy is Discord's own search |
 | GitHub Repos | Sends the GitHub name or ID linked on someone's profile to api.github.com when you open the GitHub tab there |
 | Global Badges | Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC |
+| Lag Check | When you press Check now, it opens discord.com and discordstatus.com without your account. Both see your IP address, like with every website. Nothing is saved |
 | Link Destination | After you press Check the links, contacts every site the links lead through. Those sites see your IP address. It stops before known IP loggers, but it can't know all of them |
 | Message Vault | Saves deleted and edited messages on this PC, from DMs and the servers you pick. Pictures in those chats are downloaded from Discord as they arrive. A link preview picture you open can load from its original site, which then sees your IP address |
 | Music Presence | Every 30 seconds sends your Last.fm username and API key to Last.fm to ask what you are listening to, and shows that song on your Discord profile |
@@ -148,7 +149,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
 | Unsent Typing Log | Saves who typed to you in DMs without sending, on this PC |
-| User Messages Pronouns | Asks Discord for the profile of people whose messages you see, one every 1.5 seconds, to read their pronouns. Turn off Look up pronouns to stop this |
+| User Messages Pronouns | Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Turn off Look up pronouns to stop this |
 | Valid User | Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC |
 | Visibility Log | Saves when you were online, idle or invisible, on this PC |
 | Voice Activity | Saves who was in voice in your servers and for how long, on this PC |
