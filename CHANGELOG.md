@@ -10,6 +10,9 @@ All notable changes to Velacord. Versions are named after their build date.
 - **Spotify Controls:** when the Spotify login ran out, it asked Discord for a new one about every second. Now it gets the new one right away. If Spotify doesn't answer, it waits 30 seconds and then longer each time.
 - **User Messages Pronouns:** it loaded a profile every 1.5 seconds in busy chats. Now it loads at most 40 an hour, starts with the newest people, and remembers them for a day while Discord is running.
 
+- **RAM Saver:** it also cleaned up while Discord was still visible, for example on a second screen next to a game. Discord then had to load everything again and felt slow. Now it only cleans up and restarts while Discord is minimized or in the tray.
+- **More User Tags:** it searched all loaded messages again for every person in a chat. Now it does that once.
+
 ### New plugin: Lag Check
 - Messages slow or DMs not opening? Type /lag and press Check now. It tells you if it is Discord, your internet or a Velacord plugin, and names the plugin.
 - The check opens discord.com and discordstatus.com without your account. Both see your IP address, like with every website.

@@ -39,6 +39,7 @@ use velacord::plugin::{
       restart_in_background,
       trim_memory,
       window_focused,
+      window_minimized,
    },
    types::Place,
    ui::{
@@ -174,7 +175,7 @@ fn define_settings() {
       select(
          BACKGROUND_MINUTES,
          "Clean up in the background",
-         "Clean up once Discord has been in the background this many minutes (minimized, in the tray or behind another window). Then again every 15 minutes.",
+         "Clean up once Discord has been minimized or in the tray this many minutes, then again every 15 minutes. While you can see Discord, for example on a second screen, it is left alone.",
          &[("1", "1"), ("2", "2"), ("3", "3"), ("5", "5"), ("10", "10"), ("15", "15")],
          "3",
       ),
@@ -277,15 +278,19 @@ fn may_reload() -> bool {
    now().saturating_sub(last_reload()) > RELOAD_COOLDOWN_MS
 }
 
+fn away() -> Option<bool> {
+   window_minimized().or_else(|| window_focused().map(|focused| !focused))
+}
+
 async fn check() {
    if BUSY.get() {
       return;
    }
-   let Some(focused) = window_focused() else {
+   let Some(unseen) = away() else {
       return;
    };
    let at = now();
-   if focused {
+   if !unseen {
       BACKGROUND_SINCE.set(None);
       LAST_BACKGROUND_CLEANUP.set(0);
       return;
@@ -311,7 +316,7 @@ async fn check() {
    if limit == 0 || u64::from(result.after.window_mb) <= limit || in_call || !may_reload() {
       return;
    }
-   if window_focused().unwrap_or(true) {
+   if !away().unwrap_or(false) {
       return;
    }
    write(
@@ -415,7 +420,7 @@ struct RamSaver;
    platform: ["windows-x86_64", "linux-x86_64"],
    grants: [gateway],
    description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.6",
+   version: "1.0.7",
    author: "Velacord",
    warning: "Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off",
 )]

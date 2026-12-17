@@ -226,6 +226,7 @@ struct State {
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::default();
+   static WEBHOOKS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
    static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
 }
 
@@ -362,18 +363,33 @@ async fn load(spot: Spot, user: u64) -> Option<Facts> {
    })
 }
 
-async fn webhook_in_cache(user: u64) -> bool {
-   let Ok(rows) = sql(
-      "SELECT 1 FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) = ? \
-       AND json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL LIMIT 1"
+async fn learn_cached_webhooks() {
+   if WEBHOOKS_READ.replace(true) {
+      return;
+   }
+   let found = sql(
+      "SELECT DISTINCT CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) FROM messages \
+       WHERE json_extract(CAST(v AS TEXT), '$.webhook_id') IS NOT NULL"
          .to_owned(),
-      vec![user.to_string()],
+      Vec::new(),
    )
-   .await
-   else {
-      return false;
-   };
-   !rows.rows.is_empty()
+   .await;
+   match found {
+      Ok(rows) => {
+         STATE.with_borrow_mut(|state| {
+            state.webhooks.extend(
+               rows
+                  .rows
+                  .iter()
+                  .filter_map(|row| text_of(row.first())?.parse::<u64>().ok()),
+            );
+         });
+      },
+      Err(err) => {
+         WEBHOOKS_READ.set(false);
+         write(Level::Info, &format!("webhooks in loaded messages can't be read: {err}"));
+      },
+   }
 }
 
 fn pick(facts: Option<Facts>, webhook: bool, options: &Options) -> Option<Badge> {
@@ -457,18 +473,15 @@ async fn drain() {
       if batch.is_empty() {
          return;
       }
+      learn_cached_webhooks().await;
       for (spot, user) in batch {
          let facts = load(spot, user).await;
-         let webhook = facts.is_none_or(|facts| facts.perms == 0 && !facts.owner) && webhook_in_cache(user).await;
          STATE.with_borrow_mut(|state| {
             if state.facts.len() >= CACHE_LIMIT {
                state.facts.clear();
             }
             state.facts.insert((spot, user), facts);
             state.queued.remove(&(spot, user));
-            if webhook {
-               state.webhooks.insert(user);
-            }
          });
          invalidate(Some(user));
       }
@@ -483,7 +496,7 @@ struct MoreUserTags;
    settings: Options,
    tags: Hook,
    description: "Shows Discord Staff, owner, admin, mod and webhook tags next to names in chat",
-   version: "1.3.2",
+   version: "1.3.3",
    author: "Velacord",
 )]
 impl Plugin for MoreUserTags {
