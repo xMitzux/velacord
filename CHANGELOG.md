@@ -2,6 +2,23 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 15
+
+### Show Hidden Channels
+- **See who can get in:** open a locked channel to see the roles and members with access. Click a name to open the profile.
+- **What Discord still tells us:** for most hidden channels Discord no longer says who was let in, for example who opened a ticket. You then see the owner and everyone with Administrator, because they can open every channel. If Discord sends the full list, you see all of it.
+- The members come from what your Discord has already loaded. Nothing is sent to Discord for this.
+
+### Image Zoom
+- **The lens is back:** it stopped showing up after a Discord update. Velacord now finds the right place by itself, so the next Discord update is less likely to break it.
+- **Hold or click:** hold the left mouse button on an opened picture to see the lens. A short click zooms like Discord always does.
+- Letting go of the lens no longer zooms or closes the picture.
+- The lens starts at 250 pixels instead of 100. If you changed the size before, yours stays.
+- It is now listed for Windows only, because the lens never worked on Linux and macOS.
+
+### RAM Saver
+- It is now listed for Windows and Linux only, because it can't free memory on macOS.
+
 ## Beta, Update 14
 
 ### Velacord badge

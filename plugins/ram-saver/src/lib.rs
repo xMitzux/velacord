@@ -412,10 +412,10 @@ struct RamSaver;
 
 #[velacord_sdk::plugin(
    tags: Hook,
-   platform: "desktop",
+   platform: ["windows-x86_64", "linux-x86_64"],
    grants: [gateway],
    description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.5",
+   version: "1.0.6",
    author: "Velacord",
    warning: "Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off",
 )]

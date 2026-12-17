@@ -3,6 +3,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Native,
       Op,
       Reg,
       Step,
@@ -447,4 +448,72 @@ pub fn image_view(ix: &Index<'_>) -> Found<usize> {
       [] => Err("nothing names \"media-viewer-image-menu\"".to_owned()),
       _ => Err(format!("{} functions name \"media-viewer-image-menu\"", found.len())),
    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ImageViewer {
+   pub view:  usize,
+   pub index: usize,
+   pub zoom:  usize,
+}
+
+pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
+   const INDEX_BEFORE_ZOOM: isize = 0x40;
+   let view = image_view(ix)?;
+   let viewer = ix.isa.arg(1).ok_or("no second argument register")?;
+   let steps = seeded_steps(ix, ix.func(view)?.flat_steps(), &[(viewer, 0)]);
+   let regs = regs_of(ix, &steps);
+   let mut zooms = Vec::new();
+   let mut words = Vec::new();
+   for (step, regs) in steps.iter().zip(&regs) {
+      match step.op {
+         Op::VecLoad { base, offset, size: 4, .. } => {
+            zooms.extend(arg_offset(regs[usize::from(base)]).map(|at| at + offset));
+         },
+         Op::Load { base, offset, size: 8, .. } => {
+            words.extend(arg_offset(regs[usize::from(base)]).map(|at| at + offset));
+         },
+         _ => {
+            if let Some((base, offset)) = movss_from(ix, step) {
+               zooms.extend(arg_offset(regs[usize::from(base)]).map(|at| at + offset));
+            }
+         },
+      }
+   }
+   let zoom = only(zooms, "image viewer zoom")?;
+   let index = zoom - INDEX_BEFORE_ZOOM;
+   if !words.contains(&index) {
+      return Err(format!("the image viewer zooms at +{zoom:#x} but reads no item index at +{index:#x}"));
+   }
+   Ok(ImageViewer {
+      view,
+      index: usize::try_from(index).map_err(|err| err.to_string())?,
+      zoom: usize::try_from(zoom).map_err(|err| err.to_string())?,
+   })
+}
+
+fn movss_from(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize)> {
+   use iced_x86::{
+      Code,
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   if !matches!(step.native, Native::X86(Mnemonic::Movss)) {
+      return None;
+   }
+   let code = ix.image.read(step.at, usize::from(step.len))?;
+   let insn = Decoder::new(64, code, DecoderOptions::NONE).decode();
+   let base = insn.memory_base();
+   let plain = insn.code() == Code::Movss_xmm_xmmm32
+      && insn.op1_kind() == OpKind::Memory
+      && insn.memory_index() == Register::None
+      && base.is_gpr64();
+   if !plain {
+      return None;
+   }
+   let base = Reg::try_from(base.number()).ok()?;
+   Some((base, insn.memory_displacement64().cast_signed() as isize))
 }

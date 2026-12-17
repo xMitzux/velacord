@@ -12,11 +12,18 @@ use std::{
          Ordering,
       },
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::ZoomLens;
-use phoenix_sigs::locate::media_viewer::image_view;
+use phoenix_sigs::locate::media_viewer::{
+   ImageViewer,
+   image_viewer,
+};
 
 use crate::{
    gpui::{
@@ -39,16 +46,17 @@ type ViewFn = unsafe extern "C" fn(*mut u8, *mut u8, *const f32, usize, usize, u
 
 const ITEMS: usize = 67 * 8;
 const COUNT: usize = 68 * 8;
-const INDEX: usize = 149 * 8;
 const ITEM_BYTES: usize = 760;
 const ITEM_URL: usize = 64;
-const PHOENIX_ZOOM: usize = 1256;
 const BUTTON: usize = 0x10;
 const LEFT: u8 = 2;
 const POSITION_ABSOLUTE: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
 const BORDER_PX: f32 = 2.0;
 const BORDER_COLOR: u32 = 0xFF80_8080;
+const HOLD_AFTER: Duration = Duration::from_millis(180);
+const HOLD_MOVED: f32 = 5.0;
+const LOST_AFTER: Duration = Duration::from_millis(400);
 const MIN_ZOOM: f32 = 1.0;
 const MAX_ZOOM: f32 = 50.0;
 const MIN_SIZE: f32 = 50.0;
@@ -61,7 +69,16 @@ struct View {
    frame: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Press {
+   at:       Instant,
+   point:    (f32, f32),
+   released: Option<Instant>,
+}
+
 static ORIGINAL: OnceLock<ViewFn> = OnceLock::new();
+static FIELDS: OnceLock<ImageViewer> = OnceLock::new();
+static PRESS: Mutex<Option<Press>> = Mutex::new(None);
 static LENS: Mutex<Option<ZoomLens>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -84,7 +101,7 @@ static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("media_viewer::image_view", || image_view(ix)) {
+   let found = match crate::located::get("media_viewer::image_viewer", || image_viewer(ix)) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("image zoom: {err}");
@@ -92,12 +109,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let Some(original) =
-      (unsafe { crate::hook::<ViewFn>(image, found, view_detour as *const () as usize, "image zoom: hook failed") })
+      (unsafe { crate::hook::<ViewFn>(image, found.view, view_detour as *const () as usize, "image zoom: hook failed") })
    else {
       return;
    };
-   let _ = ORIGINAL.set(original);
-   log::info!("image zoom: hooked @ {found:#x}");
+   if FIELDS.set(found).is_err() || ORIGINAL.set(original).is_err() {
+      log::warn!("image zoom: installed twice");
+   }
+   log::info!("image zoom: hooked @ {:#x}, index +{:#x}, zoom +{:#x}", found.view, found.index, found.zoom);
 }
 
 pub fn set_lens(lens: Option<ZoomLens>) -> bool {
@@ -111,8 +130,7 @@ pub fn set_lens(lens: Option<ZoomLens>) -> bool {
    });
    *LENS.lock().unwrap_or_else(PoisonError::into_inner) = lens;
    if lens.is_none() {
-      HOLDING.store(false, Ordering::Release);
-      unhook_wheel();
+      let_go();
    }
    crate::redraw::invalidate_or_fallback(&[VIEWER]);
    true
@@ -126,8 +144,8 @@ unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
    unsafe { ((base + offset) as *const T).read_unaligned() }
 }
 
-unsafe fn shown_url(viewer: usize) -> Option<String> {
-   let index: usize = unsafe { read(viewer, INDEX) };
+unsafe fn shown_url(viewer: usize, fields: &ImageViewer) -> Option<String> {
+   let index: usize = unsafe { read(viewer, fields.index) };
    let count: usize = unsafe { read(viewer, COUNT) };
    let items: usize = unsafe { read(viewer, ITEMS) };
    if items == 0 || index >= count || count > 10_000 {
@@ -159,7 +177,7 @@ unsafe extern "C" fn view_detour(
    if viewer.is_null() || rect.is_null() || out.is_null() {
       return result;
    }
-   let Some(lens) = lens() else {
+   let (Some(lens), Some(fields)) = (lens(), FIELDS.get()) else {
       return result;
    };
    let window = WINDOW_PTR.load(Ordering::Acquire);
@@ -168,10 +186,10 @@ unsafe extern "C" fn view_detour(
    }
    let _ = std::panic::catch_unwind(|| unsafe {
       let base = viewer as usize;
-      let zoomed = read::<f32>(base, PHOENIX_ZOOM) > 1.001;
+      let zoomed = read::<f32>(base, fields.zoom) > 1.001;
       let bounds = std::slice::from_raw_parts(rect, 4);
       let view = (!zoomed && bounds.iter().all(|v| v.is_finite()) && bounds[2] > 1.0 && bounds[3] > 1.0)
-         .then(|| shown_url(base))
+         .then(|| shown_url(base, fields))
          .flatten()
          .map(|url| View {
             rect: [bounds[0], bounds[1], bounds[2], bounds[3]],
@@ -245,6 +263,7 @@ mod win {
       pub fn UnhookWindowsHookEx(hook: isize) -> i32;
       pub fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
       pub fn GetKeyState(key: i32) -> i16;
+      pub fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
    }
 
    #[link(name = "kernel32")]
@@ -282,7 +301,9 @@ const fn cursor() -> Option<(f32, f32)> {
 
 #[cfg(windows)]
 unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+   const WM_LBUTTONUP: u32 = 0x0202;
    const WM_MOUSEWHEEL: usize = 0x020A;
+   const OUTSIDE: isize = 0xFFF0_FFF0;
    const MOUSEHOOKSTRUCTEX_DATA: usize = std::mem::offset_of!(win::MouseHook, mouse_data);
    let hook = HOOK.load(Ordering::Acquire);
    if code >= 0 && wparam == WM_MOUSEWHEEL && HOLDING.load(Ordering::Acquire) && lparam != 0 {
@@ -292,6 +313,18 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
       let shift = unsafe { win::GetKeyState(0x10) } < 0;
       wheel(delta, shift);
       return 1;
+   }
+   if code >= 0 && wparam == WM_LBUTTONUP as usize && lparam != 0 {
+      let held = HOLDING.load(Ordering::Acquire);
+      let next = if held { 1 } else { unsafe { win::CallNextHookEx(hook, code, wparam, lparam) } };
+      if code == 0 {
+         let_go();
+         let hwnd = unsafe { (*(lparam as *const win::MouseHook)).hwnd };
+         if held && unsafe { win::PostMessageW(hwnd, WM_LBUTTONUP, 0, OUTSIDE) } == 0 {
+            log::warn!("image zoom: the release was lost");
+         }
+      }
+      return next;
    }
    unsafe { win::CallNextHookEx(hook, code, wparam, lparam) }
 }
@@ -339,7 +372,7 @@ unsafe fn press(
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
-   app: *mut u8,
+   _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
@@ -348,10 +381,16 @@ unsafe fn press(
       if unsafe { event.add(BUTTON).read() } != LEFT || lens().is_none() {
          return;
       }
-      unsafe { modal::stop_propagation(app) };
       #[cfg(windows)]
       WINDOW.store(unsafe { win::GetActiveWindow() }, Ordering::Release);
-      HOLDING.store(true, Ordering::Release);
+      let Some(point) = cursor() else {
+         return;
+      };
+      *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Press {
+         at: Instant::now(),
+         point,
+         released: None,
+      });
       hook_wheel();
       crate::redraw::invalidate_or_fallback(&[VIEWER]);
    });
@@ -394,15 +433,35 @@ pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if !app.is_null() {
       APP_PTR.store(app.expose_provenance(), Ordering::Release);
    }
-   if !HOLDING.load(Ordering::Acquire) {
+   let press = *PRESS.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(mut press) = press else {
       return None;
-   }
+   };
    let seen = VIEW.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|view| view.frame);
-   if Os::primary_held() == Some(false) || lens().is_none() || seen.is_none_or(|seen| seen + 3 < frame) {
-      HOLDING.store(false, Ordering::Release);
-      unhook_wheel();
+   if Os::primary_held() == Some(false) {
+      press.released.get_or_insert_with(Instant::now);
+   }
+   let lost = press.released.is_some_and(|at| at.elapsed() > LOST_AFTER);
+   if lost || lens().is_none() || seen.is_none_or(|seen| seen + 3 < frame) {
+      let_go();
+   } else {
+      *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(press);
+      if press.released.is_none() && (press.at.elapsed() >= HOLD_AFTER || strayed(press.point)) {
+         HOLDING.store(true, Ordering::Release);
+      }
    }
    crate::redraw::invalidate_or_fallback(&[VIEWER]);
    unsafe { modal::request_animation_frame(window, app) };
    None
+}
+
+fn strayed((x, y): (f32, f32)) -> bool {
+   cursor().is_some_and(|now| (now.0 - x).hypot(now.1 - y) > HOLD_MOVED)
+}
+
+fn let_go() {
+   *PRESS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   HOLDING.store(false, Ordering::Release);
+   unhook_wheel();
+   crate::redraw::invalidate_or_fallback(&[VIEWER]);
 }

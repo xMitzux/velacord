@@ -64,6 +64,8 @@ const FINE_PREFIX: &str = "fine:";
 const HIDDEN_NAME: &str = "___hidden___";
 const NO_ACCESS: &str = "No access";
 const LOCKED_TOPIC: &str = "Locked. Discord hides the name and messages of this channel from you.";
+const LISTED: usize = 20;
+const UPDATE_PAUSE_MS: u32 = 300;
 const SHOWN_TYPES: [u64; 7] = [0, 2, 4, 5, 13, 15, 16];
 
 #[derive(velacord_sdk::Settings)]
@@ -94,13 +96,15 @@ enum Hook {
    Member,
    Messages,
    Reload,
+   Access,
 }
 
 #[derive(Default, Clone)]
 struct GuildInfo {
-   owner: Option<u64>,
-   roles: HashMap<u64, u64>,
-   mine:  HashMap<u64, Vec<u64>>,
+   owner:     Option<u64>,
+   roles:     HashMap<u64, u64>,
+   positions: HashMap<u64, u64>,
+   mine:      HashMap<u64, Vec<u64>>,
 }
 
 #[derive(Default)]
@@ -136,6 +140,8 @@ fn absorb_roles(info: &mut GuildInfo, roles: Vec<Value>) {
    for role in roles {
       if let (Some(id), Some(permissions)) = (id_of(role.get("id")), id_of(role.get("permissions"))) {
          info.roles.insert(id, permissions);
+         let position = role.get("position").and_then(|position| position.unsigned()).unwrap_or(0);
+         info.positions.insert(id, position);
       }
    }
 }
@@ -181,8 +187,11 @@ fn can_view(guild: u64, me: u64, overwrites: &[Value]) -> Option<bool> {
    if info.owner? == me {
       return Some(true);
    }
+   sees(&info, guild, me, info.mine.get(&me)?, overwrites)
+}
+
+fn sees(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value]) -> Option<bool> {
    let everyone = *info.roles.get(&guild)?;
-   let mine = info.mine.get(&me)?;
    let mut permissions = everyone;
    for role in mine {
       permissions |= info.roles.get(role).copied().unwrap_or(0);
@@ -607,27 +616,134 @@ fn iso_time(millis: u64) -> String {
    )
 }
 
-fn lock_message(channel: u64) -> String {
+fn listed(mentions: &[String]) -> String {
+   let mut text = mentions.iter().take(LISTED).cloned().collect::<Vec<_>>().join("\n");
+   if mentions.len() > LISTED {
+      text.push_str(&format!("\nand {} more", mentions.len() - LISTED));
+   }
+   text
+}
+
+fn roles_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value]) -> Vec<String> {
+   let mut roles = info
+      .roles
+      .keys()
+      .copied()
+      .filter(|role| *role != guild && sees(info, guild, 0, &[*role], overwrites) == Some(true))
+      .collect::<Vec<_>>();
+   roles.sort_by_key(|role| (std::cmp::Reverse(info.positions.get(role).copied().unwrap_or(0)), *role));
+   roles.iter().map(|role| format!("<@&{role}>")).collect()
+}
+
+async fn members_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value]) -> Vec<String> {
+   let rows = sql(
+      "SELECT k, json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?".to_owned(),
+      vec![format!("{guild:020}:%")],
+   )
+   .await;
+   let rows = match rows {
+      Ok(rows) => rows.rows,
+      Err(err) => {
+         write(Level::Warn, &format!("show-hidden-channels: could not read the members: {err}"));
+         return Vec::new();
+      },
+   };
+   let mut members = Vec::new();
+   for row in &rows {
+      let (Some(Cell::Text(key)), Some(Cell::Text(roles))) = (row.first(), row.get(1)) else {
+         continue;
+      };
+      let user = key.rsplit(':').next().and_then(|id| id.trim_start_matches('0').parse::<u64>().ok());
+      let Some(user) = user.filter(|user| info.owner != Some(*user)) else {
+         continue;
+      };
+      let roles = list(Value::parse(roles)).iter().filter_map(|role| role.unsigned()).collect::<Vec<_>>();
+      if sees(info, guild, user, &roles, overwrites) == Some(true) {
+         members.push(format!("<@{user}>"));
+      }
+   }
+   members
+}
+
+fn field(name: &str, value: &str) -> String {
+   format!("{{\"name\":{},\"value\":{},\"inline\":true}}", quoted(name), quoted(value))
+}
+
+fn lock_embed(original: &Value, info: &GuildInfo, guild: u64, members: &[String]) -> String {
+   let description = "Discord hides the name and messages of this channel from you, so there is nothing to read here. \
+                      Velacord sent nothing to Discord.";
+   let roles = roles_with_access(info, guild, &list(original.get("permission_overwrites")));
+   let mut people = info.owner.map(|owner| format!("<@{owner}> (owner)")).into_iter().collect::<Vec<_>>();
+   people.extend_from_slice(members);
+   let mut fields = Vec::new();
+   if !roles.is_empty() {
+      fields.push(field(&format!("Roles with access ({})", roles.len()), &listed(&roles)));
+   }
+   if !people.is_empty() {
+      fields.push(field(&format!("Members with access ({})", people.len()), &listed(&people)));
+   }
+   let note = if name_of(original) == HIDDEN_NAME {
+      "The owner and everyone with Administrator can open every channel. Discord doesn't say who else can, for example who opened a ticket. \
+       You only see members your Discord has loaded."
+   } else {
+      "You only see members your Discord has loaded."
+   };
+   format!(
+      "{{\"type\":\"rich\",\"title\":{},\"description\":{},\"color\":9133302,\"fields\":[{}],\"footer\":{{\"text\":{}}}}}",
+      quoted("🔒 Locked channel"),
+      quoted(description),
+      fields.join(","),
+      quoted(note),
+   )
+}
+
+fn lock_message(channel: u64, guild: u64, embed: &str) -> String {
    let created = (channel >> 22) + 1_420_070_400_000;
-   let description = "Discord hides this channel from you. Its name, topic and messages never reach your \
-                      client, so there is nothing to read here.\\n\\nVelacord did not ask Discord for anything \
-                      in this channel.";
    format!(
       concat!(
-         "[{{\"id\":\"{c}\",\"channel_id\":\"{c}\",\"type\":0,\"content\":\"\",",
+         "{{\"id\":\"{c}\",\"channel_id\":\"{c}\",\"guild_id\":\"{g}\",\"type\":0,\"content\":\"\",",
          "\"webhook_id\":\"{c}\",",
          "\"author\":{{\"id\":\"{c}\",\"username\":\"Velacord\",\"global_name\":null,",
          "\"discriminator\":\"0000\",\"avatar\":null,\"bot\":true,\"public_flags\":0}},",
-         "\"embeds\":[{{\"type\":\"rich\",\"title\":\"🔒 Locked channel\",\"description\":\"{d}\",",
-         "\"color\":9133302}}],",
+         "\"embeds\":[{e}],",
          "\"attachments\":[],\"mentions\":[],\"mention_roles\":[],\"components\":[],",
          "\"pinned\":false,\"mention_everyone\":false,\"tts\":false,\"flags\":0,",
-         "\"timestamp\":\"{t}\",\"edited_timestamp\":null}}]"
+         "\"timestamp\":\"{t}\",\"edited_timestamp\":null}}"
       ),
       c = channel,
-      d = description,
+      g = guild,
+      e = embed,
       t = iso_time(created),
    )
+}
+
+fn lock_parts(channel: u64) -> Option<(Value, GuildInfo, u64)> {
+   let original = original_of(current_user()?, channel)?;
+   let guild = id_of(original.get("guild_id"))?;
+   let info = STATE.with_borrow(|state| state.guilds.get(&guild).cloned())?;
+   Some((original, info, guild))
+}
+
+fn lock_page(channel: u64) -> String {
+   let Some((original, info, guild)) = lock_parts(channel) else {
+      return "[]".to_owned();
+   };
+   format!("[{}]", lock_message(channel, guild, &lock_embed(&original, &info, guild, &[])))
+}
+
+async fn add_members(channel: u64) {
+   let Some((original, info, guild)) = lock_parts(channel) else {
+      return;
+   };
+   let members = members_with_access(&info, guild, &list(original.get("permission_overwrites"))).await;
+   if members.is_empty() {
+      return;
+   }
+   sleep(UPDATE_PAUSE_MS).await;
+   let message = lock_message(channel, guild, &lock_embed(&original, &info, guild, &members));
+   if let Err(err) = enqueue(Event::MessageUpdate.name(), &message) {
+      write(Level::Warn, &format!("show-hidden-channels: could not list the members: {}", err.name()));
+   }
 }
 
 async fn restore_all(forget: bool) -> usize {
@@ -671,9 +787,9 @@ struct ShowHiddenChannels;
    settings: Options,
    grants: [rewrite, discord_write],
    min_velacord: "2026.12.16.2030",
-   description: "Shows the channels a server hides from you, marked with a lock, so you know they exist",
+   description: "Shows the channels a server hides from you, marked with a lock. Open one to see which roles and members can always get in",
    warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.0.4",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -723,7 +839,11 @@ impl Plugin for ShowHiddenChannels {
       Ok(())
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Access {
+         add_members(id).await;
+         return;
+      }
       let Some(me) = current_user().filter(|_| tag == Hook::Reload) else {
          return;
       };
@@ -748,7 +868,10 @@ impl Plugin for ShowHiddenChannels {
             .iter()
             .any(|(key, _)| matches!(key.as_str(), "before" | "after" | "around"));
          match rest.as_str() {
-            "messages" if !paging => respond_locally(200, &lock_message(channel)),
+            "messages" if !paging => {
+               defer(Hook::Access.into(), channel);
+               respond_locally(200, &lock_page(channel))
+            },
             "messages" | "pins" => respond_locally(200, "[]"),
             "messages/pins" => respond_locally(200, r#"{"items":[],"has_more":false}"#),
             _ => {},
@@ -799,7 +922,7 @@ impl Plugin for ShowHiddenChannels {
                });
             }
          },
-         Hook::Messages | Hook::Reload => {},
+         Hook::Messages | Hook::Reload | Hook::Access => {},
          Hook::Member => {
             let guild = id_of(json.get("guild_id"));
             if let (Some(guild), Some(me)) = (guild, current_user())

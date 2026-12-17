@@ -41,7 +41,7 @@ struct Options {
    square:           bool,
    #[setting(key = "zoom", title = "Zoom", description = "How much the lens magnifies, from 1 to 50", default = 2.0)]
    zoom:             f64,
-   #[setting(key = "size", title = "Lens size", description = "Size of the lens in pixels, from 50 to 1000", default = 100.0)]
+   #[setting(key = "size", title = "Lens size", description = "Size of the lens in pixels, from 50 to 1000", default = 250.0)]
    size:             f64,
    #[setting(
       key = "zoomSpeed",
@@ -113,8 +113,9 @@ struct ImageZoom;
 #[velacord_sdk::plugin(
    settings: Options,
    tags: Hook,
-   description: "Lets you zoom in to images in the media viewer. Hold the left mouse button on an image, scroll to zoom and hold shift while scrolling to change the lens size",
-   version: "1.0.0",
+   platform: ["windows-x86_64"],
+   description: "Shows a magnifying lens while you hold the left mouse button on an opened image. Scroll to zoom, hold Shift and scroll to change the lens size. A short click still zooms like Discord does",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]

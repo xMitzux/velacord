@@ -1677,7 +1677,7 @@ pub const LOCATORS: &[Locator] = &[
       name:     "image viewer",
       families: DESKTOP,
       run:      |ix| {
-         media_viewer::image_view(ix).map(|found| format!("{found:x?}"))
+         media_viewer::image_viewer(ix).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
