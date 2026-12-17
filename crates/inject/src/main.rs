@@ -143,7 +143,35 @@ mod windows {
    #[link(name = "advapi32")]
    unsafe extern "system" {
       fn RegDeleteKeyValueW(key: isize, sub_key: *const u16, value: *const u16) -> i32;
+      fn RegOpenKeyExW(
+         key: isize,
+         sub_key: *const u16,
+         options: u32,
+         access: u32,
+         out: *mut isize,
+      ) -> i32;
+      fn RegEnumValueW(
+         key: isize,
+         index: u32,
+         name: *mut u16,
+         name_len: *mut u32,
+         reserved: *const u32,
+         kind: *mut u32,
+         data: *mut u8,
+         data_len: *mut u32,
+      ) -> i32;
+      fn RegSetKeyValueW(
+         key: isize,
+         sub_key: *const u16,
+         name: *const u16,
+         kind: u32,
+         data: *const c_void,
+         size: u32,
+      ) -> i32;
+      fn RegCloseKey(key: isize) -> i32;
    }
+
+   const CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
 
    #[link(name = "user32")]
    unsafe extern "system" {
@@ -170,12 +198,20 @@ mod windows {
    }
 
    pub fn alert(text: &str) {
+      message(text, 0x10);
+   }
+
+   fn inform(text: &str) {
+      message(text, 0x40);
+   }
+
+   fn message(text: &str, icon: u32) {
       unsafe {
          MessageBoxW(
             ptr::null_mut(),
             wide(text).as_ptr(),
             wide("Velacord").as_ptr(),
-            0x10,
+            icon,
          )
       };
    }
@@ -714,8 +750,14 @@ mod windows {
       }
       let asked = asked_channel(&mut args, channel_var.as_deref())?;
       let asked_app = discord_arg(&mut args)?;
-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         uninstall(&local, &home, asked_app.as_deref());
+      if args.next_if(|arg| arg == "--uninstall").is_some() {
+         let aside = step_aside(&home)
+            .context("Velacord couldn't start its uninstaller. Nothing was changed. Try again.")?;
+         if aside {
+            return Ok(());
+         }
+         let settings = settings_arg(&mut args);
+         uninstall(&local, &home, asked_app.as_deref(), settings.as_deref());
          return Ok(());
       }
       let args: Vec<OsString> = args.collect();
@@ -1158,34 +1200,251 @@ mod windows {
       rest.get(..rest.find('"')?)
    }
 
-   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) {
-      const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>, settings: Option<&Path>) {
       let app = asked
          .and_then(crate::discord::app_in)
          .or_else(|| saved_app(home))
          .unwrap_or_else(|| default_app(local));
-      let _ = crate::shortcuts::sync(&app, &home.join("velacord.exe"), true);
-      unsafe {
-         RegDeleteKeyValueW(
-            HKEY_CURRENT_USER,
-            wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
-            wide("Velacord").as_ptr(),
-         );
+      if runs_velacord(&app) {
+         alert("Discord is still running with Velacord. Quit Discord, also in the tray, then try again.");
+         return;
       }
-      match fs::remove_dir_all(home) {
-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            alert(&format!(
-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
-                delete it.",
-               home.display()
+      let launcher = home.join("velacord.exe");
+      let mut left = Vec::new();
+      if let Err(err) = crate::shortcuts::sync(&app, &launcher, true) {
+         eprintln!("shortcuts: {err:#}");
+         left.push("Some shortcuts could not be changed.".to_owned());
+      }
+      if let Err(err) = release_registry(&launcher, crate::discord::opener(&app).as_deref()) {
+         eprintln!("registry: {err}");
+         left.push("Some Windows startup or link entries could not be changed.".to_owned());
+      }
+      let settings = settings.filter(|dir| {
+         let known = is_settings(dir);
+         if !known {
+            left.push(format!("{} does not look like Velacord settings and was kept.", dir.display()));
+         }
+         known
+      });
+      for dir in [Some(home), settings].into_iter().flatten() {
+         if let Err(err) = fs::remove_dir_all(dir)
+            && err.kind() != io::ErrorKind::NotFound
+         {
+            left.push(format!(
+               "{} could not be deleted ({err}). Delete it yourself.",
+               dir.display()
             ));
-         },
-         _ => alert("Velacord is uninstalled. Discord itself was not changed."),
+         }
       }
+      if left.is_empty() {
+         inform("Velacord is uninstalled. Open Discord like before.");
+      } else {
+         alert(&format!("Velacord is uninstalled, but something is left:\n\n{}", left.join("\n")));
+      }
+   }
+
+   fn runs_velacord(app: &Path) -> bool {
+      let Ok(exe) = phoenix_exe(app) else {
+         return false;
+      };
+      let mut loaded = false;
+      for (process, pid) in running(&exe) {
+         loaded |= has_module(pid, OsStr::new("phoenix.dll"));
+         unsafe { CloseHandle(process) };
+      }
+      loaded
+   }
+
+   fn step_aside(home: &Path) -> io::Result<bool> {
+      let own = env::current_exe()?;
+      if !same_file(&own, &home.join("velacord.exe")) {
+         return Ok(false);
+      }
+      let mut aside = env::temp_dir().join("velacord-uninstall.exe");
+      if fs::copy(&own, &aside).is_err() {
+         aside.set_file_name(format!("velacord-uninstall-{}.exe", std::process::id()));
+         fs::copy(&own, &aside)?;
+      }
+      let mut args = env::args_os().skip(1).peekable();
+      if args.next_if(|arg| arg == "--wait-pid").is_some() {
+         args.next();
+      }
+      Command::new(aside)
+         .arg("--wait-pid")
+         .arg(std::process::id().to_string())
+         .args(args)
+         .current_dir(env::temp_dir())
+         .spawn()?;
+      Ok(true)
+   }
+
+   const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+   const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
+
+   fn release_registry(launcher: &Path, client: Option<&Path>) -> io::Result<()> {
+      for (name, command) in text_values(RUN_KEY)? {
+         if name == "Velacord" {
+            if handed_back(&command, launcher, launcher, "").is_some() {
+               set_text(RUN_KEY, &name, None)?;
+            }
+         } else if let Some(client) = client
+            && let Some(restored) = handed_back(&command, launcher, client, "")
+         {
+            set_text(RUN_KEY, &name, Some(&restored))?;
+         }
+      }
+      for (name, command) in text_values(LINK_KEY)? {
+         if name.is_empty()
+            && let Some(client) = client
+            && let Some(restored) = handed_back(&command, launcher, client, "-- ")
+         {
+            set_text(LINK_KEY, "", Some(&restored))?;
+         }
+      }
+      Ok(())
+   }
+
+   fn handed_back(command: &str, launcher: &Path, client: &Path, drop: &str) -> Option<String> {
+      let ours = format!("\"{}\"", launcher.display());
+      let args = command
+         .get(..ours.len())
+         .filter(|start| start.eq_ignore_ascii_case(&ours))
+         .and_then(|_| command.get(ours.len()..))?
+         .trim_start();
+      let args = args.strip_prefix(drop).unwrap_or(args);
+      Some(format!("\"{}\" {args}", client.display()).trim_end().to_owned())
+   }
+
+   fn text_values(sub_key: &str) -> io::Result<Vec<(String, String)>> {
+      const QUERY: u32 = 0x1;
+      const NOT_FOUND: i32 = 2;
+      const NO_MORE: i32 = 259;
+      const TEXT: u32 = 1;
+      let mut key = 0isize;
+      match unsafe { RegOpenKeyExW(CURRENT_USER, wide(sub_key).as_ptr(), 0, QUERY, &raw mut key) } {
+         0 => {},
+         NOT_FOUND => return Ok(Vec::new()),
+         code => return Err(io::Error::from_raw_os_error(code)),
+      }
+      let mut found = Vec::new();
+      let mut result = Ok(());
+      for index in 0.. {
+         let mut name = vec![0u16; 16_384];
+         let mut name_len = 16_384u32;
+         let mut data = vec![0u16; 16_384];
+         let mut data_len = 32_768u32;
+         let mut kind = 0u32;
+         let code = unsafe {
+            RegEnumValueW(
+               key,
+               index,
+               name.as_mut_ptr(),
+               &raw mut name_len,
+               ptr::null(),
+               &raw mut kind,
+               data.as_mut_ptr().cast(),
+               &raw mut data_len,
+            )
+         };
+         match code {
+            0 if kind == TEXT => {
+               let text = String::from_utf16_lossy(&data[..data_len as usize / 2]);
+               found.push((
+                  String::from_utf16_lossy(&name[..name_len as usize]),
+                  text.trim_end_matches('\0').to_owned(),
+               ));
+            },
+            0 => {},
+            NO_MORE => break,
+            code => {
+               result = Err(io::Error::from_raw_os_error(code));
+               break;
+            },
+         }
+      }
+      unsafe { RegCloseKey(key) };
+      result.map(|()| found)
+   }
+
+   fn set_text(sub_key: &str, name: &str, value: Option<&str>) -> io::Result<()> {
+      const TEXT: u32 = 1;
+      let (sub_key, name) = (wide(sub_key), wide(name));
+      let code = match value.map(wide) {
+         Some(value) => {
+            let size = u32::try_from(value.len() * 2).unwrap_or(u32::MAX);
+            unsafe {
+               RegSetKeyValueW(
+                  CURRENT_USER,
+                  sub_key.as_ptr(),
+                  name.as_ptr(),
+                  TEXT,
+                  value.as_ptr().cast(),
+                  size,
+               )
+            }
+         },
+         None => unsafe { RegDeleteKeyValueW(CURRENT_USER, sub_key.as_ptr(), name.as_ptr()) },
+      };
+      if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(code)) }
+   }
+
+   fn settings_arg(
+      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+   ) -> Option<PathBuf> {
+      args.next_if(|arg| arg == "--delete-settings")?;
+      args.next().map(PathBuf::from)
+   }
+
+   fn is_settings(dir: &Path) -> bool {
+      dir.is_absolute()
+         && dir.file_name().is_some_and(|name| name == "velacord")
+         && ["plugins.json", "unclean-starts"].iter().any(|name| dir.join(name).is_file())
    }
 
    #[cfg(test)]
    mod tests {
+      #[test]
+      fn hands_discord_entries_back() {
+         let launcher = super::Path::new(r"C:\A\Velacord\velacord.exe");
+         let client = super::Path::new(r"C:\A\Discord\Discord.exe");
+         for (command, drop, restored) in [
+            (
+               r#""C:\A\Velacord\velacord.exe" -- --url -- "%1""#,
+               "-- ",
+               Some(r#""C:\A\Discord\Discord.exe" --url -- "%1""#),
+            ),
+            (
+               r#""c:\a\velacord\velacord.exe" --start-inactive"#,
+               "",
+               Some(r#""C:\A\Discord\Discord.exe" --start-inactive"#),
+            ),
+            (
+               r#""C:\A\Velacord\velacord.exe""#,
+               "",
+               Some(r#""C:\A\Discord\Discord.exe""#),
+            ),
+            (r#""C:\A\Other\other.exe" --url"#, "-- ", None),
+         ] {
+            assert_eq!(super::handed_back(command, launcher, client, drop).as_deref(), restored);
+         }
+      }
+
+      #[test]
+      fn deletes_only_a_velacord_settings_folder() {
+         let root = std::env::temp_dir().join(format!("velacord-settings-{}", std::process::id()));
+         let settings = root.join("velacord");
+         std::fs::create_dir_all(&settings).unwrap();
+         let mut args =
+            [super::OsString::from("--delete-settings"), settings.clone().into()].into_iter().peekable();
+         assert_eq!(super::settings_arg(&mut args), Some(settings.clone()));
+         assert!(!super::is_settings(&settings));
+         std::fs::write(settings.join("plugins.json"), "{}").unwrap();
+         std::fs::write(root.join("plugins.json"), "{}").unwrap();
+         assert!(super::is_settings(&settings));
+         assert!(!super::is_settings(&root));
+         std::fs::remove_dir_all(&root).unwrap();
+      }
+
       #[test]
       fn quotes_windows_arguments_for_restart() {
          for (arg, quoted) in [

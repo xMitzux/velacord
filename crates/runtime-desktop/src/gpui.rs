@@ -456,6 +456,7 @@ enum Action {
    ApplyUpdates,
    RestartVelacord,
    RestartWithoutPlugins,
+   UninstallVelacord,
    #[cfg(any(windows, target_os = "linux"))]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
@@ -637,6 +638,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::RestartVelacord => crate::restart_after_update(),
          Action::RestartWithoutPlugins => {
             std::thread::spawn(crate::safe_mode::restart_without_plugins);
+         },
+         Action::UninstallVelacord => {
+            std::thread::spawn(crate::removal::ask);
          },
          #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),

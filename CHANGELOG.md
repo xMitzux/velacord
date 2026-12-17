@@ -2,6 +2,19 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 17
+
+### Uninstall Velacord inside Discord
+- **New button:** open Discord's settings, go to Velacord and press Uninstall at the bottom. You are asked first.
+- You choose if your Velacord settings are kept or deleted. That means your plugin choices, themes and everything plugins saved.
+- Discord itself and your login stay. On Windows, the Discord shortcuts, autostart and Discord links that Velacord had taken over open normal Discord again.
+- Nothing is sent anywhere.
+
+### Known gaps
+- If you use Show Hidden Channels, turn it off and wait about 10 seconds before you uninstall. Otherwise the hidden channels can stay in your channel list.
+- If you have a Velacord badge, turn it off first. Otherwise your ID stays on velacord.dev for up to 7 days.
+- On Windows, a small copy of the uninstaller stays in your Temp folder. You can delete it.
+
 ## Beta, Update 16
 
 ### Faster messages

@@ -57,7 +57,11 @@ Using any client mod is against Discord's Terms of Service. We have not heard of
 The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.
 
 **How do I uninstall it?**
-On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. On macOS, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --uninstall`. On Linux, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh | sh -s -- --uninstall`. Discord itself is not changed.
+Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay.
+
+Two things to do first: if you use **Show Hidden Channels**, turn it off and wait about 10 seconds, otherwise the hidden channels can stay in your channel list. If you have a Velacord badge, turn it off, otherwise your ID stays on velacord.dev for up to 7 days.
+
+If Discord doesn't open anymore, you can do it without it. On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. On macOS, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --uninstall`. On Linux, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh | sh -s -- --uninstall`. This keeps your Velacord settings.
 
 ## Building
 

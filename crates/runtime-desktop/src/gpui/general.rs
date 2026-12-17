@@ -36,6 +36,8 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   root = heading(b, root, "Uninstall");
+   root = b.push_div(root, uninstall_card(b));
    root
 }
 
@@ -123,6 +125,23 @@ fn developer_card(b: &Builder) -> RawDiv {
       ),
    );
    dev_card
+}
+
+fn uninstall_card(b: &Builder) -> RawDiv {
+   let card = b.card(12.0, 16.0, 8.0, 0.20);
+   b.push_div(
+      card,
+      b.action_row(
+         "velacord-uninstall",
+         "Uninstall Velacord",
+         "Remove Velacord from this computer. Discord and your login stay. You are asked first, \
+          and you choose if your settings are deleted too.",
+         "Uninstall",
+         BtnVariant::Critical,
+         BtnSize::Medium,
+         Action::UninstallVelacord,
+      ),
+   )
 }
 
 fn startup_card(b: &Builder) -> RawDiv {

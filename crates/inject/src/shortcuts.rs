@@ -206,11 +206,13 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
       ),
    ];
    if remove {
-      let client = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
-      for (lnk, ..) in &links {
-         let _ = fs::remove_file(lnk);
-      }
+      let client = crate::discord::opener(app).unwrap_or_else(|| app.join("Discord.exe"));
       init_com()?;
+      for (lnk, ..) in &links {
+         if Shortcut::load(lnk).is_ok_and(|link| same_path(&link.target, launcher)) {
+            fs::remove_file(lnk)?;
+         }
+      }
       for lnk in discord_links()? {
          let _ = retarget(&lnk, |path| same_path(path, launcher), &client);
       }

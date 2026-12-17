@@ -98,6 +98,7 @@ mod pending_delete;
 mod reactions;
 mod ready;
 mod recovery;
+mod removal;
 #[cfg(any(windows, target_os = "linux"))]
 mod resend;
 #[cfg(any(x86_desktop, target_os = "macos"))]

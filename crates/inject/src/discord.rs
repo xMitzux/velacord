@@ -43,6 +43,12 @@ pub fn client(app: &Path) -> Option<PathBuf> {
    })
 }
 
+pub fn opener(app: &Path) -> Option<PathBuf> {
+   let client = client(app)?;
+   let stub = saved_path(app).join(client.file_name()?);
+   Some(if stub.is_file() { stub } else { client })
+}
+
 pub fn phoenix(app: &Path) -> Option<PathBuf> {
    let marked = app.join("discord_media.exe").is_file()
       || app.join("discord-packaging.json").is_file();
