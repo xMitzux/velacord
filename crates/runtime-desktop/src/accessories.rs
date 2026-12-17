@@ -45,7 +45,6 @@ use crate::{
    },
 };
 
-const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 
 type OptimisticDeleteFn = unsafe extern "C" fn(
    a0: u64,
@@ -762,18 +761,12 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
    let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
    unsafe {
       let default_ptr = config.cast::<u8>().add(base_off);
-      let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
       let saved_default = default_ptr.cast::<u32>().read_unaligned();
-      let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
       default_ptr
          .cast::<u32>()
          .write_unaligned(color.over(saved_default));
-      muted_ptr
-         .cast::<u32>()
-         .write_unaligned(color.over(saved_muted));
       let out = build();
       default_ptr.cast::<u32>().write_unaligned(saved_default);
-      muted_ptr.cast::<u32>().write_unaligned(saved_muted);
       out
    }
 }

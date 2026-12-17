@@ -19,6 +19,7 @@ All notable changes to Velacord. Versions are named after their build date.
 - The times stay in memory only and are gone when you close Discord. Nothing is saved or sent to Velacord.
 
 ### Fixed
+- **Message Logger:** a deleted message no longer turns into a solid red bar when you move the mouse over it. You can read it again.
 - **Spotify Controls and Spotify Share Commands:** after switching accounts they kept using the Spotify of the old account.
 - **Version number:** Velacord always showed 1.0.0 in the settings. It now shows the real version and the day it was built.
 
