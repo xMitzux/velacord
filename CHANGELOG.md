@@ -2,6 +2,11 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 24
+
+### Windows
+- **Discord still stayed minimized:** after Update 23 a click on Discord in the taskbar could still show the long focus line while the window stayed down, with the Windows error sound. Discord sometimes drops the "show the window" message when it arrives in the middle of drawing a frame. Velacord asked Discord to redraw even while it was minimized, which made this much more likely. It no longer does that. When Discord gets focus but stays minimized, Velacord now shows it right away and redraws it, instead of waiting up to half a second.
+
 ## Beta, Update 23
 
 ### Windows and calls

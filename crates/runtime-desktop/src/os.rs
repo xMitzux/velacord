@@ -76,6 +76,7 @@ mod windows {
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
       fn IsHungAppWindow(hwnd: isize) -> i32;
+      fn IsIconic(hwnd: isize) -> i32;
    }
 
    #[repr(C)]
@@ -170,7 +171,7 @@ mod windows {
       let mut pid = 0u32;
       unsafe {
          GetWindowThreadProcessId(hwnd, &raw mut pid);
-         if pid != want_pid || IsWindowVisible(hwnd) == 0 {
+         if pid != want_pid || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
          }
          if val_off != 0 {

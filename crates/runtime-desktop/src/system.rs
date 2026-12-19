@@ -90,6 +90,18 @@ mod windows {
       fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
       fn SetForegroundWindow(hwnd: isize) -> i32;
       fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+      fn SetWinEventHook(
+         min: u32,
+         max: u32,
+         module: isize,
+         callback: unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32),
+         pid: u32,
+         thread: u32,
+         flags: u32,
+      ) -> isize;
+      fn MsgWaitForMultipleObjects(count: u32, handles: *const isize, all: i32, millis: u32, wake: u32) -> u32;
+      fn PeekMessageW(msg: *mut [u64; 6], hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+      fn DispatchMessageW(msg: *const [u64; 6]) -> isize;
       fn GetLastInputInfo(info: *mut LastInput) -> i32;
    }
 
@@ -331,14 +343,62 @@ mod windows {
          && class.get(..length).is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
    }
 
+   const SW_RESTORE: i32 = 9;
+
+   fn restore(front: isize, why: &str) {
+      log::info!("window: Discord was in front but stayed minimized ({why}), restoring it");
+      unsafe { ShowWindowAsync(front, SW_RESTORE) };
+      let _ = std::thread::Builder::new().name("velacord-repaint".to_owned()).spawn(|| {
+         for wait in [60, 200] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            crate::modal::force_redraw();
+         }
+      });
+   }
+
+   unsafe extern "system" fn on_foreground(
+      _hook: isize,
+      _event: u32,
+      hwnd: isize,
+      _object: i32,
+      _child: i32,
+      _thread: u32,
+      _time: u32,
+   ) {
+      if hwnd != 0 && unsafe { IsIconic(hwnd) } != 0 && ours(hwnd) {
+         restore(hwnd, "focus");
+      }
+   }
+
    pub fn guard_restore() {
-      const SW_RESTORE: i32 = 9;
-      const TICK: std::time::Duration = std::time::Duration::from_millis(250);
-      const STUCK_TICKS: u32 = 2;
+      const EVENT_SYSTEM_FOREGROUND: u32 = 3;
+      const WINEVENT_OUTOFCONTEXT: u32 = 0;
+      const QS_ALLINPUT: u32 = 0x04FF;
+      const PM_REMOVE: u32 = 1;
+      const TICK_MS: u32 = 40;
+      const STUCK_TICKS: u32 = 3;
       let started = std::thread::Builder::new().name("velacord-restore".to_owned()).spawn(|| {
+         let hook = unsafe {
+            SetWinEventHook(
+               EVENT_SYSTEM_FOREGROUND,
+               EVENT_SYSTEM_FOREGROUND,
+               0,
+               on_foreground,
+               std::process::id(),
+               0,
+               WINEVENT_OUTOFCONTEXT,
+            )
+         };
+         if hook == 0 {
+            log::warn!("window: focus watch did not start, checking on a timer only");
+         }
          let mut stuck = 0u32;
+         let mut msg = [0u64; 6];
          loop {
-            std::thread::sleep(TICK);
+            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, TICK_MS, QS_ALLINPUT) };
+            while unsafe { PeekMessageW(&raw mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+               unsafe { DispatchMessageW(&raw const msg) };
+            }
             let front = unsafe { GetForegroundWindow() };
             if front == 0 || unsafe { IsIconic(front) } == 0 || !ours(front) {
                stuck = 0;
@@ -346,8 +406,7 @@ mod windows {
             }
             stuck += 1;
             if stuck == STUCK_TICKS {
-               log::info!("window: Discord was in front but stayed minimized, restoring it");
-               unsafe { ShowWindowAsync(front, SW_RESTORE) };
+               restore(front, "timer");
             }
          }
       });
