@@ -409,6 +409,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    };
 
    phoenix_runtime::set_platform(&Desktop);
+   safe_mode::decide(home);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
@@ -1579,16 +1580,15 @@ impl Platform for Desktop {
          on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
       });
       if let Some(reason) = safe_mode::reason() {
-         let why = match reason {
-            safe_mode::Reason::Asked => "You restarted without plugins.",
-            safe_mode::Reason::Unclean => "Discord crashed or froze twice in a row.",
+         let body = match reason {
+            safe_mode::Reason::Asked => {
+               "You restarted without plugins. Plugins are off for this start. Restart Discord to load them again."
+            },
+            safe_mode::Reason::Unclean => {
+               "Discord crashed twice in a row, so Velacord paused itself and Discord runs as usual. Velacord turns back on by itself with its next update."
+            },
          };
-         phoenix_ui_desktop::notify(
-            "Velacord safe mode",
-            Some(&format!(
-               "{why} Plugins are off for this start. Restart Discord to load them again."
-            )),
-         );
+         phoenix_ui_desktop::notify("Velacord safe mode", Some(body));
       } else {
          let ready_body = format!(
             "Open User Settings -> Velacord, or press {} for DevTools",
@@ -1598,6 +1598,7 @@ impl Platform for Desktop {
             phoenix_ui_desktop::notify("Velacord ready", Some(&ready_body));
          }
          std::thread::spawn(ask_badge);
+         phoenix_runtime::missing::offer();
          phoenix_runtime::badge_exit::check();
       }
       phoenix_runtime::hidden_channels::check();

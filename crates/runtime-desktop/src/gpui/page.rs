@@ -179,7 +179,12 @@ fn hero(b: &Builder, all: &[PluginInfo], ctx: &plugins::Context) -> RawDiv {
       shown = true;
    }
    let waiting = ctx.restart_pending();
-   if waiting > 0 {
+   if waiting > 0 && phoenix_runtime::update::busy() {
+      if let Some(chip) = b.chip("Updating plugins, restart when it's done", b.theme.muted, 0.12) {
+         chips = b.push_div(chips, chip);
+         shown = true;
+      }
+   } else if waiting > 0 {
       let label = format!(
          "Restart Discord to finish changes to {}",
          words::plural(waiting, "plugin", "plugins")
@@ -198,7 +203,15 @@ fn hero(b: &Builder, all: &[PluginInfo], ctx: &plugins::Context) -> RawDiv {
       }
    }
    if crate::safe_mode::reason().is_some()
-      && let Some(chip) = b.chip("Safe mode: plugins off", b.theme.danger, 0.16)
+      && let Some(chip) = b.chip(
+         if crate::safe_mode::features_off() {
+            "Paused: Discord crashed twice"
+         } else {
+            "Safe mode: plugins off"
+         },
+         b.theme.danger,
+         0.16,
+      )
    {
       chips = b.push_div(chips, chip);
       shown = true;

@@ -2617,11 +2617,20 @@ impl ui::HostNode for Guest {
    }
 
    fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
-      self.create_control(tag, PageControl::Badge, Made::Badge(badge))
+      match self.create_control(tag, PageControl::Badge, Made::Badge(badge.clone())) {
+         Err(ui::UiError::NotOnThisPlatform | ui::UiError::NotFoundInThisBuild) => self
+            .table
+            .push(Node(NodeData::new(tag, badge_as_text(badge))))
+            .map_err(|_| ui::UiError::NotOnThisPlatform),
+         made => made,
+      }
    }
 
    fn update_badge(&mut self, node: Resource<Node>, badge: ui::Badge) -> Result<(), ui::UiError> {
-      self.update_made(&node, Made::Badge(badge))
+      match self.update_made(&node, Made::Badge(badge.clone())) {
+         Err(ui::UiError::WrongKind) => self.update_made(&node, badge_as_text(badge)),
+         done => done,
+      }
    }
 
    fn create_card(&mut self, tag: u32, card: ui::Card) -> Result<Resource<Node>, ui::UiError> {
@@ -3381,4 +3390,12 @@ pub fn image_zoom_stopped(name: &str) {
          platform.set_image_zoom(None);
       }
    }
+}
+
+fn badge_as_text(badge: ui::Badge) -> Made {
+   Made::Component(ui::Component::Text(ui::Text {
+      value: badge.text,
+      style: ui::TextStyle::Label,
+      color: badge.color,
+   }))
 }

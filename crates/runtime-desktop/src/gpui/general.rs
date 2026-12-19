@@ -98,7 +98,14 @@ fn developer_card(b: &Builder) -> RawDiv {
    );
    dev_card = b.push_div(dev_card, b.divider());
    }
-   let (desc, button, action) = if crate::safe_mode::reason().is_some() {
+   let (desc, button, action) = if crate::safe_mode::features_off() {
+      (
+         "Discord crashed twice in a row, so Velacord is paused. It turns back on by itself with \
+          its next update. Restart to try it now.",
+         "Restart Normally",
+         Action::RestartVelacord,
+      )
+   } else if crate::safe_mode::reason().is_some() {
       (
          "Plugins are off for this start. Restart to load them again.",
          "Restart Normally",

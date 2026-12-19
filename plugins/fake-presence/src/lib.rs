@@ -16,7 +16,7 @@ use velacord::plugin::{
    ui::{
       Align, Badge, Button, ButtonStyle, Checkbox, Component, Dialog, DialogSize, Mounted, Node,
       Select as UiSelect, SelectEntry, Shortcut, Space, Stack, TextStyle, Text, add_shortcut,
-      mount, open_dialog, toast,
+      UiError, mount, open_dialog, toast,
    },
 };
 use velacord_sdk::{SendOp, Slot};
@@ -544,22 +544,34 @@ fn stack(tag: u32, vertical: bool, gap: Space) -> Option<Node> {
       align: if vertical { Align::Stretch } else { Align::Center },
       wrap: false,
    };
-   Node::create(
-      tag,
-      &if vertical {
-         Component::Column(stack)
-      } else {
-         Component::Row(stack)
-      },
+   built(
+      "layout",
+      Node::create(
+         tag,
+         &if vertical {
+            Component::Column(stack)
+         } else {
+            Component::Row(stack)
+         },
+      ),
    )
-   .ok()
+}
+
+fn built<T>(part: &str, made: Result<T, UiError>) -> Option<T> {
+   match made {
+      Ok(made) => Some(made),
+      Err(err) => {
+         write(Level::Warn, &format!("menu: {part} not made: {}", err.name()));
+         None
+      },
+   }
 }
 
 fn open_menu() {
    MENU.set(None);
    let opened = (|| {
       let root = stack(Hook::MenuRoot.into(), true, Space::Md)?;
-      let pill = Node::create_badge(0, &pill_badge(ACTIVE.get())).ok()?;
+      let pill = built("badge", Node::create_badge(0, &pill_badge(ACTIVE.get())))?;
       let top = stack(0, false, Space::Sm)?;
       top.insert(&pill, None);
       root.insert(&top, None);
@@ -605,18 +617,20 @@ fn open_menu() {
       ) {
          footer.insert(&close, None);
       }
-      let confirm = Node::create(Hook::MenuConfirm.into(), &confirm_look(ACTIVE.get())).ok()?;
+      let confirm = built("button", Node::create(Hook::MenuConfirm.into(), &confirm_look(ACTIVE.get())))?;
       footer.insert(&confirm, None);
-      let mounted = open_dialog(
-         &Dialog {
-            title: "🎭 FakePresence".to_owned(),
-            subtitle: None,
-            size: DialogSize::Small,
-         },
-         &root,
-         Some(&footer),
-      )
-      .ok()?;
+      let mounted = built(
+         "dialog",
+         open_dialog(
+            &Dialog {
+               title: "🎭 FakePresence".to_owned(),
+               subtitle: None,
+               size: DialogSize::Small,
+            },
+            &root,
+            Some(&footer),
+         ),
+      )?;
       Some(Menu {
          _mounted: mounted,
          pill,
@@ -672,7 +686,7 @@ struct FakePresence;
    grants: [gateway_send, discord_write, rewrite],
    description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also clear your activities (games / Spotify / custom status) from what others see while it is on.",
    warning: "Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
    enabled: false,
 )]

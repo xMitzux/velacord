@@ -295,6 +295,10 @@ pub struct DiscordLoader {
 }
 
 impl Site {
+   pub(crate) fn lists(&self, name: &str) -> bool {
+      self.wasm_plugins.contains_key(name) || self.plugins.contains_key(name)
+   }
+
    pub(crate) fn fetch() -> Result<Self, String> {
       let base = assets();
       let body =

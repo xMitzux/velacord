@@ -77,7 +77,13 @@ pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
    health().record(name, kind, outcome);
 }
 
+const KEPT_IN_SAFE_MODE: [&str; 3] = ["build_expiry", "installed_build", "restart"];
+
 pub fn feature(name: &'static str, install: impl FnOnce()) {
+   if crate::safe_mode::features_off() && !KEPT_IN_SAFE_MODE.contains(&name) {
+      log::info!("safe mode: {name} stays off");
+      return;
+   }
    let before = phoenix_runtime::console::problems();
    install();
    let logged = phoenix_runtime::console::problems().wrapping_sub(before);

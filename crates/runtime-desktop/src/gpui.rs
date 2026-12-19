@@ -635,7 +635,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ChannelStep(ChannelStep::Cancel) => crate::channel_gate::cancel(),
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
-         Action::RestartVelacord => crate::restart_after_update(),
+         Action::RestartVelacord => {
+            crate::safe_mode::leave();
+            crate::restart_after_update();
+         },
          Action::RestartWithoutPlugins => {
             std::thread::spawn(crate::safe_mode::restart_without_plugins);
          },

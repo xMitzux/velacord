@@ -719,6 +719,11 @@ unsafe fn run_detour(
          bytes: data().map_or(0, str::len),
       });
    }
+   if name == "VOICE_STATE_UPDATE"
+      && let Some(data) = data()
+   {
+      guarded(|| crate::own_voice::seen(data));
+   }
    let original = fallback.unwrap_or_else(|| gateway.original(id));
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
 

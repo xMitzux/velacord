@@ -88,7 +88,7 @@ impl Kind {
          Self::Music => "Music, like Spotify",
          Self::Videos => "Videos, like YouTube",
          Self::Streams => "Streams, like Twitch",
-         Self::CustomStatus => "Custom status",
+         Self::CustomStatus => "Custom status (Discord may clear it, set it again after)",
          Self::Other => "Everything else",
       }
    }
@@ -220,10 +220,12 @@ fn save(key: &str, json: &str) {
 }
 
 fn saved_kinds() -> Vec<Kind> {
-   let names = storage::get(SHOWN_KINDS_KEY)
+   let Some(names) = storage::get(SHOWN_KINDS_KEY)
       .and_then(|text| Value::parse(&text))
       .map(|list| list.items())
-      .unwrap_or_default();
+   else {
+      return vec![Kind::CustomStatus];
+   };
    Kind::ALL
       .into_iter()
       .filter(|kind| names.iter().any(|name| name.text().as_deref() == Some(kind.key())))
@@ -329,7 +331,7 @@ struct GameActivityToggle;
    grants: [gateway_send],
    description: "Adds a gamepad button to your panel that hides what you do from others: games, Spotify, videos, streams or your custom status. You pick which",
    warning: "Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
    platform: "desktop",

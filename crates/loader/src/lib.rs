@@ -452,37 +452,109 @@ mod windows {
       })
    }
 
+   const ADOPTED_MARK: &str = "took-old-folder";
+
+   const CHOICES: &str = "plugins.json";
+
    fn adopt_left_behind(old: &Path, home: &Path) {
-      if old == home || has_plugins(home) || !has_plugins(old) {
+      if old == home || home.join(ADOPTED_MARK).exists() || !has_plugins(old) {
          return;
       }
-      match copy_tree(old, home, true) {
-         Ok(copied) => log::info!(
-            "data folder: took {copied} files from {} after Discord moved its data",
-            old.display()
-         ),
-         Err(err) => log::warn!("data folder: couldn't take the plugins from {}: {err}", old.display()),
+      let copied = match copy_missing(old, home, true) {
+         Ok(copied) => copied,
+         Err(err) => {
+            log::warn!("data folder: couldn't take the plugins from {}: {err}", old.display());
+            return;
+         },
+      };
+      if let Err(err) = merge_choices(&old.join(CHOICES), &home.join(CHOICES)) {
+         log::warn!("data folder: couldn't add the plugin choices from {}: {err}", old.display());
+         return;
       }
+      if let Err(err) = std::fs::write(home.join(ADOPTED_MARK), old.display().to_string()) {
+         log::warn!("data folder: {ADOPTED_MARK}: {err}");
+      }
+      log::info!(
+         "data folder: took {copied} missing files from {} after Discord moved its data",
+         old.display()
+      );
    }
 
-   fn copy_tree(from: &Path, to: &Path, top: bool) -> std::io::Result<usize> {
+   fn copy_missing(from: &Path, to: &Path, top: bool) -> std::io::Result<usize> {
       std::fs::create_dir_all(to)?;
       let mut copied = 0;
       for entry in std::fs::read_dir(from)? {
          let entry = entry?;
          let name = entry.file_name();
-         if top && name.to_str().is_some_and(|name| LEFT_IN_PLACE.contains(&name)) {
+         if top
+            && name
+               .to_str()
+               .is_some_and(|name| name == CHOICES || name == ADOPTED_MARK || LEFT_IN_PLACE.contains(&name))
+         {
             continue;
          }
+         let target = to.join(&name);
          let kind = entry.file_type()?;
          if kind.is_dir() {
-            copied += copy_tree(&entry.path(), &to.join(&name), false)?;
-         } else if kind.is_file() {
-            std::fs::copy(entry.path(), to.join(&name))?;
+            copied += copy_missing(&entry.path(), &target, false)?;
+         } else if kind.is_file() && !target.exists() {
+            std::fs::copy(entry.path(), &target)?;
             copied += 1;
          }
       }
       Ok(copied)
+   }
+
+   fn merge_choices(old: &Path, home: &Path) -> Result<(), String> {
+      let Ok(old_text) = std::fs::read_to_string(old) else {
+         return Ok(());
+      };
+      let old_choices: serde_json::Value =
+         serde_json::from_str(&old_text).map_err(|err| format!("{}: {err}", old.display()))?;
+      let merged = match std::fs::read_to_string(home) {
+         Ok(text) => {
+            let mut choices: serde_json::Value =
+               serde_json::from_str(&text).map_err(|err| format!("{}: {err}", home.display()))?;
+            add_old_choices(&mut choices, &old_choices);
+            choices
+         },
+         Err(_) => old_choices,
+      };
+      let text = serde_json::to_string(&merged).map_err(|err| err.to_string())?;
+      std::fs::write(home, text).map_err(|err| format!("{}: {err}", home.display()))
+   }
+
+   fn add_old_choices(choices: &mut serde_json::Value, old: &serde_json::Value) {
+      let (Some(choices), Some(old)) = (choices.as_object_mut(), old.as_object()) else {
+         return;
+      };
+      let listed = |choices: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<serde_json::Value> {
+         choices.get(key).and_then(|list| list.as_array()).cloned().unwrap_or_default()
+      };
+      let enabled = listed(choices, "enabled");
+      let disabled = listed(choices, "disabled");
+      for (key, other) in [("enabled", &disabled), ("disabled", &enabled)] {
+         let mut list = listed(choices, key);
+         for name in listed(old, key) {
+            if !list.contains(&name) && !other.contains(&name) {
+               list.push(name);
+            }
+         }
+         choices.insert(key.to_owned(), serde_json::Value::Array(list));
+      }
+      if let Some(old_settings) = old.get("settings").and_then(|settings| settings.as_object()) {
+         let settings = choices
+            .entry("settings")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+         if let Some(settings) = settings.as_object_mut() {
+            for (plugin, value) in old_settings {
+               settings.entry(plugin.clone()).or_insert_with(|| value.clone());
+            }
+         }
+      }
+      for (key, value) in old {
+         choices.entry(key.clone()).or_insert_with(|| value.clone());
+      }
    }
 
    #[cfg(test)]
@@ -495,6 +567,10 @@ mod windows {
          dir
       }
 
+      fn json(path: &Path) -> serde_json::Value {
+         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+      }
+
       #[test]
       fn plugins_left_behind_come_along_when_the_new_home_has_none() {
          let base = fresh("move");
@@ -503,14 +579,13 @@ mod windows {
          std::fs::create_dir_all(old.join("plugins")).unwrap();
          std::fs::create_dir_all(old.join("storage/notes.files")).unwrap();
          std::fs::write(old.join("plugins/notes.wasm"), b"wasm").unwrap();
-         std::fs::write(old.join("plugins.json"), b"[\"notes\"]").unwrap();
+         std::fs::write(old.join(CHOICES), br#"{"enabled":["notes"],"disabled":[],"settings":{}}"#).unwrap();
          std::fs::write(old.join("storage/notes.files/a.txt"), b"a").unwrap();
          std::fs::write(old.join("debug-shell-token"), b"secret").unwrap();
          std::fs::create_dir_all(home.join("plugins")).unwrap();
-         std::fs::write(home.join("plugins.json"), b"[]").unwrap();
          adopt_left_behind(&old, &home);
          assert_eq!(std::fs::read(home.join("plugins/notes.wasm")).unwrap(), b"wasm");
-         assert_eq!(std::fs::read(home.join("plugins.json")).unwrap(), b"[\"notes\"]");
+         assert_eq!(json(&home.join(CHOICES))["enabled"], serde_json::json!(["notes"]));
          assert_eq!(std::fs::read(home.join("storage/notes.files/a.txt")).unwrap(), b"a");
          assert!(!home.join("debug-shell-token").exists());
          assert!(old.join("plugins/notes.wasm").is_file());
@@ -518,16 +593,44 @@ mod windows {
       }
 
       #[test]
-      fn a_home_with_its_own_plugins_stays_as_it_is() {
-         let base = fresh("keep");
+      fn plugins_installed_after_the_move_stay_and_the_old_ones_join_them() {
+         let base = fresh("merge");
          let old = base.join("old");
          let home = base.join("home");
          std::fs::create_dir_all(old.join("plugins")).unwrap();
          std::fs::create_dir_all(home.join("plugins")).unwrap();
-         std::fs::write(old.join("plugins/a.wasm"), b"old").unwrap();
-         std::fs::write(home.join("plugins/b.wasm"), b"new").unwrap();
+         std::fs::write(old.join("plugins/a.wasm"), b"old a").unwrap();
+         std::fs::write(old.join("plugins/b.wasm"), b"old b").unwrap();
+         std::fs::write(home.join("plugins/b.wasm"), b"new b").unwrap();
+         std::fs::write(
+            old.join(CHOICES),
+            br#"{"enabled":["a","b","c"],"disabled":["d"],"settings":{"a":{"x":1},"b":{"x":1}}}"#,
+         )
+         .unwrap();
+         std::fs::write(home.join(CHOICES), br#"{"enabled":["b"],"disabled":["c"],"settings":{"b":{"x":2}}}"#)
+            .unwrap();
          adopt_left_behind(&old, &home);
-         assert!(!home.join("plugins/a.wasm").exists());
+         assert_eq!(std::fs::read(home.join("plugins/a.wasm")).unwrap(), b"old a");
+         assert_eq!(std::fs::read(home.join("plugins/b.wasm")).unwrap(), b"new b");
+         let choices = json(&home.join(CHOICES));
+         assert_eq!(choices["enabled"], serde_json::json!(["b", "a"]));
+         assert_eq!(choices["disabled"], serde_json::json!(["c", "d"]));
+         assert_eq!(choices["settings"]["a"]["x"], 1);
+         assert_eq!(choices["settings"]["b"]["x"], 2);
+         std::fs::remove_dir_all(base).unwrap();
+      }
+
+      #[test]
+      fn it_happens_only_once() {
+         let base = fresh("once");
+         let old = base.join("old");
+         let home = base.join("home");
+         std::fs::create_dir_all(old.join("plugins")).unwrap();
+         std::fs::write(old.join("plugins/a.wasm"), b"a").unwrap();
+         adopt_left_behind(&old, &home);
+         std::fs::remove_file(home.join("plugins/a.wasm")).unwrap();
+         adopt_left_behind(&old, &home);
+         assert!(!home.join("plugins/a.wasm").exists(), "an uninstalled plugin stays gone");
          std::fs::remove_dir_all(base).unwrap();
       }
    }

@@ -11,9 +11,9 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::voice_join;
 
 const MAX_SLOTS: usize = 4;
-const ARGS: usize = 6;
+const ARGS: usize = 8;
 
-type JoinFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize);
+type JoinFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize);
 
 static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
@@ -70,6 +70,10 @@ fn allow(channel_id: u64) -> bool {
    if !WASM_ACTIVE.load(Ordering::Acquire) {
       return true;
    }
+   if phoenix_runtime::own_voice::placed_in(channel_id) {
+      log::info!("voice join: Discord already has you in this channel, plugins were not asked");
+      return true;
+   }
    std::panic::catch_unwind(|| phoenix_runtime::wasm_voice_join(channel_id)).unwrap_or(true)
 }
 
@@ -79,15 +83,25 @@ fn run_join(slot: usize, args: [usize; ARGS]) {
    if !allow(channel_id) {
       return;
    }
-   let [a0, a1, a2, a3, a4, a5] = args;
-   unsafe { original(a0, a1, a2, a3, a4, a5) }
+   let [a0, a1, a2, a3, a4, a5, a6, a7] = args;
+   unsafe { original(a0, a1, a2, a3, a4, a5, a6, a7) }
 }
 
 macro_rules! detours {
    ($($join:ident => $slot:expr),+ $(,)?) => {
       $(
-         extern "C" fn $join(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) {
-            run_join($slot, [a0, a1, a2, a3, a4, a5]);
+         #[allow(clippy::too_many_arguments)]
+         extern "C" fn $join(
+            a0: usize,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+         ) {
+            run_join($slot, [a0, a1, a2, a3, a4, a5, a6, a7]);
          }
       )+
 

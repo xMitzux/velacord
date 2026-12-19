@@ -2,6 +2,26 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 21
+
+### Safer when Discord changes
+- **Discord keeps working:** if a new Discord version makes Discord crash twice in a row, Velacord now pauses itself and Discord runs as usual. Before, only plugins turned off, and a crash that came a few minutes after the start was not noticed at all.
+- Velacord turns back on by itself with its next update, or when you press Restart Normally in User Settings -> Velacord.
+
+### Voice and calls
+- **Moved by a server:** when a server moved you to another voice channel, for example from a waiting room into support, Discord could pull you straight back. Velacord passed broken values into Discord's voice join. Fixed.
+- **Streams in calls:** with Double Click Voice Channel on, clicking a stream in your call could do nothing, so the stream view got stuck. Joins into the channel you are already in, and moves by a server, now always go through, whatever plugin filters joins.
+
+### Plugins after the data move
+- **Missing plugins come back:** if plugins are turned on but their files are gone, Velacord asks once and installs them again from the plugin catalog. Your settings stay.
+- **Old folder:** plugins and settings left in the old data folder are now brought over once, even if the new folder already had a few plugins.
+- **Restart now** only shows up after the plugin update is done.
+
+### Fixes
+- **Fake Presence:** the menu opens again on the current Discord version.
+- **Made by:** the team pictures on plugin pages load again when Discord has not seen that person yet.
+- **Game Activity Toggle:** custom status is shown by default. Discord may clear your custom status when you hide it, so set it again after.
+
 ## Beta, Update 20
 
 ### Fixed

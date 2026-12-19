@@ -160,6 +160,27 @@ fn row(table: &str, sql_key: &str, key: String) -> Option<serde_json::Value> {
    serde_json::from_str(rows.first("v")?.text()?).ok()
 }
 
+fn asked_discord(id: u64) -> Option<serde_json::Value> {
+   discord_json(&format!("/users/{id}/profile"))
+      .and_then(|profile| profile.get("user").cloned())
+      .or_else(|| discord_json(&format!("/users/{id}")))
+}
+
+fn discord_json(path: &str) -> Option<serde_json::Value> {
+   let response = match crate::discord::send("GET", path, Vec::new(), Vec::new()) {
+      Ok(response) => response,
+      Err(err) => {
+         log::info!("people: {path}: {err}");
+         return None;
+      },
+   };
+   if !(200..300).contains(&response.status) {
+      log::info!("people: {path}: status {}", response.status);
+      return None;
+   }
+   serde_json::from_slice(&response.body).ok()
+}
+
 fn text(value: &serde_json::Value, key: &str) -> Option<String> {
    value
       .get(key)?
@@ -172,7 +193,9 @@ fn text(value: &serde_json::Value, key: &str) -> Option<String> {
 fn look_up(table: Table, id: u64) -> Option<Found> {
    match table {
       Table::User => {
-         let user = row("users", "=", format!("{id:020}"))?;
+         let user = row("users", "=", format!("{id:020}"))
+            .filter(|user| text(user, "avatar").is_some())
+            .or_else(|| asked_discord(id))?;
          let handle = text(&user, "username");
          let avatar = text(&user, "avatar")
             .map(|hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=64"));
