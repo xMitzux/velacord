@@ -1987,9 +1987,14 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
    match crate::located::get("gpui::window_validation", || {
       phoenix_sigs::locate::gpui::window_validation(ix)
    }) {
-      Ok(offset) => {
-         WINDOW_VAL_OFFSET.store(offset, Ordering::Release);
-         log::info!("desktop redraw: window validation +{offset:#x}");
+      Ok(found) => {
+         crate::os::FORCE_UPDATE_MESSAGE.store(found.message, Ordering::Release);
+         WINDOW_VAL_OFFSET.store(found.offset, Ordering::Release);
+         log::info!(
+            "desktop redraw: window validation +{:#x}, message {:#x}",
+            found.offset,
+            found.message
+         );
       },
       Err(err) => log::warn!("desktop redraw: {err}, forced redraws do nothing"),
    }

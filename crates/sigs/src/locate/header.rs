@@ -29,6 +29,7 @@ use crate::{
 const HEADER_APP_TAG: &[u8] = b"\x0fheader-app-tag-\xc0\x00";
 pub const MAX_HEADER_BUILDERS: usize = 3;
 const NODE_SVG: &[u8] = b"features_ui/partner.svg";
+const ROW_AVATAR: &[u8] = b"compact-avatar";
 const ID_REACH: usize = 8;
 const PUSH_REACH: usize = 24;
 
@@ -85,6 +86,9 @@ fn badges(ix: &Index<'_>, builders: &[usize], child_node: usize) -> Option<Badge
       .collect::<Vec<_>>();
    callers.sort_unstable();
    callers.dedup();
+   if callers.is_empty() {
+      return row_badges(ix, child_node);
+   }
    let mut callees = ix
       .func(*callers.first()?)
       .ok()?
@@ -106,6 +110,19 @@ fn badges(ix: &Index<'_>, builders: &[usize], child_node: usize) -> Option<Badge
          from.dedup();
          (from == callers).then(|| badge_fields(ix, callee, &func.flat_steps(), child_node))?
       })
+      .collect::<Vec<_>>();
+   only(found, "header badges").ok()
+}
+
+fn row_badges(ix: &Index<'_>, child_node: usize) -> Option<Badges> {
+   let rows = ix.literal(ROW_AVATAR).iter().map(|func| func.start).collect::<Vec<_>>();
+   let found = ix
+      .func(child_node)
+      .ok()?
+      .flat_callers()
+      .iter()
+      .filter(|func| func.flat_callers().iter().any(|caller| rows.contains(&caller.start)))
+      .filter_map(|func| badge_fields(ix, func.start, &func.flat_steps(), child_node))
       .collect::<Vec<_>>();
    only(found, "header badges").ok()
 }
@@ -1238,7 +1255,7 @@ fn picks_style(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(usize, usiz
          let call = window
             .iter()
             .position(|step| matches!(step.op, Op::Call(_)))?;
-         let moved = window[..call].iter().any(|step| {
+         let moved = reg == arg1 || window[..call].iter().any(|step| {
             step.op
                == Op::Move {
                   dst: arg1,

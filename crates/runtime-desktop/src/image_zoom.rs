@@ -44,9 +44,6 @@ use crate::{
 
 type ViewFn = unsafe extern "C" fn(*mut u8, *mut u8, *const f32, usize, usize, usize, usize, usize) -> *mut u8;
 
-const ITEMS: usize = 67 * 8;
-const COUNT: usize = 68 * 8;
-const ITEM_BYTES: usize = 760;
 const ITEM_URL: usize = 64;
 const BUTTON: usize = 0x10;
 const LEFT: u8 = 2;
@@ -146,12 +143,12 @@ unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
 
 unsafe fn shown_url(viewer: usize, fields: &ImageViewer) -> Option<String> {
    let index: usize = unsafe { read(viewer, fields.index) };
-   let count: usize = unsafe { read(viewer, COUNT) };
-   let items: usize = unsafe { read(viewer, ITEMS) };
+   let count: usize = unsafe { read(viewer, fields.count) };
+   let items: usize = unsafe { read(viewer, fields.items) };
    if items == 0 || index >= count || count > 10_000 {
       return None;
    }
-   let field = items + index * ITEM_BYTES + ITEM_URL;
+   let field = items + index * fields.stride + ITEM_URL;
    let ptr: usize = unsafe { read(field, 8) };
    let len: usize = unsafe { read(field, 16) };
    if ptr == 0 || !(8..8192).contains(&len) {

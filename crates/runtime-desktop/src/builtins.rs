@@ -47,6 +47,8 @@ use phoenix_sigs::locate::commands::{
    BuiltinTable,
    CHOICE_INTEGER,
    Callee,
+   LOOKUP_ARGS,
+   LOOKUP_EXTRA_ARGS,
    OptionLayout,
    entry,
    option,
@@ -72,6 +74,9 @@ const WORD: usize = size_of::<usize>();
 type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
 type ConvertFn = unsafe extern "C" fn(*mut u8, Word, Word, Word, Word, Word) -> *mut u8;
 type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+type LookupExtraFn =
+   unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, u8, Word, Word) -> *mut u8;
+const _: () = assert!(LOOKUP_ARGS == 7 && LOOKUP_EXTRA_ARGS == 9);
 type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
 type ExecuteFn =
    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
@@ -185,6 +190,7 @@ static IDS_FIT: AtomicU8 = AtomicU8::new(UNSURE);
 
 static COLLECT: OnceLock<CollectFn> = OnceLock::new();
 static MATCHER: OnceLock<LookupFn> = OnceLock::new();
+static MATCHER_EXTRA: OnceLock<LookupExtraFn> = OnceLock::new();
 static BY_ID: OnceLock<LookupFn> = OnceLock::new();
 static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
 static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
@@ -452,7 +458,11 @@ unsafe fn hook_runs(
    let hooked = unsafe {
       [
          hook!(image, code.collect => collect, &COLLECT),
-         hook!(image, code.matcher => matcher, &MATCHER),
+         if code.extra_args {
+            hook!(image, code.matcher => matcher_extra, &MATCHER_EXTRA)
+         } else {
+            hook!(image, code.matcher => matcher, &MATCHER)
+         },
          hook!(image, code.by_id => by_id, &BY_ID),
          hook!(image, submit => submit_detour, &SUBMIT),
          hook!(image, run.execute => execute, &EXECUTE),
@@ -1170,9 +1180,39 @@ unsafe extern "C" fn matcher(
    intl: Word,
    intl_vtable: Word,
 ) -> *mut u8 {
-   let orig = orig(&MATCHER);
+   if unsafe { take_over(out, state, text, len, intl, intl_vtable) } {
+      return out;
+   }
+   unsafe { orig(&MATCHER)(out, state, channel, text, len, intl, intl_vtable) }
+}
+
+unsafe extern "C" fn matcher_extra(
+   out: *mut u8,
+   state: Word,
+   channel: Word,
+   text: *const u8,
+   len: usize,
+   now: Word,
+   fixed: u8,
+   intl: Word,
+   intl_vtable: Word,
+) -> *mut u8 {
+   if unsafe { take_over(out, state, text, len, intl, intl_vtable) } {
+      return out;
+   }
+   unsafe { orig(&MATCHER_EXTRA)(out, state, channel, text, len, now, fixed, intl, intl_vtable) }
+}
+
+unsafe fn take_over(
+   out: *mut u8,
+   state: Word,
+   text: *const u8,
+   len: usize,
+   intl: Word,
+   intl_vtable: Word,
+) -> bool {
    if !MATCHER_TAKES_OVER {
-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
+      return false;
    }
    let typed = unsafe { text_at(text, len) };
    let found = std::panic::catch_unwind(|| {
@@ -1194,7 +1234,7 @@ unsafe extern "C" fn matcher(
       Some((located, entry, command, rest, section))
    });
    let Ok(Some((located, entry, command, rest, section))) = found else {
-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
+      return false;
    };
    let tail = located.code.command_size;
    unsafe {
@@ -1206,7 +1246,7 @@ unsafe extern "C" fn matcher(
       write_word(out, tail + 4 * WORD, rest.as_ptr() as usize);
       write_word(out, tail + 5 * WORD, rest.len());
    }
-   out
+   true
 }
 
 fn pill_value<'a, 'b>(
@@ -2175,6 +2215,7 @@ mod tests {
          takes_state:  true,
          command_size: 0x238,
          id_at:        0x190,
+         extra_args:   false,
       };
       let run = BuiltinRun {
          execute:     callee,

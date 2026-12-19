@@ -83,7 +83,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
       return Err(format!("ManaTheme TypeId not found in {global:?}"));
    }
    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
-   let sync_theme = locate_sync_theme(ix, set_global)?;
+   let sync_theme = locate_sync_theme(ix, set_global, readers)?;
    let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
    let get_mut = locate_get_mut(ix)?;
    let colors_size = decode_colors_size(ix, get_mut)?;
@@ -596,7 +596,7 @@ fn decode_drop_layout(
    Ok((theme_ref, colors_ref, colors_ref + pre_filter_rel))
 }
 
-fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
+fn locate_sync_theme(ix: &Index<'_>, set_global: usize, readers: &[usize]) -> Found<usize> {
    let func = ix.func(set_global)?;
    let shadow_loaders: Vec<usize> = ix
       .literal(b"shadow-low")
@@ -607,7 +607,19 @@ fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
    for caller in func.callers() {
       let calls = caller.calls();
       for pair in calls.windows(2) {
-         if pair[0] == set_global && shadow_loaders.binary_search(&pair[1]).is_ok() {
+         let reads_theme = || {
+            ix.func(pair[1]).is_ok_and(|next| {
+               next.calls().first().is_some_and(|&call| {
+                  readers.contains(&call)
+                     || ix
+                        .func(call)
+                        .is_ok_and(|first| first.calls().iter().any(|call| readers.contains(call)))
+               })
+            })
+         };
+         if pair[0] == set_global
+            && (shadow_loaders.binary_search(&pair[1]).is_ok() || reads_theme())
+         {
             next_callees.push(pair[1]);
          }
       }
@@ -1227,6 +1239,7 @@ fn verify_quad_layout(ix: &Index<'_>) -> Found<()> {
    let confirmed = layout_confirmed(
       ix,
       b"struct Quad {",
+      b"vs_quad",
       &[
          "order: u32",
          "border_style: u32",
@@ -1269,6 +1282,7 @@ fn shadow_layout_confirmed(ix: &Index<'_>) -> bool {
    layout_confirmed(
       ix,
       b"struct Shadow {",
+      b"vs_shadow",
       &[
          "order: u32",
          "blur_radius: f32",
@@ -1311,6 +1325,7 @@ fn shadow_layout_confirmed(ix: &Index<'_>) -> bool {
 fn layout_confirmed(
    ix: &Index<'_>,
    header: &[u8],
+   entry: &[u8],
    wgsl: &[&str],
    metal: &[&str],
    reflected: &[(&[u8], u32)],
@@ -1338,7 +1353,11 @@ fn layout_confirmed(
          .collect::<Vec<_>>();
       fields == wgsl || fields == metal
    });
-   source || reflects_layout(ix, reflected) || super::metallib::reflects(ix.image, reflected)
+   let offsets = reflected.iter().map(|&(_, offset)| offset).collect::<Vec<_>>();
+   source
+      || reflects_layout(ix, reflected)
+      || super::metallib::reflects(ix.image, reflected)
+      || super::spirv::reflects(ix.image, entry, &offsets)
 }
 
 fn reflects_layout(ix: &Index<'_>, fields: &[(&[u8], u32)]) -> bool {

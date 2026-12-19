@@ -22,7 +22,10 @@ use velacord::plugin::{
       sleep,
       velacord_version,
    },
-   json::Value,
+   json::{
+      Kind,
+      Value,
+   },
    lists::{
       Rules,
       SideList,
@@ -133,12 +136,14 @@ fn muted_until(settings: &Value) -> Option<Option<u64>> {
    if settings.get("muted").and_then(|muted| muted.boolean()) != Some(true) {
       return None;
    }
-   let ends = settings
+   let Some(end) = settings
       .get("mute_config")
       .and_then(|config| config.get("end_time"))
-      .and_then(|end| end.text())
-      .and_then(|end| iso_millis(&end));
-   Some(ends)
+      .filter(|end| end.kind() != Kind::Null)
+   else {
+      return Some(None);
+   };
+   Some(Some(iso_millis(&end.text()?)?))
 }
 
 async fn muted_servers() -> Option<BTreeMap<u64, Option<u64>>> {
@@ -248,7 +253,7 @@ struct HideMutedServers;
    settings: Options,
    tags: Hook,
    description: "Hides the servers you muted from your server list",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

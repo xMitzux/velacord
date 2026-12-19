@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "hide-muted-servers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "show-hidden-channels"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]

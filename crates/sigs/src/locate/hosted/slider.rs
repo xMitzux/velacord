@@ -7,6 +7,7 @@ use crate::{
       Native,
       Op,
       Reg,
+      Value,
       flow::{
          self,
          Val,
@@ -16,13 +17,14 @@ use crate::{
       fields,
       hosted::{
          Stored,
-         anchored_calls,
+         calls_from,
          empty_vec,
          extent,
          inlined,
          is_addr,
          slot_stores,
       },
+      selectable::holders,
    },
 };
 
@@ -61,31 +63,38 @@ pub struct StateLayout {
 pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
    let mut misses = Vec::new();
    let mut inlines = false;
-   let mut made = None;
+   let mut news = Vec::new();
    for anchor in ANCHORS {
-      match new_at(ix, anchor) {
-         Ok(Some(new)) => {
-            made = Some(new);
-            break;
-         },
-         Ok(None) => inlines = true,
+      match news_at(ix, anchor) {
+         Ok(found) if found.is_empty() => inlines = true,
+         Ok(found) => news.extend(found),
          Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
       }
    }
-   let new = match made {
-      Some(new) => new,
-      None if inlines => return Ok(None),
-      None => return Err(misses.join("; ")),
-   };
-   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
-   let built = extent(ix, new, 8)?;
-   if built > size {
-      return Err(format!(
-         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
-      ));
+   news.sort_unstable();
+   news.dedup();
+   if news.is_empty() {
+      return if inlines {
+         Ok(None)
+      } else {
+         Err(misses.join("; "))
+      };
    }
-   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
-   let (percent, no_bubble) = flags(ix, new)?;
+   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
+   let mut built = Vec::new();
+   for new in news {
+      match built_by(ix, new, size) {
+         Ok(found) => built.push(found),
+         Err(err) => misses.push(format!("{new:#x}: {err}")),
+      }
+   }
+   let [(new, marks, percent, no_bubble)] = built[..] else {
+      return Err(if built.is_empty() {
+         misses.join("; ")
+      } else {
+         format!("Slider::new matched {} times", built.len())
+      });
+   };
    let (state_new, state) = state_new(ix)?;
    Ok(Some(Slider {
       new,
@@ -99,17 +108,50 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
    }))
 }
 
-fn new_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<usize>> {
-   let (page, hit, calls) = anchored_calls(ix, anchor)?;
-   if inlined(ix, &page, hit) {
-      return Ok(None);
+fn built_by(ix: &Index<'_>, new: usize, size: usize) -> Found<(usize, usize, usize, usize)> {
+   let built = extent(ix, new, 8)?;
+   if built > size {
+      return Err(format!(
+         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
+      ));
+   }
+   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
+   let (percent, no_bubble) = flags(ix, new)?;
+   Ok((new, marks, percent, no_bubble))
+}
+
+fn news_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Vec<usize>> {
+   let hits = ix.text(anchor);
+   if hits.is_empty() {
+      return Err(format!(
+         "{} matched 0 times",
+         String::from_utf8_lossy(anchor)
+      ));
    }
    let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
-   calls
-      .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .map(|call| Some(call.callee))
-      .ok_or_else(|| format!("{page:?} doesn't make a Slider"))
+   let mut found = Vec::new();
+   let mut inline = false;
+   for hit in hits {
+      for page in ix.loaders(hit..hit + 1).iter() {
+         if inlined(ix, page, hit) {
+            inline = true;
+            continue;
+         }
+         let Ok(calls) = calls_from(ix, page, hit) else {
+            continue;
+         };
+         found.extend(
+            calls
+               .iter()
+               .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+               .map(|call| call.callee),
+         );
+      }
+   }
+   if found.is_empty() && !inline {
+      return Err("no page makes a Slider".to_owned());
+   }
+   Ok(found)
 }
 
 fn flags(ix: &Index<'_>, new: usize) -> Found<(usize, usize)> {
@@ -171,7 +213,9 @@ fn dangling(ix: &Index<'_>, new: usize) -> Found<usize> {
 }
 
 fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
-   let (Some(app), Some(value)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
+   let (Some(app), Some(value), Some(extra)) =
+      (ix.isa.slot_arg(0), ix.isa.slot_arg(1), ix.isa.slot_arg(2))
+   else {
       return Err("no cx.new argument registers".to_owned());
    };
    let mut holders = ix
@@ -200,6 +244,7 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
          let steps = func.flat_steps();
          if !fields::bumps(ix, &steps[..steps.len().min(24)], app)
             || !reads_only_value(ix, &steps, value)
+            || !untouched(ix, &steps, extra)
          {
             return None;
          }
@@ -219,6 +264,28 @@ fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
       return Err("the SliderState::new calls disagree on its layout".to_owned());
    }
    Ok((func, layout))
+}
+
+fn untouched(ix: &Index<'_>, steps: &[crate::index::Step], reg: Reg) -> bool {
+   let held = holders(ix.isa, steps, reg);
+   steps.iter().zip(held).all(|(step, mask)| {
+      let mut used = floats(ix, step)
+         .into_iter()
+         .map(|(base, _)| base)
+         .collect::<Vec<Reg>>();
+      match step.op {
+         Op::Load { base, .. } | Op::Offset { base, .. } => used.push(base),
+         Op::Store { value, base, .. } => {
+            used.push(base);
+            if let Value::Reg(value) = value {
+               used.push(value);
+            }
+         },
+         Op::Move { src, .. } => used.push(src),
+         _ => {},
+      }
+      used.iter().all(|&base| mask & 1 << base == 0)
+   })
 }
 
 fn reads_only_value(ix: &Index<'_>, steps: &[crate::index::Step], value: Reg) -> bool {

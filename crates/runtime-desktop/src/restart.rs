@@ -20,10 +20,7 @@ use phoenix_hook::{
    Inline,
    image::Image,
 };
-use phoenix_sigs::locate::{
-   WINDOWS_RESTART_SCRIPT,
-   windows_restart_script,
-};
+use phoenix_sigs::locate::windows_restart_script;
 
 const RESTART_SCRIPT: &str = r#"$oldPid = $env:ZED_RESTART_PID
 $exePath = $env:ZED_RESTART_EXECUTABLE
@@ -73,21 +70,26 @@ pub fn install(image: &Image<'static>) {
 }
 
 fn redirect_script(image: &Image<'static>) {
-   let addr = match crate::located::get("locate::windows_restart_script", || {
+   let found = match crate::located::get("locate::windows_restart_script", || {
       windows_restart_script(image)
    }) {
-      Ok(addr) => addr,
+      Ok(found) => found,
       Err(err) => {
          log::warn!("could not redirect Discord restart: {err}");
          return;
       },
    };
-   const {
-      assert!(RESTART_SCRIPT.len() <= WINDOWS_RESTART_SCRIPT.len());
+   let ours = found.vars.named(RESTART_SCRIPT);
+   if ours.len() > found.len {
+      log::warn!(
+         "could not redirect Discord restart: its script is only {} bytes",
+         found.len
+      );
+      return;
    }
-   let mut script = [b' '; WINDOWS_RESTART_SCRIPT.len()];
-   script[..RESTART_SCRIPT.len()].copy_from_slice(RESTART_SCRIPT.as_bytes());
-   if let Err(err) = unsafe { image.write_code(addr, &script) } {
+   let mut script = vec![b' '; found.len];
+   script[..ours.len()].copy_from_slice(ours.as_bytes());
+   if let Err(err) = unsafe { image.write_code(found.at, &script) } {
       log::warn!("could not redirect Discord restart: {err}");
    }
 }

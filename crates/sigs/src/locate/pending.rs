@@ -18,7 +18,7 @@ const REFUSED: &[u8] = b"a pending message edit or delete was refused";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingDelete {
    pub record:    usize,
-   pub remove:    usize,
+   pub remove:    Option<usize>,
    pub announced: Option<Announced>,
 }
 
@@ -120,10 +120,28 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
          .collect::<Vec<_>>();
       copies.sort_unstable_by_key(|&(remove, announced)| (remove, announced.remove));
       copies.dedup();
+      if copies.is_empty() {
+         let mut inlined = steps
+            .iter()
+            .copied()
+            .filter(|step| messages.contains(step) && !replayed.contains(step))
+            .filter_map(|step| ix.func(step).ok())
+            .filter_map(|func| inlined_removal(ix, &func, &replayed))
+            .collect::<Vec<_>>();
+         inlined.sort_unstable_by_key(|announced| announced.remove);
+         inlined.dedup();
+         let announced = crate::one("pending delete announced removal", &inlined)
+            .map_err(|err| format!("pending delete removal copy matched 0 times; {err}"))?;
+         return Ok(PendingDelete {
+            record: record.start,
+            remove: None,
+            announced: Some(announced),
+         });
+      }
       let (remove, announced) = crate::one("pending delete removal copy", &copies)?;
       return Ok(PendingDelete {
          record: record.start,
-         remove,
+         remove: Some(remove),
          announced: Some(announced),
       });
    }
@@ -135,8 +153,46 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
    };
    Ok(PendingDelete {
       record: record.start,
-      remove,
+      remove: Some(remove),
       announced: None,
+   })
+}
+
+fn inlined_removal(
+   ix: &Index<'_>,
+   outer: &Func<'_>,
+   replayed: &[usize],
+) -> Option<Announced> {
+   const MOST_SIZE: usize = 0x200;
+   if outer.size() > MOST_SIZE {
+      return None;
+   }
+   let mut steps = outer.steps();
+   let end = steps.iter().position(|step| step.op == Op::Ret)?;
+   steps.truncate(end);
+   let calls = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(callee) => Some((at, callee)),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let inlined = calls.iter().all(|(_, callee)| replayed.contains(callee));
+   let [.., (before, _), _] = calls[..] else {
+      return None;
+   };
+   if !inlined || calls.len() < 3 {
+      return None;
+   }
+   let (same, rest) = steps.split_at(before + 1);
+   notified(ix, same, rest).map(|found| {
+      Announced {
+         remove: outer.start,
+         ..found
+      }
    })
 }
 
@@ -176,6 +232,23 @@ fn announced(ix: &Index<'_>, remove: &Func<'_>, outer: &Func<'_>) -> Option<Anno
    if calls(same) < 2 || !leaves(&inner[shared..]) {
       return None;
    }
+   notified(ix, same, rest).map(|found| {
+      Announced {
+         remove: outer.start,
+         ..found
+      }
+   })
+}
+
+fn notified(ix: &Index<'_>, same: &[Step], rest: &[Step]) -> Option<Announced> {
+   let leaves = |steps: &[Step]| {
+      !steps.iter().any(|step| {
+         matches!(
+            step.op,
+            Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Store { .. } | Op::StorePair { .. }
+         )
+      })
+   };
    let call = rest
       .iter()
       .position(|step| matches!(step.op, Op::Call(_)))?;
@@ -222,7 +295,7 @@ fn announced(ix: &Index<'_>, remove: &Func<'_>, outer: &Func<'_>) -> Option<Anno
       .chain(&rest[..call])
       .any(|step| step.writes & (1 << saved.1) != 0);
    (holder && kept && passed == Some((base, offset))).then_some(Announced {
-      remove: outer.start,
+      remove: 0,
       notify,
       event: value,
    })

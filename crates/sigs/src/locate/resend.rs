@@ -7,6 +7,7 @@ use crate::{
       Index,
       Isa,
       Op,
+      flow,
    },
 };
 
@@ -17,11 +18,13 @@ const MOST_VOICE: usize = 0x300;
 const MOST_PRESENCE: usize = 0x400;
 const LEAST_STATE: isize = 0x100;
 const MOST_STATE: isize = 0x10_0000;
+const HANDLE_ARGS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Resend {
    pub voice:         usize,
    pub voice_state:   usize,
+   pub voice_handle:  usize,
    pub presence:      usize,
    pub presence_drop: usize,
 }
@@ -31,17 +34,18 @@ pub fn resend(ix: &Index<'_>) -> Found<Resend> {
       return Err("state resends are only located in x86-64 builds".to_owned());
    }
    let send = ix.literal(GATEWAY_SEND).one("gateway command send")?;
-   let (voice, voice_state) = voice(ix, &send)?;
+   let (voice, voice_state, voice_handle) = voice(ix, &send)?;
    let (presence, presence_drop) = presence(ix, &send)?;
    Ok(Resend {
       voice,
       voice_state,
+      voice_handle,
       presence,
       presence_drop,
    })
 }
 
-fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
+fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize, usize)> {
    let join = ix.literal(JOIN_SKIPPED).one("voice join send")?;
    if !join.calls().contains(&send.start) {
       return Err("the voice join does not send a gateway command".to_owned());
@@ -64,9 +68,40 @@ fn voice(ix: &Index<'_>, send: &Func<'_>) -> Found<(usize, usize)> {
       .collect::<BTreeSet<_>>()
       .into_iter()
       .collect::<Vec<_>>();
-   let start = crate::one("voice state resend", &found)?;
-   let func = ix.func(start)?;
-   Ok((start, state_offset(&func)?))
+   let mut missed = None;
+   let mut resends = Vec::new();
+   for start in found {
+      let checked = ix
+         .func(start)
+         .and_then(|func| Ok((start, state_offset(&func)?, handle_arg(ix, &func)?)));
+      match checked {
+         Ok(resend) => resends.push(resend),
+         Err(err) => drop(missed.get_or_insert(err)),
+      }
+   }
+   match resends[..] {
+      [one] => Ok(one),
+      [] => Err(missed.unwrap_or_else(|| "voice state resend matched 0 times".to_owned())),
+      _ => Err(format!("voice state resend matched {} times", resends.len())),
+   }
+}
+
+fn handle_arg(ix: &Index<'_>, func: &Func<'_>) -> Found<usize> {
+   let mut written = 0_u32;
+   let mut read = BTreeSet::new();
+   for step in func.steps() {
+      if flow::calls(&step) {
+         break;
+      }
+      if let Op::Move { src, .. } = step.op
+         && written & (1 << src) == 0
+         && let Some(arg) = (0..HANDLE_ARGS).find(|&arg| ix.isa.arg(arg) == Some(src))
+      {
+         read.insert(arg);
+      }
+      written |= step.writes;
+   }
+   crate::one("voice state resend handle", &read.into_iter().collect::<Vec<_>>())
 }
 
 fn locked_states(func: &Func<'_>) -> BTreeSet<isize> {

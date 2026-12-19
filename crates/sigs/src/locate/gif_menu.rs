@@ -141,20 +141,17 @@ fn stores_into(steps: &[Step], regs: &[Regs], range: Range<usize>, base: isize) 
 
 pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
    let [out, first, second, _] = args(ix)?;
-   let (id, build) = loaded_once(ix, COPY_LINK, "GIF picker menu builder").or_else(|_| {
-      let full = ix.literal(COPY_LINK).and(&ix.literal(FAVORITE));
-      let build = full.one("GIF picker menu builder")?.start;
-      ix.text(COPY_LINK)
-         .into_iter()
-         .find(|&hit| {
-            ix.loads_of(hit..hit + 1)
-               .into_iter()
-               .any(|(site, _)| ix.function(site).is_some_and(|func| func.start == build))
-         })
-         .map(|id| (id, build))
-         .ok_or_else(|| "GIF picker menu builder loads no Copy Link id".to_owned())
-   })?;
-   let steps = seeded_steps(ix, ix.func(build)?.flat_steps(), &[(out, 0)]);
+   let (id, build, items) = loaded_once(ix, COPY_LINK, "GIF picker menu builder")
+      .map(|(id, build)| (id, build, build))
+      .or_else(|_| {
+         let full = ix.literal(COPY_LINK).and(&ix.literal(FAVORITE));
+         let build = full.one("GIF picker menu builder")?.start;
+         copy_link_id(ix, build).map(|id| (id, build, build))
+      })
+      .or_else(|full: String| {
+         outlined_items(ix).map_err(|outlined| format!("{full}; {outlined}"))
+      })?;
+   let steps = seeded_steps(ix, ix.func(items)?.flat_steps(), &[(out, 0)]);
    let regs = regs_of(ix, &steps);
    let calls = calls(&steps);
    let id_len = u64::try_from(COPY_LINK.len()).map_err(|err| err.to_string())?;
@@ -219,6 +216,38 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
       item_size,
       menu_size,
    })
+}
+
+fn copy_link_id(ix: &Index<'_>, func: usize) -> Found<usize> {
+   ix.text(COPY_LINK)
+      .into_iter()
+      .find(|&hit| {
+         ix.loads_of(hit..hit + 1)
+            .into_iter()
+            .any(|(site, _)| ix.function(site).is_some_and(|loader| loader.start == func))
+      })
+      .ok_or_else(|| "GIF picker menu builder loads no Copy Link id".to_owned())
+}
+
+fn outlined_items(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
+   let builders = ix
+      .literal(FAVORITE)
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
+   let mut found = Vec::new();
+   for helper in ix.literal(COPY_LINK).iter() {
+      let callers = helper.callers();
+      if let Ok(caller) = callers.one("") {
+         if builders.contains(&caller.start) {
+            found.push((caller.start, helper.start));
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   let (build, items) = one("GIF picker menu builder with outlined items", &found)?;
+   Ok((copy_link_id(ix, items)?, build, items))
 }
 
 fn setter(ix: &Index<'_>, wrapper: usize) -> Found<(usize, usize, usize)> {

@@ -290,21 +290,24 @@ fn always_skip(ix: &Index<'_>, guard: &Step) -> Found<CodePatch> {
 
 fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
    let list = label.callers().one("profile roles list")?;
-   let section = list.callers().one("profile roles section")?;
    let mut found = Vec::new();
-   for caller in section.callers().iter() {
-      let steps = caller.flat_steps();
-      let mut helper = None;
-      for (at, step) in steps.iter().enumerate() {
-         let Op::Call(target) = step.op else {
-            continue;
-         };
-         if target == section.start {
-            if let Some((from, shown)) = helper.take() {
-               found.push((shown, no_toggle(ix, &steps[from..at])));
+   for section in list.callers().iter() {
+      for caller in section.callers().iter() {
+         let steps = caller.flat_steps();
+         let mut helper = None;
+         for (at, step) in steps.iter().enumerate() {
+            let Op::Call(target) = step.op else {
+               continue;
+            };
+            if target == section.start {
+               if let Some((from, shown)) = helper.take() {
+                  found.push((shown, no_toggle(ix, &steps[from..at])));
+               }
+            } else if let Some(shown) =
+               ix.function(target).and_then(|func| shown_roles(ix, &func))
+            {
+               helper = Some((at, shown));
             }
-         } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func)) {
-            helper = Some((at, shown));
          }
       }
    }

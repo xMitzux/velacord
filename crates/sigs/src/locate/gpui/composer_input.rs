@@ -412,29 +412,40 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<us
       {
          return false;
       }
-      let reloaded = match step.op {
-         Op::Offset { base: pane, .. } => {
-            body[at.saturating_sub(3)..at]
-               .iter()
-               .rev()
-               .find(|s| s.writes & (1 << pane) != 0)
-               .and_then(|s| {
-                  match s.op {
-                     Op::Load {
-                        reg,
-                        base,
-                        offset: slot,
-                        size: 8,
-                     } if reg == pane
-                        && (slots.contains(&(base, slot)) || still_pane((base, slot), at)) =>
-                     {
-                        Some(Expr::Arg(pane).offset(offset))
-                     },
-                     _ => None,
-                  }
-               })
-         },
+      let pane_load = |s: &Step| match s.op {
+         Op::Load {
+            reg,
+            base,
+            offset: slot,
+            size: 8,
+         } if slots.contains(&(base, slot)) || still_pane((base, slot), at) => Some(reg),
          _ => None,
+      };
+      let reloaded = match step.op {
+         Op::Offset { base: pane, .. } => body[at.saturating_sub(3)..at]
+            .iter()
+            .rev()
+            .find(|s| s.writes & (1 << pane) != 0)
+            .and_then(pane_load)
+            .filter(|&reg| reg == pane)
+            .map(|reg| Expr::Arg(reg).offset(offset))
+            .into_iter()
+            .collect::<Vec<_>>(),
+         Op::Imm { .. } => {
+            let mut written = 0_u32;
+            let mut found = Vec::new();
+            for s in body[..at].iter().rev() {
+               if let Some(reg) = pane_load(s)
+                  && written & (1 << reg) == 0
+                  && ix.isa.caller_saved() & (1 << reg) == 0
+               {
+                  found.push(Expr::Arg(reg).offset(offset));
+               }
+               written |= s.writes;
+            }
+            found
+         },
+         _ => Vec::new(),
       };
       let mut clone = None;
       let mut read = None;
@@ -452,7 +463,7 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<us
                && argument(ix, regs, 0) == out
             {
                read = Some(target);
-            } else if saved.contains(&regs.get(pane)) || reloaded.as_ref() == Some(&regs.get(pane))
+            } else if saved.contains(&regs.get(pane)) || reloaded.contains(&regs.get(pane))
             {
                clone = Some(regs.get(slot));
             }

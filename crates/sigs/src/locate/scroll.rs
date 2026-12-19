@@ -31,6 +31,8 @@ const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
 
 const BORROW_REACH: usize = 8;
 
+const CLAIM_REACH: usize = 16;
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ScrollHandle {
    pub new:           usize,
@@ -144,20 +146,38 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
       })
       .collect::<Vec<_>>();
    let (handle_at, handle, tracked, borrow) = loads.iter().find_map(|&(at, reg, offset)| {
-      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + BORROW_REACH)], reg)
-         .map(|flag| (at, reg, offset, flag))
+      borrows_mut(&steps[at + 1..], reg).map(|flag| (at, reg, offset, flag))
    })?;
    let scroll_offset = loads
       .iter()
       .find(|&&(at, _, offset)| at < handle_at && offset != tracked)?
       .2;
-   let writes = biased_writes(ix, &steps[handle_at..], handle);
-   let sized = |size: usize| {
-      let found = writes
+   let mut writes = biased_writes(ix, &steps[handle_at..], handle);
+   let paired = writes
+      .iter()
+      .filter(|low| {
+         low.size == 4
+            && low.vector
+            && writes
+               .iter()
+               .any(|high| high.at == low.at + 4 && high.size == 4 && high.vector)
+      })
+      .map(|low| {
+         Write {
+            at:     low.at,
+            size:   8,
+            vector: true,
+         }
+      })
+      .collect::<Vec<Write>>();
+   writes.extend(paired);
+   let sized = |size: usize, vector: bool| {
+      let mut found = writes
          .iter()
-         .filter(|&&(at, len)| len == size && at != borrow)
-         .map(|&(at, _)| at)
+         .filter(|write| write.size == size && write.at != borrow && (write.vector || !vector))
+         .map(|write| write.at)
          .collect::<Vec<isize>>();
+      found.dedup();
       match found[..] {
          [only] => usize::try_from(only).ok(),
          _ => None,
@@ -167,57 +187,99 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
       tracked:       usize::try_from(tracked).ok()?,
       scroll_offset: usize::try_from(scroll_offset).ok()?,
       borrow:        usize::try_from(borrow).ok()?,
-      bounds:        sized(16)?,
-      max_offset:    sized(8)?,
+      bounds:        sized(16, false)?,
+      max_offset:    sized(8, true)?,
    })
 }
 
 fn borrows_mut(steps: &[Step], reg: Reg) -> Option<isize> {
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::CmpMem {
-         base,
-         offset,
-         size: 8,
-         value: 0,
-      } = step.op
-      else {
-         return None;
-      };
-      (base == reg
-         && steps[at + 1..].iter().any(|next| {
-            next.op
-               == Op::Store {
-                  value: Value::Imm(u64::MAX),
-                  base: reg,
-                  offset,
-                  size: 8,
-               }
-         }))
-      .then_some(offset)
-   })
+   steps
+      .iter()
+      .take(BORROW_REACH)
+      .enumerate()
+      .find_map(|(at, step)| {
+         let Op::CmpMem {
+            base,
+            offset,
+            size: 8,
+            value: 0,
+         } = step.op
+         else {
+            return None;
+         };
+         (base == reg
+            && steps[at + 1..].iter().take(CLAIM_REACH).any(|next| {
+               next.op
+                  == Op::Store {
+                     value: Value::Imm(u64::MAX),
+                     base: reg,
+                     offset,
+                     size: 8,
+                  }
+            }))
+         .then_some(offset)
+      })
 }
 
-fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize)> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Write {
+   at:     isize,
+   size:   usize,
+   vector: bool,
+}
+
+fn from_vector(ix: &Index<'_>, step: &Step) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      OpKind,
+   };
+   ix.image
+      .read(step.at, usize::from(step.len))
+      .is_some_and(|code| {
+         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+         (0..insn.op_count())
+            .any(|op| insn.op_kind(op) == OpKind::Register && insn.op_register(op).is_xmm())
+      })
+}
+
+fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<Write> {
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
    let mut half = None;
    for step in steps {
+      let vector = from_vector(ix, step);
       let here = accesses(ix, step)
          .into_iter()
          .filter_map(|access| {
             let at = bias.get(&access.base)?;
-            access.write.then_some((at + access.offset, access.size))
+            access.write.then_some(Write {
+               at: at + access.offset,
+               size: access.size,
+               vector,
+            })
          })
-         .collect::<Vec<(isize, usize)>>();
+         .collect::<Vec<Write>>();
       match (half, &here[..]) {
-         (Some(low), &[(high, 8)]) if high == low + 8 => {
+         (
+            Some(low),
+            &[
+               Write {
+                  at: high, size: 8, ..
+               },
+            ],
+         ) if high == low + 8 => {
             writes.pop();
-            writes.push((low, 16));
+            writes.push(Write {
+               at: low,
+               size: 16,
+               vector,
+            });
             half = None;
          },
-         (_, &[(at, 8)]) => {
-            writes.push((at, 8));
+         (_, &[Write { at, size: 8, .. }]) => {
+            writes.extend(here);
             half = Some(at);
          },
          _ => {
@@ -230,7 +292,7 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
             reg,
             base: from,
             offset,
-         } if reg != from => {
+         } => {
             if let Some(&at) = bias.get(&from) {
                bias.insert(reg, at + offset);
             }
@@ -309,11 +371,12 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
    {
       return None;
    }
-   let floats = biased_writes(ix, tail, cell)
+   let mut floats = biased_writes(ix, tail, cell)
       .into_iter()
-      .filter(|&(at, size)| size == 4 && at != borrow)
-      .map(|(at, _)| at)
+      .filter(|write| write.size == 4 && write.at != borrow)
+      .map(|write| write.at)
       .collect::<Vec<isize>>();
+   floats.dedup();
    let [x, y] = floats[..] else {
       return None;
    };
@@ -336,17 +399,37 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
          if reads_args(ix, &steps) {
             return false;
          }
-         let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));
-         stores(|op, field| {
-            matches!(op, Op::Store { value: Value::Reg(_), offset, size: 8, .. } if *offset == field)
-         }) && stores(|op, _| {
-            matches!(op, Op::Store { value: Value::Imm(1), offset: 0, size: 8, .. })
-         })
+         stores_rc(ix, &steps, offset)
       })
       .iter()
       .map(|func| func.start)
       .collect::<Vec<usize>>();
    crate::one("ScrollHandle::new", &found)
+}
+
+fn stores_rc(ix: &Index<'_>, steps: &[Step], field: isize) -> bool {
+   let ret = ix.isa.ret();
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| matches!(step.op, Op::Call(_)))
+      .any(|(at, _)| {
+         let tail = &steps[at + 1..];
+         let held = holders(ix.isa, tail, ret);
+         let marks = |want: &dyn Fn(&Op, u32) -> bool| {
+            tail
+               .iter()
+               .zip(&held)
+               .any(|(step, &mask)| want(&step.op, mask))
+         };
+         marks(&|op, mask| {
+            matches!(*op, Op::Store { value: Value::Imm(1), base, offset: 0, size: 8 }
+               if mask & 1 << base != 0)
+         }) && marks(&|op, mask| {
+            matches!(*op, Op::Store { value: Value::Reg(value), offset, size: 8, .. }
+               if offset == field && mask & 1 << value != 0)
+         })
+      })
 }
 
 fn reads_args(ix: &Index<'_>, steps: &[Step]) -> bool {

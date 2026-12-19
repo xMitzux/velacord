@@ -63,6 +63,26 @@ type RenderFn = unsafe extern "C" fn(
    u8,
    usize,
 ) -> usize;
+type RenderExtraFn = unsafe extern "C" fn(
+   usize,
+   usize,
+   *const u8,
+   f32,
+   f32,
+   f32,
+   usize,
+   u8,
+   u8,
+   u8,
+   u8,
+   u8,
+   u8,
+   usize,
+   usize,
+   u8,
+   u8,
+   usize,
+) -> usize;
 type ClickFn = unsafe extern "C" fn(usize, u8, *const usize) -> usize;
 type CapturedClickFn = unsafe extern "C" fn(usize, *const usize) -> usize;
 type VideoRenderFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
@@ -84,6 +104,7 @@ static ORIGINAL: OnceLock<BuildFn> = OnceLock::new();
 static ACCESSORY: OnceLock<AccessoryFn> = OnceLock::new();
 static ANIMATED: OnceLock<AnimatedFn> = OnceLock::new();
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
+static RENDER_EXTRA: OnceLock<RenderExtraFn> = OnceLock::new();
 static CLICK: OnceLock<ClickFn> = OnceLock::new();
 static CAPTURED_CLICK: OnceLock<CapturedClickFn> = OnceLock::new();
 static VIDEO_RENDER: OnceLock<VideoRenderFn> = OnceLock::new();
@@ -125,7 +146,18 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let _ = FOUND.set(found);
-   if let Some(orig) = unsafe {
+   if found.render_extra {
+      if let Some(orig) = unsafe {
+         crate::hook_sret(
+            image,
+            found.render,
+            render_extra as *const () as usize,
+            "favorite media render",
+         )
+      } {
+         let _ = RENDER_EXTRA.set(orig);
+      }
+   } else if let Some(orig) = unsafe {
       crate::hook_sret(
          image,
          found.render,
@@ -240,7 +272,7 @@ pub fn ready() -> bool {
    ORIGINAL.get().is_some()
       && ANIMATED.get().is_some()
       && ACCESSORY.get().is_some()
-      && RENDER.get().is_some()
+      && (RENDER.get().is_some() || RENDER_EXTRA.get().is_some())
       && (CLICK.get().is_some() || CAPTURED_CLICK.get().is_some())
 }
 
@@ -596,6 +628,56 @@ extern "C" fn render(
    a16: u8,
    context: usize,
 ) -> usize {
+   let (play, outer) = enter_render(index, item, width, height, play, context);
+   let result = unsafe {
+      RENDER.wait()(
+         message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
+         a16, context,
+      )
+   };
+   RENDERING_MEDIA.set(outer);
+   result
+}
+
+extern "C" fn render_extra(
+   message: usize,
+   index: usize,
+   item: *const u8,
+   width: f32,
+   height: f32,
+   scale: f32,
+   a7: usize,
+   a8: u8,
+   a9: u8,
+   a10: u8,
+   a11: u8,
+   a12: u8,
+   play: u8,
+   a14: usize,
+   a15: usize,
+   a16: u8,
+   a17: u8,
+   context: usize,
+) -> usize {
+   let (play, outer) = enter_render(index, item, width, height, play, context);
+   let result = unsafe {
+      RENDER_EXTRA.wait()(
+         message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
+         a16, a17, context,
+      )
+   };
+   RENDERING_MEDIA.set(outer);
+   result
+}
+
+fn enter_render(
+   index: usize,
+   item: *const u8,
+   width: f32,
+   height: f32,
+   play: u8,
+   context: usize,
+) -> (u8, Option<Media>) {
    let play = if play == 0
       && !item.is_null()
       && ENABLED.load(Ordering::Acquire)
@@ -612,15 +694,7 @@ extern "C" fn render(
       width,
       height,
    };
-   let outer = RENDERING_MEDIA.replace(Some(media));
-   let result = unsafe {
-      RENDER.wait()(
-         message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
-         a16, context,
-      )
-   };
-   RENDERING_MEDIA.set(outer);
-   result
+   (play, RENDERING_MEDIA.replace(Some(media)))
 }
 
 unsafe fn star_layer(

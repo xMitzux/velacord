@@ -23,7 +23,7 @@ const BORDER: usize = 112;
 const BRAND: u32 = 0xFF58_65F2;
 const SAME: f32 = 0.002;
 const TITLE_BAR: f32 = 0.1;
-const STAGE: [f32; 2] = [0.4, 0.25];
+const STAGE: [f32; 2] = [0.4, 0.15];
 const MOST_OF: [f32; 2] = [0.6, 0.3];
 const HOVER: [f32; 2] = [0.35, 0.8];
 const SHADOW_SHIFT: f32 = 6.0;
@@ -506,6 +506,19 @@ mod tests {
          quad(WHOLE, own),
          quad([300.0, 32.0, 700.0, 768.0], black),
          quad(INSIDE, black),
+      ]);
+      let expected = [own, argb_to_hsla(LOOK.call), black];
+      assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
+   }
+
+   #[test]
+   fn the_short_call_area_of_a_dm_gets_the_call_color() {
+      let black = [0.0, 0.0, 0.0, 1.0];
+      let own = argb_to_hsla(0xFF00_0001);
+      let colors = filled(&[
+         quad(WHOLE, own),
+         quad([320.0, 48.0, 680.0, 170.0], black),
+         quad([320.0, 48.0, 680.0, 90.0], black),
       ]);
       let expected = [own, argb_to_hsla(LOOK.call), black];
       assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");

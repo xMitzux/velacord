@@ -19,6 +19,7 @@ use crate::{
 const ITEM: &[u8] = b"user-volume";
 const TOP: f64 = 200.0;
 const CURVE: f64 = 2.8;
+const ENTRY_FIELD: u64 = 0x40;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VoiceVolume {
@@ -268,7 +269,7 @@ fn change_at(code: &[Instruction], keep: usize, win64: bool) -> Option<(Register
 }
 
 fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
-   const MOST: usize = 0x40;
+   const MOST: usize = 0x80;
    let func = ix.function(wrapper)?;
    func.calls().into_iter().find_map(|inner| {
       let hop = decode(ix, inner, inner + 0x20);
@@ -283,8 +284,10 @@ fn reader(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
       let code = &getter[..end];
       let reads = code.iter().any(|insn| {
          insn.mnemonic() == Mnemonic::Movss
+            && insn.op1_kind() == OpKind::Memory
             && insn.memory_base() == Register::RAX
-            && insn.memory_displacement64() == 8
+            && insn.memory_index() == Register::None
+            && (8..=ENTRY_FIELD).contains(&insn.memory_displacement64())
       });
       let unset = code.iter().any(|insn| constant(ix, insn, Mnemonic::Movss).is_some());
       (reads && unset).then_some(target)

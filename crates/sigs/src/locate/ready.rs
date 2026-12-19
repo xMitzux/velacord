@@ -3,6 +3,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Reg,
       Value,
@@ -11,6 +12,8 @@ use crate::{
 };
 
 const HEAD: usize = 48;
+const TEXT_CAPS: [u64; 2] = [0x20_0000, 0x20_0001];
+const CAP_REACH: usize = 4;
 
 pub fn ready_parse<'ix>(ix: &'ix Index<'ix>, ready: usize) -> Found<Func<'ix>> {
    let first = *ix
@@ -47,6 +50,45 @@ pub struct ReadySource {
 pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
    let found = fed_sites(ix, text)?;
    let (handler, text) = crate::only(found, "READY text source")?;
+   Ok(ReadySource { handler, text })
+}
+
+pub fn source(ix: &Index<'_>, ready: usize) -> Found<ReadySource> {
+   ready_parse(ix, ready)
+      .and_then(|parse| ready_source(ix, ready_text(ix, &parse)?))
+      .or_else(|err| capped_source(ix, ready).map_err(|other| format!("{err}; {other}")))
+}
+
+fn capped_source(ix: &Index<'_>, ready: usize) -> Found<ReadySource> {
+   let length = match ix.isa {
+      Isa::Aarch64 | Isa::Thumb2 => 1,
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => 2,
+   };
+   let first = *ix
+      .func(ready)?
+      .calls()
+      .first()
+      .ok_or_else(|| format!("READY handler at {ready:#x} makes no call"))?;
+   let mut found = Vec::new();
+   for feeder in ix.func(first)?.callers() {
+      for handler in feeder.callers() {
+         let steps = handler.steps();
+         for (at, step) in steps.iter().enumerate() {
+            let Op::Call(text) = step.op else {
+               continue;
+            };
+            let capped = steps[at + 1..]
+               .iter()
+               .take(CAP_REACH)
+               .any(|next| matches!(next.op, Op::Cmp { reg, value } if reg == length && TEXT_CAPS.contains(&value)));
+            if capped {
+               found.push((handler.start, text));
+            }
+         }
+      }
+   }
+   let (handler, text) = crate::only(found, "READY text size check")?;
    Ok(ReadySource { handler, text })
 }
 

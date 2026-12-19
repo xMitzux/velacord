@@ -27,6 +27,7 @@ const ONES: u64 = 0x3F80_0000_3F80_0000;
 const CONSTRUCTOR_MOST: usize = 0x400;
 const GETTER_MOST: usize = 0x20;
 const TLS_SLOTS: u64 = 0x58;
+pub const PRESETS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EffectedLayout {
@@ -48,11 +49,19 @@ pub enum Scope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Preset {
+   pub at:    usize,
+   pub size:  usize,
+   pub value: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Blur {
    pub into_any:    usize,
    pub constructor: usize,
    pub scope:       Scope,
    pub layout:      EffectedLayout,
+   pub presets:     [Option<Preset>; PRESETS],
 }
 
 pub fn blur(ix: &Index<'_>) -> Found<Blur> {
@@ -61,13 +70,38 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
    };
    let arg0 = if win64 { Register::RCX } else { Register::RDI };
    let name = crate::one("Effected type name", &ix.text(TYPE_NAME))?;
-   let panic = ix
-      .loaders(name..name + 1)
-      .one("Effected type name user")?;
-   let request_layout = panic
-      .callers()
-      .one("Drawable<Effected>::request_layout")?;
-   let vtable = vtable(ix, request_layout.start, name)?;
+   let users = ix.loaders(name..name + 1);
+   if users.is_empty() {
+      return Err("Effected type name user matched 0 times".to_owned());
+   }
+   let mut tables = Vec::new();
+   let mut missed = None;
+   for user in users.iter() {
+      match user
+         .callers()
+         .one("Drawable<Effected>::request_layout")
+         .and_then(|request_layout| vtable(ix, request_layout.start, name))
+      {
+         Ok(table) => tables.push(table),
+         Err(err) => missed = Some(err),
+      }
+   }
+   tables.sort_unstable();
+   tables.dedup();
+   let vtable = match tables[..] {
+      [table] => table,
+      [] => {
+         return Err(
+            missed.unwrap_or_else(|| "Drawable<Effected> vtable matched 0 times".to_owned()),
+         );
+      },
+      _ => {
+         return Err(format!(
+            "Drawable<Effected> vtable matched {} times",
+            tables.len()
+         ));
+      },
+   };
    let into_any = into_any(ix, vtable)?;
    let size = moved_size(ix, into_any)?;
 
@@ -105,26 +139,36 @@ pub fn blur(ix: &Index<'_>) -> Found<Blur> {
          Err(err) => last_err = Some(err),
       }
    }
-   let Some(&(constructor, (shape, scope))) = shapes.first() else {
+   let Some((constructor, (shape, scope, presets))) = shapes.first() else {
       return Err(format!(
          "no Effected constructor calls {into_any:#x} ({})",
          last_err.unwrap_or_else(|| "no small callers".to_owned())
       ));
    };
-   if shapes.iter().any(|&(_, other)| other != (shape, scope)) {
+   if shapes.iter().any(|(_, other)| {
+      (other.0, other.1) != (*shape, *scope) || !same_presets(&other.2, presets)
+   }) {
       return Err(format!("Effected constructors disagree: {shapes:x?}"));
    }
+   let (constructor, shape, scope) = (*constructor, *shape, *scope);
    let layout = validate(EffectedLayout { size, ..shape })?;
+   let presets = presets_of(&layout, presets)?;
    Ok(Blur {
       into_any,
       constructor,
       scope,
       layout,
+      presets,
    })
 }
 
 fn vtable(ix: &Index<'_>, request_layout: usize, name: usize) -> Found<usize> {
-   if !ix.image.segments.iter().any(|segment| segment.contains(name)) {
+   if !ix
+      .image
+      .segments
+      .iter()
+      .any(|segment| segment.contains(name))
+   {
       return Err("Effected type name is outside every segment".to_owned());
    }
    let reaches = |entry: usize| {
@@ -282,7 +326,7 @@ pub fn constructor(
    arg0: Register,
    scope_getter: impl Fn(usize) -> bool,
    read_u64: impl Fn(usize) -> Option<u64>,
-) -> Found<(EffectedLayout, Scope)> {
+) -> Found<(EffectedLayout, Scope, Vec<Preset>)> {
    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
    let mut out = None::<Register>;
    let mut calls = 0;
@@ -293,6 +337,9 @@ pub fn constructor(
    let mut just_got = false;
    let mut held = HashMap::<Register, Held>::new();
    let mut minus_one = Vec::<Slot>::new();
+   let mut constants = HashMap::<Slot, (usize, u64)>::new();
+   let mut copied = HashMap::<Register, Slot>::new();
+   let mut presets = Vec::<Preset>::new();
    let (mut scope, mut mask, mut child, mut opacity, mut tint, mut bleed) =
       (None, None, None, None, None, None);
    let mut floats = Vec::<usize>::new();
@@ -317,6 +364,7 @@ pub fn constructor(
          sret = None;
          calls += 1;
          held.clear();
+         copied.clear();
          thread = None;
          continue;
       }
@@ -328,8 +376,11 @@ pub fn constructor(
          && insn.memory_base() == base
          && insn.memory_index() == Register::None
       {
-         getter = Some(Scope::Thread(at + insn.memory_displacement64().cast_signed()));
+         getter = Some(Scope::Thread(
+            at + insn.memory_displacement64().cast_signed(),
+         ));
          held.insert(insn.op0_register(), Held::Scope);
+         copied.remove(&insn.op0_register());
          continue;
       }
       if insn.op0_kind() == OpKind::Register && insn.op0_register().is_gpr() {
@@ -376,6 +427,17 @@ pub fn constructor(
             {
                minus_one.push(slot);
             }
+            if let Some(slot) = frame_slot(&insn) {
+               match immediate(&insn) {
+                  Some(value) => constants.insert(slot, (insn.memory_size().size(), value)),
+                  None => constants.remove(&slot),
+               };
+            }
+         },
+         Mnemonic::Mov if to_out && insn.op1_kind() == OpKind::Register => {
+            if let (Some(at), Some(&slot)) = (at, copied.get(&copy_key(insn.op1_register()))) {
+               presets.extend(copied_constants(&constants, slot, at, 8));
+            }
          },
          Mnemonic::Mov if to_out => {
             match (insn.memory_size().size(), immediate(&insn)) {
@@ -385,9 +447,10 @@ pub fn constructor(
                _ => {},
             }
          },
-         Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu | Mnemonic::Movdqa
-            if to_out =>
-         {
+         Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu | Mnemonic::Movdqa if to_out => {
+            if let (Some(at), Some(&slot)) = (at, copied.get(&insn.op1_register())) {
+               presets.extend(copied_constants(&constants, slot, at, 16));
+            }
             match held.get(&insn.op1_register()) {
                Some(Held::Scope) => scope = at,
                Some(Held::Child) => child = child.or(at),
@@ -399,6 +462,10 @@ pub fn constructor(
             if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Memory =>
          {
             let slot = frame_slot(&insn);
+            match slot {
+               Some(slot) => copied.insert(insn.op0_register(), slot),
+               None => copied.remove(&insn.op0_register()),
+            };
             let value = if just_got
                && insn.memory_base() == Register::RAX
                && insn.memory_displacement64() == 0
@@ -439,6 +506,21 @@ pub fn constructor(
             }
          },
       }
+      if insn.op0_kind() == OpKind::Register {
+         let to = copy_key(insn.op0_register());
+         let from_frame = matches!(
+            mnemonic,
+            Mnemonic::Mov
+               | Mnemonic::Movups
+               | Mnemonic::Movaps
+               | Mnemonic::Movdqu
+               | Mnemonic::Movdqa
+         ) && insn.op1_kind() == OpKind::Memory;
+         match frame_slot(&insn).filter(|_| from_frame) {
+            Some(slot) if to.is_gpr64() || to.is_xmm() => copied.insert(to, slot),
+            _ => copied.remove(&to),
+         };
+      }
    }
 
    let getter = getter.ok_or("Effected constructor reads no scope")?;
@@ -469,7 +551,82 @@ pub fn constructor(
          bleed: bleed.ok_or("Effected bleed flag not found")?,
       },
       getter,
+      presets,
    ))
+}
+
+fn same_presets(a: &[Preset], b: &[Preset]) -> bool {
+   let sorted = |list: &[Preset]| {
+      let mut list = list.to_vec();
+      list.sort_unstable_by_key(|preset| (preset.at, preset.size, preset.value));
+      list.dedup();
+      list
+   };
+   sorted(a) == sorted(b)
+}
+
+fn copy_key(register: Register) -> Register {
+   if register.is_gpr() {
+      register.full_register()
+   } else {
+      register
+   }
+}
+
+fn copied_constants(
+   constants: &HashMap<Slot, (usize, u64)>,
+   (base, from): Slot,
+   at: usize,
+   width: i64,
+) -> Vec<Preset> {
+   constants
+      .iter()
+      .filter(|&(&(slot, offset), _)| slot == base && (from..from + width).contains(&offset))
+      .filter_map(|(&(_, offset), &(size, value))| {
+         Some(Preset {
+            at: at + usize::try_from(offset - from).ok()?,
+            size,
+            value,
+         })
+      })
+      .collect()
+}
+
+fn presets_of(layout: &EffectedLayout, found: &[Preset]) -> Found<[Option<Preset>; PRESETS]> {
+   let known = [
+      (layout.scope, 16),
+      (layout.mask, 8),
+      (layout.child, layout::ANY_ELEMENT),
+      (layout.opacity, 4),
+      (layout.blur, 4),
+      (layout.tint, 8),
+      (layout.backdrop, 4),
+      (layout.bleed, 1),
+   ];
+   let mut extra = found
+      .iter()
+      .filter(|preset| preset.value != 0 && matches!(preset.size, 1 | 2 | 4 | 8))
+      .filter(|preset| {
+         !known
+            .iter()
+            .any(|&(off, len)| preset.at < off + len && off < preset.at + preset.size)
+      })
+      .copied()
+      .collect::<Vec<Preset>>();
+   extra.sort_unstable_by_key(|preset| preset.at);
+   extra.dedup();
+   if extra.len() > PRESETS
+      || extra
+         .iter()
+         .any(|preset| preset.at + preset.size > layout.size)
+   {
+      return Err(format!("Effected presets do not fit: {extra:x?}"));
+   }
+   let mut presets = [None; PRESETS];
+   for (slot, preset) in presets.iter_mut().zip(extra) {
+      *slot = Some(preset);
+   }
+   Ok(presets)
 }
 
 fn validate(layout: EffectedLayout) -> Found<EffectedLayout> {
@@ -541,7 +698,7 @@ mod tests {
 
    #[test]
    fn reads_the_effected_fields_from_its_constructor() {
-      let (layout, getter) = constructor(
+      let (layout, getter, presets) = constructor(
          NEW_FROM_EFFECTED,
          IP,
          Register::RCX,
@@ -550,8 +707,10 @@ mod tests {
       )
       .unwrap();
       assert_eq!(getter, Scope::Getter(GETTER));
+      let layout = validate(EffectedLayout { size: 0x98, ..layout }).unwrap();
+      assert_eq!(presets_of(&layout, &presets).unwrap(), [None; PRESETS]);
       assert_eq!(
-         validate(EffectedLayout { size: 0x98, ..layout }).unwrap(),
+         layout,
          EffectedLayout {
             size:     0x98,
             scope:    0,

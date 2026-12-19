@@ -1,6 +1,7 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Op,
       flow,
@@ -20,12 +21,6 @@ pub struct SvgBuilders {
 }
 
 pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
-   const SETTERS: usize = 6;
-   const HEAD: usize = 16;
-   let isa = ix.isa;
-   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
    let mut draws = ix
       .text(BUNDLED_SVG)
       .into_iter()
@@ -33,7 +28,38 @@ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
       .filter_map(|(site, _)| Some((ix.function(site)?, site)))
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
-   let (func, load) = one("bundled SVG draw", &draws)?;
+   let results = draws
+      .iter()
+      .map(|(func, load)| decode(ix, func, *load))
+      .collect::<Vec<_>>();
+   let mut decoded = results
+      .iter()
+      .filter_map(|result| result.as_ref().ok().copied())
+      .collect::<Vec<_>>();
+   if decoded.is_empty()
+      && let Some(Err(err)) = results.into_iter().next()
+   {
+      return Err(err);
+   }
+   decoded.dedup_by_key(|found| {
+      (
+         found.new,
+         found.path,
+         found.into_any,
+         found.size,
+         found.style_box,
+      )
+   });
+   one("bundled SVG draw", &decoded)
+}
+
+fn decode(ix: &Index<'_>, func: &Func<'_>, load: usize) -> Found<SvgBuilders> {
+   const SETTERS: usize = 6;
+   const HEAD: usize = 16;
+   let isa = ix.isa;
+   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
    let steps = func.steps();
    let at = steps
       .iter()
@@ -115,10 +141,7 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
       let path = image
          .read(ptr, len)
          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
-      path
-         .iter()
-         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
-         .then_some(())
+      path.iter().all(u8::is_ascii_graphic).then_some(index)
    };
    let mut slots = ix
       .text(BUNDLED_SVG)

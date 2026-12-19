@@ -113,6 +113,13 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
 }
 
 #[cfg(desktop_locators)]
+#[derive(Clone, Copy)]
+enum Kept {
+   Reg(Reg),
+   Slot(Reg, isize),
+}
+
+#[cfg(desktop_locators)]
 fn forget_steps(
    ix: &Index<'_>,
    steps: &[Step],
@@ -123,15 +130,26 @@ fn forget_steps(
    const BEFORE: usize = 8;
    const REACH: usize = 64;
    let (first, second, third) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?);
-   let kept = steps[entered.saturating_sub(BEFORE)..entered]
+   let moved_to = steps[entered.saturating_sub(BEFORE)..entered]
       .iter()
       .rev()
       .find_map(|step| match step.op {
-         Op::Move { dst, src } if src == owner => Some(dst),
+         Op::Move { dst, src } if src == owner => Some(Kept::Reg(dst)),
          _ => None,
-      })?;
-   let steps = &steps[entered..steps.len().min(entered + REACH)];
-   let regs = super::regs_of(ix, steps);
+      });
+   let window = entered..steps.len().min(entered + REACH);
+   let framed = super::regs_of(ix, &steps[..window.end]);
+   let steps = &steps[window.clone()];
+   let spilled = steps.iter().skip(1).take(BEFORE).find_map(|step| match step.op {
+      Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } if value == owner && base != owner => Some(Kept::Slot(base, offset)),
+      _ => None,
+   });
+   let local = super::regs_of(ix, steps);
    let calls = steps
       .iter()
       .enumerate()
@@ -156,18 +174,53 @@ fn forget_steps(
    else {
       return None;
    };
-   let stack = |at: usize| match regs[at][usize::from(first)] {
+   let on_stack = |regs: &[flow::Regs], at: usize| match regs[at][usize::from(first)] {
       Val::Stack(slot) => Some(slot),
       _ => None,
    };
+   let regs = if on_stack(&local, fill_at).is_some() {
+      &local[..]
+   } else {
+      &framed[window]
+   };
+   let stack = |at: usize| on_stack(regs, at);
    let set = stack(fill_at)?;
    let moved = stack(fetched_at)?;
-   let hands = |to: usize, arg: Reg, value: Reg| {
+   let hands = |to: usize, arg: Reg, value: Kept| {
       steps[..to]
          .iter()
          .rev()
          .find(|step| step.writes & 1 << arg != 0)
-         .is_some_and(|step| step.op == Op::Move { dst: arg, src: value })
+         .is_some_and(|step| {
+            match value {
+               Kept::Reg(src) => step.op == Op::Move { dst: arg, src },
+               Kept::Slot(base, offset) => {
+                  step.op
+                     == Op::Load {
+                        reg: arg,
+                        base,
+                        offset,
+                        size: 8,
+                     }
+               },
+            }
+         })
+   };
+   let overwritten = |kept: Kept, upto: usize| match kept {
+      Kept::Reg(reg) => steps[..upto].iter().any(|step| step.writes & 1 << reg != 0),
+      Kept::Slot(base, offset) => {
+         steps[1..upto].iter().any(|step| {
+            step.writes & 1 << base != 0
+               || matches!(step.op, Op::Store { base: to, offset: at, value, .. }
+                  if to == base && at == offset && value != Value::Reg(owner))
+         })
+      },
+   };
+   let fits = |kept: Kept| {
+      hands(fetched_at, second, kept)
+         && hands(tell_at, second, kept)
+         && hands(finish_at, first, kept)
+         && !overwritten(kept, finish_at)
    };
    let mut held = HashMap::<Reg, (Reg, isize)>::new();
    for step in &steps[..decoded_at] {
@@ -189,11 +242,8 @@ fn forget_steps(
    if stack(tell_at)? != moved
       || stack(drop_at)? != moved
       || (list.0, list.1 + 8) != *length
-      || !hands(decoded_at, third, owner)
-      || !hands(fetched_at, second, kept)
-      || !hands(tell_at, second, kept)
-      || !hands(finish_at, first, kept)
-      || steps[..finish_at].iter().any(|step| step.writes & 1 << kept != 0)
+      || !hands(decoded_at, third, Kept::Reg(owner))
+      || ![moved_to, spilled].into_iter().flatten().any(fits)
    {
       return None;
    }
@@ -345,15 +395,11 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
       .filter(|&(offset, _)| offset + 8 <= size)
       .collect::<Vec<_>>();
    box_votes.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
+   let svg_box = super::svg::svg_builders(ix).ok().map(|svg| svg.style_box);
    let style_box = match box_votes[..] {
       [(offset, _)] => offset,
+      _ if let Some(offset) = svg_box.filter(|svg| box_votes.iter().any(|&(offset, _)| offset == *svg)) => offset,
       [(offset, count), (_, next), ..] if count > 2 * next => offset,
-      [(offset, count), (_, next), ..]
-         if count > next
-            && super::svg::svg_builders(ix).is_ok_and(|svg| svg.style_box == offset) =>
-      {
-         offset
-      },
       _ => return Err(format!("Img style box votes: {box_votes:x?}")),
    };
    Ok(ImgBuilders {

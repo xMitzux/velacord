@@ -39,14 +39,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          "pending delete record hook failed",
       )
    };
-   let remove = unsafe {
+   let remove = found.remove.and_then(|remove| unsafe {
       crate::hook::<RemoveFn>(
          image,
-         found.remove,
+         remove,
          remove_detour as *const () as usize,
          "pending delete removal hook failed",
       )
-   };
+   });
    if let Some(copy) = found.announced {
       let notify = unsafe { std::mem::transmute::<usize, NotifyFn>(copy.notify) };
       let _ = NOTIFY.set((notify, copy.event));
@@ -69,11 +69,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let _ = REMOVE.set(remove);
    }
    log::info!(
-      "pending delete: hooked record @ {:#x} ({}) and removal @ {:#x} ({})",
+      "pending delete: hooked record @ {:#x} ({}), removal @ {:x?} ({}), announced ({})",
       found.record,
       RECORD.get().is_some(),
       found.remove,
-      REMOVE.get().is_some()
+      REMOVE.get().is_some(),
+      ANNOUNCED.get().is_some()
    );
 }
 

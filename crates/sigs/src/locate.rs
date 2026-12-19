@@ -149,6 +149,8 @@ pub mod mana_theme;
 #[cfg(desktop_locators)]
 mod metallib;
 #[cfg(desktop_locators)]
+mod spirv;
+#[cfg(desktop_locators)]
 pub mod select;
 
 use phoenix_hook::{
@@ -1252,7 +1254,8 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          if ix.image.format == phoenix_hook::image::Format::Pe {
-            gpui::window_validation(ix).map(|offset| format!("+{offset:#x}"))
+            gpui::window_validation(ix)
+               .map(|found| format!("+{:#x}, forced by {:#x}", found.offset, found.message))
          } else {
             Ok("not a Windows build".to_owned())
          }
@@ -1565,10 +1568,10 @@ pub const LOCATORS: &[Locator] = &[
                   copy.remove, copy.event, copy.notify
                )
             });
-            format!(
-               "record {:#x}, remove {:#x}{copy}",
-               found.record, found.remove
-            )
+            let remove = found
+               .remove
+               .map_or_else(|| "no replay removal".to_owned(), |at| format!("remove {at:#x}"));
+            format!("record {:#x}, {remove}{copy}", found.record)
          })
       },
    },
@@ -2128,13 +2131,14 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let found = channel::channel_toolbar(ix)?;
          Ok(format!(
-            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}",
+            "button {}, append {}, id {:#x}, sizes {:#x}/{:#x}, click +{:#x}, {}",
             hookable(ix, found.button)?,
             hookable(ix, found.append)?,
             found.members_id,
             found.button_size,
             found.toolbar_size,
-            found.on_click
+            found.on_click,
+            if found.flag { "with flag" } else { "no flag" }
          ))
       },
    },
@@ -2142,18 +2146,14 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "ready text",
       families: DESKTOP,
-      run:      |ix| {
-         let parse = ready_parse(ix)?;
-         hookable(ix, ready::ready_text(ix, &parse)?)
-      },
+      run:      |ix| hookable(ix, ready_source(ix)?.text),
    },
    #[cfg(desktop_locators)]
    Locator {
       name:     "ready source",
       families: DESKTOP,
       run:      |ix| {
-         let parse = ready_parse(ix)?;
-         let source = ready::ready_source(ix, ready::ready_text(ix, &parse)?)?;
+         let source = ready_source(ix)?;
          Ok(format!(
             "{} (text {})",
             hookable(ix, source.handler)?,
@@ -2212,31 +2212,89 @@ pub const WINDOWS_RESTART_SCRIPT: &str = r#"
             "#;
 
 #[cfg(desktop_locators)]
-pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
-   crate::one(
-      "Windows restart script",
-      &image.find_data(WINDOWS_RESTART_SCRIPT.as_bytes()),
-   )
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RestartVars {
+   Zed,
+   Gpui,
+}
+
+#[cfg(desktop_locators)]
+impl RestartVars {
+   pub const SHIPPED: &str = "ZED_RESTART_";
+
+   #[must_use]
+   pub const fn prefix(self) -> &'static str {
+      match self {
+         Self::Zed => Self::SHIPPED,
+         Self::Gpui => "GPUI_RESTART_",
+      }
+   }
+
+   #[must_use]
+   pub fn named(self, script: &str) -> String {
+      script.replace(Self::SHIPPED, self.prefix())
+   }
+}
+
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RestartScript {
+   pub at:   usize,
+   pub len:  usize,
+   pub vars: RestartVars,
+}
+
+#[cfg(desktop_locators)]
+pub fn windows_restart_script(image: &Image<'_>) -> Found<RestartScript> {
+   let mut found = Vec::new();
+   for vars in [RestartVars::Zed, RestartVars::Gpui] {
+      let script = vars.named(WINDOWS_RESTART_SCRIPT);
+      found.extend(image.find_data(script.as_bytes()).into_iter().map(|at| {
+         RestartScript {
+            at,
+            len: script.len(),
+            vars,
+         }
+      }));
+   }
+   crate::one("Windows restart script", &found)
 }
 
 pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const STUB: usize = 64;
 
-   let page = ix
+   let mut pages = ix
       .literal(b"desktop_access_gate_blocked")
-      .one("access gate page")?;
-   let reads = page
-      .calls()
-      .windows(2)
-      .filter_map(|pair| {
-         let stub = ix.func(pair[0]).ok()?;
-         (stub.size() <= STUB && stub.calls().first() == Some(&pair[1]))
-            .then(|| ix.func(pair[1]).ok())
-            .flatten()
+      .into_iter()
+      .chain(ix.literal(b"access gate shown blocked"))
+      .collect::<Vec<Func<'ix>>>();
+   pages.sort_unstable_by_key(|func| func.start);
+   pages.dedup_by_key(|func| func.start);
+   if pages.is_empty() {
+      return Err("access gate page matched 0 times".into());
+   }
+   let mut reads = pages
+      .iter()
+      .filter_map(|page| {
+         let reads = page
+            .calls()
+            .windows(2)
+            .filter_map(|pair| {
+               let stub = ix.func(pair[0]).ok()?;
+               (stub.size() <= STUB && stub.calls().first() == Some(&pair[1]))
+                  .then(|| ix.func(pair[1]).ok())
+                  .flatten()
+            })
+            .collect::<Vec<Func<'ix>>>();
+         crate::one("access gate read", &reads)
+            .or_else(|_| gate_read_by_cmp(ix, page))
+            .ok()
       })
       .collect::<Vec<Func<'ix>>>();
+   reads.sort_unstable_by_key(|func| func.start);
+   reads.dedup_by_key(|func| func.start);
 
-   crate::one("access gate read", &reads).or_else(|_| gate_read_by_cmp(ix, &page))
+   crate::one("access gate read", &reads)
 }
 
 fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'ix>> {
@@ -2261,6 +2319,10 @@ fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'i
       .collect::<Vec<Func<'ix>>>();
    reads.sort_unstable_by_key(|func| func.start);
    reads.dedup_by_key(|func| func.start);
+   if reads.len() > 1 {
+      let calls = page.calls();
+      reads.retain(|read| calls.iter().filter(|&&call| call == read.start).count() >= 2);
+   }
 
    crate::one("access gate read", &reads)
 }
@@ -3071,10 +3133,10 @@ fn inlined_emoji_check(ix: &Index<'_>) -> Found<EmojiCheck> {
 }
 
 #[cfg(desktop_locators)]
-fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+fn ready_source(ix: &Index<'_>) -> Found<ready::ReadySource> {
    let registry = ix.registry()?;
    let id = registry.id("READY").ok_or("the registry has no READY")?;
-   ready::ready_parse(ix, registry.entry(id).handler)
+   ready::source(ix, registry.entry(id).handler)
 }
 
 #[cfg(desktop_locators)]

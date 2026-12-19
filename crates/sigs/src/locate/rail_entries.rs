@@ -175,6 +175,13 @@ fn guild_case(ix: &Index<'_>, tag: u32, target: usize, end: usize) -> Option<Gui
       let (base, index, _, offset) = memory_at(insn, 1)?;
       (index == Register::None && gpr64(base)).then_some((at, base, offset))
    })?;
+   if cloned_by_call(ix, &insns, len_at, holder, guilds_len) {
+      return Some(GuildCase {
+         tag,
+         payload,
+         guilds_len,
+      });
+   }
    let rest = &insns[len_at..];
    let vec_at = rest.iter().position(|insn| {
       insn.mnemonic() == Mnemonic::Mov
@@ -198,6 +205,67 @@ fn guild_case(ix: &Index<'_>, tag: u32, target: usize, end: usize) -> Option<Gui
       payload,
       guilds_len,
    })
+}
+
+fn cloned_by_call(
+   ix: &Index<'_>,
+   insns: &[Instruction],
+   len_at: usize,
+   holder: Register,
+   guilds_len: isize,
+) -> bool {
+   const CLONE_INSNS: usize = 6;
+   let index = insns[len_at].op0_register();
+   let scaled = insns[..len_at].iter().rev().find_map(|insn| {
+      let (base, at, scale, offset) = memory_at(insn, 1)?;
+      (insn.mnemonic() == Mnemonic::Lea
+         && base == Register::None
+         && at == index
+         && scale == 8
+         && offset == 0)
+         .then(|| insn.op0_register())
+   });
+   let Some(scaled) = scaled else {
+      return false;
+   };
+   let added = insns[..len_at].iter().any(|insn| {
+      insn.mnemonic() == Mnemonic::Add
+         && insn.op_kind(0) == OpKind::Register
+         && insn.op0_register() == scaled
+         && memory_at(insn, 1).is_some_and(|(base, at, _, offset)| {
+            base == holder && at == Register::None && offset == guilds_len - 8
+         })
+   });
+   let rest = &insns[len_at..];
+   let Some(picked) = rest.iter().position(|insn| {
+      insn.mnemonic() == Mnemonic::Cmovb
+         && insn.op_kind(1) == OpKind::Register
+         && insn.op1_register() == scaled
+   }) else {
+      return false;
+   };
+   let clone = rest[picked..]
+      .iter()
+      .find(|insn| insn.mnemonic() == Mnemonic::Call)
+      .and_then(|call| {
+         if call.is_ip_rel_memory_operand() {
+            ix.image
+               .read_usize(usize::try_from(call.ip_rel_memory_address()).ok()?)
+         } else {
+            usize::try_from(call.near_branch_target()).ok()
+         }
+      });
+   added
+      && clone.is_some_and(|clone| {
+         decode(ix, clone, clone + 0x40, CLONE_INSNS)
+            .iter()
+            .any(|insn| {
+               insn.has_lock_prefix()
+                  && matches!(insn.code(), Code::Inc_rm64)
+                  && memory_at(insn, 0)
+                     .is_some_and(|(_, at, _, offset)| at == Register::None && offset == 0)
+            })
+      })
 }
 
 fn guild_id_offset(ix: &Index<'_>, item: usize, guilds: isize) -> Found<isize> {

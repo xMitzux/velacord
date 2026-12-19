@@ -1,16 +1,16 @@
 {
   "desktop": {
-    "linux": "2.0.101652",
-    "macos": "2.0.101652",
-    "windows": "2.0.101652"
+    "linux": "2.0.101989",
+    "macos": "2.0.101989",
+    "windows": "2.0.101989"
   },
   "loaders": {},
   "distros": {
     "linux-x86_64": {
-      "version": "2.0.101652",
-      "url": "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/x64/2.0.101652/full.distro",
-      "sha256": "517779a5488151314e0a28b02376509be896c05ecbfe235fd062693bf91a64dd",
-      "size": 327182545
+      "version": "2.0.101989",
+      "url": "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/x64/2.0.101989/full.distro",
+      "sha256": "8db3777b002af772e2d6240ce61cb8360a52ab2f3bd8ba2e8caeed51e3862a6e",
+      "size": 336413424
     }
   }
 }

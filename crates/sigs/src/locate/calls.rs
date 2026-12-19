@@ -18,7 +18,9 @@ pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
    let func = ix
       .literal(b"PrivateChannelCallButton")
       .one("call buttons")?;
-   func.callers().one(&format!("caller of {func:?}"))?;
+   if func.callers().is_empty() {
+      return Err(format!("{func:?} has no callers"));
+   }
    let mut slot = 1_u32 << ix.isa.sret();
    let mut ones = 0_u32;
    let mut none = Vec::new();

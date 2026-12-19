@@ -166,7 +166,7 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
    }
    let ctor = path.iter().position(|step| step.at == steps[at].at)?;
    let regs = crate::locate::regs_of(ix, &path);
-   path
+   let named = path
       .iter()
       .enumerate()
       .skip(ctor + 1)
@@ -187,48 +187,179 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
             Val::Imm(number) => action_id(ix, callee, usize::try_from(number).ok()?),
             _ => None,
          }
+      });
+   if named.is_some() {
+      return named;
+   }
+   let case = switch_case(ix, builder, steps[at].at)?;
+   let mut ids = path[ctor + 1..]
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Call(callee) => action_id(ix, callee, case),
+            _ => None,
+         }
       })
+      .collect::<Vec<_>>();
+   ids.dedup();
+   match ids.as_slice() {
+      [id] => Some(id.clone()),
+      _ => None,
+   }
+}
+
+#[derive(Clone, Copy)]
+struct JumpTable {
+   at:    usize,
+   entry: usize,
+   base:  Option<usize>,
+}
+
+fn jump_table(func: &Func<'_>, steps: &[Step]) -> Option<JumpTable> {
+   const REACH: usize = 3;
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Addr { reg, target } = step.op else {
+         return None;
+      };
+      let ahead = steps[at + 1..].iter().take(REACH);
+      let mut held = true;
+      for (index, step) in ahead.enumerate() {
+         match step.op {
+            Op::LoadIndexed {
+               base,
+               scale: 4,
+               size: 4,
+               ..
+            } if held && base == reg => {
+               return Some(JumpTable {
+                  at:    target,
+                  entry: 4,
+                  base:  None,
+               });
+            },
+            Op::LoadIndexed {
+               base,
+               scale,
+               size: entry @ (1 | 2),
+               ..
+            } if held && base == reg && scale == entry => {
+               let near = at.saturating_sub(REACH)..(at + 2 + index + REACH).min(steps.len());
+               let mut bases = steps[near].iter().filter_map(|step| {
+                  match step.op {
+                     Op::Addr {
+                        reg: other,
+                        target: base,
+                     } if other != reg && (func.start..func.end).contains(&base) => Some(base),
+                     _ => None,
+                  }
+               });
+               let base = bases.next()?;
+               return bases.next().is_none().then_some(JumpTable {
+                  at: target,
+                  entry: usize::from(entry),
+                  base: Some(base),
+               });
+            },
+            _ => {},
+         }
+         if step.writes & (1 << reg) != 0 {
+            held = false;
+         }
+      }
+      None
+   })
+}
+
+fn table_cases(ix: &Index<'_>, func: &Func<'_>, table: JumpTable, cases: usize) -> Vec<usize> {
+   let mut targets = Vec::new();
+   for index in 0..cases {
+      let Some(bytes) = ix.image.read(table.at + table.entry * index, table.entry) else {
+         break;
+      };
+      let target = match (table.base, bytes) {
+         (None, &[a, b, c, d]) => {
+            isize::try_from(i32::from_le_bytes([a, b, c, d]))
+               .ok()
+               .and_then(|offset| table.at.checked_add_signed(offset))
+         },
+         (Some(base), &[low]) => Some(base + 4 * usize::from(low)),
+         (Some(base), &[low, high]) => {
+            Some(base + 4 * usize::from(u16::from_le_bytes([low, high])))
+         },
+         _ => None,
+      };
+      let Some(target) = target.filter(|target| (func.start..func.end).contains(target)) else {
+         break;
+      };
+      targets.push(target);
+   }
+   targets
+}
+
+fn switch_case(ix: &Index<'_>, builder: &Func<'_>, site: usize) -> Option<usize> {
+   const CASES: usize = 256;
+   if ix.isa == Isa::Thumb2 {
+      return None;
+   }
+   let steps = builder.steps();
+   let table = jump_table(builder, &steps)?;
+   let targets = table_cases(ix, builder, table, CASES);
+   let block = targets.iter().copied().filter(|&target| target <= site).max()?;
+   let open = steps
+      .iter()
+      .filter(|step| (block..site).contains(&step.at))
+      .all(|step| !matches!(step.op, Op::Jump(_) | Op::Ret));
+   let cases = targets
+      .iter()
+      .enumerate()
+      .filter(|&(_, &target)| target == block)
+      .map(|(case, _)| case)
+      .collect::<Vec<_>>();
+   match cases.as_slice() {
+      [case] if open => Some(*case),
+      _ => None,
+   }
 }
 
 fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
    const CASES: usize = 256;
    const LONGEST: u64 = 64;
-   if !matches!(ix.isa, Isa::X86_64 { .. }) {
-      return None;
-   }
+   const SPAN: usize = 8;
+   let len = match ix.isa {
+      Isa::Aarch64 => 1,
+      Isa::Thumb2 => return None,
+      _ => 2,
+   };
    let func = ix.function(func)?;
-   let steps = func.steps();
-   let table = steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Addr { reg, target } = step.op else {
-         return None;
-      };
-      steps[at + 1..]
-         .iter()
-         .take(3)
-         .any(|step| {
-            matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
-         })
-         .then_some(target)
-   })?;
+   let table = jump_table(&func, &func.steps())?;
    if number >= CASES {
       return None;
    }
-   let mut case = None;
-   for index in 0..=number {
-      let offset = i32::from_le_bytes(ix.image.read(table + 4 * index, 4)?.try_into().ok()?);
-      let target = table.checked_add_signed(isize::try_from(offset).ok()?)?;
-      if !(func.start..func.end).contains(&target) {
-         return None;
+   let case = *table_cases(ix, &func, table, number + 1).get(number)?;
+   let mut block = Vec::new();
+   let mut from = case;
+   let mut jumps = 0;
+   loop {
+      let decoded = crate::index::op::decode(ix.image, ix.isa, from, func.end);
+      let end = decoded
+         .iter()
+         .take(SPAN)
+         .position(|step| matches!(step.op, Op::Ret | Op::Jump(_)))?;
+      block.extend_from_slice(&decoded[..=end]);
+      match decoded[end].op {
+         Op::Jump(target) if jumps == 0 && (func.start..func.end).contains(&target) => {
+            block.pop();
+            from = target;
+            jumps += 1;
+         },
+         _ => break,
       }
-      case = Some(target);
    }
-   let block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
-   let ret = block
-      .iter()
-      .take(8)
-      .position(|step| matches!(step.op, Op::Ret | Op::Jump(_)))?;
-   let regs = crate::locate::regs_of(ix, &block[..=ret]);
-   let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) = (regs[ret][0], regs[ret][2]) else {
+   let ret = block.len() - 1;
+   let regs = crate::locate::regs_of(ix, &block);
+   let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) =
+      (regs[ret][usize::from(ix.isa.ret())], regs[ret][len])
+   else {
       return None;
    };
    ix.image

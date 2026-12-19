@@ -17,6 +17,8 @@ use crate::{
 
 const ROW: &[u8] = b"app-body-row";
 const SHARED: usize = 0x10;
+const SPILLED: u64 = 2;
+const SPILL_REACH: usize = 4;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyLayout {
@@ -93,12 +95,18 @@ fn styled(steps: &[Step], display: isize) -> Option<usize> {
 
 fn pushed(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    let node = ix.isa.arg(0)?;
-   let room = steps.iter().take(16).find_map(|step| {
+   let (at, held, room) = steps.iter().take(16).enumerate().find_map(|(at, step)| {
       match step.op {
-         Op::Load { base, offset, size: 8, .. } if base == node && offset >= 0x40 => Some(offset),
+         Op::Load { reg, base, offset, size: 8 } if base == node && offset >= 0x40 => Some((at, reg, offset)),
          _ => None,
       }
    })?;
+   let spilled = steps[at + 1..].iter().take(SPILL_REACH).any(|step| {
+      matches!(step.op, Op::Cmp { reg, value: SPILLED } if reg == held)
+   });
+   if !spilled {
+      return None;
+   }
    let start = room - 0x20;
    let reads = |want: isize| {
       steps.iter().any(|step| {

@@ -267,7 +267,7 @@ fn check(
          if abi == x86::Abi::Win64 {
             report(
                "Windows restart",
-               locate::windows_restart_script(image).map(at),
+               locate::windows_restart_script(image).map(|found| at(found.at)),
             );
          }
          if macho {

@@ -2,6 +2,26 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 19
+
+### Works with the new Discord
+- **Discord 2.0.101989:** Discord changed a lot of small things inside, and with the new version Discord could close right at the start or when you opened a channel. Velacord finds its way around the new version again on Windows, macOS and Linux.
+- Settings, menus, commands, the user panel, Theme Studio, voice volume and the image viewer all work on the new version again.
+
+### Faster start
+- **Slow start after turning on the PC:** when the network wasn't ready yet, Discord could wait up to 20 seconds for Velacord's update check. Now it waits at most 3 seconds and then starts.
+
+### Theme Studio
+- **Calls in DMs:** the call area at the top of a DM stayed black. It now uses your call color, like calls on a server.
+
+### Fixed
+- **Show Hidden Channels:** a server could vanish from your server list, or open with no channels at all. The plugin no longer changes the data Discord loads a whole server with. It opens the locked channels one by one afterwards, so the server always loads.
+- **Hide Muted Servers:** if Discord sends a mute end time Velacord can't read, the server now stays in your list instead of staying hidden for good.
+
+### Known gaps
+- On Macs with an Apple chip, zooming in the image viewer and moving the bars with Theme Studio are off for now.
+- Pressing an item in the GIF menu passes only the link, not the whole GIF.
+
 ## Beta, Update 18
 
 ### Message Vault

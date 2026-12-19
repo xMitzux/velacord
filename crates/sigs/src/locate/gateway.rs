@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use crate::{
    Found,
    index::{
       Func,
       Index,
       Op,
+      Reg,
       Step,
       Value,
       flow::{
@@ -114,9 +117,74 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
       .copied()
       .filter(|&(_, lock)| found.iter().filter(|other| other.1 == lock).count() == 1)
       .collect::<Vec<(usize, isize)>>();
+   let found = if found.is_empty() { chained_registers(ix) } else { found };
    let (register, lock) = one("dispatch observer registration", &found)?;
    entry_hookable(ix, register)?;
    Ok(DispatchObservers { register, lock })
+}
+
+fn chained_registers(ix: &Index<'_>) -> Vec<(usize, isize)> {
+   let mut found = ix
+      .heads(REGISTER_HEAD, |head| {
+         head.iter().any(|step| matches!(step.op, Op::Atomic { .. }))
+      })
+      .into_iter()
+      .filter_map(|func| {
+         let lock = chained_lock(ix, &func.steps())?;
+         (vtables_passed(ix, &func) >= MIN_OBSERVERS).then_some((func.start, lock))
+      })
+      .collect::<Vec<(usize, isize)>>();
+   found.sort_unstable();
+   found.dedup();
+   found
+}
+
+fn chained_lock(ix: &Index<'_>, steps: &[Step]) -> Option<isize> {
+   let client = ix.isa.arg(0)?;
+   let mut at: HashMap<Reg, isize> = HashMap::new();
+   let mut locks = Vec::new();
+   let mut stores = Vec::new();
+   let mut loaded = false;
+   for step in steps {
+      let placed = match step.op {
+         Op::Load {
+            reg,
+            base,
+            offset: 0,
+            size: 8,
+         } if base == client && !loaded => {
+            loaded = true;
+            Some((reg, 0))
+         },
+         Op::Offset { reg, base, offset } if reg != ix.isa.sp() => {
+            at.get(&base).map(|&from| (reg, from + offset))
+         },
+         Op::Atomic { base, offset, .. } => {
+            locks.extend(at.get(&base).map(|&from| from + offset));
+            None
+         },
+         Op::Store {
+            base,
+            offset,
+            size: 8,
+            ..
+         } if base != ix.isa.sp() => {
+            stores.extend(at.get(&base).map(|&from| from + offset));
+            None
+         },
+         _ => None,
+      };
+      at.retain(|&reg, _| step.writes & (1_u32 << reg) == 0);
+      if let Some((reg, offset)) = placed {
+         at.insert(reg, offset);
+      }
+   }
+   locks.sort_unstable();
+   locks.dedup();
+   let [lock] = locks[..] else {
+      return None;
+   };
+   (lock > 0 && stores.contains(&(lock + OBSERVERS_LEN))).then_some(lock)
 }
 
 fn vtables_passed(ix: &Index<'_>, func: &Func<'_>) -> usize {

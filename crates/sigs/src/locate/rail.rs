@@ -32,6 +32,8 @@ const TIP_ASKED: u64 = 0x160;
 const DRAG_SOURCE: &str = "rail/dnd.rs";
 const LIST_SOURCE: &str = "virtual_list/state.rs";
 const ENTRY_HEAD: usize = 64;
+const ZONE_HEAD: usize = 40;
+const ZONE_FLOATS: [Reg; 2] = [0, 1];
 const fn ctrl_tail(isa: Isa) -> isize {
    if matches!(isa, Isa::Aarch64) { 9 } else { 17 }
 }
@@ -127,9 +129,29 @@ pub fn drop_zone(ix: &Index<'_>) -> Found<usize> {
             && shown.iter().any(|&mark| drag.contains(&mark) && only(mark) == [zone])
       })
       .collect::<Vec<_>>();
+   let found = if found.len() > 1 {
+      found.into_iter().filter(|&zone| spills_floats(ix, zone)).collect()
+   } else {
+      found
+   };
    let zone = one("the server list's drop zone", &found)?;
    crate::locate::entry_hookable(ix, zone)?;
    Ok(zone)
+}
+
+fn spills_floats(ix: &Index<'_>, zone: usize) -> bool {
+   let Ok(func) = ix.func(zone) else {
+      return false;
+   };
+   let mut spilled = Vec::new();
+   for step in func.steps().iter().take(ZONE_HEAD) {
+      match step.op {
+         Op::VecStore { value, size: 4, .. } => spilled.push(value),
+         Op::VecStorePair { values, size: 4, .. } => spilled.extend(values),
+         _ => {},
+      }
+   }
+   ZONE_FLOATS.iter().all(|float| spilled.contains(float))
 }
 
 fn indexes_entries(ix: &Index<'_>, func: usize) -> Found<bool> {

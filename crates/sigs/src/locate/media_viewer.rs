@@ -452,9 +452,247 @@ pub fn image_view(ix: &Index<'_>) -> Found<usize> {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ImageViewer {
-   pub view:  usize,
-   pub index: usize,
-   pub zoom:  usize,
+   pub view:   usize,
+   pub index:  usize,
+   pub zoom:   usize,
+   pub items:  usize,
+   pub count:  usize,
+   pub stride: usize,
+}
+
+const ITEMS: usize = 67 * 8;
+const COUNT: usize = 68 * 8;
+const ITEM_BYTES: usize = 760;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+   Viewer(i64),
+   Field(i64),
+   Returned(usize, Option<i64>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lookup {
+   index:  i64,
+   items:  i64,
+   count:  i64,
+   stride: u64,
+}
+
+fn x86_lookup(
+   ix: &Index<'_>,
+   start: usize,
+   entry: iced_x86::Register,
+   at: i64,
+   depth: usize,
+) -> Vec<Lookup> {
+   use std::collections::HashMap;
+
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   const LOOKAHEAD: usize = 8;
+   const SMALL: usize = 0x100;
+   let crate::index::Isa::X86_64 { win64 } = ix.isa else {
+      return Vec::new();
+   };
+   let Ok(func) = ix.func(start) else {
+      return Vec::new();
+   };
+   let Some(code) = ix.image.read(func.start, func.size()) else {
+      return Vec::new();
+   };
+   let first = if win64 { Register::RCX } else { Register::RDI };
+   let volatile: &[Register] = if win64 {
+      &[
+         Register::RAX,
+         Register::RCX,
+         Register::RDX,
+         Register::R8,
+         Register::R9,
+         Register::R10,
+         Register::R11,
+      ]
+   } else {
+      &[
+         Register::RAX,
+         Register::RCX,
+         Register::RDX,
+         Register::RSI,
+         Register::RDI,
+         Register::R8,
+         Register::R9,
+         Register::R10,
+         Register::R11,
+      ]
+   };
+   let insns = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .collect::<Vec<_>>();
+   let mut held = HashMap::<Register, Held>::from([(entry, Held::Viewer(at))]);
+   let mut found = Vec::new();
+   let mut getters = Vec::new();
+   let memory = |held: &HashMap<Register, Held>, insn: &iced_x86::Instruction| {
+      if insn.memory_index() != Register::None || insn.memory_size().size() != 8 {
+         return None;
+      }
+      match held.get(&insn.memory_base().full_register()) {
+         Some(Held::Viewer(base)) => Some(base + insn.memory_displacement64().cast_signed()),
+         _ => None,
+      }
+   };
+   let getter = |source: Held| {
+      match source {
+         Held::Field(field) => Some(field),
+         Held::Returned(target, Some(base)) => {
+            let code = ix.image.read(target, 24)?;
+            let body = Decoder::with_ip(64, code, target as u64, DecoderOptions::NONE)
+               .into_iter()
+               .take(5)
+               .filter(|insn| {
+                  !matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Pop)
+                     && !(insn.mnemonic() == Mnemonic::Mov
+                        && insn.op0_register() == Register::RBP
+                        && insn.op1_register() == Register::RSP)
+               })
+               .collect::<Vec<_>>();
+            let [load, ret, ..] = body[..] else {
+               return None;
+            };
+            (load.mnemonic() == Mnemonic::Mov
+               && load.op0_register() == Register::RAX
+               && load.op1_kind() == OpKind::Memory
+               && load.memory_base() == first
+               && load.memory_index() == Register::None
+               && ret.mnemonic() == Mnemonic::Ret)
+               .then(|| base + load.memory_displacement64().cast_signed())
+         },
+         Held::Viewer(_) | Held::Returned(_, None) => None,
+      }
+   };
+   for (position, insn) in insns.iter().enumerate() {
+      let to = (insn.op_count() > 0 && insn.op0_kind() == OpKind::Register)
+         .then(|| insn.op0_register().full_register());
+      match insn.mnemonic() {
+         Mnemonic::Call => {
+            let arg = held.get(&first).copied();
+            let target = if insn.is_ip_rel_memory_operand() {
+               usize::try_from(insn.ip_rel_memory_address())
+                  .ok()
+                  .and_then(|slot| ix.image.read_usize(slot))
+                  .unwrap_or(0)
+            } else {
+               usize::try_from(insn.near_branch_target()).unwrap_or(0)
+            };
+            let base = match arg {
+               Some(Held::Viewer(base)) => Some(base),
+               _ => None,
+            };
+            if let Some(base) = base {
+               getters.push((target, base));
+            }
+            for register in volatile {
+               held.remove(register);
+            }
+            if target != 0 {
+               held.insert(Register::RAX, Held::Returned(target, base));
+            }
+            continue;
+         },
+         Mnemonic::Cmp if insn.op_kind(0) == OpKind::Register => {
+            let left = held.get(&insn.op0_register().full_register()).copied();
+            let right = match insn.op1_kind() {
+               OpKind::Register => held.get(&insn.op1_register().full_register()).copied(),
+               OpKind::Memory => memory(&held, insn).map(Held::Field),
+               _ => None,
+            };
+            for (index, count) in [(left, right), (right, left)] {
+               let (Some(index), Some(Held::Field(count))) = (index, count) else {
+                  continue;
+               };
+               let Some(index) = getter(index) else {
+                  continue;
+               };
+               let window = &insns[position + 1..insns.len().min(position + 1 + LOOKAHEAD)];
+               let stride = window.iter().find_map(|next| {
+                  (next.mnemonic() == Mnemonic::Imul && next.op_count() == 3)
+                     .then(|| next.immediate(2))
+                     .map(|stride| (stride, next.op0_register().full_register()))
+               });
+               let Some((stride, scaled)) = stride else {
+                  continue;
+               };
+               let items = window.iter().find_map(|next| {
+                  (next.mnemonic() == Mnemonic::Add
+                     && next.op_kind(0) == OpKind::Register
+                     && next.op0_register().full_register() == scaled
+                     && next.op_kind(1) == OpKind::Memory)
+                     .then(|| memory(&held, next))
+                     .flatten()
+               });
+               if let Some(items) = items.filter(|&items| items + 8 == count) {
+                  found.push(Lookup {
+                     index,
+                     items,
+                     count,
+                     stride,
+                  });
+               }
+            }
+            continue;
+         },
+         _ => {},
+      }
+      let Some(to) = to else {
+         continue;
+      };
+      let value = match insn.mnemonic() {
+         Mnemonic::Mov if insn.op1_kind() == OpKind::Register => {
+            held.get(&insn.op1_register().full_register()).copied()
+         },
+         Mnemonic::Mov if insn.op1_kind() == OpKind::Memory => memory(&held, insn).map(Held::Field),
+         Mnemonic::Lea => {
+            match held.get(&insn.memory_base().full_register()) {
+               Some(Held::Viewer(base)) if insn.memory_index() == Register::None => {
+                  Some(Held::Viewer(
+                     base + insn.memory_displacement64().cast_signed(),
+                  ))
+               },
+               _ => None,
+            }
+         },
+         Mnemonic::Add
+            if insn.op1_kind() != OpKind::Register && insn.op1_kind() != OpKind::Memory =>
+         {
+            match held.get(&to) {
+               Some(Held::Viewer(base)) => {
+                  Some(Held::Viewer(base + insn.immediate(1).cast_signed()))
+               },
+               _ => None,
+            }
+         },
+         Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push => continue,
+         _ => None,
+      };
+      match value {
+         Some(value) => held.insert(to, value),
+         None => held.remove(&to),
+      };
+   }
+   if found.is_empty() && depth > 0 {
+      getters.sort_unstable();
+      getters.dedup();
+      for (target, base) in getters {
+         if ix.func(target).is_ok_and(|callee| callee.size() <= SMALL) {
+            found.extend(x86_lookup(ix, target, first, base, depth - 1));
+         }
+      }
+   }
+   found
 }
 
 pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
@@ -482,6 +720,34 @@ pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
       }
    }
    let zoom = only(zooms, "image viewer zoom")?;
+   let field = |at: i64| usize::try_from(at).map_err(|err| err.to_string());
+   let entry = match ix.isa {
+      crate::index::Isa::X86_64 { win64: true } => Some(iced_x86::Register::RDX),
+      crate::index::Isa::X86_64 { win64: false } => Some(iced_x86::Register::RSI),
+      _ => None,
+   };
+   if let Some(entry) = entry {
+      let mut lookups = x86_lookup(ix, view, entry, 0, 1);
+      lookups.sort_unstable_by_key(|found| (found.index, found.items, found.count, found.stride));
+      lookups.dedup();
+      let [lookup] = lookups[..] else {
+         return Err(format!(
+            "the image viewer looks up its item {} times",
+            lookups.len()
+         ));
+      };
+      if lookup.items + 8 != lookup.count || lookup.stride == 0 {
+         return Err(format!("the image viewer items look odd: {lookup:x?}"));
+      }
+      return Ok(ImageViewer {
+         view,
+         index: field(lookup.index)?,
+         zoom: usize::try_from(zoom).map_err(|err| err.to_string())?,
+         items: field(lookup.items)?,
+         count: field(lookup.count)?,
+         stride: usize::try_from(lookup.stride).map_err(|err| err.to_string())?,
+      });
+   }
    let index = zoom - INDEX_BEFORE_ZOOM;
    if !words.contains(&index) {
       return Err(format!("the image viewer zooms at +{zoom:#x} but reads no item index at +{index:#x}"));
@@ -490,6 +756,9 @@ pub fn image_viewer(ix: &Index<'_>) -> Found<ImageViewer> {
       view,
       index: usize::try_from(index).map_err(|err| err.to_string())?,
       zoom: usize::try_from(zoom).map_err(|err| err.to_string())?,
+      items: ITEMS,
+      count: COUNT,
+      stride: ITEM_BYTES,
    })
 }
 

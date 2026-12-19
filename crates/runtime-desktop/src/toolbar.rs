@@ -38,6 +38,15 @@ type ButtonFn = unsafe extern "C" fn(
    u8,
    *mut c_void,
 ) -> *mut u8;
+type ShortButtonFn = unsafe extern "C" fn(
+   *mut u8,
+   *const u8,
+   usize,
+   u32,
+   *mut SharedString,
+   u8,
+   *mut c_void,
+) -> *mut u8;
 type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 
 #[derive(Clone)]
@@ -50,6 +59,7 @@ pub struct HeaderButton {
 }
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
+static SHORT_BUTTON: OnceLock<ShortButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
@@ -84,17 +94,28 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    MEMBERS_ID.store(found.members_id, Ordering::Release);
    ON_CLICK.store(found.on_click, Ordering::Release);
    TOOLBAR_SIZE.store(found.toolbar_size, Ordering::Release);
-   let hooked = hook(
-      image,
-      &BUTTON,
-      found.button,
-      button_detour as *const () as usize,
-   ) && hook(
-      image,
-      &APPEND,
-      found.append,
-      append_detour as *const () as usize,
-   );
+   let built = if found.flag {
+      hook(
+         image,
+         &BUTTON,
+         found.button,
+         button_detour as *const () as usize,
+      )
+   } else {
+      hook(
+         image,
+         &SHORT_BUTTON,
+         found.button,
+         short_button_detour as *const () as usize,
+      )
+   };
+   let hooked = built
+      && hook(
+         image,
+         &APPEND,
+         found.append,
+         append_detour as *const () as usize,
+      );
    READY.store(hooked, Ordering::Release);
 }
 
@@ -169,6 +190,22 @@ unsafe extern "C" fn button_detour(
    unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
 }
 
+unsafe extern "C" fn short_button_detour(
+   out: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   icon: u32,
+   tooltip: *mut SharedString,
+   selected: u8,
+   cx: *mut c_void,
+) -> *mut u8 {
+   if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
+      APP.set(cx as usize);
+   }
+   let button = *SHORT_BUTTON.wait();
+   unsafe { button(out, id, id_len, icon, tooltip, selected, cx) }
+}
+
 unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
    let append = *APPEND.wait();
    let toolbar = unsafe { append(out, toolbar, button) };
@@ -187,24 +224,37 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
 }
 
 fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
-   let (Some(build), Some(append)) = (BUTTON.get(), APPEND.get()) else {
+   let Some(append) = APPEND.get() else {
       return;
    };
    let on_click = ON_CLICK.load(Ordering::Acquire);
    let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
    let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
    let mut tooltip = SharedString::from_str(&button.label);
+   let (id, id_len, icon) = (
+      button.element.as_ptr(),
+      button.element.len(),
+      u32::from(button.icon),
+   );
    unsafe {
-      build(
-         raw.as_mut_ptr(),
-         button.element.as_ptr(),
-         button.element.len(),
-         u32::from(button.icon),
-         &raw mut tooltip,
-         0,
-         0,
-         cx,
-      );
+      match (BUTTON.get(), SHORT_BUTTON.get()) {
+         (Some(build), _) => {
+            build(
+               raw.as_mut_ptr(),
+               id,
+               id_len,
+               icon,
+               &raw mut tooltip,
+               0,
+               0,
+               cx,
+            );
+         },
+         (None, Some(build)) => {
+            build(raw.as_mut_ptr(), id, id_len, icon, &raw mut tooltip, 0, cx);
+         },
+         (None, None) => return,
+      }
    }
    let handler = unsafe {
       raw.as_mut_ptr()

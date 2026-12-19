@@ -1291,8 +1291,14 @@ const MENU_HEAD: usize = 64;
 
 #[cfg(desktop_locators)]
 fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
-   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
    let build = builder_of(ix, what, ids)?;
+   menu_entry(ix, what, build)?;
+   Ok(build)
+}
+
+#[cfg(desktop_locators)]
+fn menu_entry(ix: &Index<'_>, what: &str, build: usize) -> Found<()> {
+   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
    crate::locate::hookable(ix, build)?;
    let func = ix.func(build)?;
    if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
@@ -1308,10 +1314,42 @@ fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
       }
    });
    if by_value {
-      Ok(build)
+      Ok(())
    } else {
       Err(format!("the {what} menu takes a pointer, not an id"))
    }
+}
+
+#[cfg(desktop_locators)]
+fn wrapping_menu(
+   ix: &Index<'_>,
+   what: &str,
+   build: usize,
+   item_size: usize,
+) -> Found<(usize, usize)> {
+   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+   let mut callers = ix
+      .func(build)?
+      .callers()
+      .iter()
+      .map(|caller| caller.start)
+      .collect::<Vec<usize>>();
+   callers.sort_unstable();
+   callers.dedup();
+   let outer = one(&format!("the {what} menu wrapper"), &callers)?;
+   let func = ix.func(outer)?;
+   let mut forwards = false;
+   flow::follow(ix.isa, &func.flat_steps(), id, |step, holds| {
+      if step.op == Op::Call(build) && holds(id) {
+         forwards = true;
+      }
+   });
+   if !forwards {
+      return Err(format!("the {what} menu wrapper {outer:#x} doesn't pass its id on"));
+   }
+   menu_entry(ix, what, outer)?;
+   let rows = menu_rows(ix, outer, item_size)?;
+   Ok((outer, rows))
 }
 
 #[cfg(desktop_locators)]
@@ -1386,7 +1424,22 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
                items: None,
             })
          },
-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
+         Err(err) => {
+            match wrapping_menu(ix, what, build, item_size) {
+               Ok((build, rows)) => {
+                  Ok(TargetMenu {
+                     build,
+                     rows,
+                     id_arg: 0,
+                     items: None,
+                  })
+               },
+               Err(outer) => {
+                  item_menu(ix, build)
+                     .map_err(|other| format!("{what} menu: {err}; {outer}; {other}"))
+               },
+            }
+         },
       }
    };
    let menus = TargetMenus {

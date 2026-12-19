@@ -325,7 +325,12 @@ pub struct BuiltinCode {
    pub takes_state:  bool,
    pub command_size: usize,
    pub id_at:        usize,
+   #[serde(default)]
+   pub extra_args:   bool,
 }
+
+pub const LOOKUP_ARGS: usize = 7;
+pub const LOOKUP_EXTRA_ARGS: usize = LOOKUP_ARGS + 2;
 
 pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> {
    let listing = listing(ix, table)?;
@@ -350,11 +355,17 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
          ![collect.start, matcher.func].contains(&func.start) && !collected.contains(&func.start)
       })
       .one("built-in command by id")?;
+   let extra_args = reached_arity(ix, &ix.func(matcher.func)?) == Some(LOOKUP_EXTRA_ARGS);
+   let matched_args = if extra_args {
+      LOOKUP_EXTRA_ARGS
+   } else {
+      LOOKUP_ARGS
+   };
    for (func, most, what) in [
       (collect.start, 2, "collect"),
       (convert.start, 5, "convert"),
-      (matcher.func, 7, "matcher"),
-      (by_id.start, 7, "lookup by id"),
+      (matcher.func, matched_args, "matcher"),
+      (by_id.start, LOOKUP_ARGS, "lookup by id"),
    ] {
       at_most(ix, func, most, what)?;
    }
@@ -367,6 +378,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
       by_id: Callee::of(ix, &by_id),
       command_size,
       id_at,
+      extra_args,
    })
 }
 
@@ -480,7 +492,7 @@ fn id_field(ix: &Index<'_>, matcher: Callee, command_size: usize) -> Found<usize
                   _ => None,
                }
             })
-            .filter(|&field| field > width && field < size)
+            .filter(|&field| field >= width && field < size)
             .min();
          if let Some(field) = loaded {
             found.push(field - width);
@@ -531,10 +543,57 @@ fn matched_layout(steps: &[Step]) -> Found<usize> {
          .flatten()
       })
       .collect::<std::collections::HashSet<_>>();
+   let sizes = if sizes.is_empty() {
+      inlined_layout(steps)
+   } else {
+      sizes
+   };
    match sizes.into_iter().collect::<Vec<_>>().as_slice() {
       [size] => Ok(*size),
       sizes => Err(format!("built-in match layouts: {sizes:x?}")),
    }
+}
+
+fn inlined_layout(steps: &[Step]) -> std::collections::HashSet<usize> {
+   const SECTION: isize = 0x18;
+   const WORD: isize = 8;
+   let stores = |base: Reg, offset: isize| {
+      steps.iter().any(|step| {
+         match step.op {
+            Op::Store { base: at, offset: to, .. }
+            | Op::VecStore { base: at, offset: to, .. } => at == base && to == offset,
+            Op::VecStorePair {
+               base: at,
+               offset: to,
+               size,
+               ..
+            } => at == base && (to..to + 2 * isize::from(size)).contains(&offset),
+            _ => false,
+         }
+      })
+   };
+   steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Store {
+            base,
+            offset,
+            size: 1,
+            ..
+         } = step.op
+         else {
+            return None;
+         };
+         let pair = steps[at + 1..].iter().any(|step| {
+            matches!(step.op, Op::StorePair { base: to, offset: pair, size: 8, .. }
+               if to == base && pair == offset + WORD)
+         });
+         (offset > SECTION && pair && stores(base, offset - SECTION) && stores(base, offset - WORD))
+            .then(|| usize::try_from(offset - SECTION).ok())
+            .flatten()
+      })
+      .collect()
 }
 
 pub fn submit(ix: &Index<'_>) -> Found<Callee> {
@@ -803,7 +862,17 @@ fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> 
    None
 }
 pub fn client_new(ix: &Index<'_>) -> Found<usize> {
-   ix.spelled(b"Client::new must run on a tokio runtime")
+   let whole = ix.spelled(b"Client::new must run on a tokio runtime");
+   if !whole.is_empty() {
+      return whole.one("Client::new").map(|func| func.start);
+   }
+   let panics = ix
+      .spelled(b" must run on a tokio runtime")
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
+   ix.literal(b"Client::new")
+      .filter(|func| func.calls().iter().any(|callee| panics.contains(callee)))
       .one("Client::new")
       .map(|func| func.start)
 }
@@ -875,16 +944,24 @@ fn at_most(ix: &Index<'_>, func: usize, most: usize, what: &str) -> Found<()> {
 
 const OPTION_NAMES: [&[u8]; 2] = [b"delete_messages", b"new_nick"];
 const EXECUTE_MIN: usize = 1500;
+const THUNK: usize = 4;
 const LEAVE: u64 = 1;
 const SCHEDULE: u64 = 9;
 const PICKERS: u64 = 10;
 
 pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    let matcher = code.matcher.func;
+   let calls_matcher = |func: usize| {
+      ix.function(func)
+         .is_some_and(|func| func.calls().contains(&matcher))
+   };
    let looks_up = |resolver: &Func<'_>| {
       resolver.calls().iter().any(|&callee| {
-         ix.function(callee)
-            .is_some_and(|callee| callee.calls().contains(&matcher))
+         calls_matcher(callee)
+            || code.extra_args
+               && ix
+                  .function(callee)
+                  .is_some_and(|callee| callee.calls().into_iter().any(calls_matcher))
       })
    };
    let [first, second] = OPTION_NAMES.map(|name| ix.literal(name));
@@ -902,10 +979,18 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    let resolver = execute.callers().one("built-in command resolver")?;
    let execute = Callee::of(ix, &execute);
    let (result_size, wrapped) = result_layout(ix, execute)?;
+   let thunks = ix
+      .funcs(ix.call_sites(resolver.start))
+      .iter()
+      .filter(|func| func.start != resolver.start && func.size() <= THUNK)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
    let mut runners = Vec::new();
-   for caller in ix.funcs(ix.call_sites(resolver.start)).iter() {
-      if let Some(clear) = clears(ix, &caller.flat_steps(), resolver.start) {
-         runners.push((Callee::of(ix, caller), clear));
+   for called in std::iter::once(resolver.start).chain(thunks) {
+      for caller in ix.funcs(ix.call_sites(called)).iter() {
+         if let Some(clear) = clears(ix, &caller.flat_steps(), &[called, resolver.start]) {
+            runners.push((Callee::of(ix, caller), clear));
+         }
       }
    }
    let [(runner, clear)] = runners.as_slice() else {
@@ -931,11 +1016,11 @@ pub fn builtin_run(ix: &Index<'_>, code: &BuiltinCode) -> Found<BuiltinRun> {
    })
 }
 
-fn clears(ix: &Index<'_>, steps: &[Step], resolver: usize) -> Option<Clear> {
+fn clears(ix: &Index<'_>, steps: &[Step], resolver: &[usize]) -> Option<Clear> {
    const NEAR: usize = 6;
    let after = steps
       .iter()
-      .position(|step| step.op == Op::Call(resolver))?;
+      .position(|step| matches!(step.op, Op::Call(called) if resolver.contains(&called)))?;
    let regs = crate::locate::regs_of(ix, steps);
    let compares = |at: usize, value: u64| {
       steps[at..]
@@ -1160,6 +1245,7 @@ pub fn builtin_lookup(
 ) -> Found<BuiltinLookup> {
    const LEAST_ENTRIES: usize = 3;
    const MOST_SIZE: usize = 2048;
+   const MOST_ACCESSOR: usize = 32;
    let resolver = ix
       .func(run.execute.func)?
       .callers()
@@ -1176,10 +1262,16 @@ pub fn builtin_lookup(
       });
       dedup(loaded.collect()).len()
    };
+   let accessor = |callee: &usize| {
+      ix.function(*callee)
+         .is_some_and(|callee| callee.size() <= MOST_ACCESSOR && callee.calls().is_empty())
+   };
    let name = ix
       .funcs(resolver.calls())
       .filter(|func| {
-         func.size() <= MOST_SIZE && func.calls().is_empty() && entries(func) >= LEAST_ENTRIES
+         func.size() <= MOST_SIZE
+            && func.calls().iter().all(accessor)
+            && entries(func) >= LEAST_ENTRIES
       })
       .one("built-in command name lookup")?;
    at_most(ix, name.start, 1, "name lookup")?;
@@ -1340,6 +1432,7 @@ pub fn builtin_sections(
          query.start != code.matcher.func && query.start != browse.start && loads_key(query)
       })
       .filter(|func| constants(ix, func).contains(&(item_size as u64)))
+      .filter(|func| reads_env_first(ix, func))
       .one("built-in typed list")?;
    at_most(ix, browse.start, 7, "list")?;
    at_most(ix, typed.start, 1, "typed list")?;
@@ -1354,6 +1447,21 @@ pub fn builtin_sections(
       name_at: 0x10,
       commands_at: 0x10 + STRING,
    })
+}
+
+fn reads_env_first(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let args = (0..4).filter_map(|n| ix.isa.arg(n)).collect::<Vec<_>>();
+   let mut written = Vec::new();
+   for step in func.flat_steps() {
+      if let Op::Load { base, .. } | Op::LoadPair { base, .. } = step.op
+         && args.contains(&base)
+         && !written.contains(&base)
+      {
+         return Some(base) == ix.isa.arg(0);
+      }
+      written.extend(args.iter().copied().filter(|&arg| step.writes & 1 << arg != 0));
+   }
+   false
 }
 
 fn app_tag(browse: &Func<'_>, builtin_tag: u64) -> Found<u64> {

@@ -29,6 +29,8 @@ use crate::{
 const SIDEBAR_RESIZE: &[u8] = b"sidebar_resize::SidebarResize";
 const SIDEBAR_HANDLE_ID: &[u8] = b"channel-sidebar-resize";
 const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
+const BUTTON_LAST_PARAM: usize = 6;
+const STACK_ARGS: u64 = 0x80;
 const SMALL: usize = 0x60;
 const HANDLE_REACH: usize = 0x400;
 
@@ -362,10 +364,44 @@ pub struct ChannelToolbar {
    pub button_size:  usize,
    pub toolbar_size: usize,
    pub on_click:     usize,
+   pub flag:         bool,
 }
 
 pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
-   let (load, members_id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+   let loads = ix
+      .text(TOOLBAR_MEMBERS_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .collect::<Vec<_>>();
+   let mut found = Vec::new();
+   let mut missed = None;
+   for &(load, members_id) in &loads {
+      match toolbar_at(ix, load, members_id) {
+         Ok(toolbar) => found.push(toolbar),
+         Err(err) => missed = Some(err),
+      }
+   }
+   let shape = |toolbar: &ChannelToolbar| {
+      (
+         toolbar.button,
+         toolbar.append,
+         toolbar.members_id,
+         toolbar.button_size,
+         toolbar.toolbar_size,
+         toolbar.on_click,
+         toolbar.flag,
+      )
+   };
+   found.sort_unstable_by_key(shape);
+   found.dedup_by(|a, b| shape(a) == shape(b));
+   match found[..] {
+      [toolbar] => Ok(toolbar),
+      [] => Err(missed.unwrap_or_else(|| "tb-members load matched 0 times".to_owned())),
+      _ => Err(format!("the members toolbar matched {} times", found.len())),
+   }
+}
+
+fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
    let toolbar = ix
       .function(load)
       .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
@@ -450,6 +486,16 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
           scratch buffers"
       ));
    }
+   let flag = match last_param(ix, button)? {
+      BUTTON_LAST_PARAM => true,
+      last if last + 1 == BUTTON_LAST_PARAM => false,
+      last => {
+         return Err(format!(
+            "the toolbar button {button:#x} takes {} arguments",
+            last + 1
+         ));
+      },
+   };
    Ok(ChannelToolbar {
       button,
       append,
@@ -457,7 +503,89 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
       button_size,
       toolbar_size,
       on_click,
+      flag,
    })
+}
+
+fn last_param(ix: &Index<'_>, func: usize) -> Found<usize> {
+   let func = ix.func(func)?;
+   let mut last = None;
+   match ix.isa {
+      Isa::X86_64 { win64 } => {
+         use iced_x86::{
+            Decoder,
+            DecoderOptions,
+            OpKind,
+            Register,
+         };
+         let (registers, first) = if win64 { (4, 0x28) } else { (6, 8) };
+         let code = ix
+            .image
+            .read(func.start, func.size())
+            .ok_or_else(|| format!("{:#x} is unmapped", func.start))?;
+         let mut depth = 0_u64;
+         let mut framed = None;
+         for insn in Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE).iter() {
+            match insn.mnemonic() {
+               Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret => break,
+               Mnemonic::Push => depth += 8,
+               Mnemonic::Sub
+                  if insn.op0_register() == Register::RSP
+                     && insn.op1_kind() != OpKind::Register =>
+               {
+                  depth += insn.immediate(1);
+               },
+               Mnemonic::Mov
+                  if insn.op0_register() == Register::RBP
+                     && insn.op1_register() == Register::RSP =>
+               {
+                  framed = Some(depth);
+               },
+               _ => {},
+            }
+            if insn.mnemonic() == Mnemonic::Lea
+               || insn.op0_kind() == OpKind::Memory
+               || insn.memory_index() != Register::None
+               || !(0..insn.op_count()).any(|op| insn.op_kind(op) == OpKind::Memory)
+            {
+               continue;
+            }
+            let below = match insn.memory_base() {
+               Register::RSP => Some(depth),
+               Register::RBP => framed,
+               _ => None,
+            };
+            if let Some(entry) =
+               below.and_then(|below| insn.memory_displacement64().checked_sub(below))
+               && (first..first + STACK_ARGS).contains(&entry)
+            {
+               let index = registers + usize::try_from((entry - first) / 8).unwrap_or(0);
+               last = last.max(Some(index - 1));
+            }
+         }
+      },
+      _ => {
+         let mut written = 0_u32;
+         for step in func.steps() {
+            if flow::calls(&step) {
+               break;
+            }
+            let read = match step.op {
+               Op::Move { src, .. } => Some(src),
+               Op::Store {
+                  value: Value::Reg(value),
+                  ..
+               } => Some(value),
+               _ => None,
+            };
+            if let Some(reg) = read.filter(|&reg| reg < 8 && written & 1 << reg == 0) {
+               last = last.max(Some(usize::from(reg)));
+            }
+            written |= step.writes;
+         }
+      },
+   }
+   last.ok_or_else(|| format!("{:#x} reads no argument", func.start))
 }
 
 fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {

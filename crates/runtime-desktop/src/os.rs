@@ -38,11 +38,18 @@ pub trait DesktopOs {
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
 #[cfg(target_os = "macos")] pub use macos::Macos as Os;
+#[cfg(windows)] pub use windows::FORCE_UPDATE_MESSAGE;
 #[cfg(windows)] pub use windows::Windows as Os;
 
 #[cfg(windows)]
 mod windows {
-   use std::ffi::c_void;
+   use std::{
+      ffi::c_void,
+      sync::atomic::{
+         AtomicU32,
+         Ordering,
+      },
+   };
 
    use phoenix_hook::{
       image::Image,
@@ -51,7 +58,7 @@ mod windows {
 
    use super::DesktopOs;
 
-   const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = 0x0405;
+   pub static FORCE_UPDATE_MESSAGE: AtomicU32 = AtomicU32::new(0x0405);
    const GWLP_USERDATA: i32 = -21;
 
    #[link(name = "kernel32")]
@@ -185,7 +192,12 @@ mod windows {
                   && pointer(rc).is_some()
                   && let Some(validation) = rc.checked_add(val_off).and_then(word)
                {
-                  PostMessageW(hwnd, WM_GPUI_FORCE_UPDATE_WINDOW, validation, 0);
+                  PostMessageW(
+                     hwnd,
+                     FORCE_UPDATE_MESSAGE.load(Ordering::Acquire),
+                     validation,
+                     0,
+                  );
                   return 1;
                }
             }

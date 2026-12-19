@@ -23,8 +23,16 @@ struct RawPinnedFuture {
    vtable: *const c_void,
 }
 
-type MediaFetchFn =
-   unsafe fn(*const c_void, *const u8, usize, usize, usize, usize) -> RawPinnedFuture;
+type MediaFetchFn = unsafe fn(
+   *const c_void,
+   *const u8,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> RawPinnedFuture;
 
 static ORIG_MEDIA_FETCH: OnceLock<MediaFetchFn> = OnceLock::new();
 
@@ -79,6 +87,8 @@ unsafe fn media_fetch_detour(
    max_bytes: usize,
    extra0: usize,
    extra1: usize,
+   extra2: usize,
+   extra3: usize,
 ) -> RawPinnedFuture {
    let orig = ORIG_MEDIA_FETCH
       .get()
@@ -107,10 +117,15 @@ unsafe fn media_fetch_detour(
             max_bytes,
             extra0,
             extra1,
+            extra2,
+            extra3,
          )
       };
    }
-   unsafe { orig(this, url_ptr, url_len, max_bytes, extra0, extra1) }
+   unsafe { orig(
+         this, url_ptr, url_len, max_bytes, extra0, extra1, extra2, extra3,
+      )
+   }
 }
 
 #[cfg(test)]

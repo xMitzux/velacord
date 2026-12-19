@@ -66,6 +66,7 @@ type BuildMessageBodyFn = unsafe extern "C" fn(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void;
 
 type RenderRowFn = unsafe extern "C" fn(
@@ -729,6 +730,7 @@ fn install_body_tint(
    );
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn build_body_detour(
    msg: *const c_void,
    config: *mut c_void,
@@ -737,11 +739,12 @@ unsafe extern "C" fn build_body_detour(
    s0: u64,
    s1: u64,
    s2: u64,
+   s3: u64,
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
+   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, s3)) }
 }
 
 unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
@@ -1085,6 +1088,7 @@ mod arm64 {
       usize,
       usize,
       usize,
+      usize,
    ) -> Returned;
 
    #[repr(C)]
@@ -1115,9 +1119,10 @@ mod arm64 {
       a4: usize,
       a5: usize,
       a6: usize,
+      a7: usize,
    ) -> Returned {
       let orig = *BODY.get().expect("the detour only runs once BODY is set");
-      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6)) }
+      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6, a7)) }
    }
 
    unsafe fn row_message(row: *const u8) -> Option<(*const u8, u64)> {

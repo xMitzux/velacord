@@ -39,6 +39,7 @@ use crate::{
 };
 
 const STRING: usize = 3 * size_of::<u64>();
+pub const BUILD_ARGS: usize = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
@@ -71,7 +72,7 @@ fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
-   if crate::locate::stack_arity(ix, &func) != Some(12) {
+   if !crate::locate::stack_arity(ix, &func).is_some_and(|args| args <= BUILD_ARGS) {
       return Err("autocomplete builder argument count changed".into());
    }
    let first = ix.isa.arg(0).ok_or("no return slot")?;
@@ -172,7 +173,7 @@ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
 }
 
 fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
-   const EPILOGUE: usize = 12;
+   const EPILOGUE: usize = 20;
    let Some(first) = ix.isa.arg(0) else {
       return false;
    };
@@ -195,7 +196,12 @@ fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
             src: out,
          }
    }) && after
-      .find(|step| !matches!(step.native, Native::X86(Mnemonic::Add | Mnemonic::Pop)))
+      .find(|step| {
+         !matches!(
+            step.native,
+            Native::X86(Mnemonic::Add | Mnemonic::Pop | Mnemonic::Movaps | Mnemonic::Movdqa)
+         )
+      })
       .is_some_and(|step| step.op == Op::Ret)
 }
 

@@ -76,6 +76,8 @@ pub struct MentionAvatar {
    pub source:  usize,
    pub scale:   PictureScale,
    pub convert: TextCopy,
+   pub item:    usize,
+   pub tail:    usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -96,12 +98,17 @@ pub enum TextCopy {
 }
 
 pub const ITEM_BYTES: usize = 152;
+pub const ITEM_TAIL: usize = 0x50;
+pub const MOST_ITEM_BYTES: usize = 0x100;
+pub const MOST_AVATAR_COPIES: usize = 16;
+const TAIL_TAG: u64 = 0x18;
 
-pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
+pub fn mention_avatar(ix: &Index<'_>) -> Found<Vec<MentionAvatar>> {
    if ix.isa == Isa::Aarch64 {
       return Err("arm64 not supported yet".to_owned());
    }
    let mut found = Vec::new();
+   let icons = ix.text(b"mention-guild-icon");
    for func in ix.literal(b"mention-guild-icon").iter() {
       let steps = func.steps();
       let calls = steps
@@ -126,18 +133,43 @@ pub fn mention_avatar(ix: &Index<'_>) -> Found<MentionAvatar> {
       };
       let mut inline = calls
          .iter()
-         .map(|&(_, target)| target)
-         .filter(|&target| ix.function(target).is_some_and(|callee| callee.start == target && is_inline(&callee)))
+         .filter_map(|&(_, target)| {
+            let callee = ix.function(target).filter(|callee| callee.start == target)?;
+            Some((target, item_size(ix, &callee)?))
+         })
          .collect::<Vec<_>>();
       inline.sort_unstable();
       inline.dedup();
-      if let [inline] = inline[..] {
-         found.push(MentionAvatar { extras: func.start, inline, source, scale, convert });
+      if let [(inline, item)] = inline[..]
+         && let Some(tail) = item_tail(ix, &steps, inline, &icons)
+         && item.checked_sub(tail) == Some(ITEM_BYTES - ITEM_TAIL)
+      {
+         found.push(MentionAvatar { extras: func.start, inline, source, scale, convert, item, tail });
       }
    }
    found.sort();
    found.dedup();
-   only(found, "mention extras")
+   if found.is_empty() || found.len() > MOST_AVATAR_COPIES {
+      return Err(format!("mention extras matched {} times", found.len()));
+   }
+   Ok(found)
+}
+
+fn item_tail(ix: &Index<'_>, steps: &[Step], inline: usize, icons: &[usize]) -> Option<usize> {
+   let named = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if icons.contains(&target)))?;
+   let (base, tag) = steps[..named].iter().rev().take(3).find_map(|step| match step.op {
+      Op::Store { value: crate::index::Value::Imm(TAIL_TAG), base, offset, size: 1 } => Some((base, offset)),
+      _ => None,
+   })?;
+   let call = named + steps[named..].iter().position(|step| step.op == Op::Call(inline))?;
+   let item_reg = ix.isa.arg(2)?;
+   let start = steps[named..call].iter().rev().find_map(|step| match step.op {
+      Op::Offset { reg, base: from, offset } if reg == item_reg && from == base => Some(offset),
+      _ => None,
+   })?;
+   usize::try_from(tag - start).ok()
 }
 
 const CALLS_BETWEEN_READS: usize = 2;
@@ -174,7 +206,23 @@ fn text_copy(func: &Func<'_>) -> Option<TextCopy> {
 
 const COPIES_ITEM: usize = 3;
 
-fn is_inline(func: &Func<'_>) -> bool {
+fn item_size(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let code = ix.image.read(func.start, func.size())?;
+   let mut sizes = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .filter(|insn| insn.mnemonic() == Mnemonic::Imul && insn.op_count() == 3)
+      .filter_map(|insn| usize::try_from(insn.immediate(2)).ok())
+      .filter(|size| (ITEM_BYTES..=MOST_ITEM_BYTES).contains(size) && size.is_multiple_of(8))
+      .collect::<Vec<_>>();
+   sizes.sort_unstable();
+   sizes.dedup();
+   match sizes[..] {
+      [size] if is_inline(func, size) => Some(size),
+      _ => None,
+   }
+}
+
+fn is_inline(func: &Func<'_>, item: usize) -> bool {
    let steps = func.steps();
    let through_imports = steps
       .iter()
@@ -186,7 +234,7 @@ fn is_inline(func: &Func<'_>) -> bool {
    steps.len() <= 160
       && moves
       && steps.iter().any(|step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Imul)))
-      && steps.iter().any(|step| matches!(step.op, Op::Imm { value, .. } if value == ITEM_BYTES as u64))
+      && steps.iter().any(|step| matches!(step.op, Op::Imm { value, .. } if value == item as u64))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -432,25 +480,38 @@ fn run_slots(ix: &Index<'_>, start: usize, end: usize, call: usize) -> Option<(i
    if held.0 != frame || insns[stored + 1..call].iter().any(|insn| stores(insn, held)) {
       return None;
    }
-   let home = insns[..ENTRY_INSNS.min(insns.len())]
-      .iter()
-      .take_while(|insn| !writes(insn, spans))
-      .find_map(|insn| {
-         (insn.mnemonic() == Mnemonic::Mov
-            && insn.op_kind(1) == OpKind::Register
-            && insn.op1_register() == spans)
-            .then(|| slot(insn, 0))
-            .flatten()
-      })?;
+   let home = spilled(&insns[..ENTRY_INSNS.min(insns.len())], spans)?;
    let reloaded = insns[..counted]
       .iter()
       .rev()
       .find(|insn| writes(insn, model))
       .is_some_and(|insn| insn.mnemonic() == Mnemonic::Mov && slot(insn, 1) == Some(home));
-   if home.0 != frame || !reloaded || insns.iter().filter(|insn| stores(insn, home)).count() != 1 {
+   if home.0 != frame || !reloaded || insns[..call].iter().filter(|insn| stores(insn, home)).count() != 1 {
       return None;
    }
    Some(((home.1 - span.1) as isize, (held.1 - span.1) as isize))
+}
+
+fn spilled(insns: &[Instruction], arg: Register) -> Option<(Register, i64)> {
+   let mut held = vec![arg];
+   for insn in insns {
+      let from = (insn.mnemonic() == Mnemonic::Mov && insn.op_kind(1) == OpKind::Register)
+         .then(|| insn.op1_register().full_register())
+         .filter(|from| held.contains(from));
+      if from.is_some()
+         && let Some(at) = slot(insn, 0)
+      {
+         return Some(at);
+      }
+      held.retain(|&reg| !writes(insn, reg));
+      if from.is_some() && insn.op_kind(0) == OpKind::Register {
+         held.push(insn.op0_register().full_register());
+      }
+      if held.is_empty() {
+         return None;
+      }
+   }
+   None
 }
 
 fn is_pair(func: &Func<'_>) -> bool {

@@ -513,11 +513,11 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    };
    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
-      .partition(|func| allocations(ix, func) == ALLOCATIONS);
+      .partition(|func| allocations(ix, func) >= ALLOCATIONS);
    let found = if own.is_empty() {
       rest
          .into_iter()
-         .filter(|func| with_helpers(func) == ALLOCATIONS)
+         .filter(|func| with_helpers(func) >= ALLOCATIONS)
          .collect::<Vec<Func<'ix>>>()
    } else {
       own

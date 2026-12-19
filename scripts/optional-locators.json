@@ -1,7 +1,8 @@
 {
   "windows-x86_64": [
     "commands",
-    "favorite poster"
+    "favorite poster",
+    "gif item"
   ],
   "macos-x86_64": [
     "hitbox behavior",
@@ -38,12 +39,15 @@
     "reaction pill",
     "role menu",
     "installed build",
-    "loaded pictures"
+    "loaded pictures",
+    "image viewer",
+    "body layout"
   ],
   "linux-x86_64": [
     "go live",
     "commands",
     "favorite poster",
-    "installed build"
+    "installed build",
+    "gif item"
   ]
 }

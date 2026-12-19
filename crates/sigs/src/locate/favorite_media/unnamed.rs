@@ -50,7 +50,8 @@ pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<ItemFields> {
          animations
             .into_iter()
             .filter(|&animation| {
-               usize::try_from(animation).is_ok_and(|offset| renderer_abi(ix, func, offset))
+               usize::try_from(animation)
+                  .is_ok_and(|offset| renderer_abi(ix, func, offset).is_some())
             })
             .filter_map(|animation| {
                Some((func.start, animation, source_url(ix, abi, func, animation).ok()?))
@@ -61,7 +62,7 @@ pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<ItemFields> {
    let (render, animation, url) = only(renders, "attachment media renderers")?;
    let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
    let flow = body.flow(ix);
-   let favorite = only(favorites(&flow, &gif), "favorite fields")?;
+   let favorite = only(favorites(ix, abi, &flow, &gif), "favorite fields")?;
    let kind = only(kinds(&flow), "media kind fields")?;
    let (build, ..) = super::media_builder(ix, abi, &gif)?;
    let size = item_stride(ix, abi, build)?;
@@ -108,7 +109,7 @@ fn animations(flow: &Flow) -> Vec<i64> {
       .collect()
 }
 
-fn favorites(flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+fn favorites(ix: &Index<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
    let strings = [Some(gif.url), Some(gif.src), gif.gif_src]
       .into_iter()
       .flatten()
@@ -134,6 +135,56 @@ fn favorites(flow: &Flow, gif: &GifLayout) -> Vec<i64> {
          };
          !clones.is_empty()
       })
+      .chain(cloned_favorites(ix, abi, flow, gif))
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect()
+}
+
+fn cloned_favorites(ix: &Index<'_>, abi: Abi, flow: &Flow, gif: &GifLayout) -> Vec<i64> {
+   const SOURCE: usize = 1;
+   let field = |by: usize| {
+      match i64::try_from(by).ok()? {
+         0 => Some(Val::Arg(SOURCE)),
+         by => Some(Val::FieldAddr(SOURCE, by)),
+      }
+   };
+   let (Some(url), Some(src)) = (field(gif.url), field(gif.src)) else {
+      return Vec::new();
+   };
+   let clones_gif = |target: usize| {
+      let Some(body) = Body::at(ix, abi, target) else {
+         return false;
+      };
+      let inner = body.flow(ix);
+      let by = |wanted: Val| {
+         inner
+            .calls
+            .iter()
+            .filter(|call| call.int(SOURCE) == Some(wanted))
+            .filter_map(|call| {
+               let insn = body.code.get(call.index)?;
+               match call.target {
+                  Some(target) => Some(Ok(target)),
+                  None if insn.op0_kind() == OpKind::Register => Some(Err(insn.op0_register())),
+                  None => None,
+               }
+            })
+            .collect::<BTreeSet<_>>()
+      };
+      optional(&inner, SOURCE).contains(&0) && !(&by(url) & &by(src)).is_empty()
+   };
+   flow
+      .calls
+      .iter()
+      .filter_map(|call| {
+         match call.int(SOURCE)? {
+            Val::FieldAddr(ITEM, at) => Some((at, call.target?)),
+            _ => None,
+         }
+      })
+      .filter(|&(_, target)| clones_gif(target))
+      .map(|(at, _)| at)
       .collect()
 }
 

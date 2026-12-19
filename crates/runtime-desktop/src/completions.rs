@@ -34,7 +34,11 @@ type BuildFn = unsafe extern "C" fn(
    Word,
    Word,
    Word,
+   Word,
+   Word,
 ) -> *mut u8;
+
+const _: () = assert!(phoenix_sigs::locate::autocomplete::BUILD_ARGS == 14);
 
 const MAX_ROWS: usize = 20;
 const MAX_QUERY: usize = 256;
@@ -157,9 +161,11 @@ unsafe extern "C" fn build(
    a9: Word,
    a10: Word,
    a11: Word,
+   a12: Word,
+   a13: Word,
 ) -> *mut u8 {
    let original = *BUILD.wait();
-   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
    if ACTIVE.load(Ordering::Acquire)
       && !out.is_null()
       && let Some(found) = FOUND.get()

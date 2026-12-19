@@ -671,7 +671,16 @@ const fn pick_addr(op: Op) -> Option<usize> {
    }
 }
 
-pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct WindowValidation {
+   pub offset:  usize,
+   pub message: u32,
+}
+
+const FIRST_GPUI_MESSAGE: u32 = 0x401;
+const SHIPPED_FORCE_UPDATE: u32 = 0x405;
+
+pub fn window_validation(ix: &Index<'_>) -> Found<WindowValidation> {
    use iced_x86::{
       Decoder,
       DecoderOptions,
@@ -681,11 +690,17 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
       Register,
    };
 
-   const BIAS: isize = -0x401;
-   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+   const BIAS: isize = -(FIRST_GPUI_MESSAGE as isize);
    const REACH: usize = 8;
+   const HANDLER_REACH: usize = 16;
+   const HANDLER_HEAD: usize = 16;
    if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
-      return window_validation_arm64(ix);
+      return window_validation_arm64(ix).map(|offset| {
+         WindowValidation {
+            offset,
+            message: SHIPPED_FORCE_UPDATE,
+         }
+      });
    }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
@@ -698,6 +713,29 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
    let gpr = |reg: Register| {
       let full = reg.full_register();
       full.is_gpr64().then(|| full.number())
+   };
+   let compared = |at: usize| {
+      let insn = decode(at)?;
+      let base = insn.memory_base();
+      (insn.mnemonic() == Mnemonic::Cmp
+         && insn.op_count() == 2
+         && insn.op0_kind() == OpKind::Register
+         && gpr(insn.op0_register()).is_some()
+         && insn.op1_kind() == OpKind::Memory
+         && insn.memory_size().size() == 8
+         && insn.memory_index() == Register::None
+         && gpr(base).is_some()
+         && !matches!(base, Register::RSP | Register::RBP))
+      .then(|| {
+         (
+            gpr(insn.op0_register()),
+            gpr(base),
+            usize::try_from(insn.memory_displacement64()).unwrap_or(usize::MAX),
+         )
+      })
+   };
+   let (Some(this), Some(wparam)) = (ix.isa.arg(0), ix.isa.arg(3)) else {
+      return Err("no argument registers".to_owned());
    };
    let steps = window_proc(ix)?.steps();
    let mut found = Vec::new();
@@ -738,37 +776,131 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          continue;
       };
       if gpr(bt_insn.op1_register()) != Some(usize::from(index))
-         || !(FORCE_UPDATE..64).contains(&bound)
-         || mask >> FORCE_UPDATE & 1 == 0
+         || !(1..64).contains(&bound)
          || mask >> bound > 1
       {
          continue;
       }
-      let Some(check) = near[bt + 1..]
+      let after = &steps[at + 1 + bt + 1..];
+      let inline = after
          .iter()
          .find(|step| {
             !matches!(step.op, Op::Branch(_))
                && !matches!(step.op, Op::Load { base, .. } if base == 4 || base == 5)
          })
-         .and_then(|step| decode(step.at))
-      else {
-         continue;
+         .and_then(|step| compared(step.at));
+      let (offset, message) = if let Some((_, _, offset)) = inline {
+         (offset, forced_message(ix, after, mask, bound))
+      } else {
+         let Some((handler, moved)) =
+            handler_call(ix, &after[..after.len().min(HANDLER_REACH)], this)
+         else {
+            continue;
+         };
+         let head = handler.steps();
+         let Some(offset) = head
+            .iter()
+            .take(HANDLER_HEAD)
+            .take_while(|step| step.writes & (1 << this | 1 << wparam) == 0)
+            .find_map(|step| {
+               compared(step.at).and_then(|(reg, base, offset)| {
+                  (reg == Some(usize::from(wparam)) && base == Some(usize::from(this)))
+                     .then(|| moved.checked_add(offset))
+                     .flatten()
+               })
+            })
+         else {
+            continue;
+         };
+         (offset, forced_message(ix, &head, mask, bound))
       };
-      let base = check.memory_base();
-      if check.mnemonic() == Mnemonic::Cmp
-         && check.op_count() == 2
-         && check.op0_kind() == OpKind::Register
-         && gpr(check.op0_register()).is_some()
-         && check.op1_kind() == OpKind::Memory
-         && check.memory_size().size() == 8
-         && check.memory_index() == Register::None
-         && gpr(base).is_some()
-         && !matches!(base, Register::RSP | Register::RBP)
-      {
-         found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
+      if let Some(message) = message {
+         found.push((offset, message));
       }
    }
-   validation_offset(&found)
+   found.sort_unstable();
+   found.dedup();
+   let (offset, message) = crate::one("GPUI window validation check", &found)?;
+   Ok(WindowValidation {
+      offset: validation_offset(&[offset])?,
+      message,
+   })
+}
+
+fn handler_call<'ix>(ix: &'ix Index<'ix>, steps: &[Step], this: Reg) -> Option<(Func<'ix>, usize)> {
+   let call = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))?;
+   let Op::Call(target) = steps[call].op else {
+      return None;
+   };
+   let mut moved = 0_usize;
+   for step in &steps[..call] {
+      match step.op {
+         Op::Offset { reg, base, offset } if reg == this && base == this => {
+            moved = moved.checked_add_signed(offset)?;
+         },
+         _ if step.writes & 1 << this != 0 => return None,
+         _ => {},
+      }
+   }
+   Some((ix.func(target).ok()?, moved))
+}
+
+fn forced_message(ix: &Index<'_>, steps: &[Step], mask: u64, bound: u64) -> Option<u32> {
+   const TABLE_REACH: usize = 24;
+   const CASE_HEAD: usize = 4;
+   let force = ix.isa.arg(2)?;
+   let table = steps.iter().take(TABLE_REACH).enumerate().find_map(|(at, step)| {
+      let Op::Addr { reg, target } = step.op else {
+         return None;
+      };
+      steps[at + 1..]
+         .iter()
+         .take(2)
+         .any(|step| matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg))
+         .then_some(target)
+   })?;
+   let func = ix.function(steps.first()?.at)?;
+   let body = func.steps();
+   let cases = (0..=bound)
+      .filter(|&case| mask >> case & 1 != 0)
+      .filter(|&case| {
+         let Some(target) = usize::try_from(case)
+            .ok()
+            .and_then(|case| ix.image.read(table + 4 * case, 4))
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(i32::from_le_bytes)
+            .and_then(|rel| isize::try_from(rel).ok())
+            .and_then(|rel| table.checked_add_signed(rel))
+         else {
+            return false;
+         };
+         let from = body.partition_point(|step| step.at < target);
+         let head = &body[from..body.len().min(from + CASE_HEAD)];
+         head.first().is_some_and(|step| step.at == target)
+            && head
+               .iter()
+               .position(|step| matches!(step.op, Op::Call(_)))
+               .is_some_and(|call| {
+                  head[..call].iter().any(|step| {
+                     step.op
+                        == Op::Imm {
+                           reg:   force,
+                           value: 1,
+                        }
+                  })
+               })
+      })
+      .collect::<Vec<_>>();
+   match cases[..] {
+      [case] => {
+         u32::try_from(case)
+            .ok()
+            .map(|case| FIRST_GPUI_MESSAGE + case)
+      },
+      _ => None,
+   }
 }
 
 fn validation_offset(found: &[usize]) -> Found<usize> {

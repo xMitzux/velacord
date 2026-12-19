@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{
+   HashMap,
+   hash_map::Entry,
+};
 
 use iced_x86::{
    Decoder,
@@ -175,10 +178,17 @@ pub struct Flow {
    pub stores:   Vec<Store>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
    regs:  HashMap<Register, Val>,
    slots: HashMap<i64, Val>,
+}
+
+impl State {
+   fn join(&mut self, other: &Self) {
+      self.regs.retain(|reg, val| other.regs.get(reg) == Some(val));
+      self.slots.retain(|slot, val| other.slots.get(slot) == Some(val));
+   }
 }
 
 pub struct Body {
@@ -260,7 +270,28 @@ impl Body {
       }
       let mut flow = Flow::default();
       let mut info = InstructionInfoFactory::new();
+      let mut incoming = HashMap::<u64, State>::new();
+      let mut exited = false;
       for (n, insn) in self.code.iter().enumerate() {
+         if exited && let Some(joined) = incoming.remove(&insn.ip()) {
+            state = joined;
+         }
+         exited = matches!(
+            insn.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+         );
+         if matches!(
+            insn.flow_control(),
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+         ) && insn.near_branch_target() > insn.ip()
+         {
+            match incoming.entry(insn.near_branch_target()) {
+               Entry::Occupied(mut known) => known.get_mut().join(&state),
+               Entry::Vacant(slot) => {
+                  slot.insert(state.clone());
+               },
+            }
+         }
          let depth = self.depth.get(n).copied().flatten();
          let slot = self.slot(n);
          let read = |state: &State, op: u32| -> Option<Val> {

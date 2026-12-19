@@ -6,7 +6,7 @@ use std::sync::{
 
 use phoenix_sigs::locate::resend;
 
-type ResendFn = unsafe extern "C" fn(*const usize);
+type ResendFn = unsafe extern "C" fn(*const usize, *const usize);
 type SyncFn = unsafe extern "C" fn(*mut u8, *const usize, bool, bool) -> *mut u8;
 type DropFn = unsafe extern "C" fn(*mut u8);
 
@@ -17,6 +17,7 @@ const SOME: u64 = 1;
 const SENT: u32 = u32::MAX;
 const FORCED: bool = true;
 const DEFERRED: bool = false;
+const HANDLE_ARGS: usize = 2;
 
 #[repr(C, align(16))]
 struct Answer([u8; 0x100]);
@@ -39,6 +40,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   if found.voice_handle >= HANDLE_ARGS {
+      log::warn!("resend: the voice state resend takes its client as argument {}", found.voice_handle);
+      return;
+   }
    let calls = unsafe {
       Calls {
          voice:         std::mem::transmute::<usize, ResendFn>(found.voice),
@@ -49,9 +54,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    };
    if CALLS.set(calls).is_ok() {
       log::info!(
-         "resend: voice state @ {:#x} (state +{:#x}), presence @ {:#x} (drop @ {:#x})",
+         "resend: voice state @ {:#x} (state +{:#x}, client in argument {}), presence @ {:#x} (drop @ {:#x})",
          found.voice,
          found.voice_state,
+         found.voice_handle,
          found.presence,
          found.presence_drop
       );
@@ -88,7 +94,7 @@ pub fn voice_state() -> bool {
       };
       let handle = arc;
       let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-      unsafe { (calls.voice)(&raw const handle) };
+      unsafe { (calls.voice)(&raw const handle, &raw const handle) };
       drop(turn);
       log::info!(
          "resend: asked Discord to send {}'s voice state in channel {channel} again",

@@ -200,9 +200,9 @@ fn account_pair(ix: &Index<'_>, div_id: usize) -> bool {
 }
 
 const RBP: Reg = 5;
-const PROLOGUE: usize = 320;
+const PROLOGUE: usize = 1024;
 const CALL_LENS: [u8; 2] = [5, 6];
-const SETUP: usize = 8;
+const SETUP: usize = 16;
 
 fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
    let (Some(slot_reg), Some(div_reg), Some(rc_reg)) =
@@ -250,7 +250,7 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          .rposition(|step| step.writes & 1 << reg != 0)
          .map(|at| (at, steps[at].op))
    };
-   let local = |steps: &[Step], reg: Reg| {
+   let framed = |steps: &[Step], reg: Reg| {
       let mut steps = steps;
       loop {
          match last_write(steps, reg) {
@@ -258,6 +258,12 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
             Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
             _ => return false,
          }
+      }
+   };
+   let local = |before: &[Step], setup: &[Step], reg: Reg| {
+      match last_write(setup, reg).map(|(_, op)| op) {
+         Some(Op::Move { src, .. }) if isa.caller_saved() & 1 << src == 0 => framed(before, src),
+         _ => framed(setup, reg),
       }
    };
    let reloads = |before: &[Step], setup: &[Step], reg: Reg| {
@@ -285,8 +291,8 @@ fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
          matches!(call.op, Op::Call(_))
             && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
             && reloads(&steps[..at], setup, slot_reg)
-            && local(setup, div_reg)
-            && local(setup, rc_reg)
+            && local(&steps[..at], setup, div_reg)
+            && local(&steps[..at], setup, rc_reg)
       })
       .filter_map(|(_, call)| {
          match call.op {

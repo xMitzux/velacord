@@ -7,6 +7,8 @@ use phoenix_sigs::{
    layout,
    locate::blur::{
       EffectedLayout,
+      PRESETS,
+      Preset,
       Scope,
    },
 };
@@ -54,6 +56,7 @@ struct Symbols {
    into_any: IntoAnyFn,
    scope:    ScopeAt,
    layout:   EffectedLayout,
+   presets:  [Option<Preset>; PRESETS],
 }
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -106,7 +109,8 @@ pub fn install(ix: &LazyIndex<'_>) {
       Symbols {
          into_any: std::mem::transmute::<usize, IntoAnyFn>(into_any),
          scope,
-         layout:   found.layout,
+         layout: found.layout,
+         presets: found.presets,
       }
    };
    let _ = SYMBOLS.set(symbols);
@@ -135,6 +139,17 @@ fn effected(element: RawAnyElement, blur_px: f32, backdrop_px: f32) -> Result<Ra
    }
    let at = &symbols.layout;
    let mut raw = RawEffected::zeroed();
+   for preset in symbols.presets.iter().flatten() {
+      for (offset, byte) in preset
+         .value
+         .to_le_bytes()
+         .into_iter()
+         .take(preset.size)
+         .enumerate()
+      {
+         raw.put(preset.at + offset, byte);
+      }
+   }
    let scope = unsafe { symbols.scope.read() };
    raw.put(at.scope, scope);
    raw.put(at.mask, u64::MAX);

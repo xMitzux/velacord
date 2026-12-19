@@ -97,6 +97,7 @@ enum Hook {
    Messages,
    Reload,
    Access,
+   Open,
 }
 
 #[derive(Default, Clone)]
@@ -456,11 +457,20 @@ fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) -> bool
    true
 }
 
-async fn open_cached(options: &Options) -> usize {
+async fn open_cached(options: &Options, only: Option<u64>) -> usize {
    let Some(me) = current_user() else {
       return 0;
    };
-   let Ok(rows) = sql("SELECT CAST(v AS TEXT) FROM channels".to_owned(), Vec::new()).await else {
+   let query = match only {
+      Some(guild) => {
+         sql(
+            "SELECT CAST(v AS TEXT) FROM channels WHERE k LIKE ?".to_owned(),
+            vec![format!("{guild:020}:%")],
+         )
+      },
+      None => sql("SELECT CAST(v AS TEXT) FROM channels".to_owned(), Vec::new()),
+   };
+   let Ok(rows) = query.await else {
       write(Level::Warn, "show-hidden-channels: could not read the cached channels");
       return 0;
    };
@@ -494,7 +504,7 @@ async fn open_cached(options: &Options) -> usize {
       }
    }
    if !lost.is_empty() {
-      STATE.with_borrow_mut(|state| state.lost = lost);
+      STATE.with_borrow_mut(|state| state.lost.extend(lost));
       defer(Hook::Reload.into(), 0);
    }
    opened
@@ -529,30 +539,16 @@ async fn reload(guild: u64, me: u64, wanted: &[u64]) {
    write(Level::Info, &format!("show-hidden-channels: loaded {fixed} of {} channels again", wanted.len()));
 }
 
-fn open_guild_channels(guild: &Value, id: u64, me: u64, options: &Options) {
-   let mut channels = list(guild.get("channels"));
-   if let Some(partial) = guild.get("partial_updates") {
-      channels.extend(list(partial.get("channels")));
-   }
-   for channel in &channels {
-      open_channel(channel, id, me, options);
-   }
-}
-
-fn on_ready(ready: &Value, options: &Options) {
+fn on_ready(ready: &Value) -> bool {
    let Some(account) = id_of(ready.get("user").and_then(|user| user.get("id"))) else {
-      return;
+      return false;
    };
-   let in_front = current_user() == Some(account);
    let merged = list(ready.get("merged_members"));
    for (index, guild) in list(ready.get("guilds")).iter().enumerate() {
       let extra = merged.get(index).map(items_of).unwrap_or_default();
-      if let Some(id) = absorb_guild(guild, Some(account), extra)
-         && in_front
-      {
-         open_guild_channels(guild, id, account, options);
-      }
+      absorb_guild(guild, Some(account), extra);
    }
+   current_user() == Some(account)
 }
 
 async fn seed_from_cache() {
@@ -808,7 +804,7 @@ struct ShowHiddenChannels;
    min_velacord: "2026.12.16.2030",
    description: "Shows the channels a server hides from you, marked with a lock. Open one to see which roles and members can always get in",
    warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -852,7 +848,7 @@ impl Plugin for ShowHiddenChannels {
       seed_from_cache().await;
       let options = Options::load();
       if options.show_hidden {
-         let opened = open_cached(&options).await;
+         let opened = open_cached(&options, None).await;
          write(Level::Info, &format!("show-hidden-channels: opened {opened} hidden channels"));
       }
       Ok(())
@@ -861,6 +857,14 @@ impl Plugin for ShowHiddenChannels {
    async fn deferred(tag: Hook, id: u64) {
       if tag == Hook::Access {
          add_members(id).await;
+         return;
+      }
+      if tag == Hook::Open {
+         sleep(RELOAD_PAUSE_MS).await;
+         let options = Options::load();
+         if options.show_hidden && !STATE.with_borrow(|state| state.leaving) {
+            open_cached(&options, (id != 0).then_some(id)).await;
+         }
          return;
       }
       let Some(me) = current_user().filter(|_| tag == Hook::Reload) else {
@@ -907,17 +911,15 @@ impl Plugin for ShowHiddenChannels {
       let json = payload.json();
       match tag {
          Hook::Ready => {
-            if options.show_hidden {
-               on_ready(&json, &options);
+            if on_ready(&json) && options.show_hidden {
+               defer(Hook::Open.into(), 0);
             }
          },
          Hook::Guild => {
-            let me = current_user();
-            if let Some(id) = absorb_guild(&json, me, Vec::new())
+            if let Some(id) = absorb_guild(&json, current_user(), Vec::new())
                && options.show_hidden
-               && let Some(me) = me
             {
-               open_guild_channels(&json, id, me, &options);
+               defer(Hook::Open.into(), id);
             }
          },
          Hook::Channel => {
@@ -941,7 +943,7 @@ impl Plugin for ShowHiddenChannels {
                });
             }
          },
-         Hook::Messages | Hook::Reload | Hook::Access => {},
+         Hook::Messages | Hook::Reload | Hook::Access | Hook::Open => {},
          Hook::Member => {
             let guild = id_of(json.get("guild_id"));
             if let (Some(guild), Some(me)) = (guild, current_user())
@@ -959,7 +961,7 @@ impl Plugin for ShowHiddenChannels {
       seed_from_cache().await;
       let options = Options::load();
       if options.show_hidden {
-         open_cached(&options).await;
+         open_cached(&options, None).await;
       } else {
          restore_all(true).await;
       }
@@ -975,7 +977,7 @@ impl Plugin for ShowHiddenChannels {
       match key {
          OptionsKey::ShowHidden if options.show_hidden => {
             seed_from_cache().await;
-            let opened = open_cached(&options).await;
+            let opened = open_cached(&options, None).await;
             if opened == 1 {
                toast("1 hidden channel is shown");
             } else {
@@ -993,7 +995,7 @@ impl Plugin for ShowHiddenChannels {
             }
          },
          OptionsKey::MarkLocked if options.show_hidden => {
-            open_cached(&options).await;
+            open_cached(&options, None).await;
          },
          OptionsKey::MarkLocked => {},
       }

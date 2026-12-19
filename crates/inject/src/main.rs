@@ -85,6 +85,8 @@ mod windows {
    };
 
    const DOWNLOAD_TIME: Duration = Duration::from_secs(300);
+   const CHECK_TIME: Duration = Duration::from_secs(10);
+   const QUICK_CHECK_TIME: Duration = Duration::from_secs(3);
 
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -997,10 +999,10 @@ mod windows {
       if dll.is_file() && !auto && !switching {
          return Ok(Some(dll));
       }
+      let check_time = if dll.is_file() { QUICK_CHECK_TIME } else { CHECK_TIME };
       let updated = site().and_then(|root| {
          let site = channel.base(&root);
-         let manifest =
-            crate::http::text(&format!("{site}/version.json"), Duration::from_secs(10))?;
+         let manifest = crate::http::text(&format!("{site}/version.json"), check_time)?;
          if auto
             && !self_updated
             && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
@@ -1024,7 +1026,7 @@ mod windows {
                && installed.trim() != version
                && crate::channel::root(app).is_none()
                && fetches_discord(&dll)
-               && let Some(pin) = waiting_for(&site, build.as_deref())
+               && let Some(pin) = waiting_for(&site, build.as_deref(), check_time)
             {
                println!("keeping {} until Discord {pin} is staged", installed.trim());
                return Ok(true);
@@ -1051,9 +1053,9 @@ mod windows {
       }
    }
 
-   fn waiting_for(site: &str, build: Option<&str>) -> Option<String> {
+   fn waiting_for(site: &str, build: Option<&str>, check_time: Duration) -> Option<String> {
       let build = build?;
-      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(10)).ok()?;
+      let pins = crate::http::text(&format!("{site}/discord.json"), check_time).ok()?;
       let pin = crate::loaders::pinned(&pins, PLATFORM)?;
       crate::loaders::older(build, pin).then(|| pin.to_owned())
    }

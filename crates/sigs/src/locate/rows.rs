@@ -169,8 +169,16 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize], keyed: bool) -> Found<MemberR
       .chunk_by(|a, b| a == b)
       .map(|run| (run.len(), run[0]))
       .collect::<Vec<_>>();
-   let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-   let mut leaders = counts
+   let only_rows = counts
+      .iter()
+      .copied()
+      .filter(|&(rows, builder)| {
+         rows >= 2 && ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+      })
+      .collect::<Vec<_>>();
+   let pool = if only_rows.is_empty() { counts } else { only_rows };
+   let most = pool.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
+   let mut leaders = pool
       .into_iter()
       .filter(|&(rows, _)| rows == most && rows >= 2)
       .collect::<Vec<_>>();
@@ -900,20 +908,26 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
          .rev()
          .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
       let (tag, props, _) = load(&steps[tag_at])?;
-      let some = steps[tag_at + 1..]
+      let (spill, some) = steps[tag_at + 1..]
          .iter()
          .take_while(|step| step.writes & 1 << tag == 0)
-         .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
-         .map(|(_, some)| some)?;
-      let tested = steps.iter().any(|step| {
-         step.op
-            == Op::CmpMem {
-               base,
-               offset: some,
-               size: 8,
-               value: 0,
-            }
-      });
+         .enumerate()
+         .find_map(|(gap, step)| {
+            frame_slot(store(step))
+               .filter(|&(reg, _)| reg == tag)
+               .map(|(_, some)| (gap, some))
+         })?;
+      let kept = spill > NEAR;
+      let tested = kept
+         || steps.iter().any(|step| {
+            step.op
+               == Op::CmpMem {
+                  base,
+                  offset: some,
+                  size: 8,
+                  value: 0,
+               }
+         });
       (props == from && tested)
          .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
    })

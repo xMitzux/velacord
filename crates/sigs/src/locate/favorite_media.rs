@@ -46,6 +46,8 @@ pub struct FavoriteMedia {
    pub animated_call:       usize,
    pub embed_animated_call: usize,
    pub render:              usize,
+   #[serde(default)]
+   pub render_extra:        bool,
    pub clickable:           usize,
    #[serde(default)]
    pub click_item:          Option<usize>,
@@ -225,7 +227,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    let embed_animated_call = embed_animated_check(ix, abi, build, test)?;
    let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
    let video = video_star(ix, abi, accessory, animated).ok();
-   let render = attachment_renderer(ix, animation)?;
+   let (render, render_extra) = attachment_renderer(ix, animation)?;
    let poster = video
       .as_ref()
       .and_then(|video| poster_star(ix, abi, render, video).ok());
@@ -255,6 +257,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       animated_call,
       embed_animated_call,
       render,
+      render_extra,
       clickable,
       click_item,
       animation,
@@ -710,12 +713,13 @@ fn dyn_selectors(ix: &Index<'_>, abi: Abi, render: Func<'_>) -> Vec<(usize, u8)>
    selectors
 }
 
-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<usize> {
-   Ok(ix
+fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<(usize, bool)> {
+   let render = ix
       .literal(b"media-{}")
-      .filter(|func| renderer_abi(ix, *func, animation))
-      .one("attachment media renderer")?
-      .start)
+      .filter(|func| renderer_abi(ix, *func, animation).is_some())
+      .one("attachment media renderer")?;
+   let extra = renderer_abi(ix, render, animation).ok_or("attachment media renderer changed")?;
+   Ok((render.start, extra))
 }
 
 fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
@@ -898,7 +902,7 @@ fn tests_captured_flag(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
    })
 }
 
-fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
+fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
    let (ints, play) = match ix.isa {
       Isa::X86_64 { win64: true } => (17, 0x68),
       _ => (14, 0x20),
@@ -917,12 +921,18 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
          reads_play |= at + offset == play && matches!(step.native, Native::X86(Mnemonic::Mov));
       }
    });
-   reads_play
-      && locate::stack_arity(ix, &func) == Some(ints)
-      && steps.iter().any(|s| {
-         matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
-            if usize::try_from(offset).ok() == Some(animation))
-      })
+   let animated = steps.iter().any(|s| {
+      matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
+         if usize::try_from(offset).ok() == Some(animation))
+   });
+   if !reads_play || !animated {
+      return None;
+   }
+   match locate::stack_arity(ix, &func)? {
+      arity if arity == ints => Some(false),
+      arity if arity == ints + 1 => Some(true),
+      _ => None,
+   }
 }
 
 fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {

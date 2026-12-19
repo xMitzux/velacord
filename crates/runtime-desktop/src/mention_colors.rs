@@ -20,6 +20,9 @@ use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::mention_color::{
    ComposerMention,
    ITEM_BYTES,
+   ITEM_TAIL,
+   MOST_AVATAR_COPIES,
+   MOST_ITEM_BYTES,
    MemberGroup,
    MentionAvatar,
    PictureScale,
@@ -658,25 +661,68 @@ const ROLE_LINK: u32 = 7;
 const ROLE_ID: usize = 32;
 const AVATAR_ID: &str = "mention-avatar";
 
-static EXTRAS: OnceLock<ExtrasFn> = OnceLock::new();
-static AVATAR_LAYOUT: OnceLock<MentionAvatar> = OnceLock::new();
+static EXTRAS: [OnceLock<ExtrasFn>; MOST_AVATAR_COPIES] = [const { OnceLock::new() }; MOST_AVATAR_COPIES];
+static AVATAR_LAYOUTS: OnceLock<Vec<MentionAvatar>> = OnceLock::new();
+const EXTRAS_DETOURS: [ExtrasFn; MOST_AVATAR_COPIES] = [
+   extras_detour::<0>,
+   extras_detour::<1>,
+   extras_detour::<2>,
+   extras_detour::<3>,
+   extras_detour::<4>,
+   extras_detour::<5>,
+   extras_detour::<6>,
+   extras_detour::<7>,
+   extras_detour::<8>,
+   extras_detour::<9>,
+   extras_detour::<10>,
+   extras_detour::<11>,
+   extras_detour::<12>,
+   extras_detour::<13>,
+   extras_detour::<14>,
+   extras_detour::<15>,
+];
+
+const fn fits(layout: &MentionAvatar) -> bool {
+   layout.item <= MOST_ITEM_BYTES
+      && layout.tail >= ITEM_TAIL
+      && layout.item >= layout.tail
+      && layout.item - layout.tail == ITEM_BYTES - ITEM_TAIL
+}
 
 fn install_avatars(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mention_color::avatar_extras", || mention_avatar(ix)) {
+   let found = match crate::located::get("mention_color::avatar_extras_all", || mention_avatar(ix)) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("mention colors: avatars: {err}");
          return;
       },
    };
-   let Some(original) = (unsafe {
-      crate::hook::<ExtrasFn>(image, found.extras, extras_detour as *const () as usize, "mention colors: avatar hook failed")
-   }) else {
+   if found.is_empty() || found.len() > MOST_AVATAR_COPIES || !found.iter().all(fits) {
+      log::warn!("mention colors: avatars: {} mention extras with an unknown layout", found.len());
       return;
-   };
-   let _ = EXTRAS.set(original);
-   let _ = AVATAR_LAYOUT.set(found);
-   log::info!("mention colors: avatars hooked @ {:#x}", found.extras);
+   }
+   let _ = AVATAR_LAYOUTS.set(found.clone());
+   let mut hooked = 0;
+   for (copy, layout) in found.iter().enumerate() {
+      let Some(original) = (unsafe {
+         crate::hook::<ExtrasFn>(
+            image,
+            layout.extras,
+            EXTRAS_DETOURS[copy] as *const () as usize,
+            "mention colors: avatar hook failed",
+         )
+      }) else {
+         continue;
+      };
+      if EXTRAS[copy].set(original).is_ok() {
+         hooked += 1;
+      }
+   }
+   log::info!(
+      "mention colors: avatars hooked in {hooked} of {} copies, {}-byte items",
+      found.len(),
+      found[0].item
+   );
 }
 
 fn owned_string(text: &str) -> Option<[usize; 3]> {
@@ -716,14 +762,23 @@ unsafe fn copy_text(copy: TextCopy, out: *mut u8, text: &str) -> Option<()> {
    Some(())
 }
 
-unsafe fn avatar_item(layout: &MentionAvatar, url: &str, font: f32, at: usize, round: bool) -> Option<[u8; ITEM_BYTES]> {
-   let mut item = [0u8; ITEM_BYTES];
+unsafe fn avatar_item(
+   layout: &MentionAvatar,
+   url: &str,
+   font: f32,
+   at: usize,
+   round: bool,
+) -> Option<[u8; MOST_ITEM_BYTES]> {
+   let mut item = [0u8; MOST_ITEM_BYTES];
+   let shift = layout.tail - ITEM_TAIL;
    let mut source_url = owned_string(url)?;
    unsafe {
       let source = std::mem::transmute::<usize, SourceFn>(layout.source);
       source(item.as_mut_ptr(), &raw mut source_url, 6, scaled(layout.scale, font));
       copy_text(layout.convert, item.as_mut_ptr().add(32), url)?;
-      let put = |at: usize, bytes: &[u8], item: &mut [u8; ITEM_BYTES]| item[at..at + bytes.len()].copy_from_slice(bytes);
+      let put = |at: usize, bytes: &[u8], item: &mut [u8; MOST_ITEM_BYTES]| {
+         item[shift + at..shift + at + bytes.len()].copy_from_slice(bytes);
+      };
       put(56, &[0xFF], &mut item);
       put(80, &[24], &mut item);
       put(88, &(AVATAR_ID.as_ptr() as usize).to_le_bytes(), &mut item);
@@ -739,7 +794,7 @@ unsafe fn avatar_item(layout: &MentionAvatar, url: &str, font: f32, at: usize, r
    Some(item)
 }
 
-unsafe extern "C" fn extras_detour(
+unsafe extern "C" fn extras_detour<const COPY: usize>(
    out: *mut u8,
    builder: *mut u8,
    model: usize,
@@ -748,7 +803,7 @@ unsafe extern "C" fn extras_detour(
    theme: usize,
    font: usize,
 ) -> *mut u8 {
-   let original = EXTRAS.get().copied().expect("mention extras original");
+   let original = EXTRAS[COPY].get().copied().expect("mention extras original");
    let picture = (model != 0 && font != 0 && active())
       .then(|| unsafe {
          mentioned_user(model, start)
@@ -756,7 +811,7 @@ unsafe extern "C" fn extras_detour(
             .or_else(|| mentioned_role(model, start).map(|role| (role, end.saturating_sub(start), false)))
       })
       .flatten();
-   if let (Some((id, at, round)), Some(layout)) = (picture, AVATAR_LAYOUT.get())
+   if let (Some((id, at, round)), Some(layout)) = (picture, AVATAR_LAYOUTS.get().and_then(|all| all.get(COPY)))
       && let Some(url) = avatar_of(id)
    {
       let size: f32 = unsafe { read(font, 0x10) };

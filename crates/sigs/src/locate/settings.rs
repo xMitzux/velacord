@@ -377,11 +377,33 @@ fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
 
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
+   const IDS: [&[u8]; 8] = [
+      b"privacy-loading",
+      b"notifications-loading",
+      b"accessibility-loading",
+      b"overlay-loading",
+      b"family-center-loading",
+      b"developer-options-loading",
+      b"subscriptions-loading",
+      b"billing-loading",
+   ];
+   const ENOUGH: usize = 4;
 
-   let func = ix
-      .literal(b"privacy-loading")
-      .and(&ix.literal(b"notifications-loading"))
-      .one("settings page loading ids load")?;
+   let mut loaders = HashMap::new();
+   for id in IDS {
+      let mut funcs = ix.literal(id).into_iter().collect::<Vec<_>>();
+      funcs.sort_unstable_by_key(|func| func.start);
+      funcs.dedup_by_key(|func| func.start);
+      for func in funcs {
+         loaders.entry(func.start).or_insert((func, 0_usize)).1 += 1;
+      }
+   }
+   let pages = loaders
+      .into_values()
+      .filter(|&(_, ids)| ids >= ENOUGH)
+      .map(|(func, _)| func)
+      .collect::<Vec<_>>();
+   let func = one("settings page loading ids load", &pages)?;
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
    let steps = func.flat_steps();
    let head = &steps[..steps.len().min(HEAD)];
@@ -1050,8 +1072,10 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
          .iter()
          .any(|step| matches!(step.op, Op::Load { offset: at, size: 1, .. } if at == offset))
    };
-   let stores =
-      |step: &Step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset);
+   let stores = |step: &Step| {
+      matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset)
+         || matches!(step.op, Op::Call(target) if stores_page(ix, target, offset))
+   };
    let found = ix
       .source("settings/user/host/load.rs")
       .into_iter()
@@ -1075,6 +1099,17 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
    one("settings page-changed handler", &found)
 }
 
+fn stores_page(ix: &Index<'_>, target: usize, offset: isize) -> bool {
+   const LARGEST: usize = 0x400;
+   ix.func(target).is_ok_and(|func| {
+      func.size() <= LARGEST
+         && func
+            .steps()
+            .iter()
+            .any(|step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset))
+   })
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageSelect {
    pub setter: usize,
@@ -1094,15 +1129,25 @@ pub fn settings_page_select(
       ix.isa.arg(0).ok_or("no state register")?,
       ix.isa.arg(1).ok_or("no page register")?,
    );
+   let kept = 1_u32 << state | 1 << page;
    let mut setters = ix
       .func(changed)?
       .callers()
       .iter()
       .filter(|func| {
-         func.flat_steps().iter().take(HEAD).any(|step| {
+         let steps = func.flat_steps();
+         let head = &steps[..steps.len().min(HEAD)];
+         head.iter().any(|step| {
             matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
                if value == page && base == state && at == offset)
-         })
+         }) || head
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)))
+            .is_some_and(|call| {
+               head[..call].iter().all(|step| step.writes & kept == 0)
+                  && matches!(head[call].op, Op::Call(target)
+                     if stores_page(ix, target, offset))
+            })
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
