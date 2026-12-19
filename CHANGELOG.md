@@ -2,6 +2,11 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 22
+
+### Fixed
+- **Patch Error at the first start:** if Discord started minimized or in the tray, Velacord could show "modal: hook installed but did not render" and offer an update. Nothing was broken. Velacord checked its welcome page while Discord drew nothing. It now waits until Discord is shown.
+
 ## Beta, Update 21
 
 ### Safer when Discord changes

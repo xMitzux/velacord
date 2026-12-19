@@ -30,7 +30,10 @@ use crate::{
 };
 
 const WINDOW_WAIT: Duration = Duration::from_secs(12);
+const FRAMES_DRAWN: u64 = 600;
 const RENDER_WAIT: Duration = Duration::from_secs(5);
+const STEP: Duration = Duration::from_millis(250);
+const GIVE_UP: Duration = Duration::from_secs(600);
 
 static PAGE: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicBool = AtomicBool::new(false);
@@ -52,13 +55,31 @@ fn run() {
       }
    }
    open();
-   thread::sleep(RENDER_WAIT);
-   if modal::rendered() || ANSWERED.load(Ordering::Acquire) {
+   let first = modal::frames();
+   let since = Instant::now();
+   while !shown() && (modal::frames().saturating_sub(first) < FRAMES_DRAWN || since.elapsed() < RENDER_WAIT) {
+      if since.elapsed() > GIVE_UP {
+         log::info!("onboarding: Discord drew too few frames to check the welcome page, it stays open");
+         return;
+      }
+      thread::sleep(STEP);
+   }
+   thread::sleep(STEP);
+   if shown() {
+      log::info!("onboarding: welcome page shown after {} frames", modal::frames().saturating_sub(first));
       return;
    }
+   log::warn!(
+      "onboarding: Discord drew {} frames without the welcome page",
+      modal::frames().saturating_sub(first)
+   );
    modal::close_page(PAGE.load(Ordering::Acquire));
    crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
    crate::recovery::start();
+}
+
+fn shown() -> bool {
+   modal::rendered() || ANSWERED.load(Ordering::Acquire)
 }
 
 fn open() {

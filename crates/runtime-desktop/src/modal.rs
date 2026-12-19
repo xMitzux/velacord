@@ -1651,6 +1651,11 @@ pub fn has_entities() -> bool {
 
 static WINDOW_SEEN: AtomicBool = AtomicBool::new(false);
 static MODAL_RENDERED: AtomicBool = AtomicBool::new(false);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub fn frames() -> u64 {
+   FRAMES.load(Ordering::Acquire)
+}
 
 pub fn window_seen() -> bool {
    WINDOW_SEEN.load(Ordering::Acquire)
@@ -2583,6 +2588,7 @@ unsafe extern "C" fn overlay_render_detour(
    };
    let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
    WINDOW_SEEN.store(true, Ordering::Release);
+   FRAMES.fetch_add(1, Ordering::AcqRel);
    if !holds_vec(sret) {
       if !NOT_A_VEC.swap(true, Ordering::AcqRel) {
          log::warn!(
