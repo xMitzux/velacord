@@ -612,6 +612,8 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    #[cfg(x86_desktop)]
    volume_boost::moved(&home);
    safe_mode::begin(&home);
+   #[cfg(windows)]
+   system::guard_restore();
    mana_theme::load_persisted(&home);
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
    let prepared = PREPARED

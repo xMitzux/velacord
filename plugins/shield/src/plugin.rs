@@ -192,6 +192,7 @@ const BLUE: u32 = 0x5B8DEF;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const VERIFIED_BOT_FLAG: u64 = 1 << 16;
 const CROSSPOST_FLAG: u64 = 1 << 1;
+const EPHEMERAL_FLAG: u64 = 1 << 6;
 const MAX_REPORTS: usize = 3000;
 const MAX_RECENT: usize = 30;
 const CACHE_TTL_MS: u64 = 10 * 60 * 1000;
@@ -332,6 +333,7 @@ struct Seen {
    verified_bot: bool,
    webhook:      bool,
    crosspost:    bool,
+   ephemeral:    bool,
    content:      String,
    embeds:       Vec<Embed>,
    attachments:  Vec<Attachment>,
@@ -383,6 +385,7 @@ fn seen_from(message: &Message) -> Option<Seen> {
          || author.bot.unwrap_or(false) && author.public_flags.unwrap_or(0) & VERIFIED_BOT_FLAG != 0,
       webhook: raw.webhook_id.is_some(),
       crosspost: raw.flags.unwrap_or(0) & CROSSPOST_FLAG != 0,
+      ephemeral: raw.flags.unwrap_or(0) & EPHEMERAL_FLAG != 0,
       content: raw.content.unwrap_or_default(),
       embeds: raw
          .embeds
@@ -854,6 +857,12 @@ fn link_finding(verdict: &LinkVerdict, hidden: bool) -> Finding {
    Finding::new(&format!("{prefix}-{}", verdict.host), severity, text)
 }
 
+const FIRST_REAL_ID: u64 = 1 << 32;
+
+fn from_discord_itself(seen: &Seen) -> bool {
+   seen.author_id < FIRST_REAL_ID || seen.ephemeral
+}
+
 fn scam_analysis(seen: &Seen, options: &Options, state: &State) -> Option<Analysis> {
    let is_dm = seen.guild.is_none();
    let input = ScanInput {
@@ -875,12 +884,12 @@ fn scam_analysis(seen: &Seen, options: &Options, state: &State) -> Option<Analys
    let base = analyze(&input);
    let mut extra = Vec::new();
 
-   if let Some(finding) = fake_bot(&BotAuthor {
+   if let Some(finding) = (!from_discord_itself(seen)).then(|| fake_bot(&BotAuthor {
       username:     &seen.username,
       display_name: &seen.display_name,
       bot:          seen.bot,
       verified_bot: seen.verified_bot,
-   }) {
+   })).flatten() {
       extra.push(finding);
    }
    let hook_name = if seen.display_name.is_empty() {
@@ -1912,7 +1921,7 @@ struct Shield;
    grants: [gateway, discord_read, http, messages],
    description: "Looks for warning signs in DMs and servers: disguised programs, macros and hidden programs in documents and ZIPs, IP loggers, scam sites, lookalike links, scam messages and fake invites. It does not scan for known viruses, so keep your own antivirus. Nothing is run or uploaded.",
    warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
-   version: "1.1.3",
+   version: "1.1.4",
    author: "Velacord",
 )]
 impl Plugin for Shield {

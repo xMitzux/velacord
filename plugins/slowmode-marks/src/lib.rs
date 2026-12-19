@@ -83,11 +83,11 @@ fn id_of(value: &Value) -> Option<u64> {
 fn snail(seconds: u64) -> String {
    let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
    match (hours, minutes, rest) {
-      (0, 0, rest) => format!("🐢 {rest}s"),
-      (0, minutes, 0) => format!("🐢 {minutes}m"),
-      (0, minutes, rest) => format!("🐢 {minutes}m {rest}s"),
-      (hours, 0, _) => format!("🐢 {hours}h"),
-      (hours, minutes, _) => format!("🐢 {hours}h {minutes}m"),
+      (0, 0, rest) => format!("🐌 {rest}s"),
+      (0, minutes, 0) => format!("🐌 {minutes}m"),
+      (0, minutes, rest) => format!("🐌 {minutes}m {rest}s"),
+      (hours, 0, _) => format!("🐌 {hours}h"),
+      (hours, minutes, _) => format!("🐌 {hours}h {minutes}m"),
    }
 }
 
@@ -185,7 +185,7 @@ struct SlowmodeMarks;
    grants: [gateway],
    tags: Hook,
    description: "Shows a snail and the wait time next to channels that have slow mode",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

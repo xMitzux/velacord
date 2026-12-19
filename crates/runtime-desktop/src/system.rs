@@ -89,6 +89,7 @@ mod windows {
       fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
       fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
       fn SetForegroundWindow(hwnd: isize) -> i32;
+      fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
       fn GetLastInputInfo(info: *mut LastInput) -> i32;
    }
 
@@ -115,18 +116,7 @@ mod windows {
 
    unsafe extern "system" fn collect_window(hwnd: isize, lparam: isize) -> i32 {
       let found = unsafe { &mut *(lparam as *mut Vec<isize>) };
-      let mut pid = 0u32;
-      let mut class = [0u16; 32];
-      let length = unsafe {
-         GetWindowThreadProcessId(hwnd, &raw mut pid);
-         GetClassNameW(hwnd, class.as_mut_ptr(), 32)
-      };
-      let length = usize::try_from(length).unwrap_or(0);
-      if pid == std::process::id()
-         && class
-            .get(..length)
-            .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
-      {
+      if ours(hwnd) {
          found.push(hwnd);
       }
       1
@@ -329,6 +319,43 @@ mod windows {
       })
    }
 
+   fn ours(hwnd: isize) -> bool {
+      let mut pid = 0u32;
+      let mut class = [0u16; 32];
+      let length = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         GetClassNameW(hwnd, class.as_mut_ptr(), 32)
+      };
+      let length = usize::try_from(length).unwrap_or(0);
+      pid == std::process::id()
+         && class.get(..length).is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+   }
+
+   pub fn guard_restore() {
+      const SW_RESTORE: i32 = 9;
+      const TICK: std::time::Duration = std::time::Duration::from_millis(250);
+      const STUCK_TICKS: u32 = 2;
+      let started = std::thread::Builder::new().name("velacord-restore".to_owned()).spawn(|| {
+         let mut stuck = 0u32;
+         loop {
+            std::thread::sleep(TICK);
+            let front = unsafe { GetForegroundWindow() };
+            if front == 0 || unsafe { IsIconic(front) } == 0 || !ours(front) {
+               stuck = 0;
+               continue;
+            }
+            stuck += 1;
+            if stuck == STUCK_TICKS {
+               log::info!("window: Discord was in front but stayed minimized, restoring it");
+               unsafe { ShowWindowAsync(front, SW_RESTORE) };
+            }
+         }
+      });
+      if let Err(err) = started {
+         log::warn!("window: restore guard did not start: {err}");
+      }
+   }
+
    pub fn trim_memory() -> Result<(), UiRefusal> {
       let heap = unsafe { GetProcessHeap() };
       if !heap.is_null() {
@@ -342,6 +369,7 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{
    bring_to_front,
+   guard_restore,
    hide_from_capture,
    idle_ms,
    main_window,

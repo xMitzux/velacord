@@ -40,6 +40,7 @@ enum Hook {
 enum Mode {
    Deafened,
    Muted,
+   DeafOnly,
 }
 
 struct PanelButton {
@@ -151,6 +152,7 @@ fn flag(key: &str, default: bool) -> bool {
 fn mode() -> Mode {
    match get(MODE) {
       Value::Text(text) if text == "mute" => Mode::Muted,
+      Value::Text(text) if text == "deaf" => Mode::DeafOnly,
       _ => Mode::Deafened,
    }
 }
@@ -281,7 +283,7 @@ fn toggle() {
       return;
    }
    toast(match (on, sent, mode()) {
-      (true, true, Mode::Deafened) => "FakeDeafen ON: others now see you as deafened",
+      (true, true, Mode::Deafened | Mode::DeafOnly) => "FakeDeafen ON: others now see you as deafened",
       (true, true, Mode::Muted) => "FakeDeafen ON: others now see you as muted",
       (true, false, _) => "FakeDeafen ON: others see it with your next voice change",
       (false, true, _) => "FakeDeafen OFF: others now see your real state",
@@ -448,8 +450,11 @@ fn rewrite(d: &str) -> Verdict {
    }
    let mut changed = false;
    if ACTIVE.get() {
-      changed |= state.set("self_mute", "true");
-      if mode() == Mode::Deafened {
+      let mode = mode();
+      if mode != Mode::DeafOnly {
+         changed |= state.set("self_mute", "true");
+      }
+      if mode != Mode::Muted {
          changed |= state.set("self_deaf", "true");
       }
    }
@@ -486,7 +491,7 @@ struct FakeDeafen;
    grants: [gateway_send],
    description: "Toggle a fake deafen via hotkey (default Ctrl+F9). Others in your voice channel see your headphone icon crossed out, but you still hear them perfectly. Your real mute/deafen state is restored when you toggle off. It doesn't turn off your microphone, so mute yourself if nobody should hear you.",
    warning: "While it is on, others in your voice channel see you as deafened, but you still hear them, and they hear you unless you mute yourself",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]

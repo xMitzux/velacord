@@ -467,6 +467,39 @@ impl Host {
          .map_or_else(|| self.build(name, bytes, &cached), Ok)
    }
 
+   fn sweep_cache(&self, found: &BTreeMap<String, std::io::Result<Vec<u8>>>) {
+      let keep = found
+         .values()
+         .filter_map(|bytes| bytes.as_ref().ok())
+         .map(|bytes| self.cache_path(bytes))
+         .collect::<std::collections::BTreeSet<_>>();
+      let current = self.cache.clone();
+      let spawned = thread::Builder::new().name("velacord-wasm-sweep".to_owned()).spawn(move || {
+         let Some(root) = current.parent() else {
+            return;
+         };
+         let mut freed = 0u64;
+         for entry in std::fs::read_dir(root).into_iter().flatten().filter_map(Result::ok) {
+            let path = entry.path();
+            if path != current && path.is_dir() {
+               freed += std::fs::remove_dir_all(&path).map_or(0, |()| 1);
+            }
+         }
+         for entry in std::fs::read_dir(&current).into_iter().flatten().filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "cwasm") && !keep.contains(&path) {
+               freed += std::fs::remove_file(&path).map_or(0, |()| 1);
+            }
+         }
+         if freed > 0 {
+            log::info!("wasm: removed {freed} outdated compiled plugins");
+         }
+      });
+      if let Err(err) = spawned {
+         log::warn!("wasm: could not clean the code cache: {err}");
+      }
+   }
+
    fn cache_path(&self, bytes: &[u8]) -> PathBuf {
       self.cache.join(format!("{}.cwasm", crate::hex(&sha2::Sha256::digest(bytes))))
    }
@@ -838,6 +871,7 @@ impl Host {
       if let Ok(saved) = &saved {
          self.compile_missing(&found, saved);
       }
+      self.sweep_cache(&found);
       let mut names = Vec::new();
       for (name, bytes) in found {
          let loaded = bytes

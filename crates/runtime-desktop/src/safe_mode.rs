@@ -187,19 +187,19 @@ fn watch(streak: u32) {
 }
 
 fn write_streak(streak: u32) {
-   let Some(home) = HOME.get() else {
-      return;
-   };
-   if let Err(err) = std::fs::write(home.join(STREAK_FILE), streak.to_string()) {
-      log::warn!("safe mode: {STREAK_FILE}: {err}");
-   }
+   save(&streak.to_string());
 }
 
 fn write_steady(streak: u32) {
+   save(&format!("{streak} {STEADY_MARK}"));
+}
+
+fn save(text: &str) {
    let Some(home) = HOME.get() else {
       return;
    };
-   if let Err(err) = std::fs::write(home.join(STREAK_FILE), format!("{streak} {STEADY_MARK}")) {
+   let written = std::fs::create_dir_all(home).and_then(|()| std::fs::write(home.join(STREAK_FILE), text));
+   if let Err(err) = written {
       log::warn!("safe mode: {STREAK_FILE}: {err}");
    }
 }

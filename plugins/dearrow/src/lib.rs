@@ -144,27 +144,17 @@ impl VideoId {
 }
 
 fn strip_gt(text: &str) -> String {
-   let bytes = text.as_bytes();
    let mut out = String::with_capacity(text.len());
-   let mut at = 0;
-   while at < bytes.len() {
-      if bytes[at] == b'>' {
-         let prev = if at == 0 { b' ' } else { bytes[at - 1] };
-         let next = bytes.get(at + 1).copied();
-         if let Some(next) = next
-            && (at == 0 || prev.is_ascii_whitespace())
-            && !next.is_ascii_whitespace()
-         {
-            if at > 0 {
-               out.push(prev as char);
-            }
-            out.push(next as char);
-            at += 2;
-            continue;
-         }
+   let mut prev: Option<char> = None;
+   let mut chars = text.chars().peekable();
+   while let Some(ch) = chars.next() {
+      let marks = ch == '>'
+         && prev.is_none_or(char::is_whitespace)
+         && chars.peek().is_some_and(|next| !next.is_whitespace());
+      if !marks {
+         out.push(ch);
       }
-      out.push(bytes[at] as char);
-      at += 1;
+      prev = Some(ch);
    }
    out
 }
@@ -206,7 +196,7 @@ async fn lookup(id: &VideoId) -> Replacement {
       },
       Err(err) => {
          write(Level::Warn, &format!("dearrow {}: {err}", id.0));
-         Replacement::default()
+         return Replacement::default();
       },
    };
    CACHE.with_borrow_mut(|cache| cache.insert(id.clone(), replacement.clone()));
@@ -279,7 +269,7 @@ async fn rebrand(message: &Message) {
 
 struct Dearrow;
 
-#[velacord_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", warning: "Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app", version: "0.3.1", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", warning: "Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app", version: "0.3.2", author: "Velacord", enabled: false)]
 impl Plugin for Dearrow {
    async fn init() -> Result<(), String> {
       let all = || {

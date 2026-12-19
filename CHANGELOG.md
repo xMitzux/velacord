@@ -2,6 +2,21 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 23
+
+### Windows and calls
+- **Discord stayed minimized:** during a call with a stream, clicking Discord in the taskbar could bring it to the front without showing it. Windows played its error sound, and you had to click a few more times. Velacord now notices when Discord is in front but still minimized, and shows the window.
+
+### Faster and smaller
+- **Old plugin code is cleaned up:** Velacord keeps a ready-to-run copy of every plugin so they start fast. Copies of older plugin versions were never removed and could add up to more than 100 MB. They are now removed in the background at start.
+- **Safe mode note:** on a fresh install the log could say "unclean-starts: path not found". The data folder is now created first.
+
+### Plugins
+- **Shield:** Discord's own notes in a chat, for example "you were alone in the call and got disconnected" from Clyde, are no longer flagged as a scam.
+- **Fake Deafen:** "Deafened only (headphones crossed)" now really shows only the headphones crossed out. Before, it looked the same as the first choice.
+- **DeArrow:** titles with letters like ä, ö, ü, é or Japanese were shown broken. A lookup that failed is tried again later instead of being kept until a restart.
+- **Slowmode Marks:** the mark is now a snail, like the description says.
+
 ## Beta, Update 22
 
 ### Fixed
