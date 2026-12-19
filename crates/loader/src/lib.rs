@@ -376,6 +376,7 @@ mod windows {
       time::{
          Duration,
          Instant,
+         SystemTime,
       },
    };
 
@@ -389,6 +390,7 @@ mod windows {
 
    static CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
    static MOVED_CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
+   static LOADED: OnceLock<SystemTime> = OnceLock::new();
    static SEEN: AtomicUsize = AtomicUsize::new(0);
 
    fn image(base: *mut c_void) -> (usize, usize) {
@@ -415,17 +417,19 @@ mod windows {
       else {
          return;
       };
+      let root = moved.parent().zip(moved.file_name()).and_then(|(parent, name)| {
+         let name = name.to_str()?.strip_suffix("-PhoenixData")?;
+         Some(parent.join(name))
+      });
       if !moved.is_dir() && moves_data() {
+         let old_log = root.as_ref().map(|root| root.join("phoenix").join("logs").join("discord-desktop.log"));
          let deadline = Instant::now() + MOVE_WAIT;
-         while !moved.is_dir() && Instant::now() < deadline {
+         while !moved.is_dir() && !old_log.as_deref().is_some_and(written_this_session) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
          }
          log::info!("data folder: {} is there: {}", moved.display(), moved.is_dir());
       }
-      if let Some(root) = moved.parent().zip(moved.file_name()).and_then(|(parent, name)| {
-         let name = name.to_str()?.strip_suffix("-PhoenixData")?;
-         Some(parent.join(name))
-      }) {
+      if let Some(root) = root {
          adopt_left_behind(&root.join("phoenix").join("velacord"), &super::home());
       }
       let _ = MOVED_CRASH_FILE.set(super::home().join("last-crash.txt"));
@@ -635,6 +639,15 @@ mod windows {
       }
    }
 
+   fn written_this_session(file: &Path) -> bool {
+      let Some(&loaded) = LOADED.get() else {
+         return false;
+      };
+      std::fs::metadata(file)
+         .and_then(|meta| meta.modified())
+         .is_ok_and(|modified| modified >= loaded)
+   }
+
    fn moves_data() -> bool {
       const NAME: &[u8] = b"-PhoenixData";
       phoenix_runtime::target().is_ok_and(|image| !image.find_bytes(NAME).is_empty())
@@ -696,6 +709,7 @@ mod windows {
    }
 
    pub fn record_crashes(home: &Path) {
+      let _ = LOADED.set(SystemTime::now());
       let _ = CRASH_FILE.set(home.join("last-crash.txt"));
       unsafe { AddVectoredExceptionHandler(1, on_exception) };
    }

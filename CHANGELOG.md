@@ -2,6 +2,14 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 25
+
+### Windows
+- **No more error sound in a call:** when you were in a call, minimized Discord and clicked it in the taskbar, Windows played its error sound and Discord sometimes stayed down. This also happens in Discord without Velacord. While Discord asks Windows whether the microphone or camera may be used, Windows throws away your click and beeps instead. Velacord now keeps the click, so Discord opens normally once the check is done.
+- **The window keeps its size:** the fix from Update 24 is no longer needed and has been removed. It could make a maximized Discord come back smaller.
+- **Faster start:** on PCs where Discord keeps its data in the old folder, Velacord waited 15 seconds at every start before it loaded the plugins. It now sees right away which folder Discord uses.
+- **Opening Velacord while Discord runs:** if Discord is already open with Velacord, opening Velacord again now brings the open window to the front instead of starting Discord a second time.
+
 ## Beta, Update 24
 
 ### Windows

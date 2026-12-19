@@ -178,6 +178,48 @@ mod windows {
    #[link(name = "user32")]
    unsafe extern "system" {
       fn MessageBoxW(window: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+      fn EnumWindows(each: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+      fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
+      fn GetClassNameW(window: isize, name: *mut u16, most: i32) -> i32;
+      fn IsWindowVisible(window: isize) -> i32;
+      fn IsIconic(window: isize) -> i32;
+      fn ShowWindow(window: isize, show: i32) -> i32;
+      fn SetForegroundWindow(window: isize) -> i32;
+   }
+
+   unsafe extern "system" fn shown_window(window: isize, data: isize) -> i32 {
+      let found = unsafe { &mut *(data as *mut (Vec<u32>, isize)) };
+      let mut pid = 0u32;
+      let mut class = [0u16; 32];
+      let length = unsafe {
+         GetWindowThreadProcessId(window, &raw mut pid);
+         GetClassNameW(window, class.as_mut_ptr(), 32)
+      };
+      let length = usize::try_from(length).unwrap_or(0);
+      let ours = found.0.contains(&pid)
+         && unsafe { IsWindowVisible(window) } != 0
+         && class[..length].iter().copied().eq("Zed::Window".encode_utf16());
+      if ours {
+         found.1 = window;
+      }
+      i32::from(!ours)
+   }
+
+   fn bring_back(pids: Vec<u32>) -> bool {
+      const SW_RESTORE: i32 = 9;
+      let mut found = (pids, 0isize);
+      unsafe { EnumWindows(shown_window, (&raw mut found).addr().cast_signed()) };
+      let window = found.1;
+      if window == 0 {
+         return false;
+      }
+      unsafe {
+         if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+         }
+         SetForegroundWindow(window);
+      }
+      true
    }
 
    fn site() -> misstep::Result<String> {
@@ -818,6 +860,7 @@ mod windows {
                    you are in will end.",
                )
          };
+         let pids = open.iter().map(|&(_, pid)| pid).collect::<Vec<_>>();
          for &(process, _) in &open {
             if restart {
                unsafe { TerminateProcess(process, 0) };
@@ -830,7 +873,7 @@ mod windows {
             unsafe { CloseHandle(process) };
          }
          if !restart {
-            if with_velacord {
+            if with_velacord && (!args.is_empty() || !bring_back(pids)) {
                Command::new(&exe).args(&args).current_dir(&app).spawn()?;
             }
             return Ok(());

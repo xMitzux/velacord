@@ -179,7 +179,7 @@ mod windows {
             let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 32).cast_unsigned() as usize;
             if cls
                .get(..n)
-               .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+               .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
             {
                let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
                let word = |at: usize| {

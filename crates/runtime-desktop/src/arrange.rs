@@ -1245,6 +1245,12 @@ fn paint_page(div: &mut RawDiv, color: u32, gap: f32, round: f32) {
 }
 
 fn paint(div: &mut RawDiv, id: &[u8]) {
+   if !matches!(
+      id,
+      b"rail" | b"channels" | b"chat-pane" | b"member-list-aside" | b"forum-page" | b"friends-main" | b"profile-popout"
+   ) {
+      return;
+   }
    let Some(surfaces) = *SURFACES.lock().unwrap_or_else(PoisonError::into_inner) else {
       return;
    };

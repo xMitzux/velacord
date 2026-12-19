@@ -161,12 +161,19 @@ static GRADIENTS: Mutex<Vec<(u32, Vec<u32>)>> = Mutex::new(Vec::new());
 
 fn remember_gradient(color: u32, stops: Vec<u32>) {
    let color = color & 0x00FF_FFFF;
-   let mut colors = vec![color];
-   colors.extend(stops.into_iter().map(|stop| stop & 0x00FF_FFFF));
    let Ok(mut known) = GRADIENTS.lock() else {
       return;
    };
-   if let Some(entry) = known.iter_mut().find(|(tint, _)| *tint == color) {
+   let entry = known.iter_mut().find(|(tint, _)| *tint == color);
+   if let Some((_, held)) = &entry
+      && held.len() == stops.len() + 1
+      && held[1..].iter().zip(&stops).all(|(held, stop)| *held == stop & 0x00FF_FFFF)
+   {
+      return;
+   }
+   let mut colors = vec![color];
+   colors.extend(stops.into_iter().map(|stop| stop & 0x00FF_FFFF));
+   if let Some(entry) = entry {
       entry.1 = colors;
       return;
    }

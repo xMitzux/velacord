@@ -77,6 +77,17 @@ mod windows {
       exe:           [u16; 260],
    }
 
+   #[repr(C)]
+   struct Msg {
+      hwnd:    isize,
+      message: u32,
+      wparam:  usize,
+      lparam:  isize,
+      time:    u32,
+      pt:      [i32; 2],
+      private: u32,
+   }
+
    #[link(name = "user32")]
    unsafe extern "system" {
       fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
@@ -89,19 +100,7 @@ mod windows {
       fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
       fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
       fn SetForegroundWindow(hwnd: isize) -> i32;
-      fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
-      fn SetWinEventHook(
-         min: u32,
-         max: u32,
-         module: isize,
-         callback: unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32),
-         pid: u32,
-         thread: u32,
-         flags: u32,
-      ) -> isize;
-      fn MsgWaitForMultipleObjects(count: u32, handles: *const isize, all: i32, millis: u32, wake: u32) -> u32;
-      fn PeekMessageW(msg: *mut [u64; 6], hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
-      fn DispatchMessageW(msg: *const [u64; 6]) -> isize;
+      fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
       fn GetLastInputInfo(info: *mut LastInput) -> i32;
    }
 
@@ -124,6 +123,8 @@ mod windows {
       fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
       fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
       fn GetTickCount() -> u32;
+      fn LoadLibraryW(name: *const u16) -> *mut u8;
+      fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
    }
 
    unsafe extern "system" fn collect_window(hwnd: isize, lparam: isize) -> i32 {
@@ -340,78 +341,87 @@ mod windows {
       };
       let length = usize::try_from(length).unwrap_or(0);
       pid == std::process::id()
-         && class.get(..length).is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+         && class
+            .get(..length)
+            .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
    }
 
-   const SW_RESTORE: i32 = 9;
+   const WM_SYSCOMMAND: u32 = 0x0112;
 
-   fn restore(front: isize, why: &str) {
-      log::info!("window: Discord was in front but stayed minimized ({why}), restoring it");
-      unsafe { ShowWindowAsync(front, SW_RESTORE) };
-      let _ = std::thread::Builder::new().name("velacord-repaint".to_owned()).spawn(|| {
-         for wait in [60, 200] {
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            crate::modal::force_redraw();
-         }
-      });
-   }
-
-   unsafe extern "system" fn on_foreground(
-      _hook: isize,
-      _event: u32,
+   unsafe extern "system" fn keep_syscommand(
+      msg: *mut Msg,
       hwnd: isize,
-      _object: i32,
-      _child: i32,
-      _thread: u32,
-      _time: u32,
-   ) {
-      if hwnd != 0 && unsafe { IsIconic(hwnd) } != 0 && ours(hwnd) {
-         restore(hwnd, "focus");
+      min: u32,
+      max: u32,
+      remove: u32,
+   ) -> i32 {
+      if min == WM_SYSCOMMAND && max == WM_SYSCOMMAND && remove & 1 != 0 {
+         return 0;
       }
+      unsafe { PeekMessageW(msg, hwnd, min, max, remove) }
    }
 
-   pub fn guard_restore() {
-      const EVENT_SYSTEM_FOREGROUND: u32 = 3;
-      const WINEVENT_OUTOFCONTEXT: u32 = 0;
-      const QS_ALLINPUT: u32 = 0x04FF;
-      const PM_REMOVE: u32 = 1;
-      const TICK_MS: u32 = 40;
-      const STUCK_TICKS: u32 = 3;
-      let started = std::thread::Builder::new().name("velacord-restore".to_owned()).spawn(|| {
-         let hook = unsafe {
-            SetWinEventHook(
-               EVENT_SYSTEM_FOREGROUND,
-               EVENT_SYSTEM_FOREGROUND,
-               0,
-               on_foreground,
-               std::process::id(),
-               0,
-               WINEVENT_OUTOFCONTEXT,
-            )
-         };
-         if hook == 0 {
-            log::warn!("window: focus watch did not start, checking on a timer only");
+   unsafe fn ascii_at(base: *const u8, rva: u32) -> &'static [u8] {
+      unsafe { std::ffi::CStr::from_ptr(base.add(rva as usize).cast()) }.to_bytes()
+   }
+
+   unsafe fn peek_slots(base: *const u8) -> Vec<*mut usize> {
+      const ORDINAL: u64 = 1 << 63;
+      let read32 = |at: usize| unsafe { base.add(at).cast::<u32>().read_unaligned() };
+      let read64 = |at: usize| unsafe { base.add(at).cast::<u64>().read_unaligned() };
+      let mut slots = Vec::new();
+      let optional = read32(0x3c) as usize + 24;
+      let tables = [(read32(optional + 120), 20usize, 0usize, 16usize, 12usize), (read32(optional + 216), 32, 16, 12, 4)];
+      for (dir, stride, names_at, slots_at, dll_at) in tables {
+         if dir == 0 {
+            continue;
          }
-         let mut stuck = 0u32;
-         let mut msg = [0u64; 6];
-         loop {
-            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, TICK_MS, QS_ALLINPUT) };
-            while unsafe { PeekMessageW(&raw mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
-               unsafe { DispatchMessageW(&raw const msg) };
+         let mut entry = dir as usize;
+         while read32(entry + dll_at) != 0 {
+            let names = read32(entry + names_at) as usize;
+            let iat = read32(entry + slots_at) as usize;
+            if names != 0 && iat != 0 {
+               let mut i = 0;
+               loop {
+                  let name = read64(names + i * 8);
+                  if name == 0 {
+                     break;
+                  }
+                  if name & ORDINAL == 0 && unsafe { ascii_at(base, name as u32 + 2) } == b"PeekMessageW" {
+                     slots.push(unsafe { base.add(iat + i * 8) }.cast_mut().cast());
+                  }
+                  i += 1;
+               }
             }
-            let front = unsafe { GetForegroundWindow() };
-            if front == 0 || unsafe { IsIconic(front) } == 0 || !ours(front) {
-               stuck = 0;
-               continue;
-            }
-            stuck += 1;
-            if stuck == STUCK_TICKS {
-               restore(front, "timer");
-            }
+            entry += stride;
          }
-      });
-      if let Err(err) = started {
-         log::warn!("window: restore guard did not start: {err}");
+      }
+      slots
+   }
+
+   pub fn keep_restore_clicks() {
+      const PAGE_READWRITE: u32 = 4;
+      let name = "combase.dll".encode_utf16().chain([0]).collect::<Vec<_>>();
+      let base = unsafe { LoadLibraryW(name.as_ptr()) };
+      if base.is_null() {
+         log::warn!("window: combase not found, taskbar clicks stay unguarded");
+         return;
+      }
+      let slots = unsafe { peek_slots(base) };
+      let mut kept = 0;
+      for slot in &slots {
+         let mut old = 0u32;
+         if unsafe { VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &raw mut old) } == 0 {
+            continue;
+         }
+         unsafe { slot.write_volatile(keep_syscommand as *const () as usize) };
+         unsafe { VirtualProtect(slot.cast(), 8, old, &raw mut old) };
+         kept += 1;
+      }
+      if kept == 0 {
+         log::warn!("window: could not guard taskbar clicks during system calls");
+      } else {
+         log::info!("window: taskbar clicks stay queued during system calls");
       }
    }
 
@@ -428,9 +438,9 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{
    bring_to_front,
-   guard_restore,
    hide_from_capture,
    idle_ms,
+   keep_restore_clicks,
    main_window,
    memory_use,
    running_programs,

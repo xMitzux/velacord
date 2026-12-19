@@ -124,8 +124,8 @@ unsafe extern "system" fn enum_discord_windows(hwnd: *mut c_void, lparam: isize)
       let len = GetClassNameW(hwnd, cls.as_mut_ptr(), 128);
       if len > 0 {
          #[expect(clippy::cast_sign_loss, reason = "GetClassNameW length checked > 0")]
-         let name = String::from_utf16_lossy(&cls[..len as usize]);
-         if name == "VelacordTrayWindow" {
+         let name = &cls[..len as usize];
+         if name.iter().copied().eq("VelacordTrayWindow".encode_utf16()) {
             return 1;
          }
       }
