@@ -44,11 +44,17 @@ pub fn check() {
    let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
       return;
    };
-   #[cfg(any(windows, target_os = "linux"))]
+   let order = compare(&installed, &supported);
+   #[cfg(windows)]
+   let installable = pins.pin.filter(|_| {
+      crate::discord_update::can_download()
+         && crate::discord_update::channel_install()
+         && order == Some(Ordering::Less)
+   });
+   #[cfg(target_os = "linux")]
    let installable = pins.pin.filter(|_| crate::discord_update::can_download());
    #[cfg(not(any(windows, target_os = "linux")))]
    let installable: Option<discord_pins::Pin> = None;
-   let order = compare(&installed, &supported);
    let prerelease = order == Some(Ordering::Greater)
       && discord_pins::fetch_for(Channel::Prerelease).is_ok_and(|pins| pins.is_tested(&installed));
    let (title, advice) = wording(order, prerelease, installable.is_some(), &supported);

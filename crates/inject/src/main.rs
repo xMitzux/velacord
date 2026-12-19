@@ -880,9 +880,13 @@ mod windows {
          }
       }
 
-      if let Err(err) = crate::discord::apply(&home, &app) {
-         alert(&format!("{err:#}"));
-      }
+      let app = match crate::discord::apply(&home, &app) {
+         Ok(app) => app,
+         Err(err) => {
+            alert(&format!("{err:#}"));
+            app
+         },
+      };
       let exe = crate::discord::client(&app).unwrap_or(exe);
       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
       launch(&exe, &app, &dll, &args).context(

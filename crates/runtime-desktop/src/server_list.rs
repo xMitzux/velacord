@@ -164,6 +164,7 @@ thread_local! {
    static CHOSEN_ID: Cell<u64> = const { Cell::new(0) };
    static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
    static LENGTH: Cell<f32> = const { Cell::new(0.0) };
+   static LATE: Cell<bool> = const { Cell::new(false) };
    static FOLLOW: Cell<bool> = const { Cell::new(false) };
    static UNREAD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
    static CELLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -525,8 +526,13 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
    let cells = Cells::now();
    let axis = cells.axis();
    let length = list_length(cells);
-   if LENGTH.replace(length) != length {
-      refilter();
+   if LENGTH.replace(length) != length || (LATE.get() && !crate::layout::resizing()) {
+      if crate::layout::resizing() {
+         LATE.set(true);
+      } else {
+         LATE.set(false);
+         refilter();
+      }
    }
    let follow = FOLLOW.replace(false);
    if follow {

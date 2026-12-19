@@ -317,10 +317,7 @@ fn pinned() -> Result<State, String> {
    }
    #[cfg(windows)]
    if channel_install() {
-      if let Err(err) = discord_pins::fetch() {
-         log::warn!("discord pins: {err}");
-      }
-      return Ok(State::ChannelInstall);
+      return Ok(channel_pinned());
    }
    let dir = staging()?;
    if dir.join(MANUAL).is_dir() {
@@ -331,7 +328,7 @@ fn pinned() -> Result<State, String> {
          .unwrap_or_else(|| "Custom Discord build".to_owned());
       return Ok(State::Ready(label));
    }
-   let Some(pinned_distro) = discord_pins::fetch()?.pin else {
+   let Some(pinned_distro) = discord_pins::fetch()?.pin.filter(|_| cfg!(not(windows))) else {
       return Ok(State::Current);
    };
    let pinned = parts(&pinned_distro.version).ok_or("discord.json has no valid Discord version")?;
@@ -343,6 +340,31 @@ fn pinned() -> Result<State, String> {
       return Ok(State::Ready(format!("Discord {}", pinned_distro.version)));
    }
    Ok(State::Available(Distro::pinned(pinned_distro, None)))
+}
+
+#[cfg(windows)]
+fn channel_pinned() -> State {
+   let pinned_distro = match discord_pins::fetch() {
+      Ok(pins) => pins.pin,
+      Err(err) => {
+         log::warn!("discord pins: {err}");
+         None
+      },
+   };
+   let Some(pinned_distro) = pinned_distro else {
+      return State::ChannelInstall;
+   };
+   let Some(pinned) = parts(&pinned_distro.version) else {
+      return State::ChannelInstall;
+   };
+   let installed = crate::discord_version::installed().and_then(|version| parts(&version));
+   if installed.is_none_or(|installed| installed >= pinned) {
+      return State::ChannelInstall;
+   }
+   if is_staged(&pinned_distro.version) {
+      return State::Ready(format!("Discord {}", pinned_distro.version));
+   }
+   State::Available(Distro::pinned(pinned_distro, None))
 }
 
 #[must_use]
@@ -745,9 +767,6 @@ pub fn channel_install() -> bool {
 
 #[cfg(windows)]
 fn staging() -> Result<PathBuf, String> {
-   if channel_install() {
-      return Err("Discord's own updater picks this install's builds".to_owned());
-   }
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
       .map(|dir| PathBuf::from(dir).join("Velacord").join("discord"))
@@ -787,6 +806,10 @@ fn stage(distro: &Distro) -> Result<(), String> {
    }
    if !distro.url.contains(&format!("/{PLATFORM}/{ARCH}/")) {
       return Err(format!("{} isn't a build for this computer", distro.label));
+   }
+   #[cfg(windows)]
+   if distro.manual && channel_install() {
+      return Err("Discord's own updater picks this install's builds".to_owned());
    }
    let dir = staging()?;
    fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;

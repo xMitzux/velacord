@@ -9,6 +9,12 @@ All notable changes to Velacord. Versions are named after their build date.
 - **The window keeps its size:** the fix from Update 24 is no longer needed and has been removed. It could make a maximized Discord come back smaller.
 - **Faster start:** on PCs where Discord keeps its data in the old folder, Velacord waited 15 seconds at every start before it loaded the plugins. It now sees right away which folder Discord uses.
 - **Opening Velacord while Discord runs:** if Discord is already open with Velacord, opening Velacord again now brings the open window to the front instead of starting Discord a second time.
+- **Discord updates for every install:** some Discord installs never get updates from Discord, for example a build added by hand next to your normal Discord. Velacord said "Update Discord." there, but there was no way to do it. Velacord now downloads the Discord version it supports and puts it next to your current one. Restart once and Discord runs the new version.
+
+### Theme Studio
+- **Panel on top:** with the user panel at the top, joining a call makes the panel taller. The server name and banner stayed in place and ended up under the panel. Parts below the panel now move down with it, and in a narrow window parts next to the panel move aside instead of reaching under it.
+- **Server bar at the bottom:** the green "you were in a voice channel" notice pushed the chat down over the server bar, so half of the server icons were hidden. The server bar now stays on top.
+- **Resizing the window:** dragging the edge of the window with a custom layout was choppy. The layout followed one step behind the window and redrew the whole window again and again while you dragged. It now uses the new size right away and redraws once when you let go, so resizing is much smoother.
 
 ## Beta, Update 24
 

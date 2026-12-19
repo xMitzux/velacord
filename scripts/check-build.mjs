@@ -25,7 +25,7 @@ const TARGETS = {
    "macos-aarch64": { platform: "osx", arch: "arm64", binary: "files/Discord.app/Contents/MacOS/Discord" },
    "linux-x86_64": { platform: "linux", arch: "x64", binary: "files/bin/discord-phoenix" },
 };
-const PINNED = ["linux-x86_64"];
+const PINNED = ["linux-x86_64", "windows-x86_64"];
 const MOST = 2 ** 30;
 
 const options = {};

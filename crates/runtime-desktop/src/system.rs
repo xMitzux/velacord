@@ -98,10 +98,21 @@ mod windows {
       fn IsWindowVisible(hwnd: isize) -> i32;
       fn IsIconic(hwnd: isize) -> i32;
       fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+      fn GetClientRect(hwnd: isize, rect: *mut Client) -> i32;
+      fn GetDpiForWindow(hwnd: isize) -> u32;
       fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
       fn SetForegroundWindow(hwnd: isize) -> i32;
       fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
       fn GetLastInputInfo(info: *mut LastInput) -> i32;
+   }
+
+   #[repr(C)]
+   #[derive(Default)]
+   struct Client {
+      left:   i32,
+      top:    i32,
+      right:  i32,
+      bottom: i32,
    }
 
    #[repr(C)]
@@ -180,6 +191,33 @@ mod windows {
          .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
          .max_by_key(|&hwnd| area(hwnd))
          .or_else(|| all.first().copied())
+   }
+
+   #[expect(clippy::cast_precision_loss, reason = "window sizes stay far below 2^24")]
+   pub fn client_size() -> Option<[f32; 2]> {
+      use std::sync::atomic::{
+         AtomicIsize,
+         Ordering,
+      };
+      static WINDOW: AtomicIsize = AtomicIsize::new(0);
+      let size = |hwnd: isize| {
+         let mut rect = Client::default();
+         if hwnd == 0 || unsafe { GetClientRect(hwnd, &raw mut rect) } == 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+         }
+         let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96) as f32) / 96.0;
+         Some([(rect.right - rect.left) as f32 / scale, (rect.bottom - rect.top) as f32 / scale])
+      };
+      let held = WINDOW.load(Ordering::Acquire);
+      if held != 0 && unsafe { IsWindowVisible(held) } != 0 && ours(held) {
+         return size(held);
+      }
+      let hwnd = windows()
+         .into_iter()
+         .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
+         .max_by_key(|&hwnd| area(hwnd))?;
+      WINDOW.store(hwnd, Ordering::Release);
+      size(hwnd)
    }
 
    pub fn bring_to_front() {
@@ -438,6 +476,7 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{
    bring_to_front,
+   client_size,
    hide_from_capture,
    idle_ms,
    keep_restore_clicks,

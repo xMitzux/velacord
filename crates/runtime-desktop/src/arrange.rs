@@ -122,6 +122,8 @@ const PANEL_MARGIN: f32 = 8.0;
 const USUAL_PANEL_HEIGHT: f32 = 90.0;
 const MOST_PANEL_HEIGHT: f32 = 700.0;
 pub const HEADER_HEIGHT: f32 = 50.0;
+#[cfg(windows)]
+const LIVE_REACH: f32 = 400.0;
 const SAME_FRAME: Duration = Duration::from_micros(1500);
 const SOLID: u32 = 0xFF00_0000;
 const MEMBERS_WIDTH: f32 = 264.0;
@@ -488,6 +490,9 @@ fn fit(div: &mut RawDiv, id: &[u8]) {
 }
 
 pub fn dress(div: &mut RawDiv, id: &[u8]) {
+   if id == WORKSPACE && layout::active() {
+      layout::follow_window(live_window());
+   }
    if layout::used() {
       fit(div, id);
    }
@@ -1431,8 +1436,23 @@ fn rail_px() -> f32 {
    if flat() { usual } else { usual_bar_px() }
 }
 
+fn live_window() -> [f32; 2] {
+   let measured = layout::window_size();
+   #[cfg(windows)]
+   if let Some(live) = crate::system::client_size()
+      && measured[0] >= 1.0
+      && (live[0] - measured[0]).abs() < LIVE_REACH
+      && (live[1] - measured[1]).abs() < LIVE_REACH
+   {
+      layout::set_resizing(!close(live[0], measured[0]) || !close(live[1], measured[1]));
+      return live;
+   }
+   layout::set_resizing(false);
+   measured
+}
+
 fn scene(channels: bool) -> Option<Scene> {
-   let window = layout::window_size();
+   let window = live_window();
    if window[0] < 1.0 || RAIL.get().is_none() {
       return None;
    }
@@ -1546,7 +1566,7 @@ unsafe fn rearrange(root: *mut u8) -> bool {
    if layout::is_free(ScreenPart::Channels) || layout::is_free(ScreenPart::Panel) {
       unsafe { draw_last_first(body, found) };
    }
-   if layout::is_free(ScreenPart::Servers) {
+   if layout::is_free(ScreenPart::Servers) || solved.flat() {
       unsafe { draw_later(root, found, 0) };
    }
    true

@@ -46,6 +46,7 @@ const WHOLE: f32 = 100.0;
 const THIRD: f32 = 100.0 / 3.0;
 const ABSOLUTE: u8 = 1;
 const SETTLE: Duration = Duration::from_millis(30);
+const RESIZE_QUIET: Duration = Duration::from_millis(150);
 const SLOTS: usize = PARTS + 3;
 const SAME_PX: f32 = 0.5;
 const SAME_WINDOW: Duration = Duration::from_secs(1);
@@ -331,6 +332,16 @@ pub fn solve(pieces: &[ScreenPiece], scene: &Scene) -> Solved {
          _ => continue,
       };
    }
+   if let Some(panel) = solved.rect(ScreenPart::Panel) {
+      for piece in pieces.iter().filter(shown) {
+         if !matches!(piece.place, ScreenPlace::Free(_)) || piece.part == ScreenPart::Panel {
+            continue;
+         }
+         if let Some(rect) = &mut solved.rects[piece.part as usize] {
+            *rect = beside(*rect, panel, least(piece.part));
+         }
+      }
+   }
    let usual_panel = pieces
       .iter()
       .filter(shown)
@@ -472,6 +483,37 @@ fn placed(spot: Spot, least: [f32; 2], window: &Rect) -> Rect {
    .within(window)
 }
 
+fn beside(rect: Rect, panel: Rect, least: [f32; 2]) -> Rect {
+   let shared = rect.right().min(panel.right()) - rect.left.max(panel.left);
+   let level = rect.top < panel.bottom() && panel.top < rect.bottom();
+   if shared <= 0.0 || !level {
+      return rect;
+   }
+   if shared >= rect.wide.min(panel.wide) / 2.0 {
+      if rect.top < panel.top - 1.0 {
+         return rect;
+      }
+      let top = panel.bottom();
+      return Rect {
+         top,
+         tall: (rect.bottom() - top).max(least[1]),
+         ..rect
+      };
+   }
+   if rect.left >= panel.left {
+      let left = panel.right();
+      return Rect {
+         left,
+         wide: (rect.right() - left).max(least[0]),
+         ..rect
+      };
+   }
+   Rect {
+      wide: (panel.left - rect.left).max(least[0]),
+      ..rect
+   }
+}
+
 fn panel_at_home(solved: &Solved, scene: &Scene, window: &Rect) -> Rect {
    let tall = scene.usual.panel[1];
    let servers = solved.rect(ScreenPart::Servers);
@@ -580,6 +622,8 @@ static REVISION: AtomicU64 = AtomicU64::new(1);
 static FOLLOWED: AtomicU64 = AtomicU64::new(0);
 static SOLVED: Mutex<Option<Solved>> = Mutex::new(None);
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
+static RESIZING: AtomicBool = AtomicBool::new(false);
+static QUIET_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static STOCK: Mutex<Option<Solved>> = Mutex::new(None);
 static MEMBERS: AtomicBool = AtomicBool::new(false);
 static REDRAWS: Mutex<Redraws> = Mutex::new(Redraws::new());
@@ -679,6 +723,16 @@ pub fn follow(scene: &Scene) -> Option<Solved> {
    next
 }
 
+pub fn follow_window(window: [f32; 2]) {
+   if !active() {
+      return;
+   }
+   let scene = *SCENE.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(scene) = scene.filter(|scene| scene.window != window) {
+      follow(&Scene { window, ..scene });
+   }
+}
+
 pub fn rest() -> bool {
    if FOLLOWED.swap(0, Ordering::AcqRel) == 0 {
       return false;
@@ -723,8 +777,47 @@ fn follow_pictures() {
    crate::picture::show_parts(cuts);
 }
 
+pub fn set_resizing(now: bool) {
+   RESIZING.store(now, Ordering::Release);
+}
+
+pub fn resizing() -> bool {
+   RESIZING.load(Ordering::Acquire)
+}
+
+fn settle_after_resize() {
+   static RUNNING: AtomicBool = AtomicBool::new(false);
+   *QUIET_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + RESIZE_QUIET);
+   if RUNNING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   let started = std::thread::Builder::new()
+      .name("velacord-layout".to_owned())
+      .spawn(|| {
+         loop {
+            let until = QUIET_UNTIL.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(Instant::now);
+            let now = Instant::now();
+            if now >= until {
+               break;
+            }
+            std::thread::sleep(until - now);
+         }
+         RUNNING.store(false, Ordering::Release);
+         RESIZING.store(false, Ordering::Release);
+         crate::accessories::invalidate_discord_windows();
+      });
+   if started.is_err() {
+      RUNNING.store(false, Ordering::Release);
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
 fn settle() -> bool {
    static WAITING: AtomicBool = AtomicBool::new(false);
+   if RESIZING.load(Ordering::Acquire) {
+      settle_after_resize();
+      return false;
+   }
    if WAITING.swap(true, Ordering::AcqRel) {
       return true;
    }
@@ -989,6 +1082,24 @@ mod tests {
 
    fn rect(left: f32, top: f32, wide: f32, tall: f32) -> Rect {
       Rect { left, top, wide, tall }
+   }
+
+   #[test]
+   fn a_taller_panel_pushes_free_parts_below_it() {
+      let channels = ScreenPlace::Free(Spot { across: 0.0, down: 10.0, wide: 20.0, tall: 80.0 });
+      let chat = ScreenPlace::Free(Spot { across: 20.0, down: 10.0, wide: 50.0, tall: 80.0 });
+      let pieces = [
+         dock(ScreenPart::Panel, Edge::Top, Hold::Start, 0.0, 20.0),
+         piece(ScreenPart::Channels, channels),
+         piece(ScreenPart::Chat, chat),
+      ];
+      let tall = Scene { usual: Usual { panel: [372.0, 199.0], ..SCENE.usual }, ..SCENE };
+      let solved = solve(&pieces, &tall);
+      assert_eq!(solved.rect(ScreenPart::Panel), Some(rect(72.0, 32.0, 246.0, 199.0)));
+      assert_eq!(solved.rect(ScreenPart::Channels), Some(rect(0.0, 231.0, 260.0, 579.0)));
+      assert_eq!(solved.rect(ScreenPart::Chat), Some(rect(318.0, 90.0, 592.0, 720.0)));
+      let short = solve(&pieces, &SCENE);
+      assert_eq!(short.rect(ScreenPart::Channels), Some(rect(0.0, 130.0, 260.0, 680.0)));
    }
 
    #[test]

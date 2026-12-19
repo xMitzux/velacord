@@ -10,6 +10,8 @@ use std::{
    slice,
 };
 
+use misstep::ResultExt as _;
+
 const CLIENTS: [&str; 4] = [
    "Discord.exe",
    "DiscordDevelopment.exe",
@@ -137,10 +139,33 @@ fn packaged(app: &Path) -> Option<PathBuf> {
    (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
 }
 
-pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
-   if crate::channel::root(app).is_some() {
-      return Ok(());
+pub fn apply(home: &Path, app: &Path) -> misstep::Result<PathBuf> {
+   if let Some(root) = crate::channel::root(app) {
+      return add_to_channel(home, root, app);
    }
+   swap_staged(home, app)?;
+   Ok(app.to_owned())
+}
+
+fn add_to_channel(home: &Path, root: &Path, app: &Path) -> misstep::Result<PathBuf> {
+   let Some((version, staged)) = newest_staged(&home.join("discord")) else {
+      return Ok(app.to_owned());
+   };
+   let newer = client(app)
+      .and_then(|exe| installed(&exe))
+      .is_none_or(|installed| installed < version);
+   let name = version.iter().map(ToString::to_string).collect::<Vec<_>>().join(".");
+   let build = root.join(format!("phoenix-{name}"));
+   if newer && !build.exists() {
+      fs::rename(&staged, &build)
+         .with_context(|| format!("Velacord couldn't add Discord {name} next to your Discord"))?;
+   } else {
+      let _ = fs::remove_dir_all(&staged);
+   }
+   Ok(app_in(root).unwrap_or_else(|| app.to_owned()))
+}
+
+fn swap_staged(home: &Path, app: &Path) -> misstep::Result<()> {
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
    if manual.is_dir() {
@@ -511,6 +536,30 @@ mod tests {
       );
       assert_eq!(fs::read_to_string(app.join("kept.txt")).unwrap(), "kept");
       assert!(!app.join("Discord.exe.velacord-old").exists());
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn adds_a_newer_build_next_to_a_channel_install() {
+      let root = std::env::temp_dir().join(format!("velacord-channel-add-{}", std::process::id()));
+      let (home, channel) = (root.join("home"), root.join("Discord"));
+      let app = channel.join("phoenix-2.0.1");
+      let staged = home.join("discord").join("99.0.0.0");
+      fs::create_dir_all(&app).unwrap();
+      fs::create_dir_all(&staged).unwrap();
+      fs::write(channel.join("Update.exe"), "").unwrap();
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      for dir in [&app, &staged] {
+         fs::copy(&stand_in, dir.join("Discord.exe")).unwrap();
+         fs::write(dir.join("discord_media.exe"), "").unwrap();
+      }
+      let added = apply(&home, &app).unwrap();
+      assert_eq!(added, channel.join("phoenix-99.0.0.0"));
+      assert!(added.join("Discord.exe").is_file());
+      assert!(app.join("Discord.exe").is_file());
+      assert!(!staged.exists());
       fs::remove_dir_all(root).unwrap();
    }
 
