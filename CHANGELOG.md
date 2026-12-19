@@ -2,6 +2,11 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 20
+
+### Fixed
+- **Plugins gone after Update 19:** with the new version, Discord moves its data to a new folder on Windows. Velacord then looked in the new, empty folder, so your plugins and settings seemed gone. They were never deleted. On the next start, Velacord brings your plugins, their settings and saved data over from the old folder by itself. The old folder stays as it is.
+
 ## Beta, Update 19
 
 ### Works with the new Discord

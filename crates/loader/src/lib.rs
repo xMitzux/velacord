@@ -422,7 +422,114 @@ mod windows {
          }
          log::info!("data folder: {} is there: {}", moved.display(), moved.is_dir());
       }
+      if let Some(root) = moved.parent().zip(moved.file_name()).and_then(|(parent, name)| {
+         let name = name.to_str()?.strip_suffix("-PhoenixData")?;
+         Some(parent.join(name))
+      }) {
+         adopt_left_behind(&root.join("phoenix").join("velacord"), &super::home());
+      }
       let _ = MOVED_CRASH_FILE.set(super::home().join("last-crash.txt"));
+   }
+
+   const LEFT_IN_PLACE: [&str; 7] = [
+      "debug-shell-token",
+      "locators.json",
+      "last-crash.txt",
+      "unclean-starts",
+      "cache",
+      "dev",
+      "velacord.log",
+   ];
+
+   fn has_plugins(home: &Path) -> bool {
+      std::fs::read_dir(home.join("plugins")).is_ok_and(|entries| {
+         entries.flatten().any(|entry| {
+            entry
+               .path()
+               .extension()
+               .is_some_and(|ext| ext == "wasm" || ext == "js")
+         })
+      })
+   }
+
+   fn adopt_left_behind(old: &Path, home: &Path) {
+      if old == home || has_plugins(home) || !has_plugins(old) {
+         return;
+      }
+      match copy_tree(old, home, true) {
+         Ok(copied) => log::info!(
+            "data folder: took {copied} files from {} after Discord moved its data",
+            old.display()
+         ),
+         Err(err) => log::warn!("data folder: couldn't take the plugins from {}: {err}", old.display()),
+      }
+   }
+
+   fn copy_tree(from: &Path, to: &Path, top: bool) -> std::io::Result<usize> {
+      std::fs::create_dir_all(to)?;
+      let mut copied = 0;
+      for entry in std::fs::read_dir(from)? {
+         let entry = entry?;
+         let name = entry.file_name();
+         if top && name.to_str().is_some_and(|name| LEFT_IN_PLACE.contains(&name)) {
+            continue;
+         }
+         let kind = entry.file_type()?;
+         if kind.is_dir() {
+            copied += copy_tree(&entry.path(), &to.join(&name), false)?;
+         } else if kind.is_file() {
+            std::fs::copy(entry.path(), to.join(&name))?;
+            copied += 1;
+         }
+      }
+      Ok(copied)
+   }
+
+   #[cfg(test)]
+   mod adopt_tests {
+      use super::*;
+
+      fn fresh(name: &str) -> PathBuf {
+         let dir = env::temp_dir().join(format!("velacord-adopt-{name}-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&dir);
+         dir
+      }
+
+      #[test]
+      fn plugins_left_behind_come_along_when_the_new_home_has_none() {
+         let base = fresh("move");
+         let old = base.join("Discord/phoenix/velacord");
+         let home = base.join("Discord-PhoenixData/velacord");
+         std::fs::create_dir_all(old.join("plugins")).unwrap();
+         std::fs::create_dir_all(old.join("storage/notes.files")).unwrap();
+         std::fs::write(old.join("plugins/notes.wasm"), b"wasm").unwrap();
+         std::fs::write(old.join("plugins.json"), b"[\"notes\"]").unwrap();
+         std::fs::write(old.join("storage/notes.files/a.txt"), b"a").unwrap();
+         std::fs::write(old.join("debug-shell-token"), b"secret").unwrap();
+         std::fs::create_dir_all(home.join("plugins")).unwrap();
+         std::fs::write(home.join("plugins.json"), b"[]").unwrap();
+         adopt_left_behind(&old, &home);
+         assert_eq!(std::fs::read(home.join("plugins/notes.wasm")).unwrap(), b"wasm");
+         assert_eq!(std::fs::read(home.join("plugins.json")).unwrap(), b"[\"notes\"]");
+         assert_eq!(std::fs::read(home.join("storage/notes.files/a.txt")).unwrap(), b"a");
+         assert!(!home.join("debug-shell-token").exists());
+         assert!(old.join("plugins/notes.wasm").is_file());
+         std::fs::remove_dir_all(base).unwrap();
+      }
+
+      #[test]
+      fn a_home_with_its_own_plugins_stays_as_it_is() {
+         let base = fresh("keep");
+         let old = base.join("old");
+         let home = base.join("home");
+         std::fs::create_dir_all(old.join("plugins")).unwrap();
+         std::fs::create_dir_all(home.join("plugins")).unwrap();
+         std::fs::write(old.join("plugins/a.wasm"), b"old").unwrap();
+         std::fs::write(home.join("plugins/b.wasm"), b"new").unwrap();
+         adopt_left_behind(&old, &home);
+         assert!(!home.join("plugins/a.wasm").exists());
+         std::fs::remove_dir_all(base).unwrap();
+      }
    }
 
    fn moves_data() -> bool {
