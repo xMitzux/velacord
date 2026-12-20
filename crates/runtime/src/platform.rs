@@ -171,6 +171,7 @@ pub enum Tweak {
    ReplyPingShift,
    ReplyPingExcept,
    QuickDeleteButton,
+   VoiceUnblock,
    QuickReactions(u8),
    SoundVolume(u8),
    ReplyPingFor(u64),
@@ -212,6 +213,7 @@ impl FromStr for Tweak {
          "reply-ping-shift" => Self::ReplyPingShift,
          "reply-ping-except" => Self::ReplyPingExcept,
          "quick-delete-button" => Self::QuickDeleteButton,
+         "voice-unblock" => Self::VoiceUnblock,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);

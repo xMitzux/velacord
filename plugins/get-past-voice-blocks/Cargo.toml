@@ -1,0 +1,11 @@
+[package]
+name              = "get-past-voice-blocks"
+version           = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+velacord-sdk = { workspace = true }

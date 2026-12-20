@@ -144,6 +144,8 @@ mod version_info;
 mod views;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod voice_join;
+#[cfg(windows)]
+mod voice_unblock;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
@@ -1073,6 +1075,7 @@ impl Platform for Desktop {
          Tweak::ReplyPingFor(user) if cfg!(x86_desktop) => Hold::ReplyPingFor(user),
          Tweak::ReplyPingRole(role) if cfg!(x86_desktop) => Hold::ReplyPingRole(role),
          Tweak::QuickDeleteButton if cfg!(all(windows, x86_desktop)) => Hold::QuickDeleteButton,
+         Tweak::VoiceUnblock if cfg!(windows) => Hold::VoiceUnblock,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1088,7 +1091,8 @@ impl Platform for Desktop {
          | Tweak::ReplyPingExcept
          | Tweak::ReplyPingFor(_)
          | Tweak::ReplyPingRole(_)
-         | Tweak::QuickDeleteButton => {
+         | Tweak::QuickDeleteButton
+         | Tweak::VoiceUnblock => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,

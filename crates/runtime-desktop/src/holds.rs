@@ -66,6 +66,7 @@ pub enum Hold {
    ReplyPingFor(u64),
    ReplyPingRole(u64),
    QuickDeleteButton,
+   VoiceUnblock,
    CoveredAvatars,
    StrippedImageMetadata,
    AnnouncedImageMetadata,
@@ -108,6 +109,7 @@ impl Hold {
          | Self::ReplyPingFor(_)
          | Self::ReplyPingRole(_) => "replies",
          Self::QuickDeleteButton => "message hover bar",
+         Self::VoiceUnblock => "voice connection",
          Self::CoveredAvatars => "avatars",
          Self::StrippedImageMetadata | Self::AnnouncedImageMetadata => "image uploads",
       }
@@ -184,6 +186,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::QuickDeleteButton => crate::hover_delete::ready(),
       #[cfg(not(all(windows, x86_desktop)))]
       Hold::QuickDeleteButton => false,
+      #[cfg(windows)]
+      Hold::VoiceUnblock => crate::voice_unblock::ready(),
+      #[cfg(not(windows))]
+      Hold::VoiceUnblock => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -265,6 +271,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::ReplyPingFor(_)
          | Hold::ReplyPingRole(_)
          | Hold::QuickDeleteButton
+         | Hold::VoiceUnblock
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -333,6 +340,8 @@ fn apply(held: &[Held]) {
    });
    #[cfg(all(windows, x86_desktop))]
    crate::hover_delete::enable(held.iter().any(|entry| entry.hold == Hold::QuickDeleteButton));
+   #[cfg(windows)]
+   crate::voice_unblock::enable(held.iter().any(|entry| entry.hold == Hold::VoiceUnblock));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));

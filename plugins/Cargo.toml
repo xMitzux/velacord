@@ -128,6 +128,7 @@ members  = [
   "game-quiet",
   "game-stats",
   "hidden-chats",
+  "get-past-voice-blocks",
   "ghosted",
   "gif-collections",
   "gif-history",

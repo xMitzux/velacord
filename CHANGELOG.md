@@ -2,6 +2,11 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 29
+
+### New plugin
+- **Get Past Voice Blocks:** for places where Discord works but calls never connect, because the internet provider blocks Discord voice. When a call starts, it first sends two tiny empty packets to the Discord voice server you're joining, which gets past some of these blocks. Nothing is saved and nothing goes anywhere else. Windows only for now, and off until you turn it on.
+
 ## Beta, Update 28
 
 ### Updates

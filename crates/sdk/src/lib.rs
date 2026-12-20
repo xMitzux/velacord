@@ -136,6 +136,7 @@ names! {
       ReplyPingShift = "reply-ping-shift",
       ReplyPingExcept = "reply-ping-except",
       QuickDeleteButton = "quick-delete-button",
+      VoiceUnblock = "voice-unblock",
    }
 }
 

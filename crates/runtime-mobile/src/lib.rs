@@ -317,7 +317,8 @@ impl Platform for Mobile {
          | Tweak::ReplyPingExcept
          | Tweak::ReplyPingFor(_)
          | Tweak::ReplyPingRole(_)
-         | Tweak::QuickDeleteButton => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::QuickDeleteButton
+         | Tweak::VoiceUnblock => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
