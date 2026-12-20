@@ -6,6 +6,8 @@ All notable changes to Velacord. Versions are named after their build date.
 
 ### Plugins
 - **Role Color Everywhere:** names in voice channels lost their role color. Discord now draws those names in a different place, and Velacord follows it there. Names in voice show their role color again, including gradient roles, names with their own font and while you hover them.
+- **User Messages Pronouns:** in servers, people who only set pronouns for that server showed nothing, bots used up the lookups, and a failed lookup hid someone's pronouns for a whole day. Pronouns in a server now come from that server first, bots are skipped, and a failed lookup is tried again after an hour. Pronouns show in lowercase, or the way they were written if you pick that in the settings.
+- **Plugins from Update 26:** the plugins of Update 26 did not reach you, so DM Categories was missing and the other changes stayed on the old version. They now arrive with the next update check.
 
 ## Beta, Update 26
 

@@ -32,6 +32,7 @@ use velacord::plugin::{
       Decorator,
       Piece,
       Rendered,
+      current_place,
       decorate,
       toast,
    },
@@ -42,18 +43,28 @@ use velacord_sdk::{
 };
 
 const FRESH_MS: u64 = 24 * 60 * 60_000;
+const RETRY_MS: u64 = 60 * 60_000;
 const PAUSE_MS: u32 = 5_000;
 const HOUR_MS: u64 = 60 * 60_000;
 const PER_HOUR: usize = 40;
 const QUEUE_LIMIT: usize = 20;
 const REMEMBERED: usize = 5_000;
 const MUTED: u32 = 0xFF94_9BA4;
+const NO_SERVER: u64 = 0;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Header,
    Profiles,
    Worker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+enum Format {
+   #[choice(value = "lowercase", label = "Lowercase")]
+   Lowercase,
+   #[choice(value = "asWritten", label = "As written")]
+   AsWritten,
 }
 
 #[derive(velacord_sdk::Settings)]
@@ -72,25 +83,46 @@ struct Options {
       default = true
    )]
    show_own: bool,
+   #[setting(
+      key = "format",
+      title = "Pronoun format",
+      description = "Show pronouns in lowercase or the way the person wrote them",
+      default = Format::Lowercase
+   )]
+   format:   Format,
+}
+
+type Place = (u64, u64);
+
+struct Known {
+   pronouns: String,
+   until:    u64,
 }
 
 thread_local! {
    static HEADER: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static WATCH: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
-   static KNOWN: RefCell<HashMap<u64, (String, u64)>> = RefCell::new(HashMap::new());
-   static QUEUED: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
-   static WAITING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static KNOWN: RefCell<HashMap<Place, Known>> = RefCell::new(HashMap::new());
+   static BOTS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static QUEUED: RefCell<VecDeque<Place>> = const { RefCell::new(VecDeque::new()) };
+   static WAITING: RefCell<HashSet<Place>> = RefCell::new(HashSet::new());
    static ASKED: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
    static WORKING: Cell<bool> = const { Cell::new(false) };
 }
 
-fn learn(user: u64, pronouns: &str) {
+fn remember(place: Place, pronouns: &str, keep_for: u64) {
    KNOWN.with_borrow_mut(|known| {
       if known.len() >= REMEMBERED {
          known.clear();
       }
-      known.insert(user, (pronouns.trim().to_owned(), now()));
+      known.insert(place, Known {
+         pronouns: pronouns.trim().to_owned(),
+         until:    now().saturating_add(keep_for),
+      });
    });
+}
+
+fn redraw(user: u64) {
    HEADER.with_borrow(|header| {
       if let Some(header) = header {
          header.invalidate(Some(user));
@@ -98,22 +130,48 @@ fn learn(user: u64, pronouns: &str) {
    });
 }
 
-fn pronouns_in(profile: &Value) -> Option<(u64, String)> {
-   let user = profile.get("user")?.get("id")?.unsigned()?;
-   let from_member = profile
-      .get("guild_member_profile")
-      .and_then(|member| member.get("pronouns"))
-      .and_then(|pronouns| pronouns.text())
-      .filter(|pronouns| !pronouns.trim().is_empty());
-   let from_user = profile
-      .get("user_profile")
-      .and_then(|user| user.get("pronouns"))
-      .and_then(|pronouns| pronouns.text());
-   Some((user, from_member.or(from_user).unwrap_or_default()))
+fn text_at(profile: &Value, section: &str) -> Option<String> {
+   profile
+      .get(section)?
+      .get("pronouns")?
+      .text()
+      .map(|pronouns| pronouns.trim().to_owned())
+      .filter(|pronouns| !pronouns.is_empty())
 }
 
-fn queue(user: u64) {
-   let added = WAITING.with_borrow_mut(|waiting| waiting.insert(user));
+fn learn_profile(guild: u64, profile: &Value) -> Option<u64> {
+   let account = profile.get("user")?;
+   let user = account.get("id")?.unsigned()?;
+   if account.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
+      BOTS.with_borrow_mut(|bots| bots.insert(user));
+      return Some(user);
+   }
+   let own = text_at(profile, "user_profile").unwrap_or_default();
+   remember((NO_SERVER, user), &own, FRESH_MS);
+   if guild != NO_SERVER {
+      let in_server = text_at(profile, "guild_member_profile").unwrap_or(own);
+      remember((guild, user), &in_server, FRESH_MS);
+   }
+   Some(user)
+}
+
+fn shown(place: Place) -> Option<String> {
+   let at = now();
+   KNOWN.with_borrow(|known| {
+      let fresh = |key: &Place| known.get(key).filter(|entry| entry.until > at);
+      fresh(&place)
+         .or_else(|| fresh(&(NO_SERVER, place.1)))
+         .map(|entry| entry.pronouns.clone())
+   })
+}
+
+fn needs_look_up(place: Place) -> bool {
+   let at = now();
+   KNOWN.with_borrow(|known| known.get(&place).is_none_or(|entry| entry.until <= at))
+}
+
+fn queue(place: Place) {
+   let added = WAITING.with_borrow_mut(|waiting| waiting.insert(place));
    if !added {
       return;
    }
@@ -123,7 +181,7 @@ fn queue(user: u64) {
       {
          WAITING.with_borrow_mut(|waiting| waiting.remove(&dropped));
       }
-      queued.push_back(user);
+      queued.push_back(place);
    });
    if !WORKING.replace(true) {
       defer(Hook::Worker.into(), 0);
@@ -146,12 +204,22 @@ fn until_next() -> u64 {
    })
 }
 
-async fn look_up(user: u64) -> Option<u32> {
-   match get(format!("/users/{user}/profile")).await {
+fn profile_path((guild, user): Place) -> String {
+   if guild == NO_SERVER {
+      format!("/users/{user}/profile")
+   } else {
+      format!("/users/{user}/profile?guild_id={guild}")
+   }
+}
+
+async fn look_up(place: Place) -> Option<u32> {
+   match get(profile_path(place)).await {
       Ok(response) if response.status == 200 => {
-         if let Some((id, pronouns)) = Value::parse(&response.body).and_then(|p| pronouns_in(&p)) {
-            learn(id, &pronouns);
+         let learned = Value::parse(&response.body).and_then(|profile| learn_profile(place.0, &profile));
+         if learned.is_none() {
+            remember(place, "", RETRY_MS);
          }
+         redraw(place.1);
          None
       },
       Ok(response) if response.status == 429 => {
@@ -162,15 +230,11 @@ async fn look_up(user: u64) -> Option<u32> {
          #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped")]
          Some((wait.clamp(1.0, 120.0) * 1000.0) as u32)
       },
-      Ok(_) => {
-         learn(user, "");
+      Ok(_) | Err(RequestError::BadPath | RequestError::Network) => {
+         remember(place, "", RETRY_MS);
          None
       },
       Err(RequestError::NoSessionYet) => Some(10_000),
-      Err(_) => {
-         learn(user, "");
-         None
-      },
    }
 }
 
@@ -191,23 +255,41 @@ async fn work() {
          sleep(wait.min(60_000) as u32).await;
          continue;
       }
-      let Some(user) = QUEUED.with_borrow_mut(VecDeque::pop_back) else {
+      let Some(place) = QUEUED.with_borrow_mut(VecDeque::pop_back) else {
          continue;
       };
-      let fresh = KNOWN.with_borrow(|known| known.get(&user).is_some_and(|(_, at)| now().saturating_sub(*at) <= FRESH_MS));
-      if fresh {
-         WAITING.with_borrow_mut(|waiting| waiting.remove(&user));
+      let bot = BOTS.with_borrow(|bots| bots.contains(&place.1));
+      if bot || !needs_look_up(place) {
+         WAITING.with_borrow_mut(|waiting| waiting.remove(&place));
          ASKED.with_borrow_mut(VecDeque::pop_back);
          continue;
       }
-      let retry = look_up(user).await;
+      let retry = look_up(place).await;
       if let Some(wait) = retry {
-         QUEUED.with_borrow_mut(|queued| queued.push_back(user));
+         QUEUED.with_borrow_mut(|queued| queued.push_back(place));
          sleep(wait).await;
       } else {
-         WAITING.with_borrow_mut(|waiting| waiting.remove(&user));
+         WAITING.with_borrow_mut(|waiting| waiting.remove(&place));
          sleep(PAUSE_MS).await;
       }
+   }
+}
+
+fn server_of(request: &Request) -> u64 {
+   request
+      .query
+      .iter()
+      .find(|(key, _)| key == "guild_id")
+      .and_then(|(_, value)| value.parse().ok())
+      .or(request.guild)
+      .unwrap_or(NO_SERVER)
+}
+
+fn formatted(pronouns: &str, format: Format) -> String {
+   let single_line = pronouns.split_whitespace().collect::<Vec<_>>().join(" ");
+   match format {
+      Format::Lowercase => single_line.to_lowercase(),
+      Format::AsWritten => single_line,
    }
 }
 
@@ -217,9 +299,9 @@ struct UserMessagesPronouns;
    settings: Options,
    tags: Hook,
    grants: [discord_read],
-   description: "Shows people's pronouns next to their name in chat, not only on their profile",
-   warning: "Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Turn off Look up pronouns to stop this",
-   version: "1.0.4",
+   description: "Shows people's pronouns next to their name in chat, not only on their profile. In a server it shows the pronouns they set for that server",
+   warning: "Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Nothing is saved, it is forgotten when Discord closes. Turn off Look up pronouns to stop this",
+   version: "1.1.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -239,24 +321,24 @@ impl Plugin for UserMessagesPronouns {
       if tag != Hook::Header {
          return None;
       }
+      if BOTS.with_borrow(|bots| bots.contains(&id)) {
+         return None;
+      }
       let options = Options::load();
       if !options.show_own && current_user() == Some(id) {
          return None;
       }
-      let known = KNOWN.with_borrow(|known| known.get(&id).cloned());
-      let stale = known
-         .as_ref()
-         .is_none_or(|(_, at)| now().saturating_sub(*at) > FRESH_MS);
-      if stale && options.look_up {
-         queue(id);
+      let place = (current_place().guild.unwrap_or(NO_SERVER), id);
+      if options.look_up && needs_look_up(place) {
+         queue(place);
       }
-      let (pronouns, _) = known?;
+      let pronouns = shown(place)?;
       if pronouns.is_empty() {
          return None;
       }
       Some(Rendered {
          pieces: vec![Piece {
-            text:  pronouns,
+            text:  formatted(&pronouns, options.format),
             color: Some(MUTED),
             icons: Vec::new(),
          }],
@@ -270,12 +352,13 @@ impl Plugin for UserMessagesPronouns {
       }
    }
 
-   async fn discord_response(_tag: Hook, _request: Request, status: u16, body: &Body) {
+   async fn discord_response(_tag: Hook, request: Request, status: u16, body: &Body) {
       if status != 200 {
          return;
       }
-      if let Some((user, pronouns)) = body.json().and_then(|profile| pronouns_in(&profile)) {
-         learn(user, &pronouns);
+      let guild = server_of(&request);
+      if let Some(user) = body.json().and_then(|profile| learn_profile(guild, &profile)) {
+         redraw(user);
       }
    }
 
@@ -286,5 +369,22 @@ impl Plugin for UserMessagesPronouns {
          }
       });
       toast("Saved");
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn lowercase_folds_lines_and_case() {
+      assert_eq!(formatted("She/Her\n Any", Format::Lowercase), "she/her any");
+      assert_eq!(formatted("She/Her", Format::AsWritten), "She/Her");
+   }
+
+   #[test]
+   fn a_server_asks_with_its_id() {
+      assert_eq!(profile_path((NO_SERVER, 5)), "/users/5/profile");
+      assert_eq!(profile_path((7, 5)), "/users/5/profile?guild_id=7");
    }
 }
