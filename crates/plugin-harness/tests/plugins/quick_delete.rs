@@ -1,3 +1,4 @@
+use phoenix_runtime::Tweak;
 use plugin_harness::{
    Api,
    Message,
@@ -9,7 +10,12 @@ const DELETE: Api = Api::DeleteMessage {
    message: 900,
 };
 
-scenario!(shows_only_on_my_own_messages, |app| {
+scenario!(uses_the_hover_button_or_the_menu, |app| {
+   if app.tweaks().contains(&Tweak::QuickDeleteButton) {
+      assert_eq!(app.tweaks(), [Tweak::QuickDeleteButton]);
+      assert!(!app.has_action());
+      return;
+   }
    let row = app.action();
    assert_eq!(row.label(), "Quick Delete");
    assert!(row.shown_on(&Message::new(900).by(app.me())));
@@ -17,6 +23,9 @@ scenario!(shows_only_on_my_own_messages, |app| {
 });
 
 scenario!(deletes_without_a_toast, |app| {
+   if !app.has_action() {
+      return;
+   }
    app.reply(DELETE, 204);
    app.action()
       .press(&Message::new(900).in_channel(500).by(app.me()));
@@ -25,6 +34,9 @@ scenario!(deletes_without_a_toast, |app| {
 });
 
 scenario!(says_when_discord_refuses, |app| {
+   if !app.has_action() {
+      return;
+   }
    app.reply(DELETE, 403);
    app.action()
       .press(&Message::new(900).in_channel(500).by(app.me()));

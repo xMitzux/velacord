@@ -2,6 +2,23 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 26
+
+### New plugin
+- **DM Categories:** sort your DMs into categories you can collapse. Right-click a DM to add it to a category or move it to another one, right-click a category to rename it, pick any color, move it up or down or delete it. Your categories are saved on this PC and stay after a restart. Windows only for now, and off until you turn it on.
+
+### Plugins
+- **No Reply Mention:** this used to remove the ping from every reply, even when you switched the @ on. Replies now just start with the ping off. Click the @ in the reply bar to ping, or hold Shift when you click Reply. You can pick people with a right-click and roles from a server icon who always get pinged, or turn it around so everyone except them does. Type /noreply to see your list. Where Velacord can't change the reply bar, for example on Macs with Apple chips, replies never ping, like before.
+- **Quick Delete:** adds a trash button to the bar that shows when you hover your own message. One click deletes it, without a confirmation. Delete Message in the right-click menu still asks first. Where the button works, the Quick Delete entry in the right-click menu is gone. Where Velacord can't add the button, for example on Macs, Linux and mobile, the menu entry stays like before.
+- **Game Activity Toggle:** the button and its window now say that only others don't see your activity. You still see it yourself, which looked like hiding didn't work.
+- **Platform Indicators:** the web icon was hard to make out at small sizes. It is now a simpler, bolder globe.
+- **Right-click menus:** an entry a plugin adds to Discord's menu could disappear when you stopped the mouse on it for a moment and moved it again. It now stays until the menu closes.
+- **Smaller pick windows:** a window that only asks you to pick one of a few buttons is now small instead of taking half the screen.
+
+### Theme Studio
+- **See-through call:** the Call color can now be made see-through like the other parts, all the way down to 0%. Theme codes you share keep it, but people on an older Velacord can't load a code with a see-through call.
+- **Soundboard:** the soundboard you open in a call or from the voice panel now takes the Call color too, including its left strip and buttons.
+
 ## Beta, Update 25
 
 ### Windows

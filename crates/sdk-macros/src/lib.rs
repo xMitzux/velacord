@@ -487,6 +487,27 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "dm-list-handler",
+         grant:   None,
+         methods: &["heading_toggled", "heading_action"],
+         items:   quote! {
+            async fn heading_toggled(_id: u64, _collapsed: bool) {}
+
+            async fn heading_action(_id: u64, _action: #imports::lists::HeadingAction) {}
+         },
+         forward: quote! {
+            impl #handlers::dm_list_handler::Guest for VelacordExports {
+               async fn on_heading_toggled(id: u64, collapsed: bool) {
+                  <#ty as Plugin>::heading_toggled(id, collapsed).await;
+               }
+
+               async fn on_heading_action(id: u64, action: #imports::lists::HeadingAction) {
+                  <#ty as Plugin>::heading_action(id, action).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "stopping-handler",
          grant:   None,
          methods: &["stopping"],

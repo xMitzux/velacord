@@ -151,6 +151,10 @@ unsafe fn scale_list(
 }
 
 unsafe fn flat_shadows(scene: usize, shadows: Option<usize>) -> Vec<[f32; 4]> {
+   unsafe { shadow_shapes(scene, shadows, FLAT_BLUR) }
+}
+
+unsafe fn shadow_shapes(scene: usize, shadows: Option<usize>, most_blur: f32) -> Vec<[f32; 4]> {
    let Some((cap, ptr, len)) = shadows.and_then(|at| unsafe { vec_at(scene, at) }) else {
       return Vec::new();
    };
@@ -160,7 +164,7 @@ unsafe fn flat_shadows(scene: usize, shadows: Option<usize>) -> Vec<[f32; 4]> {
    let items = unsafe { std::slice::from_raw_parts(ptr as *const u8, len * SHADOW.size) };
    items
       .chunks_exact(SHADOW.size)
-      .filter(|shadow| read4(shadow, SHADOW_BLUR)[0] <= FLAT_BLUR)
+      .filter(|shadow| read4(shadow, SHADOW_BLUR)[0] <= most_blur)
       .map(|shadow| read4(shadow, SHADOW_SHAPE))
       .collect()
 }
@@ -181,7 +185,12 @@ unsafe fn fill_windows(scene: usize, found: &SceneDraw, saved: &mut Vec<(*mut u8
    let mut save = |at, color| saved.push((base.wrapping_add(at), color));
    if let Some(surfaces) = surfaces {
       windows::clear_hovers(items, || unsafe { flat_shadows(scene, found.shadows) }, &mut save);
-      windows::fill(items, &surfaces, &mut save);
+      windows::fill(
+         items,
+         &surfaces,
+         || unsafe { shadow_shapes(scene, found.shadows, f32::INFINITY) },
+         &mut save,
+      );
    }
    if let Some(over) = over {
       let tinted = crate::arrange::tinted_areas().into_iter().flatten().collect::<Vec<_>>();

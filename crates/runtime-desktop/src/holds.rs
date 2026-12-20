@@ -60,6 +60,12 @@ pub enum Hold {
    NoMessageFade,
    CtrlEnterSend,
    GifPaste,
+   ReplyPingOff,
+   ReplyPingShift,
+   ReplyPingExcept,
+   ReplyPingFor(u64),
+   ReplyPingRole(u64),
+   QuickDeleteButton,
    CoveredAvatars,
    StrippedImageMetadata,
    AnnouncedImageMetadata,
@@ -96,6 +102,12 @@ impl Hold {
          Self::NoMessageFade => "message fade",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::ReplyPingOff
+         | Self::ReplyPingShift
+         | Self::ReplyPingExcept
+         | Self::ReplyPingFor(_)
+         | Self::ReplyPingRole(_) => "replies",
+         Self::QuickDeleteButton => "message hover bar",
          Self::CoveredAvatars => "avatars",
          Self::StrippedImageMetadata | Self::AnnouncedImageMetadata => "image uploads",
       }
@@ -156,6 +168,22 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      #[cfg(x86_desktop)]
+      Hold::ReplyPingOff
+      | Hold::ReplyPingShift
+      | Hold::ReplyPingExcept
+      | Hold::ReplyPingFor(_)
+      | Hold::ReplyPingRole(_) => crate::reply_ping::ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::ReplyPingOff
+      | Hold::ReplyPingShift
+      | Hold::ReplyPingExcept
+      | Hold::ReplyPingFor(_)
+      | Hold::ReplyPingRole(_) => false,
+      #[cfg(all(windows, x86_desktop))]
+      Hold::QuickDeleteButton => crate::hover_delete::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::QuickDeleteButton => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -231,6 +259,12 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
+         | Hold::ReplyPingOff
+         | Hold::ReplyPingShift
+         | Hold::ReplyPingExcept
+         | Hold::ReplyPingFor(_)
+         | Hold::ReplyPingRole(_)
+         | Hold::QuickDeleteButton
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -279,6 +313,26 @@ fn apply(held: &[Held]) {
    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
+   #[cfg(x86_desktop)]
+   crate::reply_ping::set(crate::reply_ping::Rules {
+      on:              held.iter().any(|entry| entry.hold == Hold::ReplyPingOff),
+      shift_pings:     held.iter().any(|entry| entry.hold == Hold::ReplyPingShift),
+      everyone_except: held.iter().any(|entry| entry.hold == Hold::ReplyPingExcept),
+      users:           held
+         .iter()
+         .filter_map(|entry| {
+            if let Hold::ReplyPingFor(user) = entry.hold { Some(user) } else { None }
+         })
+         .collect(),
+      roles:           held
+         .iter()
+         .filter_map(|entry| {
+            if let Hold::ReplyPingRole(role) = entry.hold { Some(role) } else { None }
+         })
+         .collect(),
+   });
+   #[cfg(all(windows, x86_desktop))]
+   crate::hover_delete::enable(held.iter().any(|entry| entry.hold == Hold::QuickDeleteButton));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));

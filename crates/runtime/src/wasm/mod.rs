@@ -222,6 +222,7 @@ pub struct Exports {
    stopping:      Option<handlers::stopping_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
    composer:      Option<handlers::composer_handler::Guest>,
+   dm_list:       Option<handlers::dm_list_handler::Guest>,
 }
 
 use bindings::exports::velacord::plugin as handlers;
@@ -261,6 +262,7 @@ impl Exports {
          stopping:      optional!(stopping_handler),
          gateway_send:  optional!(gateway_send_handler),
          composer:      optional!(composer_handler),
+         dm_list:       optional!(dm_list_handler),
       })
    }
 }
@@ -997,6 +999,29 @@ impl Host {
                match instance.account.as_ref() {
                   Some(handler) => handler.call_switched(accessor, user).await,
                   None => Ok(()),
+               }
+            })
+         }));
+      }
+   }
+
+   pub fn dm_event(&self, event: crate::lists::DmEvent) {
+      let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+      for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+         session.run(Box::new(move |accessor, instance| {
+            Box::pin(async move {
+               let Some(handler) = instance.dm_list.as_ref() else {
+                  return Ok(());
+               };
+               match event {
+                  crate::lists::DmEvent::Toggled { id, collapsed } => {
+                     handler.call_on_heading_toggled(accessor, id, collapsed).await
+                  },
+                  crate::lists::DmEvent::Chosen { id, action } => {
+                     handler
+                        .call_on_heading_action(accessor, id, lists::heading_action(action))
+                        .await
+                  },
                }
             })
          }));

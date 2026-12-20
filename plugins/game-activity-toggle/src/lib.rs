@@ -155,7 +155,7 @@ fn stays_visible(kind: Kind) -> bool {
 
 fn panel_button(hidden: bool) -> Component {
    let (label, slash, mask) = if hidden {
-      ("Activities: hidden", SLASH, r#" mask="url(#gap)""#)
+      ("Activities: hidden from others", SLASH, r#" mask="url(#gap)""#)
    } else {
       ("Activities: shown", "", "")
    };
@@ -302,7 +302,7 @@ fn build_menu() -> Result<Menu, UiError> {
    let mounted = open_dialog(
       &Dialog {
          title:    "Hide activities".to_owned(),
-         subtitle: Some("Pick what others should not see".to_owned()),
+         subtitle: Some("Pick what others should not see. You still see it yourself".to_owned()),
          size:     DialogSize::Small,
       },
       &root,
@@ -331,7 +331,7 @@ struct GameActivityToggle;
    grants: [gateway_send],
    description: "Adds a gamepad button to your panel that hides what you do from others: games, Spotify, videos, streams or your custom status. You pick which",
    warning: "Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    enabled: false,
    platform: "desktop",

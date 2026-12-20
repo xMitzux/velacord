@@ -245,6 +245,7 @@ static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 struct PendingClick {
    action: u64,
    target: Target,
+   owner:  Option<Owner>,
 }
 
 const MAX_PENDING_CLICKS: usize = 512;
@@ -414,6 +415,7 @@ fn merge() {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
+   thaw(None);
    LABELS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -430,8 +432,10 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
          .name("velacord-msg-act".to_owned())
          .spawn(move || {
             while let Ok(click) = rx.recv() {
-               let owner = ACTIONS.read().ok().and_then(|actions| {
-                  Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
+               let owner = click.owner.or_else(|| {
+                  ACTIONS.read().ok().and_then(|actions| {
+                     Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
+                  })
                });
                let message = match click.target {
                   Target::Message { id, channel } => Some((id, channel)),
@@ -485,6 +489,7 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                   .lock()
                   .unwrap_or_else(PoisonError::into_inner)
                   .invalidate_target(on);
+               thaw(Some(on));
             }
          });
       tx
@@ -683,7 +688,7 @@ unsafe extern "C" fn build_context_menu_detour(
       return sret;
    };
 
-   let wanted = active(MenuTarget::Message) > 0 || double_click::pending();
+   let wanted = active(MenuTarget::Message) > 0 || double_click::pending() || hover_watching();
    let (message_id, channel_id) = if wanted && !input.is_null() {
       unsafe {
          let bytes = input.cast::<u8>();
@@ -707,6 +712,8 @@ unsafe extern "C" fn build_context_menu_detour(
       (0, 0)
    };
 
+   #[cfg(all(windows, x86_desktop))]
+   crate::hover_delete::menu_opened(message_id);
    let Some(orig_build) = syms.orig_build else {
       return sret;
    };
@@ -736,6 +743,16 @@ unsafe extern "C" fn build_context_menu_detour(
       });
    });
    out
+}
+
+#[cfg(all(windows, x86_desktop))]
+fn hover_watching() -> bool {
+   crate::hover_delete::watching()
+}
+
+#[cfg(not(all(windows, x86_desktop)))]
+const fn hover_watching() -> bool {
+   false
 }
 
 fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -991,9 +1008,63 @@ impl<V> MenuCache<V> {
 
 static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
 
+static FROZEN: LazyLock<Mutex<HashMap<(u64, u64), bool>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static FROZEN_ROWS: LazyLock<Mutex<HashMap<(u64, u64), Vec<ChoiceSpec>>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static OPEN_MENU: Mutex<Option<u64>> = Mutex::new(None);
+
+const fn same_menu(open: Option<u64>, target_id: u64) -> bool {
+   matches!(open, Some(held) if held == target_id)
+}
+
+fn menu_built(target_id: u64) {
+   let mut open = OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner);
+   if !same_menu(*open, target_id) {
+      thaw(None);
+      #[cfg(x86_desktop)]
+      crate::dm_list::menu_opened();
+   }
+   *open = Some(target_id);
+}
+
+#[cfg(x86_desktop)]
+pub fn new_menu() {
+   *OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   thaw(None);
+}
+
+pub fn thaw(target_id: Option<u64>) {
+   let mut held = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut rows = FROZEN_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+   match target_id {
+      Some(id) => {
+         held.retain(|key, _| key.1 != id);
+         rows.retain(|key, _| key.1 != id);
+      },
+      None => {
+         held.clear();
+         rows.clear();
+      },
+   }
+}
+
 fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> bool {
    let key = (action, target.id());
-   let now = std::time::Instant::now();
+   if let Some(&answer) = FROZEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+      return answer;
+   }
+   let answer = asked(key, std::time::Instant::now(), ask);
+   FROZEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(key, answer);
+   answer
+}
+
+fn asked(key: (u64, u64), now: std::time::Instant, ask: impl FnOnce() -> Option<bool>) -> bool {
    let epoch = {
       let held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some(&answer) = held.fresh(&key, now) {
@@ -1011,6 +1082,7 @@ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> boo
 }
 
 fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
+   menu_built(target.id());
    let kind = target.kind();
    let actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
       |_| Vec::new(),
@@ -1134,6 +1206,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       let token = register_click(PendingClick {
          action: action.id,
          target,
+         owner: None,
       });
       let id = format!("{ITEM_ID}{token}");
       let mut label: Text = [0; 3];
@@ -1229,6 +1302,7 @@ fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Optio
    let token = register_click(PendingClick {
       action: action.id,
       target,
+      owner: is_dynamic_row(action.id).then_some(action.owner),
    });
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
@@ -1301,35 +1375,124 @@ static LABELS: LazyLock<Mutex<MenuCache<Vec<ChoiceSpec>>>> =
    LazyLock::new(|| Mutex::new(MenuCache::new()));
 
 fn relabel(children: &mut [ActionMeta], pending: PendingSubmenu) {
+   if let Some(rows) = fetch_rows(children, pending) {
+      apply_relabel(children, &rows);
+   }
+}
+
+fn fetch_rows(children: &[ActionMeta], pending: PendingSubmenu) -> Option<Vec<ChoiceSpec>> {
    let (target, key) = (pending.target, (pending.parent, pending.target.id()));
    if matches!(target, Target::Message { .. }) {
-      return;
+      return None;
    }
-   let Some(owner) = children.first().map(|child| child.owner) else {
-      return;
-   };
+   let owner = children.first()?.owner;
    let now = std::time::Instant::now();
    let epoch = {
       let held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
       if let Some(rows) = held.fresh(&key, now) {
-         apply_relabel(children, rows);
-         return;
+         return Some(rows.clone());
       }
       held.epoch
    };
    let fresh = ask_children(owner, pending.parent, target);
-   let rows = {
-      let mut held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some(rows) = fresh {
-         held.insert_if_current(epoch, key, rows.clone(), now);
-         rows
-      } else if let Some((cached, _)) = held.map.get(&key) {
-         cached.clone()
-      } else {
-         return;
-      }
+   let mut held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(rows) = fresh {
+      held.insert_if_current(epoch, key, rows.clone(), now);
+      Some(rows)
+   } else {
+      held.map.get(&key).map(|(cached, _)| cached.clone())
+   }
+}
+
+const MOST_SUBMENU_ROWS: usize = 128;
+const DYNAMIC_ROW: u64 = 1 << 63;
+
+const fn dynamic_row_id(parent: u64, index: u32) -> u64 {
+   DYNAMIC_ROW | (parent << 8) | index as u64
+}
+
+const fn is_dynamic_row(id: u64) -> bool {
+   id & DYNAMIC_ROW != 0
+}
+
+fn is_dynamic(children: &[ActionMeta], rows: &[ChoiceSpec]) -> bool {
+   !rows.is_empty()
+      && rows.len() != children.len()
+      && children
+         .first()
+         .is_some_and(|child| matches!(child.owner, Owner::Wasm { .. }))
+}
+
+fn submenu_rows(children: &[ActionMeta], pending: PendingSubmenu) -> Option<Vec<ChoiceSpec>> {
+   let key = (pending.parent, pending.target.id());
+   if let Some(rows) = frozen_rows(key) {
+      return Some(rows);
+   }
+   let rows = fetch_rows(children, pending)?;
+   if is_dynamic(children, &rows) {
+      freeze_rows(key, rows.clone());
+   }
+   Some(rows)
+}
+
+fn frozen_rows(key: (u64, u64)) -> Option<Vec<ChoiceSpec>> {
+   FROZEN_ROWS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(&key)
+      .cloned()
+}
+
+fn freeze_rows(key: (u64, u64), rows: Vec<ChoiceSpec>) {
+   FROZEN_ROWS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(key, rows);
+}
+
+fn mana(icon: Option<&IconSpec>) -> Option<String> {
+   match icon {
+      Some(IconSpec::Mana(name)) => Some(name.clone()),
+      Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+   }
+}
+
+fn fill_submenu(mut children: Vec<ActionMeta>, rows: Option<&[ChoiceSpec]>) -> Vec<ActionMeta> {
+   let Some(rows) = rows else {
+      return children;
    };
-   apply_relabel(children, &rows);
+   if !is_dynamic(&children, rows) {
+      apply_relabel(&mut children, rows);
+      return children;
+   }
+   let Some(first) = children.first() else {
+      return children;
+   };
+   let (Some(parent), Owner::Wasm { action, .. }) = (first.parent, first.owner) else {
+      return children;
+   };
+   let registered = u32::try_from(children.len()).unwrap_or(u32::MAX);
+   rows
+      .iter()
+      .take(MOST_SUBMENU_ROWS)
+      .zip(0_u32..)
+      .map(|(row, index)| {
+         ActionMeta {
+            id:          dynamic_row_id(parent, index),
+            label:       row.label.clone(),
+            icon:        mana(row.icon.as_ref()),
+            danger:      row.danger,
+            priority:    first.priority,
+            has_visible: false,
+            parent:      Some(parent),
+            owner:       Owner::Wasm {
+               action,
+               child: Some(registered.saturating_add(index)),
+            },
+            kind:        first.kind,
+         }
+      })
+      .collect()
 }
 
 fn apply_relabel(children: &mut [ActionMeta], rows: &[ChoiceSpec]) {
@@ -1338,10 +1501,7 @@ fn apply_relabel(children: &mut [ActionMeta], rows: &[ChoiceSpec]) {
    }
    for (child, row) in children.iter_mut().zip(rows) {
       child.label.clone_from(&row.label);
-      child.icon = match &row.icon {
-         Some(IconSpec::Mana(name)) => Some(name.clone()),
-         Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
-      };
+      child.icon = mana(row.icon.as_ref());
       child.danger = row.danger;
    }
 }
@@ -1384,7 +1544,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
       else {
          return;
       };
-      let mut children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+      let children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
          |_| Vec::new(),
          |guard| {
             guard
@@ -1394,7 +1554,8 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
                .collect()
          },
       );
-      relabel(&mut children, pending);
+      let rows = submenu_rows(&children, pending);
+      let children = fill_submenu(children, rows.as_deref());
       for child in &children {
          if let Some(mut item) = action_item(syms, child, pending.target) {
             unsafe { (syms.vec_push)(out, &raw mut item) };
@@ -1697,4 +1858,131 @@ unsafe extern "C" fn role_opened(
       });
    }
    unsafe { original(window, menu, x, y, items, extra) }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const PARENT: u64 = (1 << 48) + 7;
+
+   fn child(index: u32, label: &str) -> ActionMeta {
+      ActionMeta {
+         id:          PARENT + 1 + u64::from(index),
+         label:       label.to_owned(),
+         icon:        None,
+         danger:      false,
+         priority:    3,
+         has_visible: false,
+         parent:      Some(PARENT),
+         owner:       Owner::Wasm {
+            action: 42,
+            child:  Some(index),
+         },
+         kind:        MenuTarget::Channel,
+      }
+   }
+
+   fn row(label: &str, icon: Option<&str>) -> ChoiceSpec {
+      ChoiceSpec {
+         label:  label.to_owned(),
+         icon:   icon.map(|name| IconSpec::Mana(name.to_owned())),
+         danger: false,
+      }
+   }
+
+   #[test]
+   fn fixed_submenus_are_only_relabelled() {
+      let children = vec![child(0, "Hide"), child(1, "Show")];
+      let filled = fill_submenu(children, Some(&[row("Hide them", None), row("Show them", None)]));
+      let labels = filled.iter().map(|meta| meta.label.as_str()).collect::<Vec<_>>();
+      assert_eq!(labels, ["Hide them", "Show them"]);
+      assert_eq!(filled[1].id, PARENT + 2);
+      assert!(filled.iter().all(|meta| !is_dynamic_row(meta.id)));
+   }
+
+   #[test]
+   fn no_rows_keeps_the_registered_children() {
+      for rows in [None, Some(&[][..])] {
+         let filled = fill_submenu(vec![child(0, "Pick")], rows);
+         assert_eq!(filled.len(), 1);
+         assert_eq!(filled[0].label, "Pick");
+         assert_eq!(filled[0].id, PARENT + 1);
+      }
+   }
+
+   #[test]
+   fn a_different_count_builds_the_rows_after_the_registered_ones() {
+      let rows = [
+         row("Later (4)", None),
+         row("Work (1)", Some("CheckmarkLarge")),
+         row("New category", Some("FolderPlus")),
+      ];
+      let filled = fill_submenu(vec![child(0, "Pick")], Some(&rows));
+      assert_eq!(filled.len(), 3);
+      for (index, meta) in (0_u32..).zip(&filled) {
+         assert!(is_dynamic_row(meta.id));
+         assert_eq!(meta.parent, Some(PARENT));
+         assert_eq!(meta.kind, MenuTarget::Channel);
+         assert!(matches!(
+            meta.owner,
+            Owner::Wasm { action: 42, child: Some(child) } if child == index + 1
+         ));
+      }
+      assert_eq!(filled[1].icon.as_deref(), Some("CheckmarkLarge"));
+      assert_eq!(filled[2].label, "New category");
+      let ids = filled.iter().map(|meta| meta.id).collect::<std::collections::HashSet<_>>();
+      assert_eq!(ids.len(), 3);
+   }
+
+   #[test]
+   fn dynamic_rows_are_capped() {
+      let rows = (0..MOST_SUBMENU_ROWS + 20)
+         .map(|index| row(&format!("Row {index}"), None))
+         .collect::<Vec<_>>();
+      let filled = fill_submenu(vec![child(0, "Pick")], Some(&rows));
+      assert_eq!(filled.len(), MOST_SUBMENU_ROWS);
+   }
+
+   #[test]
+   fn script_submenus_never_grow() {
+      let mut script = child(0, "Pick");
+      script.owner = Owner::Js;
+      let filled = fill_submenu(vec![script], Some(&[row("One", None), row("Two", None)]));
+      assert_eq!(filled.len(), 1);
+      assert_eq!(filled[0].label, "Pick");
+   }
+
+   #[test]
+   fn registered_ids_never_look_dynamic() {
+      assert!(!is_dynamic_row(PARENT));
+      assert!(!is_dynamic_row((1 << 56) + 3));
+      assert!(is_dynamic_row(dynamic_row_id(PARENT, 0)));
+      assert_ne!(dynamic_row_id(PARENT, 0), dynamic_row_id(PARENT + 1, 0));
+   }
+
+   #[test]
+   fn frozen_rows_stay_until_thawed() {
+      let target = 900_001;
+      let key = (PARENT, target);
+      freeze_rows(key, vec![row("Later (4)", None)]);
+      assert_eq!(frozen_rows(key).map(|rows| rows.len()), Some(1));
+      thaw(Some(target + 1));
+      assert_eq!(frozen_rows(key).map(|rows| rows.len()), Some(1));
+      thaw(Some(target));
+      assert!(frozen_rows(key).is_none());
+   }
+
+   #[test]
+   fn a_menu_stays_the_same_while_its_target_stays() {
+      let target = 900_002;
+      assert!(same_menu(Some(target), target));
+   }
+
+   #[test]
+   fn a_menu_counts_as_new_on_another_target() {
+      let target = 900_003;
+      assert!(!same_menu(None, target));
+      assert!(!same_menu(Some(target), target + 1));
+   }
 }

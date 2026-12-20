@@ -199,10 +199,17 @@ fn write_token_file() {
    let (Some(token), Some(token_file)) = (TOKEN.get(), TOKEN_FILE.get()) else {
       return;
    };
-   let owns_port = bound().is_some_and(|addr| addr.port() == SHELL_PORT);
-   if !owns_port {
+   let Some(port) = bound().map(|addr| addr.port()) else {
       return;
-   }
+   };
+   let token_file = if port == SHELL_PORT {
+      token_file.clone()
+   } else {
+      let mut name = token_file.file_name().unwrap_or_default().to_owned();
+      name.push(format!("-{port}"));
+      token_file.with_file_name(name)
+   };
+   let token_file = &token_file;
    let mut options = std::fs::OpenOptions::new();
    options.write(true).create(true).truncate(true);
    #[cfg(unix)]

@@ -17,7 +17,11 @@
     "scroll handle",
     "composer mention",
     "member header",
-    "voice name"
+    "voice name",
+    "reply start",
+    "dm list rows",
+    "hover delete",
+    "delete ask"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -48,6 +52,10 @@
     "commands",
     "favorite poster",
     "installed build",
-    "gif item"
+    "gif item",
+    "reply start",
+    "dm list rows",
+    "hover delete",
+    "delete ask"
   ]
 }

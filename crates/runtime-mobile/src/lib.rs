@@ -311,7 +311,13 @@ impl Platform for Mobile {
          | Tweak::WheelLineHeight
          | Tweak::NoAnimationMessageFade
          | Tweak::CtrlEnterSend
-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::GifPaste
+         | Tweak::ReplyPingOff
+         | Tweak::ReplyPingShift
+         | Tweak::ReplyPingExcept
+         | Tweak::ReplyPingFor(_)
+         | Tweak::ReplyPingRole(_)
+         | Tweak::QuickDeleteButton => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

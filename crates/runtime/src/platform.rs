@@ -167,12 +167,20 @@ pub enum Tweak {
    NoAnimationMessageFade,
    CtrlEnterSend,
    GifPaste,
+   ReplyPingOff,
+   ReplyPingShift,
+   ReplyPingExcept,
+   QuickDeleteButton,
    QuickReactions(u8),
    SoundVolume(u8),
+   ReplyPingFor(u64),
+   ReplyPingRole(u64),
 }
 
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+const REPLY_PING_FOR: &str = "reply-ping-for-";
+const REPLY_PING_ROLE: &str = "reply-ping-role-";
 
 impl FromStr for Tweak {
    type Err = ();
@@ -200,9 +208,19 @@ impl FromStr for Tweak {
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
+         "reply-ping-off" => Self::ReplyPingOff,
+         "reply-ping-shift" => Self::ReplyPingShift,
+         "reply-ping-except" => Self::ReplyPingExcept,
+         "quick-delete-button" => Self::QuickDeleteButton,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            if let Some(user) = name.strip_prefix(REPLY_PING_FOR) {
+               return user.parse().map(Self::ReplyPingFor).map_err(drop);
+            }
+            if let Some(role) = name.strip_prefix(REPLY_PING_ROLE) {
+               return role.parse().map(Self::ReplyPingRole).map_err(drop);
             }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
@@ -1059,6 +1077,20 @@ pub trait Platform: Sync {
    }
 
    fn list_changed(&self, _list: crate::lists::SideList) {}
+
+   fn dm_layouts(&self) -> bool {
+      false
+   }
+
+   fn set_dm_layout(&self, _layout: crate::lists::DmLayout) -> Result<(), crate::lists::RuleError> {
+      Ok(())
+   }
+
+   fn watch_dm_menus(&self, _on: bool) {}
+
+   fn dm_menu_channel(&self) -> Option<u64> {
+      None
+   }
 
    fn composer_keys(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

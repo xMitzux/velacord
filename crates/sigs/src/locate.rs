@@ -58,6 +58,8 @@ pub mod gif_picker;
 #[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
+pub mod hover_delete;
+#[cfg(desktop_locators)]
 pub mod hosted;
 #[cfg(desktop_locators)]
 pub mod http;
@@ -82,6 +84,8 @@ pub mod mention_color;
 pub mod pending;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
+#[cfg(desktop_locators)]
+pub mod dm_list;
 #[cfg(desktop_locators)]
 pub mod rail;
 #[cfg(desktop_locators)]
@@ -904,6 +908,42 @@ pub const LOCATORS: &[Locator] = &[
       name:     "pane commands",
       families: DESKTOP,
       run:      |ix| chat::pane_commands(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hover delete",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            hover_delete::hover_delete(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "delete ask",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            hover_delete::delete_ask(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "reply start",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            chat::reply_start(ix).map(|start| format!("{start:#x}"))
+         }
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1912,6 +1952,20 @@ pub const LOCATORS: &[Locator] = &[
             found.hide_options,
             found.copy,
             found.save
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "dm list rows",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = dm_list::dm_list(ix)?;
+         Ok(format!(
+            "row {}, lookup {:#x}, channels {:#x}",
+            hookable(ix, found.row)?,
+            found.lookup,
+            found.channels
          ))
       },
    },

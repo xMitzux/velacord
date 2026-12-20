@@ -23,6 +23,80 @@ pub struct PaneCommands {
 
 const REPLY: u64 = 0;
 const EDIT: u64 = 1;
+const ACTIONS_SOURCE: &str = "discord-desktop-app-api/src/chat.rs";
+const ACTION_CALLERS: usize = 8;
+const ACTION_CASES: usize = 64;
+const CASE_STEPS: usize = 0x200;
+
+pub fn reply_start(ix: &Index<'_>) -> Found<usize> {
+   let mut runners = ix
+      .source(ACTIONS_SOURCE)
+      .iter()
+      .filter(|func| func.callers().iter().count() >= ACTION_CALLERS)
+      .filter(|func| {
+         func
+            .callers()
+            .iter()
+            .any(|caller| passes(ix, caller, func.start, REPLY))
+      })
+      .filter_map(|func| Some((*func, jump_table(func, &func.steps())?)))
+      .collect::<Vec<_>>();
+   runners.sort_unstable_by_key(|(func, _)| func.start);
+   runners.dedup_by_key(|(func, _)| func.start);
+   let [(runner, table)] = runners.as_slice() else {
+      let starts = runners.iter().map(|(func, _)| func.start).collect::<Vec<_>>();
+      return Err(format!("message action runners: {starts:x?}"));
+   };
+   let cases = table_cases(ix, runner, *table, ACTION_CASES);
+   let reply = usize::try_from(REPLY).map_err(|err| err.to_string())?;
+   let case = *cases
+      .get(reply)
+      .ok_or("the message action runner has no reply case")?;
+   let mut starts = reached_calls(runner, case)
+      .into_iter()
+      .filter(|&callee| ix.call_sites(callee).len() == 1)
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
+   let start = one("the reply action's start", &starts)?;
+   crate::locate::entry_hookable(ix, start)?;
+   Ok(start)
+}
+
+fn reached_calls(func: &Func<'_>, from: usize) -> Vec<usize> {
+   let steps = func.steps();
+   let mut open = vec![from];
+   let mut seen = Vec::new();
+   let mut calls = Vec::new();
+   let mut walked = 0;
+   while let Some(at) = open.pop() {
+      if seen.contains(&at) {
+         continue;
+      }
+      seen.push(at);
+      let Some(mut index) = steps.iter().position(|step| step.at == at) else {
+         continue;
+      };
+      while let Some(step) = steps.get(index) {
+         walked += 1;
+         if walked > CASE_STEPS {
+            return calls;
+         }
+         match step.op {
+            Op::Call(callee) => calls.push(callee),
+            Op::Branch(target) if (func.start..func.end).contains(&target) => open.push(target),
+            Op::Jump(target) if (func.start..func.end).contains(&target) => {
+               open.push(target);
+               break;
+            },
+            Op::Jump(_) | Op::Ret => break,
+            _ => {},
+         }
+         index += 1;
+      }
+   }
+   calls
+}
 
 pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    let mut runner = ix

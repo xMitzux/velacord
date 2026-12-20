@@ -15,6 +15,10 @@ use velacord::plugin::{
       Level,
       write,
    },
+   tweaks::{
+      Held,
+      take,
+   },
    types::Icon,
    ui::{
       Action,
@@ -24,6 +28,7 @@ use velacord::plugin::{
       toast,
    },
 };
+use velacord_sdk::Tweak;
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
@@ -37,6 +42,7 @@ struct Options {
 }
 
 thread_local! {
+   static BUTTON: RefCell<Option<Held>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static IN_FLIGHT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
@@ -64,12 +70,21 @@ struct QuickDelete;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [discord_write],
-   description: "Deletes your own message in one click without a confirmation, on desktop and mobile, without holding Shift",
-   version: "1.0.0",
+   description: "Adds a trash button to the bar that shows when you hover your own message. One click deletes it, without a confirmation. Delete Message in the right-click menu still asks first. Where Velacord can't add the button, Quick Delete is in the message menu instead",
+   version: "1.1.0",
    author: "Velacord",
 )]
 impl Plugin for QuickDelete {
    async fn init() -> Result<(), String> {
+      match take(Tweak::QuickDeleteButton.name()) {
+         Ok(held) => {
+            BUTTON.set(Some(held));
+            return Ok(());
+         },
+         Err(err) => {
+            write(Level::Info, &format!("quick-delete: {}, using the menu entry", err.name()));
+         },
+      }
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Quick Delete".to_owned(),

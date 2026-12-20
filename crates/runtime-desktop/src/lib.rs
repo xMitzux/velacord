@@ -81,6 +81,8 @@ pub mod mana_theme;
 mod managed;
 mod markup;
 mod image_server;
+#[cfg(x86_desktop)]
+mod dm_list;
 mod members;
 #[cfg(x86_desktop)]
 mod mention_colors;
@@ -89,6 +91,10 @@ mod voice_colors;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
+#[cfg(x86_desktop)]
+mod reply_ping;
+#[cfg(all(windows, x86_desktop))]
+mod hover_delete;
 #[cfg(x86_desktop)]
 mod post_bar;
 mod modal;
@@ -493,6 +499,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
@@ -534,6 +542,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("post_bar", || post_bar::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("reply_ping", || reply_ping::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("hover_delete", || hover_delete::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("blur", || blur::install(&ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
@@ -1053,6 +1065,12 @@ impl Platform for Desktop {
          Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
+         Tweak::ReplyPingOff if cfg!(x86_desktop) => Hold::ReplyPingOff,
+         Tweak::ReplyPingShift if cfg!(x86_desktop) => Hold::ReplyPingShift,
+         Tweak::ReplyPingExcept if cfg!(x86_desktop) => Hold::ReplyPingExcept,
+         Tweak::ReplyPingFor(user) if cfg!(x86_desktop) => Hold::ReplyPingFor(user),
+         Tweak::ReplyPingRole(role) if cfg!(x86_desktop) => Hold::ReplyPingRole(role),
+         Tweak::QuickDeleteButton if cfg!(all(windows, x86_desktop)) => Hold::QuickDeleteButton,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1062,7 +1080,13 @@ impl Platform for Desktop {
          | Tweak::WheelLineHeight
          | Tweak::NativeTitlebar
          | Tweak::NoAnimationMessageFade
-         | Tweak::CtrlEnterSend => {
+         | Tweak::CtrlEnterSend
+         | Tweak::ReplyPingOff
+         | Tweak::ReplyPingShift
+         | Tweak::ReplyPingExcept
+         | Tweak::ReplyPingFor(_)
+         | Tweak::ReplyPingRole(_)
+         | Tweak::QuickDeleteButton => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,
@@ -1221,6 +1245,54 @@ impl Platform for Desktop {
          SideList::DirectMessages | SideList::Members => members::Place::Members.redraw(),
          SideList::Channels => channels::redraw_soon(),
       }
+   }
+
+   fn dm_layouts(&self) -> bool {
+      #[cfg(x86_desktop)]
+      {
+         dm_list::hooked()
+      }
+      #[cfg(not(x86_desktop))]
+      {
+         false
+      }
+   }
+
+   #[cfg(x86_desktop)]
+   fn set_dm_layout(
+      &self,
+      layout: phoenix_runtime::lists::DmLayout,
+   ) -> Result<(), phoenix_runtime::lists::RuleError> {
+      let plan = dm_list::Plan {
+         hidden:   layout.hidden,
+         order:    layout.order,
+         headings: layout
+            .headings
+            .into_iter()
+            .map(|heading| {
+               dm_list::Heading {
+                  id:        heading.id,
+                  at:        heading.at,
+                  title:     heading.title,
+                  color:     heading.color,
+                  collapsed: heading.collapsed,
+               }
+            })
+            .collect(),
+      };
+      dm_list::set_plan(plan).map_err(|dm_list::PlanError::TooMany| {
+         phoenix_runtime::lists::RuleError::TooMany
+      })
+   }
+
+   #[cfg(x86_desktop)]
+   fn watch_dm_menus(&self, on: bool) {
+      dm_list::watch(on);
+   }
+
+   #[cfg(x86_desktop)]
+   fn dm_menu_channel(&self) -> Option<u64> {
+      dm_list::picked()
    }
 
    fn composer_keys(&self, on: bool) -> Result<(), UiRefusal> {

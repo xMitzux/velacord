@@ -544,6 +544,8 @@ struct DismissSymbols {
    interactivity:        usize,
    mouse_down_listeners: usize,
    propagate_event:      usize,
+   #[cfg(x86_desktop)]
+   button:               usize,
 }
 
 type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
@@ -1353,6 +1355,28 @@ pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
       .is_some_and(|sym| unsafe { (sym.is_hovered)(hitbox, window) })
 }
 
+#[cfg(x86_desktop)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+   Left,
+   Right,
+   Other,
+}
+
+#[cfg(x86_desktop)]
+pub unsafe fn mouse_button(event: *const c_void) -> Option<MouseButton> {
+   let sym = DISMISS_SYM.get()?;
+   if event.is_null() {
+      return None;
+   }
+   let raw = unsafe { event.cast::<u8>().add(sym.button).read() };
+   Some(match raw {
+      2 => MouseButton::Left,
+      3 => MouseButton::Right,
+      _ => MouseButton::Other,
+   })
+}
+
 pub unsafe fn stop_propagation(app: *mut u8) -> bool {
    let Some(sym) = DISMISS_SYM.get() else {
       return false;
@@ -2047,6 +2071,8 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
          interactivity,
          mouse_down_listeners: found.mouse_down_listeners,
          propagate_event: found.propagate_event,
+         #[cfg(x86_desktop)]
+         button: found.button,
       }
    });
 }
@@ -4536,7 +4562,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             sections,
          };
          let body = build_page_body(msym, &spec, instance_id, window, app);
-         (spec.title, None, 2, body, footer)
+         (spec.title, None, if dialog { 2 } else { 1 }, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);

@@ -76,6 +76,7 @@ members  = [
   "dim-messages",
   "disable-call-idle",
   "discord-time",
+  "dm-categories",
   "dm-risk-marks",
   "dm-stats",
   "double-click-voice-channel",

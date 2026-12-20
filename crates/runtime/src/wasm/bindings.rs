@@ -29,6 +29,7 @@ wasmtime::component::bindgen!({
       "velacord:plugin/gateway.payload": crate::wasm::imports::Payload,
       "velacord:plugin/json.value": crate::wasm::entities::Entity,
       "velacord:plugin/lists.rules": crate::wasm::lists::Rules,
+      "velacord:plugin/lists.dm-list": crate::wasm::lists::DmList,
       "velacord:plugin/gateway.subscription": crate::wasm::imports::Subscription,
       "velacord:plugin/gateway-send.send-hook": crate::wasm::imports::GatewaySendHook,
       "velacord:plugin/messages.pick-hook": crate::wasm::picks::PickHook,

@@ -748,6 +748,12 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+pub fn wasm_dm_event(event: lists::DmEvent) {
+   if let Some(host) = wasm::host() {
+      host.dm_event(event);
+   }
+}
+
 pub fn wasm_submitted(id: u64, text: String) {
    wasm::imports::submitted(id, text);
 }

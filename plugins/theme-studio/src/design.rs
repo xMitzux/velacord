@@ -186,7 +186,12 @@ impl Area {
             | Self::Members
             | Self::Panel
             | Self::Box
+            | Self::Call
       )
+   }
+
+   const fn solid_in_list(self) -> bool {
+      self.can_be_clear() && !matches!(self, Self::Call)
    }
 }
 
@@ -1036,7 +1041,9 @@ impl Design {
    fn base_code(&self) -> String {
       let colors = Area::ALL
          .map(|area| {
-            if self.is_own(area) {
+            if self.is_own(area) && area == Area::Call && self.solid(area) < 100.0 {
+               format!("{:06X}{:02X}", self.color(area), alpha(self.solid(area)))
+            } else if self.is_own(area) {
                format!("{:06X}", self.color(area))
             } else {
                NOT_OWN.to_owned()
@@ -1045,7 +1052,7 @@ impl Design {
          .join("-");
       let solid = Area::ALL
          .into_iter()
-         .filter(|area| area.can_be_clear())
+         .filter(|area| area.solid_in_list())
          .map(|area| format!("{:.0}", self.solid(area)))
          .collect::<Vec<_>>()
          .join("-");
@@ -1096,10 +1103,15 @@ impl Design {
       let Self {
          mut own, mut colors, ..
       } = Self::stock();
-      for (own, color) in own.iter_mut().zip(&mut colors) {
+      let mut call_solid = 100.0;
+      for ((own, color), area) in own.iter_mut().zip(&mut colors).zip(Area::ALL) {
          let part = parts.next()?;
          *own = part != NOT_OWN;
-         if *own {
+         if *own && area == Area::Call && part.len() == 8 {
+            *color = parse(part.get(..6)?)?;
+            let alpha = u8::from_str_radix(part.get(6..)?, 16).ok()?;
+            call_solid = (f32::from(alpha) / 2.55).round();
+         } else if *own {
             *color = parse(part)?;
          }
       }
@@ -1108,9 +1120,10 @@ impl Design {
          (value <= most).then_some(value)
       };
       let mut solid = [100.0; AREAS];
-      for area in Area::ALL.into_iter().filter(|area| area.can_be_clear()) {
+      for area in Area::ALL.into_iter().filter(|area| area.solid_in_list()) {
          solid[area.index()] = number(100.0)?;
       }
+      solid[Area::Call.index()] = call_solid;
       let round = number(ROUND_MOST)?;
       let gap = number(GAP_MOST)?;
       let edges = number(EDGES_MOST)?;
@@ -1549,6 +1562,22 @@ mod tests {
       assert!(design.hard_to_read().is_some());
       design.fix_text();
       assert_eq!(design.hard_to_read(), None);
+   }
+
+   #[test]
+   fn a_see_through_call_keeps_old_codes_working() {
+      let mut design = preset("Crimson");
+      let old = design.code();
+      design.set_color(Area::Call, 0x10_2030);
+      design.set_solid(Area::Call, 40.0);
+      let code = design.code();
+      assert!(code.contains("10203066"), "{code}");
+      let back = Design::from_code(&code).expect("new code reads back");
+      assert_eq!(back.solid(Area::Call), 40.0);
+      assert_eq!(back.paint(Area::Call) >> 24, 0x66);
+      let again = Design::from_code(&old).expect("old code still reads");
+      assert_eq!(again.solid(Area::Call), 100.0);
+      assert_eq!(again.code(), old);
    }
 
    #[test]

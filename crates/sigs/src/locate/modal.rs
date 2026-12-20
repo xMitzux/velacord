@@ -79,6 +79,7 @@ pub struct Dismiss {
    pub listener_push:        VecPush,
    pub hitbox_is_hovered:    usize,
    pub propagate_event:      usize,
+   pub button:               usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -972,10 +973,18 @@ fn on_mouse_down(
                _ => None,
             }
          })?;
-   let reads_button = wrapper[..at]
-      .iter()
-      .any(|step| matches!(step.op, Op::Load { base, size: 1, .. } if base == event));
-   if !reads_button || !ix.image.is_code(hitbox_is_hovered) {
+   let button = wrapper[..at].iter().find_map(|step| {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 1,
+            ..
+         } if base == event => usize::try_from(offset).ok(),
+         _ => None,
+      }
+   })?;
+   if !ix.image.is_code(hitbox_is_hovered) {
       return None;
    }
    let after = &wrapper[at + 1..wrapper.len().min(at + 7)];
@@ -1019,6 +1028,7 @@ fn on_mouse_down(
       listener_push,
       hitbox_is_hovered,
       propagate_event,
+      button,
    })
 }
 

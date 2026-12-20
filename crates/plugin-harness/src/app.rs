@@ -861,6 +861,10 @@ impl App {
    }
 
    #[must_use]
+   pub fn has_action(&self) -> bool {
+      RECORDER.action(MenuTarget::Message).is_some()
+   }
+
    pub fn action(&self) -> Action<'_> {
       let (id, label) = RECORDER.action(MenuTarget::Message).unwrap_or_else(|| {
          panic!(

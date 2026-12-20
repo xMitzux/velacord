@@ -40,6 +40,42 @@ interface lists {
       clear: func();
    }
 
+   record dm-heading {
+      id: u64,
+      at: u32,
+      title: string,
+      color: option<argb>,
+      collapsed: bool,
+   }
+
+   record dm-layout {
+      hidden: list<snowflake>,
+      order: list<snowflake>,
+      headings: list<dm-heading>,
+   }
+
+   enum heading-action {
+      rename,
+      change-color,
+      move-up,
+      move-down,
+      delete,
+   }
+
+   resource dm-list {
+      set: func(layout: dm-layout) -> result<_, list-error>;
+      clear: func();
+      menu-channel: func() -> option<snowflake>;
+   }
+
    abilities: func(which: side-list) -> list-abilities;
    rules-for: func(which: side-list) -> result<rules, list-error>;
+   dm-list-for: func() -> result<dm-list, list-error>;
+}
+
+interface dm-list-handler {
+   use lists.{heading-action};
+
+   on-heading-toggled: async func(id: u64, collapsed: bool);
+   on-heading-action: async func(id: u64, action: heading-action);
 }

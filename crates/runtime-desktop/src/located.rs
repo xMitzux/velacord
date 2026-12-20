@@ -390,6 +390,9 @@ pub static SELECTION_COPY: Locator<usize> =
    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+#[cfg(x86_desktop)]
+pub static DM_LIST: Locator<locate::dm_list::DmList> =
+   Locator::new("dm_list::dm_list", |ix| locate::dm_list::dm_list(ix));
 pub static RAIL_ENTRIES: Locator<RailEntries> = Locator::new("rail_entries::entries", |ix| {
    rail_entries::entries(ix, RAIL_ITEM.get(ix)?)
 });
@@ -518,6 +521,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VOICE_NAME,
       &SELECTION_COPY,
       &RAIL_ITEM,
+      #[cfg(x86_desktop)]
+      &DM_LIST,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &BODY_LAYOUT,

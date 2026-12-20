@@ -732,7 +732,14 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    (msg_json, me_id_in(&db))
 }
 
-pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
+pub struct Origin {
+   pub channel: u64,
+   pub author:  u64,
+   #[cfg(x86_desktop)]
+   pub guild:   Option<u64>,
+}
+
+pub fn origin_in(json: &str) -> Option<Origin> {
    #[derive(serde::Deserialize)]
    struct Author {
       id: String,
@@ -740,18 +747,35 @@ pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
    #[derive(serde::Deserialize)]
    struct Message {
       channel_id: String,
+      #[cfg(x86_desktop)]
+      guild_id:   Option<String>,
       author:     Author,
    }
-   let (cached, me) = cached_message_and_me(0, message_id);
+   let message: Message = serde_json::from_str(json).ok()?;
+   Some(Origin {
+      channel: message.channel_id.parse().ok()?,
+      author:  message.author.id.parse().ok()?,
+      #[cfg(x86_desktop)]
+      guild:   message.guild_id.and_then(|guild| guild.parse().ok()),
+   })
+}
+
+pub fn remembered_origin(message_id: u64) -> Option<Origin> {
    let json = context_menu::menu_message(message_id)
-      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
-      .or(cached)?;
-   let message: Message = serde_json::from_str(&json).ok()?;
-   Some((
-      message.channel_id.parse().ok()?,
-      message.author.id.parse().ok()?,
-      me.as_deref() == Some(message.author.id.as_str()),
-   ))
+      .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))?;
+   origin_in(&json)
+}
+
+pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
+   let (origin, me) = match remembered_origin(message_id) {
+      Some(origin) => (origin, me_id()),
+      None => {
+         let (cached, me) = cached_message_and_me(0, message_id);
+         (origin_in(&cached?)?, me)
+      },
+   };
+   let own = me.and_then(|me| me.parse::<u64>().ok()) == Some(origin.author);
+   Some((origin.channel, origin.author, own))
 }
 fn build_message_context<'js>(
    ctx: &Ctx<'js>,

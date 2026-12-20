@@ -68,6 +68,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Custom Idle | Others do not see that you are away. Discord also treats you as active, so it may not send push messages to your phone while you are away |
 | Custom Rpc | Everyone who can see your activity sees the text, pictures and buttons you enter |
 | Discord Time | Saves which servers and DMs you spend time in on this PC |
+| DM Categories | Saves your categories, with the IDs of the DMs in them, on this PC |
 | DM Stats | Saves names, message counts, reply times and call times for up to 200 people on this PC. Message text is not saved |
 | Dox Alert | Reads your email and phone number from Discord to look for them. They are only kept while Discord runs. Saves a list of past alerts, with the name and ID of the poster and a message link, on this PC |
 | Early Access | Unfinished Discord features can be buggy. If something breaks, turn this off and restart Discord |
@@ -114,6 +115,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | New Guild Settings | When you join a server, changes that server's notification settings on your Discord account by itself |
 | New Member Check | Saves the last 200 people who joined servers you own or picked on this PC, with their names and warning signs |
 | No Blocked Messages | Reads your block list from Discord and saves the IDs of blocked and ignored people on this PC. Deletes their messages from the message cache on this PC. Nothing is sent anywhere |
+| No Reply Mention | Saves the IDs of the people and roles you pick on this PC |
 | Online Alerts | Saves the IDs of the people you pick with a right click on this PC. Nothing is sent anywhere |
 | Online Patterns | Saves on this PC at which times your friends were online, for the last 28 days |
 | Payment Detail Watch | Saves who sent you payment details and a fingerprint of each on this PC, not the details themselves |

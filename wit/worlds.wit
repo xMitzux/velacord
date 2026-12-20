@@ -102,4 +102,5 @@ world plugin {
    export stopping-handler;
    export gateway-send-handler;
    export composer-handler;
+   export dm-list-handler;
 }

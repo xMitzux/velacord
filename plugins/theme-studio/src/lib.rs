@@ -1656,7 +1656,7 @@ struct ThemeStudio;
    grants: [],
    description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
    warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.2.1",
+   version: "0.2.2",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {

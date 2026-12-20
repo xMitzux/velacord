@@ -3,6 +3,9 @@ use wasmtime::component::Resource;
 use crate::{
    lists::{
       self,
+      DmHeading,
+      DmLayout as Layout,
+      HeadingAction,
       ListMark,
       RuleError,
       SideList,
@@ -10,9 +13,12 @@ use crate::{
    wasm::{
       Guest,
       bindings::velacord::plugin::lists::{
-         ListAbilities,
+         DmLayout,
+         HeadingAction as WitAction,
          Host,
+         HostDmList,
          HostRules,
+         ListAbilities,
          ListError,
          Marked,
          SideList as WitList,
@@ -24,6 +30,49 @@ use crate::{
 pub struct Rules {
    owner: u64,
    list:  SideList,
+}
+
+pub struct DmList;
+
+impl Drop for DmList {
+   fn drop(&mut self) {
+      if let Some(platform) = crate::platform() {
+         platform.watch_dm_menus(false);
+         if let Err(err) = platform.set_dm_layout(Layout::default()) {
+            log::warn!("dm list: clearing the layout: {err:?}");
+         }
+      }
+   }
+}
+
+pub const fn heading_action(action: HeadingAction) -> WitAction {
+   match action {
+      HeadingAction::Rename => WitAction::Rename,
+      HeadingAction::ChangeColor => WitAction::ChangeColor,
+      HeadingAction::MoveUp => WitAction::MoveUp,
+      HeadingAction::MoveDown => WitAction::MoveDown,
+      HeadingAction::Delete => WitAction::Delete,
+   }
+}
+
+fn layout(given: DmLayout) -> Layout {
+   Layout {
+      hidden:   given.hidden,
+      order:    given.order,
+      headings: given
+         .headings
+         .into_iter()
+         .map(|heading| {
+            DmHeading {
+               id:        heading.id,
+               at:        heading.at as usize,
+               title:     heading.title,
+               color:     heading.color,
+               collapsed: heading.collapsed,
+            }
+         })
+         .collect(),
+   }
 }
 
 impl Drop for Rules {
@@ -79,6 +128,43 @@ impl Host for Guest {
             list,
          })
          .map_err(|_| ListError::NotOnThisPlatform)
+   }
+
+   fn dm_list_for(&mut self) -> Result<Resource<DmList>, ListError> {
+      let platform = crate::platform().ok_or(ListError::NotOnThisPlatform)?;
+      if !platform.dm_layouts() {
+         return Err(ListError::NotInThisBuild);
+      }
+      let list = self.table.push(DmList).map_err(|_| ListError::NotOnThisPlatform)?;
+      platform.watch_dm_menus(true);
+      Ok(list)
+   }
+}
+
+impl HostDmList for Guest {
+   fn set(&mut self, list: Resource<DmList>, given: DmLayout) -> Result<(), ListError> {
+      self.table.get(&list).map_err(|_| ListError::NotOnThisPlatform)?;
+      let platform = crate::platform().ok_or(ListError::NotOnThisPlatform)?;
+      platform.set_dm_layout(layout(given)).map_err(|err| refused(&err))
+   }
+
+   fn clear(&mut self, list: Resource<DmList>) {
+      if self.table.get(&list).is_ok()
+         && let Some(platform) = crate::platform()
+         && let Err(err) = platform.set_dm_layout(Layout::default())
+      {
+         log::warn!("dm list: clearing the layout: {err:?}");
+      }
+   }
+
+   fn menu_channel(&mut self, list: Resource<DmList>) -> Option<u64> {
+      self.table.get(&list).ok()?;
+      crate::platform()?.dm_menu_channel()
+   }
+
+   fn drop(&mut self, list: Resource<DmList>) -> wasmtime::Result<()> {
+      self.table.delete(list)?;
+      Ok(())
    }
 }
 

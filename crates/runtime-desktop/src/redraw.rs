@@ -38,6 +38,8 @@ pub enum Target {
    Messages,
    Members,
    Dms,
+   #[cfg(x86_desktop)]
+   DmList,
    Channels,
    Panel,
    Voice,

@@ -59,6 +59,37 @@ pub enum RuleError {
    TooMany,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmHeading {
+   pub id:        u64,
+   pub at:        usize,
+   pub title:     String,
+   pub color:     Option<u32>,
+   pub collapsed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmLayout {
+   pub hidden:   Vec<u64>,
+   pub order:    Vec<u64>,
+   pub headings: Vec<DmHeading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadingAction {
+   Rename,
+   ChangeColor,
+   MoveUp,
+   MoveDown,
+   Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmEvent {
+   Toggled { id: u64, collapsed: bool },
+   Chosen { id: u64, action: HeadingAction },
+}
+
 #[derive(Default)]
 struct Rules {
    owner:  u64,

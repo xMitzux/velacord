@@ -132,6 +132,10 @@ names! {
       NoAnimationMessageFade = "no-animation-message-fade",
       CtrlEnterSend = "ctrl-enter-send",
       GifPaste = "gif-paste",
+      ReplyPingOff = "reply-ping-off",
+      ReplyPingShift = "reply-ping-shift",
+      ReplyPingExcept = "reply-ping-except",
+      QuickDeleteButton = "quick-delete-button",
    }
 }
 
@@ -145,6 +149,16 @@ pub fn quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
+}
+
+#[must_use]
+pub fn reply_ping_for(user: u64) -> String {
+   format!("reply-ping-for-{user}")
+}
+
+#[must_use]
+pub fn reply_ping_role(role: u64) -> String {
+   format!("reply-ping-role-{role}")
 }
 
 names! {

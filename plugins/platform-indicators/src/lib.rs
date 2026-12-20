@@ -170,10 +170,11 @@ impl Platform {
              625 1250 C 625 1180.964 569.036 1125 500 1125 Z"
          },
          Self::Web => {
-            "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2Zm-1 \
-             17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 \
-             2v1.93Zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 \
-             1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39Z"
+            "M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 0 0 0-21Zm-1.4 2.72C9.5 5.9 8.83 8.06 8.7 \
+             10.6H4.2a7.8 7.8 0 0 1 6.4-6.38Zm2.8 0a7.8 7.8 0 0 1 6.4 6.38h-4.5c-.13-2.54-.8-4.7-1.9-6.38ZM12 \
+             5.2c.9 1.3 1.42 3.12 1.52 5.4h-3.04c.1-2.28.62-4.1 1.52-5.4ZM4.2 13.4h4.5c.13 2.54.8 4.7 1.9 \
+             6.38a7.8 7.8 0 0 1-6.4-6.38Zm6.28 0h3.04c-.1 2.28-.62 4.1-1.52 5.4-.9-1.3-1.42-3.12-1.52-5.4Zm4.82 \
+             0h4.5a7.8 7.8 0 0 1-6.4 6.38c1.1-1.68 1.77-3.84 1.9-6.38Z"
          },
          Self::Embedded => {
             "M3.06 20.4q-1.53 0-2.37-1.065T.06 16.74l1.26-9q.27-1.8 1.605-2.97T6.06 3.6h11.88q1.8 \
@@ -515,7 +516,7 @@ struct PlatformIndicators;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Shows every device someone is online from (desktop, mobile, web, console), not just Discord's phone icon",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    warning: "Downloads its device icons from velacord.dev, which sees your IP address. No IDs or names are sent",
    enabled: false,

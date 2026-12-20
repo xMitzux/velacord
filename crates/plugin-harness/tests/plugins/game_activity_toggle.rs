@@ -33,7 +33,7 @@ scenario!(hides_activities_and_shows_them_again, |app| {
    assert_eq!(app.presence(&activities()), activities());
 
    press_in_menu(&app, "Hide now");
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden");
+   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
    assert_eq!(app.presence(&activities()), json!([]));
 
    press_in_menu(&app, "Show again");
@@ -60,6 +60,6 @@ scenario!(stays_hidden_after_a_restart, |app| {
    press_in_menu(&app, "Hide now");
    app.restart();
 
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden");
+   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
    assert_eq!(app.presence(&activities()), json!([]));
 });

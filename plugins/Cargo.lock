@@ -565,6 +565,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dm-categories"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "dm-risk-marks"
 version = "1.0.0"
 dependencies = [
@@ -894,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "game-activity-toggle"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1694,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "no-reply-mention"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1848,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "platform-indicators"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1937,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "quick-delete"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2796,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "theme-studio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2914,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2923,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "proc-macro2",
  "quote",
