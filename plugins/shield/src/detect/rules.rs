@@ -69,6 +69,7 @@ pub struct ScanInput<'a> {
    pub embeds:           Vec<Embed>,
    pub author:           Author,
    pub is_dm:            bool,
+   pub is_group:         bool,
    pub author_is_friend: bool,
    pub friend_names:     &'a HashMap<String, String>,
    pub now:              i64,
@@ -463,7 +464,7 @@ pub fn analyze(input: &ScanInput<'_>) -> Option<Analysis> {
       ));
    }
 
-   if input.is_dm && !input.author_is_friend {
+   if input.is_dm && !input.is_group && !input.author_is_friend {
       for name in &names {
          if let Some(friend) = input.friend_names.get(&fold_name(name)) {
             add(Finding::new(

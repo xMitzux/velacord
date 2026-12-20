@@ -54,6 +54,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    install_name(image, found.name);
    install_shape(image, found.shape, found.line);
    install_styles(image, found.model);
+   install_styled(image, found.styled);
 }
 
 type ChannelRowFn = unsafe extern "C" fn(usize, usize, f32, usize, usize) -> usize;
@@ -177,12 +178,53 @@ unsafe extern "C" fn name_detour(out: usize, data: usize, a3: usize, cx: usize) 
    unsafe { with_tint(Some(user), Some(slots), || name(out, data, a3, cx)) }
 }
 
+type StyledFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+
+const STYLED_USER: usize = 0x88;
+
+static STYLED: OnceLock<StyledFn> = OnceLock::new();
+
+fn install_styled(image: &Image<'static>, styled: Option<usize>) {
+   let Some(styled) = styled else {
+      log::warn!("voice name colors: styled names not found, they keep one color");
+      return;
+   };
+   if NAME.get().is_none() || MODEL.get().is_none() {
+      return;
+   }
+   let Some(original) = (unsafe {
+      crate::hook::<StyledFn>(
+         image,
+         styled,
+         styled_detour as *const () as usize,
+         "voice name colors: styled name hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = STYLED.set(original);
+   log::info!("voice name colors: styled names @ {styled:#x}");
+}
+
+unsafe extern "C" fn styled_detour(out: usize, state: usize, a3: usize, a4: usize) -> usize {
+   let styled = *STYLED.get().expect("a detour only runs once hooked");
+   let user = (state != 0)
+      .then(|| unsafe { (state as *const u8).add(STYLED_USER).cast::<u64>().read_unaligned() })
+      .filter(|&user| user >= SMALLEST_ID)
+      .filter(|&user| {
+         crate::mention_colors::voice_style(user).is_some_and(|(_, stops)| !stops.is_empty())
+      });
+   let before = RENDERING.replace(user);
+   let result = unsafe { styled(out, state, a3, a4) };
+   RENDERING.set(before);
+   result
+}
+
 fn tinted(color: u32, stops: Vec<u32>) -> u32 {
    let alpha = if stops.is_empty() {
       0xFF
    } else {
-      remember_gradient(color, stops);
-      GRADIENT_ALPHA
+      remember_gradient(color, stops)
    };
    ((color & 0x00FF_FFFF) << 8) | alpha
 }
@@ -280,6 +322,7 @@ type ShapeFn = unsafe extern "C" fn(
 ) -> usize;
 
 const GRADIENT_ALPHA: u32 = 0xFE;
+const MOST_MARKS: u32 = 16;
 const RUN_SIZE: usize = 144;
 const RUN_LEN: usize = 64;
 const MOST_RUNS: usize = 16;
@@ -288,30 +331,51 @@ const MOST_GRADIENTS: usize = 64;
 static SHAPE: OnceLock<ShapeFn> = OnceLock::new();
 static LINE: OnceLock<ShapeFn> = OnceLock::new();
 static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GRADIENTS: Mutex<Vec<(u32, Vec<u32>)>> = Mutex::new(Vec::new());
+static GRADIENTS: Mutex<Vec<Gradient>> = Mutex::new(Vec::new());
 
-fn remember_gradient(color: u32, stops: Vec<u32>) {
-   let color = color & 0x00FF_FFFF;
-   let Ok(mut known) = GRADIENTS.lock() else {
-      return;
-   };
-   let entry = known.iter_mut().find(|(tint, _)| *tint == color);
-   if let Some((_, held)) = &entry
-      && held.len() == stops.len() + 1
-      && held[1..].iter().zip(&stops).all(|(held, stop)| *held == stop & 0x00FF_FFFF)
-   {
-      return;
-   }
-   let mut colors = vec![color];
+struct Gradient {
+   tint:   u32,
+   alpha:  u32,
+   colors: Vec<u32>,
+}
+
+fn remember_gradient(color: u32, stops: Vec<u32>) -> u32 {
+   let tint = color & 0x00FF_FFFF;
+   let mut colors = vec![tint];
    colors.extend(stops.into_iter().map(|stop| stop & 0x00FF_FFFF));
-   if let Some(entry) = entry {
-      entry.1 = colors;
-      return;
+   let Ok(mut known) = GRADIENTS.lock() else {
+      return 0xFF;
+   };
+   remember_in(&mut known, tint, colors)
+}
+
+fn remember_in(known: &mut Vec<Gradient>, tint: u32, colors: Vec<u32>) -> u32 {
+   if let Some(held) = known.iter().find(|held| held.tint == tint && held.colors == colors) {
+      return held.alpha;
    }
+   let free = (0..MOST_MARKS)
+      .map(|step| GRADIENT_ALPHA - step)
+      .find(|alpha| !known.iter().any(|held| held.tint == tint && held.alpha == *alpha));
+   let alpha = match free {
+      Some(alpha) => alpha,
+      None => {
+         let oldest = known.iter().position(|held| held.tint == tint).unwrap_or(0);
+         known.remove(oldest).alpha
+      },
+   };
    if known.len() >= MOST_GRADIENTS {
       known.remove(0);
    }
-   known.push((color, colors));
+   known.push(Gradient { tint, alpha, colors });
+   alpha
+}
+
+fn marked(alpha: f32) -> Option<u32> {
+   let scaled = alpha * 255.0;
+   let byte = scaled.round();
+   let lowest = (GRADIENT_ALPHA + 1 - MOST_MARKS) as f32;
+   let in_range = (lowest..=GRADIENT_ALPHA as f32).contains(&byte);
+   (in_range && (scaled - byte).abs() < 0.25).then_some(byte as u32)
 }
 
 fn install_shape(image: &Image<'static>, shape: Option<usize>, line: Option<usize>) {
@@ -430,14 +494,13 @@ fn unpack(color: u32) -> [f32; 3] {
 }
 
 fn gradient_for(hsla: [f32; 4]) -> Option<Vec<[f32; 3]>> {
-   if (hsla[3] - GRADIENT_ALPHA as f32 / 255.0).abs() > 0.001 {
-      return None;
-   }
+   let alpha = marked(hsla[3])?;
    let rgb = hsla_to_rgb([hsla[0], hsla[1], hsla[2]]);
    let known = GRADIENTS.lock().ok()?;
    known
       .iter()
-      .map(|(tint, colors)| {
+      .filter(|held| held.alpha == alpha)
+      .map(|Gradient { tint, colors, .. }| {
          let other = unpack(*tint);
          let distance = rgb
             .iter()
@@ -706,5 +769,39 @@ unsafe extern "C" fn model_detour(out: usize, info: usize, theme: usize) -> usiz
       let result = model(out, info, theme);
       block.write_unaligned(saved);
       result
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn two_gradients_with_one_start_color_get_their_own_mark() {
+      let mut known = Vec::new();
+      let white = remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_FFFF]);
+      let pink = remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_DBDB]);
+      assert_ne!(white, pink);
+      assert_eq!(remember_in(&mut known, 0xFF_0000, vec![0xFF_0000, 0xFF_FFFF]), white);
+      assert_eq!(marked(white as f32 / 255.0), Some(white));
+      assert_eq!(marked(pink as f32 / 255.0), Some(pink));
+   }
+
+   #[test]
+   fn plain_colors_are_never_taken_for_a_gradient() {
+      assert_eq!(marked(1.0), None);
+      assert_eq!(marked(0.5), None);
+      assert_eq!(marked((GRADIENT_ALPHA - MOST_MARKS) as f32 / 255.0), None);
+   }
+
+   #[test]
+   fn a_full_start_color_reuses_its_oldest_mark() {
+      let mut known = Vec::new();
+      let first = remember_in(&mut known, 0x12_3456, vec![0x12_3456, 0]);
+      for stop in 1..MOST_MARKS {
+         remember_in(&mut known, 0x12_3456, vec![0x12_3456, stop]);
+      }
+      assert_eq!(remember_in(&mut known, 0x12_3456, vec![0x12_3456, 0xAB_CDEF]), first);
+      assert_eq!(known.iter().filter(|held| held.alpha == first).count(), 1);
    }
 }

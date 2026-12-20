@@ -2,10 +2,26 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 28
+
+### Updates
+- **Plugin updates come by themselves:** Velacord used to look for plugin updates only when Discord started, and then waited for you to click Apply. With Auto-update on, it now looks every hour and installs plugin updates on its own. You see a short "Plugins updated" note. If an update wants more access than before, it still asks you first.
+- **Reload all:** after a plugin file changed on disk, Reload all restarted the old copy. It now loads the changed file.
+
+### Plugins
+- **Role Color Everywhere:** in voice channels, names with their own font and a gradient role stayed one color, and roles that start with the same color showed the wrong gradient. Those names now show their gradient, in the normal font. Mentions of people in chat now show their role gradient too, the same way Discord already draws it on role mentions. Macs with Intel chips keep one color there for now.
+- **Mention Avatars:** right after you joined a server, mentions showed the Discord logo instead of the avatar or role icon, and kept it. Avatars and role icons now load once Discord has them.
+- **Shield:** older messages in a server could be checked as if they were DMs. Someone with the same name as one of your friends was then marked as a likely scam, and "Not on your friends list" showed up in servers. Shield now knows the server of every message. In group DMs a matching name is no longer a warning either.
+- **Show Hidden Channels:** while Discord loaded a big server, the plugin held it up for a moment. It now reads that data without making Discord wait.
+- **Clear URLs:** a link with text or an emoji right after it, without a space, kept its tracking part. It is now cleaned too.
+
+### Logs
+- A warning about a slow plugin now says where in Velacord it came from, which makes it easier to find the cause.
+
 ## Beta, Update 27
 
 ### Plugins
-- **Role Color Everywhere:** names in voice channels lost their role color. Discord now draws those names in a different place, and Velacord follows it there. Names in voice show their role color again, including gradient roles, names with their own font and while you hover them.
+- **Role Color Everywhere:** names in voice channels lost their role color. Discord now draws those names in a different place, and Velacord follows it there. Names in voice show their role color again, including gradient roles and while you hover them.
 - **User Messages Pronouns:** in servers, people who only set pronouns for that server showed nothing, bots used up the lookups, and a failed lookup hid someone's pronouns for a whole day. Pronouns in a server now come from that server first, bots are skipped, and a failed lookup is tried again after an hour. Pronouns show in lowercase, or the way they were written if you pick that in the settings.
 - **Plugins from Update 26:** the plugins of Update 26 did not reach you, so DM Categories was missing and the other changes stayed on the old version. They now arrive with the next update check.
 

@@ -246,6 +246,8 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::
 
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    let mut root = page.root.clone();
    let mut sections = Vec::with_capacity(3);
@@ -1689,8 +1691,14 @@ impl Platform for Desktop {
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
-            phoenix_runtime::update::check_and_notify();
+            phoenix_runtime::update::check_and_update();
             recovery::refresh_launcher();
+            loop {
+               std::thread::sleep(UPDATE_EVERY);
+               if config::load().auto_update {
+                  phoenix_runtime::update::check_and_update();
+               }
+            }
          });
       }
       if !health::snapshot().critical_failures().is_empty() {

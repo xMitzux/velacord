@@ -389,6 +389,7 @@ const CATALOG_WAITS: [Duration; 3] = [
 
 static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
 static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+static ANNOUNCED: Mutex<Option<(Option<String>, Vec<String>)>> = Mutex::new(None);
 static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 static KEPT: Mutex<Option<DiscordLoader>> = Mutex::new(None);
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
@@ -937,22 +938,7 @@ pub fn apply() {
             update.plugins.len(),
             if update.plugins.len() == 1 { "" } else { "s" }
          ));
-         for name in &update.plugins {
-            let installed = download(name, &update)
-               .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
-            match installed {
-               Ok(Outcome::Installed) => {
-                  log::info!("ota updated plugin {name}");
-                  updated_plugins.push(name.clone());
-               },
-               Ok(Outcome::Declined(_)) => declined.push(name.clone()),
-               Err(err) => {
-                  log::error!("ota update {name} failed: {err}");
-                  failed.push(crate::display::display_name(name));
-               },
-            }
-         }
-         forget_updated(&updated_plugins);
+         (updated_plugins, failed, declined) = update_plugins(&update, &update.plugins, allowed);
       }
 
       let mut lines = Vec::new();
@@ -977,6 +963,79 @@ pub fn apply() {
          platform.notify(Notice::PluginsUpdated(&updated_plugins));
       }
    });
+}
+
+fn update_plugins(
+   update: &Update,
+   names: &[String],
+   allow: impl Fn(&str, &[Permission]) -> bool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+   let mut updated = Vec::new();
+   let mut failed = Vec::new();
+   let mut declined = Vec::new();
+   for name in names {
+      let installed =
+         download(name, update).and_then(|fetched| install_update(name, fetched, |adds| allow(name, adds)));
+      match installed {
+         Ok(Outcome::Installed) => {
+            log::info!("ota updated plugin {name}");
+            updated.push(name.clone());
+         },
+         Ok(Outcome::Declined(_)) => declined.push(name.clone()),
+         Err(err) => {
+            log::error!("ota update {name} failed: {err}");
+            failed.push(crate::display::display_name(name));
+         },
+      }
+   }
+   forget_updated(&updated);
+   (updated, failed, declined)
+}
+
+pub fn check_and_update() {
+   if test_build() {
+      return;
+   }
+   let Some(slot) = begin("Checking for updates...") else {
+      log::info!("update check: already running");
+      return;
+   };
+   let Ok(Some(update)) = query_logged() else {
+      return;
+   };
+   let mut updated = restore_permissions(&update);
+   forget_updated(&updated);
+   let official = update
+      .plugins
+      .iter()
+      .filter(|name| !update.origins.contains_key(*name) && !updated.contains(*name))
+      .cloned()
+      .collect::<Vec<_>>();
+   if !official.is_empty() {
+      slot.step(format!(
+         "Updating {} plugin{}...",
+         official.len(),
+         if official.len() == 1 { "" } else { "s" }
+      ));
+      let (done, _, _) = update_plugins(&update, &official, |_, _| false);
+      updated.extend(done);
+   }
+   drop(slot);
+   if !updated.is_empty() {
+      log::info!("updated on its own: {updated:?}");
+      if let Some(platform) = crate::platform() {
+         platform.notify(Notice::PluginsUpdated(&updated));
+      }
+   }
+   if let Some(left) = found() {
+      let seen = (left.loader.clone(), left.plugins.clone());
+      let mut announced = ANNOUNCED.lock().unwrap_or_else(PoisonError::into_inner);
+      if announced.as_ref() != Some(&seen) {
+         *announced = Some(seen);
+         drop(announced);
+         announce(&left);
+      }
+   }
 }
 
 fn forget_updated(updated: &[String]) {

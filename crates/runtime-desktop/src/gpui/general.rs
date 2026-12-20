@@ -183,8 +183,8 @@ fn startup_card(b: &Builder) -> RawDiv {
       start_card,
       b.switch_row(
          "velacord-auto-update",
-         "Auto-update Velacord on launch",
-         Some("Download the newest Velacord loader each time the launcher starts Discord."),
+         "Auto-update Velacord",
+         Some("Gets the newest Velacord when the launcher starts Discord. Plugins update on their own, checked every hour. If an update wants more access, it asks you first."),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),

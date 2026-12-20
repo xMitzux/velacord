@@ -312,6 +312,7 @@ struct RawInvite {
    guild: Option<RawInviteGuild>,
 }
 
+#[derive(Clone)]
 struct Attachment {
    filename:     String,
    url:          String,
@@ -321,6 +322,7 @@ struct Attachment {
    content_type: String,
 }
 
+#[derive(Clone)]
 struct Seen {
    id:           u64,
    guild:        Option<u64>,
@@ -500,6 +502,7 @@ struct State {
    notified:   HashSet<u64>,
    spam:       SpamTracker,
    friends:    Friends,
+   places:     HashMap<u64, (Option<u64>, bool)>,
    servers:    Vec<Server>,
    servers_at: u64,
    invites:    HashMap<String, Option<InviteInfo>>,
@@ -805,6 +808,27 @@ async fn refresh_caches() {
    }
 }
 
+async fn place_of(channel: u64) -> Option<(Option<u64>, bool)> {
+   if let Some(known) = STATE.with_borrow(|state| state.places.get(&channel).copied()) {
+      return Some(known);
+   }
+   let rows = sql(
+      format!("SELECT k, {} AS kind FROM channels WHERE k LIKE ? LIMIT 1", json_path("type")),
+      vec![format!("%:{channel:020}")],
+   )
+   .await
+   .ok()?;
+   let key = cell_text(&rows, "k", 0)?;
+   let guild = key
+      .split(':')
+      .next()
+      .and_then(|part| part.parse::<u64>().ok())
+      .filter(|guild| *guild != 0);
+   let group = cell_text(&rows, "kind", 0).is_some_and(|kind| kind == GROUP_DM);
+   STATE.with_borrow_mut(|state| state.places.insert(channel, (guild, group)));
+   Some((guild, group))
+}
+
 async fn mutual_servers(user: u64) -> usize {
    let Ok(rows) = sql(
       "SELECT COUNT(*) AS n FROM members WHERE k LIKE ?".to_owned(),
@@ -858,12 +882,13 @@ fn link_finding(verdict: &LinkVerdict, hidden: bool) -> Finding {
 }
 
 const FIRST_REAL_ID: u64 = 1 << 32;
+const GROUP_DM: &str = "3";
 
 fn from_discord_itself(seen: &Seen) -> bool {
    seen.author_id < FIRST_REAL_ID || seen.ephemeral
 }
 
-fn scam_analysis(seen: &Seen, options: &Options, state: &State) -> Option<Analysis> {
+fn scam_analysis(seen: &Seen, options: &Options, state: &State, is_group: bool) -> Option<Analysis> {
    let is_dm = seen.guild.is_none();
    let input = ScanInput {
       content:          seen.content.clone(),
@@ -876,6 +901,7 @@ fn scam_analysis(seen: &Seen, options: &Options, state: &State) -> Option<Analys
          created_at:   created_at(seen.author_id),
       },
       is_dm,
+      is_group,
       author_is_friend: state.friends.ids.contains(&seen.author_id),
       friend_names:     &state.friends.names,
       now:              now_ms(),
@@ -1374,11 +1400,24 @@ async fn scan(seen: &Seen, live: bool) {
       return;
    }
    refresh_caches().await;
+   let mut placed = seen.clone();
+   let mut is_group = false;
+   if placed.guild.is_none()
+      && let Some((guild, group)) = place_of(placed.channel).await
+   {
+      placed.guild = guild;
+      is_group = group;
+   }
+   let seen = &placed;
+   if !wanted(seen, &options) {
+      store(seen.id, Report::default());
+      return;
+   }
    let mut report = STATE.with_borrow(|state| {
       Report {
          author:  seen.shown_name(),
          is_dm:   seen.guild.is_none(),
-         scam:    scam_analysis(seen, &options, state),
+         scam:    scam_analysis(seen, &options, state, is_group),
          invites: Vec::new(),
          files:   name_notes(seen),
       }
@@ -1921,7 +1960,7 @@ struct Shield;
    grants: [gateway, discord_read, http, messages],
    description: "Looks for warning signs in DMs and servers: disguised programs, macros and hidden programs in documents and ZIPs, IP loggers, scam sites, lookalike links, scam messages and fake invites. It does not scan for known viruses, so keep your own antivirus. Nothing is run or uploaded.",
    warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
-   version: "1.1.4",
+   version: "1.1.6",
    author: "Velacord",
 )]
 impl Plugin for Shield {

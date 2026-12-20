@@ -35,7 +35,10 @@ use phoenix_sigs::locate::mention_color::{
    LINK_TAG,
    LINKS_LEN,
    LINKS_PTR,
+   MOST_ROLE_COLORS,
    MentionColor,
+   ROLE_COLORS_LEN,
+   RoleGradient,
    TextRun,
    USER_LINK,
    mention_color,
@@ -169,7 +172,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = LAYOUT.set(found);
    match (found.span_at, found.run) {
       (Some(span_at), _) => install_text(image, found.func, span_at),
-      (None, Some(run)) => install_runs(image, found.func, run),
+      (None, Some(run)) => install_runs(image, found.func, run, found.gradient),
       (None, None) => log::warn!("mention colors: the span lookup is inlined, mentions keep their own text color"),
    }
    install_groups(image, ix);
@@ -194,7 +197,7 @@ fn install_text(image: &Image<'static>, func: usize, span_at: usize) {
    }
 }
 
-fn install_runs(image: &Image<'static>, func: usize, run: TextRun) {
+fn install_runs(image: &Image<'static>, func: usize, run: TextRun, gradient: Option<RoleGradient>) {
    let Some(original) = (unsafe {
       crate::hook::<RunStyleFn>(
          image,
@@ -208,7 +211,82 @@ fn install_runs(image: &Image<'static>, func: usize, run: TextRun) {
    let _ = RUN_STYLE.set((original, run));
    if install_color(image, func) {
       log::info!("mention colors: hooked @ {func:#x}, text runs @ {:#x}", run.style);
+      install_gradient(image, gradient);
    }
+}
+
+type GradientFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8) -> *mut u8;
+
+const NO_GRADIENT: usize = usize::MAX;
+const FAKE_SPAN_BYTES: usize = 0x100;
+
+static GRADIENT: OnceLock<(GradientFn, RoleGradient)> = OnceLock::new();
+
+fn install_gradient(image: &Image<'static>, found: Option<RoleGradient>) {
+   let Some(found) = found else {
+      log::warn!("mention colors: role gradients not found, user mentions keep one color");
+      return;
+   };
+   let fits = LAYOUT
+      .get()
+      .and_then(|layout| usize::try_from(layout.kind).ok())
+      .zip(usize::try_from(found.colors).ok())
+      .is_some_and(|(kind, colors)| kind + 4 <= FAKE_SPAN_BYTES && colors + 16 <= FAKE_SPAN_BYTES);
+   if !fits {
+      log::warn!("mention colors: role gradients have an unknown layout, user mentions keep one color");
+      return;
+   }
+   let Some(original) = (unsafe {
+      crate::hook::<GradientFn>(
+         image,
+         found.func,
+         gradient_detour as *const () as usize,
+         "mention colors: gradient hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = GRADIENT.set((original, found));
+   log::info!("mention colors: role gradients @ {:#x}", found.func);
+}
+
+fn gradient_colors(span: *const u8) -> Option<Vec<u32>> {
+   let (_, run) = RUN_STYLE.get()?;
+   let held = |offset: isize| unsafe { span.offset(offset).cast::<usize>().read_unaligned() };
+   let model = held(run.model);
+   if model == 0 {
+      return None;
+   }
+   let user = unsafe { mentioned_user(model, held(run.start)) }?;
+   let look = look_of(user)?;
+   let tint = look.tint?;
+   (!look.stops.is_empty()).then(|| {
+      std::iter::once(tint)
+         .chain(look.stops)
+         .take(MOST_ROLE_COLORS)
+         .map(|color| color & 0x00FF_FFFF)
+         .collect()
+   })
+}
+
+unsafe extern "C" fn gradient_detour(out: *mut u8, cx: *const u8, span: *const u8) -> *mut u8 {
+   let (original, found) = GRADIENT.get().copied().expect("mention gradient original");
+   let result = unsafe { original(out, cx, span) };
+   if out.is_null() || span.is_null() || !active() || unsafe { read::<usize>(out as usize, 0) } != NO_GRADIENT {
+      return result;
+   }
+   let (Some(colors), Some(layout)) = (gradient_colors(span), LAYOUT.get()) else {
+      return result;
+   };
+   let kind = layout.kind.unsigned_abs();
+   let at = found.colors.unsigned_abs();
+   let mut fake = [0u8; FAKE_SPAN_BYTES];
+   fake[kind..kind + 4].copy_from_slice(&found.role.to_le_bytes());
+   for (index, color) in colors.iter().enumerate() {
+      fake[at + index * 4..at + index * 4 + 4].copy_from_slice(&color.to_le_bytes());
+   }
+   fake[at + ROLE_COLORS_LEN] = colors.len() as u8;
+   unsafe { original(out, cx, fake.as_ptr()) }
 }
 
 fn install_color(image: &Image<'static>, func: usize) -> bool {

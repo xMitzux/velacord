@@ -26,6 +26,7 @@ use velacord::plugin::{
       Filter,
       Payload,
       Subscription,
+      subscribe,
    },
    host::{
       current_user,
@@ -804,7 +805,7 @@ struct ShowHiddenChannels;
    min_velacord: "2026.12.16.2030",
    description: "Shows the channels a server hides from you, marked with a lock. Open one to see which roles and members can always get in",
    warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -818,8 +819,8 @@ impl Plugin for ShowHiddenChannels {
          }
       };
       let mut hooks = vec![
-         intercept(Hook::Ready.into(), Event::Ready.name(), all()).map_err(|err| err.name().to_owned())?,
-         intercept(Hook::Guild.into(), Event::GuildCreate.name(), all()).map_err(|err| err.name().to_owned())?,
+         subscribe(Hook::Ready.into(), Event::Ready.name(), all()).map_err(|err| err.name().to_owned())?,
+         subscribe(Hook::Guild.into(), Event::GuildCreate.name(), all()).map_err(|err| err.name().to_owned())?,
          intercept(Hook::Channel.into(), Event::ChannelCreate.name(), all()).map_err(|err| err.name().to_owned())?,
          intercept(Hook::Channel.into(), Event::ChannelUpdate.name(), all()).map_err(|err| err.name().to_owned())?,
       ];
@@ -831,7 +832,7 @@ impl Plugin for ShowHiddenChannels {
             (Hook::Member, Event::GuildMemberUpdate.name()),
          ]
          .into_iter()
-         .filter_map(|(tag, event)| intercept(tag.into(), event, all()).ok()),
+         .filter_map(|(tag, event)| subscribe(tag.into(), event, all()).ok()),
       );
       let guards = vec![intercept_requests(Hook::Messages.into(), &Route {
          method:   None,
@@ -904,8 +905,20 @@ impl Plugin for ShowHiddenChannels {
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
-      if STATE.with_borrow(|state| state.leaving) {
+      if tag != Hook::Channel || STATE.with_borrow(|state| state.leaving) {
          return Verdict::Keep;
+      }
+      let options = Options::load();
+      let json = payload.json();
+      if let (true, Some(guild), Some(me)) = (options.show_hidden, id_of(json.get("guild_id")), current_user()) {
+         open_channel(&json, guild, me, &options);
+      }
+      Verdict::Keep
+   }
+
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      if STATE.with_borrow(|state| state.leaving) {
+         return;
       }
       let options = Options::load();
       let json = payload.json();
@@ -920,11 +933,6 @@ impl Plugin for ShowHiddenChannels {
                && options.show_hidden
             {
                defer(Hook::Open.into(), id);
-            }
-         },
-         Hook::Channel => {
-            if let (true, Some(guild), Some(me)) = (options.show_hidden, id_of(json.get("guild_id")), current_user()) {
-               open_channel(&json, guild, me, &options);
             }
          },
          Hook::Role => {
@@ -943,7 +951,6 @@ impl Plugin for ShowHiddenChannels {
                });
             }
          },
-         Hook::Messages | Hook::Reload | Hook::Access | Hook::Open => {},
          Hook::Member => {
             let guild = id_of(json.get("guild_id"));
             if let (Some(guild), Some(me)) = (guild, current_user())
@@ -953,8 +960,8 @@ impl Plugin for ShowHiddenChannels {
                STATE.with_borrow_mut(|state| state.guilds.entry(guild).or_default().mine.insert(me, roles));
             }
          },
+         Hook::Channel | Hook::Messages | Hook::Reload | Hook::Access | Hook::Open => {},
       }
-      Verdict::Keep
    }
 
    async fn account_switched(_user: u64) {

@@ -15,6 +15,7 @@ use velacord::plugin::{
    },
    host::{
       defer,
+      now,
       sleep,
    },
    json::Value,
@@ -44,6 +45,8 @@ use velacord_sdk::{
 const WATCH_MS: u32 = 500;
 const CACHE_LIMIT: usize = 20_000;
 const PICTURE_SIZE: u32 = 32;
+const SETTLE_MS: u32 = 3000;
+const MISSING_RETRY_MS: u64 = 10_000;
 const BLANK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#;
 
 #[derive(velacord_sdk::Settings)]
@@ -66,12 +69,14 @@ enum Hook {
    MemberUpdate,
    RoleUpdate,
    Roles,
+   Server,
 }
 
 #[derive(Default)]
 struct State {
    avatars:   HashMap<(u64, u64), String>,
    roles:     HashMap<u64, Option<String>>,
+   missing:   HashMap<(u64, u64), u64>,
    loaded:    bool,
    pending:   Vec<(u64, u64)>,
    queued:    HashSet<(u64, u64)>,
@@ -120,15 +125,24 @@ fn user_picture(user: u64, hash: Option<&str>) -> String {
    }
 }
 
-async fn load(guild: u64, user: u64) -> String {
+async fn saved_avatar(user: u64) -> Option<Option<String>> {
+   let query = "SELECT json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k IN (?, ?) LIMIT 1".to_owned();
+   let rows = sql(query, vec![format!("{user:020}"), user.to_string()]).await.ok()?;
+   let row = rows.rows.first()?;
+   Some(text_of(row.first()).filter(|hash| !hash.is_empty()))
+}
+
+async fn load(guild: u64, user: u64) -> Option<String> {
    if guild != 0 && server_avatars() {
       let keys = vec![format!("{guild:020}:{user:020}"), format!("{guild}:{user}")];
       if let Some(hash) = field("members", keys, "$.avatar").await {
-         return format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.png?size={PICTURE_SIZE}");
+         return Some(format!(
+            "https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.png?size={PICTURE_SIZE}"
+         ));
       }
    }
-   let hash = field("users", vec![format!("{user:020}"), user.to_string()], "$.avatar").await;
-   user_picture(user, hash.as_deref())
+   let hash = saved_avatar(user).await?;
+   Some(user_picture(user, hash.as_deref()))
 }
 
 fn id_of(value: &Value) -> Option<u64> {
@@ -168,6 +182,7 @@ async fn ensure_roles() {
    let roles = all_roles().await;
    STATE.with_borrow_mut(|state| {
       state.roles.extend(roles);
+      state.missing.clear();
       state.loaded = true;
    });
 }
@@ -194,7 +209,7 @@ struct MentionAvatars;
    settings: Options,
    tags: Hook,
    description: "Shows user avatars and role icons inside mentions",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -211,6 +226,8 @@ impl Plugin for MentionAvatars {
          (Hook::MemberUpdate, Event::GuildMemberUpdate.name()),
          (Hook::RoleUpdate, "GUILD_ROLE_UPDATE"),
          (Hook::RoleUpdate, "GUILD_ROLE_CREATE"),
+         (Hook::Server, Event::GuildCreate.name()),
+         (Hook::Server, Event::Ready.name()),
       ] {
          match subscribe(hook.into(), event, all) {
             Ok(subscription) => hooks.push(subscription),
@@ -237,7 +254,11 @@ impl Plugin for MentionAvatars {
          match state.avatars.get(&(guild, id)) {
             Some(url) => Some(url.clone()),
             None => {
-               if state.queued.insert((guild, id)) {
+               let waiting = state
+                  .missing
+                  .get(&(guild, id))
+                  .is_some_and(|since| now().saturating_sub(*since) < MISSING_RETRY_MS);
+               if !waiting && state.queued.insert((guild, id)) {
                   state.pending.push((guild, id));
                   defer(Hook::Load.into(), id);
                }
@@ -248,7 +269,7 @@ impl Plugin for MentionAvatars {
       Some(picture(url))
    }
 
-   async fn deferred(tag: Hook, _id: u64) {
+   async fn deferred(tag: Hook, wait: u64) {
       match tag {
          Hook::Load => {
             ensure_roles().await;
@@ -259,17 +280,29 @@ impl Plugin for MentionAvatars {
                   continue;
                }
                let url = load(guild, user).await;
+               let found = url.is_some();
                STATE.with_borrow_mut(|state| {
+                  state.queued.remove(&(guild, user));
+                  let Some(url) = url else {
+                     state.missing.insert((guild, user), now());
+                     return;
+                  };
                   if state.avatars.len() >= CACHE_LIMIT {
                      state.avatars.clear();
                   }
+                  state.missing.remove(&(guild, user));
                   state.avatars.insert((guild, user), url);
-                  state.queued.remove(&(guild, user));
                });
-               invalidate(Some(user));
+               if found {
+                  invalidate(Some(user));
+               }
             }
          },
          Hook::Roles => {
+            if wait > 0 {
+               sleep(SETTLE_MS).await;
+               STATE.with_borrow_mut(|state| state.loaded = false);
+            }
             ensure_roles().await;
             invalidate(None);
          },
@@ -295,6 +328,10 @@ impl Plugin for MentionAvatars {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
+      if tag == Hook::Server {
+         defer(Hook::Roles.into(), 1);
+         return;
+      }
       let json = payload.json();
       if tag == Hook::RoleUpdate {
          if let Some((id, icon)) = json.get("role").as_ref().and_then(role_icon) {

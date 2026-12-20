@@ -1261,8 +1261,43 @@ pub fn reload_all() {
       .map(|plugin| plugin.name)
       .collect::<Vec<_>>();
    for name in names {
-      reload(&name);
+      if !reload_from_disk(&name) {
+         reload(&name);
+      }
    }
+}
+
+fn reload_from_disk(name: &str) -> bool {
+   let (Some(state), Some(host)) = (STATE.get(), wasm::host()) else {
+      return false;
+   };
+   let file = state.plugins_dir().join(format!("{name}.wasm"));
+   let Ok(bytes) = std::fs::read(&file) else {
+      return false;
+   };
+   let plain = seal::open(bytes);
+   let running = host.code(name);
+   if running.as_deref().is_none_or(|code| code == plain.as_slice()) {
+      return false;
+   }
+   let _guard = initial_plugins::file_lock();
+   let checked = match host.check(name, &plain) {
+      Ok(checked) => checked,
+      Err(err) => {
+         log::error!("reload {name}: the file on disk does not load: {err}");
+         return false;
+      },
+   };
+   let Ok(choices) = wasm::choices(&state.choices_path(), name) else {
+      return false;
+   };
+   if let Some(mut engine) = engine() {
+      engine.hand_over(name);
+   }
+   host.load_checked(name, plain, choices, checked, state.storage_path(name));
+   plugins_changed();
+   log::info!("reload {name}: loaded the changed file from disk");
+   true
 }
 
 pub fn target() -> Result<Image<'static>, Error> {

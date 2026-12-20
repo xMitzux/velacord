@@ -23,11 +23,34 @@ pub struct VoiceName {
    pub model:      Option<(usize, usize)>,
    pub channel:    Option<(usize, [usize; 2])>,
    pub name:       Option<(usize, usize, usize)>,
+   pub styled:     Option<usize>,
 }
 
 const LAYOUT_SLOT: usize = 3;
 const RENDER_SLOT: usize = 4;
 const CALLS_AFTER: usize = 8;
+
+fn render_sharing_props(ix: &Index<'_>, table: usize) -> Option<usize> {
+   let method = |slot: usize| ix.func(ix.image.read_usize(table + slot * size_of::<usize>())?).ok();
+   let render = method(RENDER_SLOT)?;
+   let props = render.calls().first().copied()?;
+   (method(LAYOUT_SLOT)?.calls().first() == Some(&props)).then_some(render.start)
+}
+
+fn styled_name(ix: &Index<'_>, name: usize) -> Option<usize> {
+   let name = ix.func(name).ok()?;
+   let mut renders = std::collections::BTreeSet::new();
+   for builder in name.calls() {
+      let Ok(builder) = ix.func(builder) else {
+         continue;
+      };
+      renders.extend(builder.loads().into_iter().filter_map(|table| render_sharing_props(ix, table)));
+   }
+   match renders.len() {
+      1 => renders.first().copied(),
+      _ => None,
+   }
+}
 
 fn name_model(ix: &Index<'_>, row: &Func<'_>, site: usize) -> Option<(usize, usize)> {
    let builders = row
@@ -232,6 +255,7 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
                model: name_model(ix, &row, site),
                channel,
                name: None,
+               styled: None,
             });
          }
       }
@@ -242,5 +266,6 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
       [name] => Some(name),
       _ => None,
    };
-   crate::only(found, "voice user name color").map(|found| VoiceName { name, ..found })
+   let styled = name.and_then(|(name, _, _)| styled_name(ix, name));
+   crate::only(found, "voice user name color").map(|found| VoiceName { name, styled, ..found })
 }

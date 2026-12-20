@@ -298,7 +298,19 @@ pub struct MentionColor {
    #[serde(default)]
    pub run:   Option<TextRun>,
    pub rgb:   usize,
+   #[serde(default)]
+   pub gradient: Option<RoleGradient>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct RoleGradient {
+   pub func:   usize,
+   pub role:   u32,
+   pub colors: isize,
+}
+
+pub const ROLE_COLORS_LEN: usize = 12;
+pub const MOST_ROLE_COLORS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct TextRun {
@@ -346,7 +358,101 @@ pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
    if found.span_at.is_none() {
       found.run = text_run(ix, &trees, found.func).ok();
    }
+   if let Some(run) = found.run {
+      found.gradient = role_gradient(ix, &trees, found.kind, run.style).ok();
+   }
    Ok(found)
+}
+
+const GRADIENT_STEPS: usize = 60;
+
+fn role_gradient(ix: &Index<'_>, trees: &Funcs<'_>, kind: isize, style: usize) -> Found<RoleGradient> {
+   let span = ix.isa.arg(2).ok_or("no third argument on this platform")?;
+   let mut found = Vec::new();
+   for tree in trees.iter() {
+      let steps = tree.steps();
+      let Some(styled) = steps.iter().find(|step| step.op == Op::Call(style)).map(|step| step.at) else {
+         continue;
+      };
+      let Some(insns) = decoded(ix, tree.start, tree.end) else {
+         continue;
+      };
+      let Some(held) = arg_slot(ix, &insns, styled, 1) else {
+         continue;
+      };
+      let mut targets = tree.calls();
+      targets.sort_unstable();
+      targets.dedup();
+      for target in targets {
+         let Some((role, colors)) = ix
+            .function(target)
+            .filter(|func| func.start == target)
+            .and_then(|func| role_colors(ix, &func, span, kind))
+         else {
+            continue;
+         };
+         let calls = steps
+            .iter()
+            .filter(|step| step.op == Op::Call(target))
+            .map(|step| step.at)
+            .collect::<Vec<_>>();
+         if let [call] = calls[..]
+            && arg_slot(ix, &insns, call, 2) == Some(held)
+         {
+            crate::locate::entry_hookable(ix, target)?;
+            found.push(RoleGradient { func: target, role, colors });
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   only(found, "role mention gradient")
+}
+
+fn role_colors(ix: &Index<'_>, func: &Func<'_>, span: u8, kind: isize) -> Option<(u32, isize)> {
+   let steps = func.steps();
+   if steps.len() > GRADIENT_STEPS {
+      return None;
+   }
+   let tagged = steps.windows(2).position(|pair| {
+      matches!(
+         (pair[0].op, pair[1].op),
+         (Op::Load { reg, base, offset, size: 4 }, Op::Cmp { reg: cmp, value })
+            if base == span && offset == kind && reg == cmp && (value == 0xFFFF_FFFF || value == u64::MAX)
+      )
+   })?;
+   let role = steps[tagged + 2..].iter().find_map(|step| match step.op {
+      Op::Cmp { value, .. } if value < 0x100 => u32::try_from(value).ok(),
+      _ => None,
+   })?;
+   let colors = kind + 4;
+   let from = (Register::RAX + u32::from(span), colors as i64);
+   let copied = decoded(ix, func.start, func.end)?
+      .iter()
+      .any(|insn| insn.mnemonic() == Mnemonic::Movups && insn.op_count() == 2 && slot(insn, 1) == Some(from));
+   let empty = steps.iter().any(|step| {
+      matches!(
+         step.op,
+         Op::Store { value: crate::index::Value::Imm(u64::MAX), offset: 0, size: 8, .. }
+      )
+   });
+   (copied && empty).then_some((role, colors))
+}
+
+fn decoded(ix: &Index<'_>, start: usize, end: usize) -> Option<Vec<Instruction>> {
+   let code = ix.image.read(start, end.checked_sub(start)?)?;
+   Some(Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE).into_iter().collect())
+}
+
+fn arg_slot(ix: &Index<'_>, insns: &[Instruction], call: usize, arg: usize) -> Option<(Register, i64)> {
+   let reg = Register::RAX + u32::from(ix.isa.arg(arg)?);
+   let call = insns.iter().position(|insn| insn.ip() == call as u64)?;
+   insns[call.saturating_sub(ARG_INSNS)..call]
+      .iter()
+      .rev()
+      .find(|insn| writes(insn, reg))
+      .filter(|insn| insn.mnemonic() == Mnemonic::Lea)
+      .and_then(|insn| slot(insn, 1))
 }
 
 const SPAN_BYTES: u64 = 0x68;
@@ -414,17 +520,9 @@ fn stores(insn: &Instruction, at: (Register, i64)) -> bool {
 
 fn run_slots(ix: &Index<'_>, start: usize, end: usize, call: usize) -> Option<(isize, isize)> {
    let spans = Register::RAX + u32::from(ix.isa.arg(1)?);
-   let code = ix.image.read(start, end.checked_sub(start)?)?;
-   let insns = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
-      .into_iter()
-      .collect::<Vec<_>>();
+   let insns = decoded(ix, start, end)?;
+   let span = arg_slot(ix, &insns, call, 1)?;
    let call = insns.iter().position(|insn| insn.ip() == call as u64)?;
-   let span = insns[call.saturating_sub(ARG_INSNS)..call]
-      .iter()
-      .rev()
-      .find(|insn| writes(insn, spans))
-      .filter(|insn| insn.mnemonic() == Mnemonic::Lea)
-      .and_then(|insn| slot(insn, 1))?;
    let frame = span.0;
    let first = call.saturating_sub(LOOP_INSNS);
    let (counted, model) = (first..call).rev().find_map(|at| {
@@ -570,6 +668,7 @@ fn shape(func: &Func<'_>, span_at: Option<usize>) -> Option<MentionColor> {
       span_at,
       run: None,
       rgb: pair,
+      gradient: None,
    })
 }
 

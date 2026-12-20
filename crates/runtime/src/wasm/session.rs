@@ -151,12 +151,15 @@ impl Session {
       clippy::significant_drop_tightening,
       reason = "`live` moves into `release`, which drops it"
    )]
+   #[track_caller]
    pub(crate) fn blocking<R>(
       self: &Arc<Self>,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
+      let caller = std::panic::Location::caller();
       let host = host()?;
       let mut live = self.hold(Some(LOCK_WAIT))?;
+      let pending = self.in_flight.load(Ordering::Acquire);
       let Live { store, instance } = live.as_mut()?;
       let instance = Arc::clone(instance);
       store.data_mut().blocking = true;
@@ -170,7 +173,12 @@ impl Session {
       host.clock.leave();
       let took = started.elapsed();
       if took > BLOCKING_SLOW {
-         log::warn!("[{}] a blocking hook took {took:?}", self.shared.name);
+         log::warn!(
+            "[{}] a blocking hook took {took:?} ({}:{}, {pending} running)",
+            self.shared.name,
+            caller.file().rsplit(['/', '\\']).next().unwrap_or_default(),
+            caller.line()
+         );
       }
       store.data_mut().blocking = false;
       let (value, failed) = match outcome {

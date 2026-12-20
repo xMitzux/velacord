@@ -32,6 +32,7 @@ struct Msg {
    attachments:  Vec<&'static str>,
    embeds:       Vec<Embed>,
    is_dm:        bool,
+   group:        bool,
    friend:       bool,
    username:     &'static str,
    display_name: &'static str,
@@ -45,6 +46,7 @@ fn msg(content: &'static str) -> Msg {
       attachments: Vec::new(),
       embeds: Vec::new(),
       is_dm: false,
+      group: false,
       friend: true,
       username: "someone",
       display_name: "Someone",
@@ -57,6 +59,11 @@ impl Msg {
    fn stranger(mut self) -> Self {
       self.is_dm = true;
       self.friend = false;
+      self
+   }
+
+   fn in_group(mut self) -> Self {
+      self.group = true;
       self
    }
 
@@ -93,6 +100,7 @@ impl Msg {
             created_at:   now() - self.age_days * DAY,
          },
          is_dm:            self.is_dm,
+         is_group:         self.group,
          author_is_friend: self.friend,
          friend_names:     &names,
          now:              now(),
@@ -205,4 +213,13 @@ fn staff_impersonation_names() {
       assert!(!looks_like_discord_staff(name), "{name}");
    }
    assert_eq!(fold_name("M@x_1"), "maxi");
+}
+
+#[test]
+fn a_friend_name_in_a_group_chat_is_no_scam() {
+   let result = msg("mein lieblings supporter").stranger().named("Max").in_group().run();
+   assert!(ids(result.as_ref()).is_empty());
+   let mut alone = msg("hey").stranger().named("Max");
+   alone.username = "max_real2";
+   assert!(ids(alone.run().as_ref()).iter().any(|id| id == "copies-friend"));
 }

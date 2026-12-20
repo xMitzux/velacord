@@ -284,6 +284,14 @@ fn trimmed(original: &str, url: &str) -> bool {
       .all(|kept| pairs.any(|pair| pair == kept))
 }
 
+fn query_cut(original: &str, url: &str) -> bool {
+   let Some(at) = original.find('?') else {
+      return false;
+   };
+   let (base, rest) = original.split_at(at);
+   url.strip_prefix(base).is_some_and(|tail| tail.len() < rest.len() && rest.ends_with(tail))
+}
+
 #[derive(Default)]
 pub struct Links(BTreeMap<String, BTreeSet<UrlHost>>);
 
@@ -476,7 +484,7 @@ impl Permissions {
    ) -> Option<UrlHost> {
       self.foreign(after, |url| {
          before.0.contains_key(url)
-            || before.urls().any(|original| trimmed(original, url))
+            || before.urls().any(|original| trimmed(original, url) || query_cut(original, url))
             || seen(url)
       })
    }
@@ -575,4 +583,17 @@ mod tests {
       assert!(!web_url("images/folder.png"));
       assert!(!web_url("http:"));
    }
+
+
+   #[test]
+   fn cleaning_a_query_next_to_an_emoji_adds_no_link() {
+      let permissions = Permissions::Declared([Permission::Rewrite].into_iter().collect());
+      let scan = |content: &str| Links::scan(&serde_json::json!({ "content": content }).to_string());
+      let before = scan("https://open.spotify.com/track/64E9qU0QbXng3vlzNOyNc1?si=cd249be931ae4711\u{1f600}");
+      let cleaned = scan("https://open.spotify.com/track/64E9qU0QbXng3vlzNOyNc1\u{1f600}");
+      assert!(permissions.added(&before, &cleaned, |_| false).is_none());
+      let swapped = scan("https://open.spotify.com/track/other\u{1f600}");
+      assert!(permissions.added(&before, &swapped, |_| false).is_some());
+   }
+
 }
