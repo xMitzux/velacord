@@ -341,7 +341,7 @@ struct RoleColorEverywhere;
    settings: Options,
    tags: Hook,
    description: "Shows role colors for people in voice channels, on mentions in chat and on role headers in the member list (Windows and Linux)",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]

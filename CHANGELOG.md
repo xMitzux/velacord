@@ -2,6 +2,11 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 27
+
+### Plugins
+- **Role Color Everywhere:** names in voice channels lost their role color. Discord now draws those names in a different place, and Velacord follows it there. Names in voice show their role color again, including gradient roles, names with their own font and while you hover them.
+
 ## Beta, Update 26
 
 ### New plugin

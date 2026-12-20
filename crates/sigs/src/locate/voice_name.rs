@@ -9,6 +9,9 @@ use crate::{
 
 const NAME_LEAF: &[u8] = b"voice-user-name-leaf";
 const RUNS_UNCOVERED: &[u8] = b"`TextRun`s do not cover the entire to be shaped text";
+const CHANNEL_LEAF: &[u8] = b"vu-name-leaf-";
+const SLOT_RANGE: std::ops::Range<isize> = 0x100..0x4000;
+const HOVER_REACH: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct VoiceName {
@@ -18,6 +21,8 @@ pub struct VoiceName {
    pub shape:      Option<usize>,
    pub line:       Option<usize>,
    pub model:      Option<(usize, usize)>,
+   pub channel:    Option<(usize, [usize; 2])>,
+   pub name:       Option<(usize, usize, usize)>,
 }
 
 const LAYOUT_SLOT: usize = 3;
@@ -141,7 +146,61 @@ fn shape_line(ix: &Index<'_>, near: usize) -> Option<usize> {
    found.into_iter().min_by_key(|shape| shape.abs_diff(near))
 }
 
+fn channel_row(ix: &Index<'_>) -> Option<(usize, [usize; 2])> {
+   let rows = ix.literal(CHANNEL_LEAF);
+   let row = rows.one("voice channel row").ok()?;
+   let mut slots = row
+      .steps()
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Offset { reg, base, offset } if reg == base && SLOT_RANGE.contains(&offset) => {
+            usize::try_from(offset).ok()
+         },
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   slots.sort_unstable();
+   slots.dedup();
+   match slots[..] {
+      [first, second] => Some((row.start, [first, second])),
+      _ => None,
+   }
+}
+
+fn hover_slot(name: &Func<'_>) -> Option<usize> {
+   let mut slots = name
+      .head(HOVER_REACH)
+      .iter()
+      .filter_map(|step| match step.op {
+         Op::Load {
+            offset, size: 4, ..
+         } if SLOT_RANGE.contains(&offset) => usize::try_from(offset).ok(),
+         _ => None,
+      })
+      .collect::<Vec<_>>();
+   slots.sort_unstable();
+   slots.dedup();
+   match slots[..] {
+      [slot] => Some(slot),
+      _ => None,
+   }
+}
+
+fn leaf_user(row: &Func<'_>, site: usize) -> Option<usize> {
+   let steps = row.steps();
+   let before = steps.iter().take_while(|step| step.at < site).collect::<Vec<_>>();
+   let last = before.last()?;
+   match last.op {
+      Op::Load {
+         offset, size: 8, ..
+      } => usize::try_from(offset).ok(),
+      _ => None,
+   }
+}
+
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
+   let channel = channel_row(ix);
+   let mut names = Vec::new();
    let shape = shape_text(ix);
    let line = shape.and_then(|shape| shape_line(ix, shape));
    let mut found = Vec::new();
@@ -157,7 +216,13 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
             continue;
          };
          let calls = name_color.calls();
-         if calls.len() == 3 && calls[0] == calls[1] && calls[2] != calls[0] {
+         if !(calls.len() == 3 && calls[0] == calls[1] && calls[2] != calls[0]) {
+            if let (Some(user), Some(hover)) = (leaf_user(&row, site), hover_slot(&row)) {
+               names.push((row.start, user, hover));
+            }
+            continue;
+         }
+         {
             found.push(VoiceName {
                row: row.start,
                name_color: name_color.start,
@@ -165,9 +230,17 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
                shape,
                line,
                model: name_model(ix, &row, site),
+               channel,
+               name: None,
             });
          }
       }
    }
-   crate::only(found, "voice user name color")
+   names.sort_unstable();
+   names.dedup();
+   let name = match names[..] {
+      [name] => Some(name),
+      _ => None,
+   };
+   crate::only(found, "voice user name color").map(|found| VoiceName { name, ..found })
 }

@@ -13,6 +13,8 @@ type NameColorFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 
 const ROW_USER: usize = 72;
 const MUTED_SLOT: usize = 0x1FC;
+const CHANNEL_USER: usize = 8;
+const CHANNEL_USER_AGAIN: usize = 0xE0;
 const SMALLEST_ID: u64 = 1 << 32;
 
 static ROW: OnceLock<RowFn> = OnceLock::new();
@@ -48,8 +50,141 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = ROW.set(row);
    log::info!("voice name colors: hooked @ {:#x}, row @ {:#x}", found.name_color, found.row);
+   install_channel(image, found.channel);
+   install_name(image, found.name);
    install_shape(image, found.shape, found.line);
    install_styles(image, found.model);
+}
+
+type ChannelRowFn = unsafe extern "C" fn(usize, usize, f32, usize, usize) -> usize;
+
+static CHANNEL_ROW: OnceLock<ChannelRowFn> = OnceLock::new();
+static CHANNEL_SLOTS: OnceLock<[usize; 2]> = OnceLock::new();
+
+fn install_channel(image: &Image<'static>, channel: Option<(usize, [usize; 2])>) {
+   let Some((row, slots)) = channel else {
+      log::warn!("voice name colors: channel rows not found, names under voice channels keep their color");
+      return;
+   };
+   let _ = CHANNEL_SLOTS.set(slots);
+   let Some(original) = (unsafe {
+      crate::hook::<ChannelRowFn>(
+         image,
+         row,
+         channel_row_detour as *const () as usize,
+         "voice name colors: channel row hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = CHANNEL_ROW.set(original);
+   log::info!("voice name colors: channel rows @ {row:#x}, slots {:#x} {:#x}", slots[0], slots[1]);
+}
+
+unsafe extern "C" fn channel_row_detour(props: usize, theme: usize, scale: f32, a4: usize, a5: usize) -> usize {
+   let row = *CHANNEL_ROW.get().expect("a detour only runs once hooked");
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   unsafe {
+      crate::redraw::capture_known(crate::redraw::Target::Voice, &[props, theme, a4, a5]);
+   }
+   let user = (props != 0)
+      .then(|| unsafe {
+         let user = (props as *const u8).add(CHANNEL_USER).cast::<u64>().read_unaligned();
+         let again = (props as *const u8)
+            .add(CHANNEL_USER_AGAIN)
+            .cast::<u64>()
+            .read_unaligned();
+         (user == again).then_some(user)
+      })
+      .flatten();
+   let slots = CHANNEL_SLOTS
+      .get()
+      .and_then(|slots| match slots.map(|slot| unsafe { theme_slot(theme, slot) }) {
+         [Some(first), Some(second)] => Some([first, second]),
+         _ => None,
+      });
+   if let Some(colors) = unsafe { theme_slot(theme, 0) } {
+      THEME_COLORS.store(colors as usize, std::sync::atomic::Ordering::Relaxed);
+   }
+   unsafe { with_tint(user, slots, || row(props, theme, scale, a4, a5)) }
+}
+
+unsafe fn with_tint<const N: usize>(
+   user: Option<u64>,
+   slots: Option<[*mut u32; N]>,
+   draw: impl FnOnce() -> usize,
+) -> usize {
+   let tint = user
+      .filter(|&user| user >= SMALLEST_ID)
+      .and_then(crate::mention_colors::voice_style);
+   let (Some((color, stops)), Some(slots)) = (tint, slots) else {
+      return draw();
+   };
+   let rgba = tinted(color, stops);
+   unsafe {
+      let saved = slots.map(|slot| slot.read_unaligned());
+      for slot in slots {
+         slot.write_unaligned(rgba);
+      }
+      let result = draw();
+      for (slot, saved) in slots.into_iter().zip(saved) {
+         slot.write_unaligned(saved);
+      }
+      result
+   }
+}
+
+type NameFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+
+static THEME_COLORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NAME: OnceLock<NameFn> = OnceLock::new();
+static NAME_LAYOUT: OnceLock<(usize, usize)> = OnceLock::new();
+
+fn install_name(image: &Image<'static>, name: Option<(usize, usize, usize)>) {
+   let Some((name, user, hover)) = name else {
+      log::warn!("voice name colors: name element not found, names under voice channels keep their color");
+      return;
+   };
+   if CHANNEL_ROW.get().is_none() {
+      return;
+   }
+   let _ = NAME_LAYOUT.set((user, hover));
+   let Some(original) = (unsafe {
+      crate::hook::<NameFn>(
+         image,
+         name,
+         name_detour as *const () as usize,
+         "voice name colors: name element hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = NAME.set(original);
+   log::info!("voice name colors: name element @ {name:#x}, user at {user:#x}, hover slot {hover:#x}");
+}
+
+unsafe extern "C" fn name_detour(out: usize, data: usize, a3: usize, cx: usize) -> usize {
+   let name = *NAME.get().expect("a detour only runs once hooked");
+   let colors = THEME_COLORS.load(std::sync::atomic::Ordering::Relaxed);
+   let (Some(&(user, hover)), Some(&[first, second])) = (NAME_LAYOUT.get(), CHANNEL_SLOTS.get()) else {
+      return unsafe { name(out, data, a3, cx) };
+   };
+   if data == 0 || colors == 0 {
+      return unsafe { name(out, data, a3, cx) };
+   }
+   let user = unsafe { (data as *const u8).add(user).cast::<u64>().read_unaligned() };
+   let slots = [first, second, hover].map(|slot| (colors + slot) as *mut u32);
+   unsafe { with_tint(Some(user), Some(slots), || name(out, data, a3, cx)) }
+}
+
+fn tinted(color: u32, stops: Vec<u32>) -> u32 {
+   let alpha = if stops.is_empty() {
+      0xFF
+   } else {
+      remember_gradient(color, stops);
+      GRADIENT_ALPHA
+   };
+   ((color & 0x00FF_FFFF) << 8) | alpha
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,6 +214,10 @@ unsafe extern "C" fn row_detour(
 }
 
 unsafe fn muted_slot(theme: usize) -> Option<*mut u32> {
+   unsafe { theme_slot(theme, MUTED_SLOT) }
+}
+
+unsafe fn theme_slot(theme: usize, slot: usize) -> Option<*mut u32> {
    if theme == 0 {
       return None;
    }
@@ -92,7 +231,7 @@ unsafe fn muted_slot(theme: usize) -> Option<*mut u32> {
       1 => base + 0x70,
       _ => base + 0x10,
    };
-   Some((colors + MUTED_SLOT) as *mut u32)
+   Some((colors + slot) as *mut u32)
 }
 
 unsafe extern "C" fn name_color_detour(out: usize, div: usize, captures: usize) -> usize {
@@ -101,15 +240,7 @@ unsafe extern "C" fn name_color_detour(out: usize, div: usize, captures: usize) 
    let Some((color, stops)) = tint.filter(|_| captures != 0) else {
       return unsafe { name_color(out, div, captures) };
    };
-   let alpha = if stops.is_empty() {
-      0xFF
-   } else {
-      GRADIENT_ALPHA
-   };
-   if !stops.is_empty() {
-      remember_gradient(color, stops);
-   }
-   let rgba = ((color & 0x00FF_FFFF) << 8) | alpha;
+   let rgba = tinted(color, stops);
    unsafe {
       let fields = captures as *const usize;
       let normal = fields.add(1).read_unaligned() as *mut u32;
