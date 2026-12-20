@@ -44,7 +44,7 @@ use velacord_sdk::{
 
 const FRESH_MS: u64 = 24 * 60 * 60_000;
 const RETRY_MS: u64 = 60 * 60_000;
-const PAUSE_MS: u32 = 5_000;
+const PAUSE_MS: u32 = 1_000;
 const HOUR_MS: u64 = 60 * 60_000;
 const PER_HOUR: usize = 40;
 const QUEUE_LIMIT: usize = 20;
@@ -301,7 +301,7 @@ struct UserMessagesPronouns;
    grants: [discord_read],
    description: "Shows people's pronouns next to their name in chat, not only on their profile. In a server it shows the pronouns they set for that server",
    warning: "Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Nothing is saved, it is forgotten when Discord closes. Turn off Look up pronouns to stop this",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
    enabled: false,
 )]
