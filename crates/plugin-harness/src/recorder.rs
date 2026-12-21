@@ -45,7 +45,9 @@ use phoenix_runtime::{
    WasmCommand,
    WasmCompletions,
    WasmDecorator,
+   WasmEmojiAction,
    WasmGifAction,
+   WasmStickerAction,
    WasmTab,
    account::FrontAccount,
    discord::{
@@ -632,6 +634,16 @@ impl Platform for Recorder {
       self.free(&format!("gif action {}", action.id));
    }
 
+   fn emoji_action_removed(&self, action: &WasmEmojiAction) {
+      record(format!("emoji_action_removed {action:?}"));
+      self.free(&format!("emoji action {}", action.id));
+   }
+
+   fn sticker_action_removed(&self, action: &WasmStickerAction) {
+      record(format!("sticker_action_removed {action:?}"));
+      self.free(&format!("sticker action {}", action.id));
+   }
+
    fn completions_removed(&self, id: u64) {
       record(format!("completions_removed {id:?}"));
       self.free(&format!("completions {id}"));
@@ -824,6 +836,22 @@ impl Platform for Recorder {
          return Err(UiRefusal::NotOnThisPlatform);
       }
       self.keep(format!("gif action {}", action.id));
+      Ok(())
+   }
+
+   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), UiRefusal> {
+      if !self.asked("emoji_action_added", format!("emoji_action_added {action:?}")) {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      self.keep(format!("emoji action {}", action.id));
+      Ok(())
+   }
+
+   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), UiRefusal> {
+      if !self.asked("sticker_action_added", format!("sticker_action_added {action:?}")) {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      self.keep(format!("sticker action {}", action.id));
       Ok(())
    }
 

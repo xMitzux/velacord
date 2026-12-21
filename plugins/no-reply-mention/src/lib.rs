@@ -71,6 +71,7 @@ use velacord_sdk::{
 const PLUGIN: &str = "no-reply-mention";
 const PEOPLE_KEY: &str = "people";
 const ROLES_KEY: &str = "roles";
+const TOLD_KEY: &str = "told_no_bar";
 const MENU_ADD: u32 = 1;
 const MENU_REMOVE: u32 = 2;
 const MENU_ROLES: u32 = 3;
@@ -681,7 +682,7 @@ struct NoReplyMention;
    grants: [discord_write, gateway],
    description: "Pick who your replies ping. Everyone else starts with the ping off. Click the @ in the reply bar or hold Shift when you click Reply to ping anyway. Add people with a right-click, roles from a server icon, and see the list with /noreply. Where Velacord can't change the reply bar, replies never ping",
    warning: "Saves the IDs of the people and roles you pick on this PC",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -707,6 +708,14 @@ impl Plugin for NoReplyMention {
          Err(err) => {
             write(Level::Info, &format!("{PLUGIN}: {}, replies never ping", err.name()));
             strip_every_ping();
+            if storage::get(TOLD_KEY).is_none() {
+               toast(
+                  "No Reply Mention can't change the reply bar in this Discord version. Your replies won't ping, even when the bar shows @ON",
+               );
+               if let Err(err) = storage::set(TOLD_KEY, "true") {
+                  write(Level::Warn, &format!("{PLUGIN}: saving {TOLD_KEY}: {err:?}"));
+               }
+            }
          },
       }
       Ok(())

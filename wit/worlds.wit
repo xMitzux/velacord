@@ -97,6 +97,8 @@ world plugin {
    export discord-write-handler;
    export messages-handler;
    export gif-handler;
+   export emoji-handler;
+   export sticker-handler;
    export voice-join-handler;
    export account-handler;
    export stopping-handler;

@@ -168,6 +168,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    APP_ARG.store(found.args - 1, Ordering::Release);
    OWN_ACCOUNT_ROW.store(!found.account_pair, Ordering::Release);
    let _ = ANCHOR.set(found.anchor.clone().into_bytes());
+   crate::front_account::install(ix, found.render, found.args);
    #[cfg(not(arm64_desktop))]
    let wrap = unsafe { image.hook_call(found.wrap, &[], wrap_detour as *const () as usize) };
    #[cfg(arm64_desktop)]
@@ -221,6 +222,7 @@ unsafe extern "C" fn detour(
 ) -> usize {
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let args = [a0, a1, a2, a3, a4, a5, a6, a7];
+   crate::front_account::observe(&args);
    let app = args.get(APP_ARG.load(Ordering::Acquire)).copied().unwrap_or(0);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {

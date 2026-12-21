@@ -180,15 +180,16 @@ unsafe extern "C" fn build(out: *mut u8, url: *const u8, app: usize) -> *mut u8 
    let wanted = ACTIVE.load(Ordering::Acquire) && !url.is_null() && !out.is_null();
    let url_text = wanted.then(|| unsafe { text_at(url) }).flatten();
    let ret = unsafe { BUILD.wait()(out, url, app) };
-   if let (Some(url), Some(menu)) = (url_text, MENU.get()) {
-      let _ = std::panic::catch_unwind(|| append(menu, out, &url));
+   if let Some(url) = url_text
+      && ready()
+   {
+      let _ = std::panic::catch_unwind(|| append(out, &url));
    }
    ret
 }
 
-fn append(menu: &Menu, out: *mut u8, url: &str) {
+fn append(out: *mut u8, url: &str) {
    let rows = ROWS.read().map_or_else(|_| Vec::new(), |rows| rows.clone());
-   let found = &menu.found;
    let gif = Arc::new(picked(url));
    for (slot, row) in rows.iter().enumerate() {
       let click = Box::new(Click {
@@ -198,35 +199,55 @@ fn append(menu: &Menu, out: *mut u8, url: &str) {
       let Some(rc) = gpui::alloc_rc_box(click) else {
          return;
       };
-      let label = SharedString::from_str(&row.label);
-      let id = gpui::intern_str(&format!("velacord-gif-action-{slot}"));
-      let mut item = Scratch::<ITEM_CAP>::zeroed();
-      unsafe {
-         (menu.item_new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
-         if let Some(icon) = context_menu::map_icon(row.icon.as_deref()) {
-            let mut spec = Scratch::<ICON_CAP>::zeroed();
-            spec.put(0, found.icon_tag);
-            spec.put(found.icon, icon);
-            let mut next = Scratch::<ITEM_CAP>::zeroed();
-            (menu.with_icon)(next.as_mut_ptr(), item.as_mut_ptr(), spec.as_ptr());
-            item = next;
-         }
-         let mut entry = Scratch::<ENTRY_CAP>::zeroed();
-         (menu.on_click)(
-            entry.as_mut_ptr(),
-            item.as_mut_ptr().add(found.entry),
-            rc,
-            &raw const CLICK_VTBL,
-         );
-         ptr::copy_nonoverlapping(
-            entry.as_ptr(),
-            item.as_mut_ptr().add(found.entry),
-            found.entry_size,
-         );
-         let mut moved = Scratch::<MENU_CAP>::zeroed();
-         (menu.push)(moved.as_mut_ptr(), out, item.as_mut_ptr());
-         ptr::copy_nonoverlapping(moved.as_ptr(), out, found.menu_size);
+      let id = format!("velacord-gif-action-{slot}");
+      push_row(out, &id, &row.label, row.icon.as_deref(), rc, &CLICK_VTBL);
+   }
+}
+
+pub fn ready() -> bool {
+   MENU.get().is_some()
+}
+
+pub fn push_row(
+   out: *mut u8,
+   id: &str,
+   label: &str,
+   icon: Option<&str>,
+   rc: *mut RcInner,
+   vtbl: &'static RcFnVtbl,
+) {
+   let Some(menu) = MENU.get() else {
+      return;
+   };
+   let found = &menu.found;
+   let label = SharedString::from_str(label);
+   let id = gpui::intern_str(id);
+   let mut item = Scratch::<ITEM_CAP>::zeroed();
+   unsafe {
+      (menu.item_new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
+      if let Some(icon) = context_menu::map_icon(icon) {
+         let mut spec = Scratch::<ICON_CAP>::zeroed();
+         spec.put(0, found.icon_tag);
+         spec.put(found.icon, icon);
+         let mut next = Scratch::<ITEM_CAP>::zeroed();
+         (menu.with_icon)(next.as_mut_ptr(), item.as_mut_ptr(), spec.as_ptr());
+         item = next;
       }
+      let mut entry = Scratch::<ENTRY_CAP>::zeroed();
+      (menu.on_click)(
+         entry.as_mut_ptr(),
+         item.as_mut_ptr().add(found.entry),
+         rc,
+         vtbl,
+      );
+      ptr::copy_nonoverlapping(
+         entry.as_ptr(),
+         item.as_mut_ptr().add(found.entry),
+         found.entry_size,
+      );
+      let mut moved = Scratch::<MENU_CAP>::zeroed();
+      (menu.push)(moved.as_mut_ptr(), out, item.as_mut_ptr());
+      ptr::copy_nonoverlapping(moved.as_ptr(), out, found.menu_size);
    }
 }
 

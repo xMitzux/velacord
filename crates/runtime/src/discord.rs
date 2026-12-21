@@ -936,6 +936,30 @@ mod tests {
    }
 
    #[test]
+   fn the_account_on_screen_gets_its_session_while_another_spoke_last() {
+      use base64::{
+         Engine,
+         engine::general_purpose::STANDARD_NO_PAD,
+      };
+      let token = |user: u64| format!("{}.x.y", STANDARD_NO_PAD.encode(user.to_string()));
+      let (shown, hidden) = (1_097_467_242_263_879_770_u64, 1_188_912_110_340_681_788_u64);
+      let (shown_token, hidden_token) = (token(shown), token(hidden));
+      let sessions = sessions(&[&shown_token, &hidden_token]);
+      let sessions = sessions.lock().unwrap();
+      let on_screen = |credential: &str| token_of(credential, shown);
+      assert_eq!(credential(sessions.of(Account::Latest)), Some(hidden_token.as_str()));
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&on_screen))),
+         Some(shown_token.as_str())
+      );
+      let switched = |credential: &str| token_of(credential, hidden);
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&switched))),
+         Some(hidden_token.as_str())
+      );
+   }
+
+   #[test]
    fn an_account_without_a_session_never_borrows_another() {
       let sessions = sessions(&["b-1"]);
       let first = |credential: &str| credential == "a-1";

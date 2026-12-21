@@ -80,6 +80,12 @@ use phoenix_sigs::{
          self,
          DismissStack,
       },
+      emoji_menu::{
+         self,
+         EmojiMenu,
+         EmojiShape,
+         PickerMenu,
+      },
       favorite_media::{
          self,
          FavoriteMedia,
@@ -380,6 +386,19 @@ pub static GIF_MENU: Locator<GifMenu> =
    Locator::new("gif_menu::gif_menu", |ix| gif_menu::gif_menu(ix));
 pub static GIF_ITEM: Locator<GifItem> =
    Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
+pub static EMOJI_MENU: Locator<EmojiMenu> = Locator::new("emoji_menu::emoji_menu", |ix| {
+   emoji_menu::emoji_menu(ix, &GIF_MENU.get(ix)?)
+});
+pub static PICKER_MENU: Locator<PickerMenu> = Locator::new("emoji_menu::picker_menu", |ix| {
+   let items = TARGET_MENUS
+      .get(ix)?
+      .guild?
+      .items
+      .ok_or("the server menu has no item rows")?;
+   emoji_menu::picker_menu(ix, items.new, items.size)
+});
+pub static EMOJI_SHAPE: Locator<EmojiShape> =
+   Locator::new("emoji_menu::emoji_shape", |ix| emoji_menu::emoji_shape(ix));
 pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
@@ -514,6 +533,12 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &GIF_MENU,
       #[cfg(x86_desktop)]
       &GIF_ITEM,
+      #[cfg(x86_desktop)]
+      &EMOJI_MENU,
+      #[cfg(x86_desktop)]
+      &PICKER_MENU,
+      #[cfg(x86_desktop)]
+      &EMOJI_SHAPE,
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,

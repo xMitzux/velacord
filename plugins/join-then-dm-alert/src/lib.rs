@@ -7,6 +7,7 @@ use std::{
 };
 
 use velacord::plugin::{
+   discord::get,
    gateway::{
       Filter,
       Payload,
@@ -224,6 +225,25 @@ async fn server_name(guild: u64) -> String {
       .unwrap_or_else(|| "a server you share".to_owned())
 }
 
+async fn earlier_message(channel: u64, message: u64) -> bool {
+   match get(format!("/channels/{channel}/messages?limit=1&before={message}")).await {
+      Ok(response) if (200..300).contains(&response.status) => {
+         Value::parse(&response.body).is_some_and(|list| !list.items().is_empty())
+      },
+      Ok(response) => {
+         write(
+            Level::Info,
+            &format!("join-then-dm-alert: history answered {}", response.status),
+         );
+         false
+      },
+      Err(err) => {
+         write(Level::Info, &format!("join-then-dm-alert: history: {err:?}"));
+         false
+      },
+   }
+}
+
 async fn talked_before(channel: u64, message: u64, me: u64) -> bool {
    let rows = sql(
       "SELECT 1 FROM messages WHERE k > ? AND k < ? \
@@ -282,7 +302,7 @@ async fn on_direct(json: &Value) {
    let Some((guild, joined)) = join else {
       return;
    };
-   if talked_before(channel, message, me).await {
+   if talked_before(channel, message, me).await || earlier_message(channel, message).await {
       return;
    }
    let warned = STATE.with_borrow_mut(|state| {
@@ -303,9 +323,9 @@ async fn on_direct(json: &Value) {
       .or_else(|| text_of(author.get("username")))
       .unwrap_or_else(|| "Someone".to_owned());
    let server = server_name(guild).await;
-   let title = format!("{name} sent you a first message");
+   let title = format!("First message from {name}");
    let body = format!(
-      "Joined {server} {}. People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.",
+      "{name} just wrote to you for the first time and joined {server} {}. People who join a server only to message its members are often scammers. Be careful with links, files, downloads and offers.",
       ago(at.saturating_sub(joined))
    );
    match text_of(author.get("avatar")) {
@@ -352,11 +372,11 @@ fn on_relationship(json: &Value, event: &str) {
 struct JoinThenDmAlert;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
+   grants: [gateway, discord_read],
    settings: Options,
    description: "Warns you when a stranger messages you right after joining a server you share, a typical scam pattern",
-   warning: "Keeps the IDs of people it already warned you about on your PC, so it warns only once",
-   version: "1.0.2",
+   warning: "Before it warns you, it asks Discord whether that chat already had an earlier message, so old chats stay quiet. Keeps the IDs of people it already warned you about on your PC, so it warns only once",
+   version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for JoinThenDmAlert {

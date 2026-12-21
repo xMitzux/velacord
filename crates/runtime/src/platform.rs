@@ -588,6 +588,34 @@ pub struct PickedGif {
 }
 
 #[derive(Clone, Debug)]
+pub struct WasmEmojiAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickedEmoji {
+   pub id:       u64,
+   pub name:     String,
+   pub animated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WasmStickerAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickedSticker {
+   pub id:          u64,
+   pub name:        String,
+   pub format_type: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Completion {
    pub name:   String,
    pub insert: String,
@@ -880,6 +908,10 @@ pub trait Platform: Sync {
 
    fn front_account(&self) -> FrontAccount {
       FrontAccount::Untracked
+   }
+
+   fn session_account(&self) -> Option<u64> {
+      None
    }
 
    fn host(&self) -> (&'static str, &'static str) {
@@ -1252,6 +1284,18 @@ pub trait Platform: Sync {
    }
 
    fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   fn emoji_action_added(&self, _action: &WasmEmojiAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn emoji_action_removed(&self, _action: &WasmEmojiAction) {}
+
+   fn sticker_action_added(&self, _action: &WasmStickerAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn sticker_action_removed(&self, _action: &WasmStickerAction) {}
 
    fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

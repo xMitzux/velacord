@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "expression-manager"
-version = "1.0.1"
+version = "1.4.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "fakenitro"
-version = "0.7.9"
+version = "0.7.11"
 dependencies = [
  "velacord-sdk",
 ]
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "get-past-voice-blocks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1178,7 +1178,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "join-then-dm-alert"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "no-reply-mention"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "permissions-viewer"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "session-notifier"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "velacord-sdk",
 ]

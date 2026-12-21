@@ -1,3 +1,11 @@
+use std::{
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::HashSet,
+};
+
 use velacord::plugin::{
    discord::{
       RequestError,
@@ -6,11 +14,18 @@ use velacord::plugin::{
    host::{
       current_user,
       defer,
+      now,
       sleep,
    },
    log::{
       Level,
       write,
+   },
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
    },
    storage,
    ui::notify,
@@ -25,6 +40,18 @@ const DEFAULT_INTERVAL_MIN: f64 = 20.0;
 const SLEEP_SLICE_MS: u64 = 60_000;
 const MAX_SLEEP_MS: u64 = 3_600_000;
 const MAX_COOLDOWN_MS: u64 = 86_400_000;
+const LOOP: u32 = 0;
+const SESSIONS: u32 = 1;
+const SOON: u32 = 2;
+const SETTLE_MS: u32 = 5_000;
+const KNOWN_GATEWAY_LIMIT: usize = 500;
+
+thread_local! {
+   static CHECKING: Cell<bool> = const { Cell::new(false) };
+   static SOON_PENDING: Cell<bool> = const { Cell::new(false) };
+   static GATEWAY_SEEN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+   static HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+}
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
@@ -44,8 +71,9 @@ struct Sessions {
 
 #[derive(velacord_sdk::FromJson)]
 struct Session {
-   id_hash:     String,
-   client_info: Option<ClientInfo>,
+   id_hash:               String,
+   client_info:           Option<ClientInfo>,
+   approx_last_used_time: Option<String>,
 }
 
 #[derive(velacord_sdk::FromJson)]
@@ -91,6 +119,48 @@ fn describe(info: Option<&ClientInfo>) -> String {
    info
       .and_then(|client| join_parts(&[&client.os, &client.platform, &client.location]))
       .unwrap_or_else(|| "Unknown device".to_owned())
+}
+
+fn digits(bytes: &[u8]) -> Option<u64> {
+   std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+   let year = if month <= 2 { year.checked_sub(1)? } else { year };
+   let era = year / 400;
+   let year_of_era = year - era * 400;
+   let shifted_month = (month + 9) % 12;
+   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+   (era * 146_097 + day_of_era).checked_sub(719_468)
+}
+
+fn iso_ms(text: &str) -> Option<u64> {
+   let bytes = text.as_bytes();
+   if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+      return None;
+   }
+   let days = days_from_civil(digits(&bytes[0..4])?, digits(&bytes[5..7])?, digits(&bytes[8..10])?)?;
+   let seconds = digits(&bytes[11..13])? * 3_600 + digits(&bytes[14..16])? * 60 + digits(&bytes[17..19])?;
+   Some((days * 86_400 + seconds) * 1_000)
+}
+
+fn last_active(session: Option<&Session>) -> String {
+   let Some(used) = session
+      .and_then(|session| session.approx_last_used_time.as_deref())
+      .and_then(iso_ms)
+   else {
+      return String::new();
+   };
+   let minutes = now().saturating_sub(used) / 60_000;
+   let ago = match minutes {
+      0..=4 => "just now".to_owned(),
+      5..=59 => format!("{minutes} minutes ago"),
+      60..=119 => "1 hour ago".to_owned(),
+      120..=2_879 => format!("{} hours ago", minutes / 60),
+      _ => format!("{} days ago", minutes / 1_440),
+   };
+   format!(", last active {ago}")
 }
 
 fn count_of(list: &[String], wanted: &str) -> usize {
@@ -143,6 +213,35 @@ async fn wait_interval() {
       sleep(step as u32).await;
       elapsed += step;
    }
+}
+
+async fn check_once() -> Checked {
+   if CHECKING.replace(true) {
+      return Checked::Done;
+   }
+   let result = check().await;
+   CHECKING.set(false);
+   result
+}
+
+fn new_gateway_session(payload: &Payload) -> bool {
+   let ids = payload
+      .json()
+      .items()
+      .iter()
+      .filter_map(|session| session.get("session_id").and_then(|id| id.text()))
+      .collect::<Vec<_>>();
+   GATEWAY_SEEN.with_borrow_mut(|seen| {
+      let first = seen.is_empty();
+      let mut fresh = false;
+      for id in ids {
+         if seen.len() >= KNOWN_GATEWAY_LIMIT {
+            seen.clear();
+         }
+         fresh |= seen.insert(id);
+      }
+      fresh && !first
+   })
 }
 
 async fn check() -> Checked {
@@ -225,26 +324,33 @@ async fn check() -> Checked {
       if quiet || before > 0 {
          continue;
       }
-      let newest = sessions
-         .user_sessions
-         .iter()
-         .filter(|session| kind(session.client_info.as_ref()) == *wanted)
-         .find(|session| {
+      let used = |session: &&Session| {
+         session
+            .approx_last_used_time
+            .as_deref()
+            .and_then(iso_ms)
+            .unwrap_or(0)
+      };
+      let of_kind = || {
+         sessions
+            .user_sessions
+            .iter()
+            .filter(|session| kind(session.client_info.as_ref()) == *wanted)
+      };
+      let newest = of_kind()
+         .filter(|session| {
             stored
                .as_ref()
                .is_some_and(|stored| !stored.ids.contains(&session.id_hash))
          })
-         .or_else(|| {
-            sessions
-               .user_sessions
-               .iter()
-               .find(|session| kind(session.client_info.as_ref()) == *wanted)
-         });
+         .max_by_key(used)
+         .or_else(|| of_kind().max_by_key(used));
       let device = describe(newest.and_then(|session| session.client_info.as_ref()));
+      let active = last_active(newest);
       notify(
          "A new device signed in to your account",
          Some(&format!(
-            "{device}. If this wasn't you, log it out in Settings, Devices and change your password."
+            "{device}{active}. If this wasn't you, log it out in Settings, Devices and change your password."
          )),
          true,
       );
@@ -272,22 +378,48 @@ async fn check() -> Checked {
 struct SessionNotifier;
 
 #[velacord_sdk::plugin(
-   grants: [discord_read],
+   grants: [discord_read, gateway],
    settings: Options,
    description: "Warns you when your account signs in on a kind of device it has never used before",
-   warning: "Asks Discord for your signed-in devices every 20 minutes by default. Saves their session IDs and the device kinds, without places, on this PC",
-   version: "1.3.1",
+   warning: "Asks Discord for your signed-in devices every 20 minutes by default and right away when Discord reports a new session, only for the account you have open. Saves their session IDs and the device kinds, without places, on this PC",
+   version: "1.3.2",
    author: "Velacord",
 )]
 impl Plugin for SessionNotifier {
    async fn init() -> Result<(), String> {
-      defer(0, 0);
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      match subscribe(SESSIONS, "SESSIONS_REPLACE", all) {
+         Ok(hook) => HOOK.set(Some(hook)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("session-notifier: SESSIONS_REPLACE is not followed: {err:?}"),
+            );
+         },
+      }
+      defer(LOOP, 0);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
+   async fn gateway_event(_tag: u32, payload: &Payload) {
+      if new_gateway_session(payload) && !SOON_PENDING.replace(true) {
+         defer(SOON, 0);
+      }
+   }
+
+   async fn deferred(tag: u32, _id: u64) {
+      if tag == SOON {
+         sleep(SETTLE_MS).await;
+         SOON_PENDING.set(false);
+         check_once().await;
+         return;
+      }
       loop {
-         match check().await {
+         match check_once().await {
             Checked::Done => wait_interval().await,
             Checked::NotReady => sleep(NOT_READY_RETRY_MS).await,
             Checked::RateLimited(cooldown) => {

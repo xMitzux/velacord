@@ -114,7 +114,9 @@ pub use platform::{
    PageSpec,
    PanelButtonSpec,
    PanelSpec,
+   PickedEmoji,
    PickedGif,
+   PickedSticker,
    Picker,
    Piece,
    Platform,
@@ -138,7 +140,9 @@ pub use platform::{
    WasmCommand,
    WasmCompletions,
    WasmDecorator,
+   WasmEmojiAction,
    WasmGifAction,
+   WasmStickerAction,
    WasmTab,
 };
 
@@ -778,6 +782,14 @@ pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: 
 
 pub fn wasm_gif_press(action: u64, gif: PickedGif) {
    wasm::actions::gif_press(action, gif);
+}
+
+pub fn wasm_emoji_press(action: u64, emoji: PickedEmoji) {
+   wasm::actions::emoji_press(action, emoji);
+}
+
+pub fn wasm_sticker_press(action: u64, sticker: PickedSticker) {
+   wasm::actions::sticker_press(action, sticker);
 }
 
 pub fn refresh_settings() {

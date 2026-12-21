@@ -639,6 +639,14 @@ impl<'img> Index<'img> {
       if !loaded.is_empty() || matches!(self.isa, Isa::Aarch64 | Isa::Thumb2) || words.len() < 2 {
          return loaded;
       }
+      self.holding(words)
+   }
+
+   #[must_use]
+   pub fn holding(&self, words: &[[u8; 8]]) -> Funcs<'_> {
+      let Some(first) = words.first() else {
+         return self.funcs(Vec::new());
+      };
       let mut sites = Vec::new();
       for segment in self
          .image
@@ -646,10 +654,10 @@ impl<'img> Index<'img> {
          .iter()
          .filter(|segment| segment.executable)
       {
-         sites.extend(immediates(&segment.bytes, &words[0]).map(|at| segment.addr + at));
+         sites.extend(immediates(&segment.bytes, first).map(|at| segment.addr + at));
       }
-      let mut spelled = self.funcs(sites);
-      spelled.list.retain(|func| {
+      let mut held = self.funcs(sites);
+      held.list.retain(|func| {
          self
             .image
             .read(func.start, func.size())
@@ -659,7 +667,7 @@ impl<'img> Index<'img> {
                   .all(|word| immediates(code, word).next().is_some())
             })
       });
-      spelled
+      held
    }
 
    pub fn strs(&self) -> &[StrSlot] {

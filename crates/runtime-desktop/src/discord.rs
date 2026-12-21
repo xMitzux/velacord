@@ -1517,6 +1517,24 @@ fn front_session(
    path: &str,
    headers: Vec<(String, String)>,
 ) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   if let Some(user) = crate::front_account::user() {
+      static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+      if LAST.swap(user, std::sync::atomic::Ordering::AcqRel) != user {
+         log::info!("discord desktop: plugin requests use the session of account {user}, the one on screen");
+      }
+      let mut held = client_commands::credentials_of(&user.to_string());
+      if let Some(arc) = crate::front_account::client() {
+         held.extend(client_commands::credentials_in(arc, user));
+      }
+      let front = |credential: &str| {
+         phoenix_runtime::discord::token_of(credential, user)
+            || held
+               .iter()
+               .any(|own| own.as_slice() == credential.as_bytes())
+      };
+      return session_request(Account::Holding(&front), path, headers);
+   }
+   crate::front_account::note_fallback();
    let front = phoenix_runtime::state()
       .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()))
       .map_or_else(client_commands::front, Front::User);

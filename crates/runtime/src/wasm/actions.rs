@@ -21,15 +21,25 @@ use crate::{
    Gesture,
    IconSpec,
    MenuTarget,
+   PickedEmoji,
    PickedGif,
+   PickedSticker,
    TapModifiers,
    WasmAction,
+   WasmEmojiAction,
    WasmGifAction,
+   WasmStickerAction,
    wasm::{
       Guest,
       bindings::{
          exports::velacord::plugin::voice_join_handler::Verdict as VoiceVerdict,
-         velacord::plugin::ui,
+         velacord::plugin::{
+            entities::{
+               StickerFormat,
+               StickerItem,
+            },
+            ui,
+         },
       },
       entities::{
          Doc,
@@ -86,6 +96,46 @@ impl Drop for GifAction {
 
 impl ui::HostGifAction for Guest {
    fn drop(&mut self, action: Resource<GifAction>) -> wasmtime::Result<()> {
+      self.table.delete(action)?;
+      Ok(())
+   }
+}
+
+static EMOJI_REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+pub struct EmojiAction(WasmEmojiAction);
+
+impl Drop for EmojiAction {
+   fn drop(&mut self) {
+      lock(&EMOJI_REGISTRATIONS).retain(|registration| registration.id != self.0.id);
+      if let Some(platform) = crate::platform() {
+         platform.emoji_action_removed(&self.0);
+      }
+   }
+}
+
+impl ui::HostEmojiAction for Guest {
+   fn drop(&mut self, action: Resource<EmojiAction>) -> wasmtime::Result<()> {
+      self.table.delete(action)?;
+      Ok(())
+   }
+}
+
+static STICKER_REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+pub struct StickerAction(WasmStickerAction);
+
+impl Drop for StickerAction {
+   fn drop(&mut self) {
+      lock(&STICKER_REGISTRATIONS).retain(|registration| registration.id != self.0.id);
+      if let Some(platform) = crate::platform() {
+         platform.sticker_action_removed(&self.0);
+      }
+   }
+}
+
+impl ui::HostStickerAction for Guest {
+   fn drop(&mut self, action: Resource<StickerAction>) -> wasmtime::Result<()> {
       self.table.delete(action)?;
       Ok(())
    }
@@ -186,6 +236,58 @@ impl Guest {
       self
          .table
          .push(GifAction(action))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   pub(crate) fn add_emoji_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<EmojiAction>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if !self.emoji_handler {
+         return Err(ui::UiError::Refused);
+      }
+      let action = WasmEmojiAction {
+         id:     next_id(),
+         plugin: self.plugin.name.clone(),
+         row:    self.choice(row)?,
+      };
+      platform.emoji_action_added(&action).map_err(refusal)?;
+      lock(&EMOJI_REGISTRATIONS).push(Registration {
+         id:      action.id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(EmojiAction(action))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   pub(crate) fn add_sticker_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<StickerAction>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if !self.sticker_handler {
+         return Err(ui::UiError::Refused);
+      }
+      let action = WasmStickerAction {
+         id:     next_id(),
+         plugin: self.plugin.name.clone(),
+         row:    self.choice(row)?,
+      };
+      platform.sticker_action_added(&action).map_err(refusal)?;
+      lock(&STICKER_REGISTRATIONS).push(Registration {
+         id:      action.id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(StickerAction(action))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -548,6 +650,59 @@ pub fn gif_press(id: u64, gif: PickedGif) {
       Box::pin(async move {
          match instance.gif.as_ref() {
             Some(handler) => handler.call_on_gif_action(accessor, tag, gif).await,
+            None => Ok(()),
+         }
+      })
+   }));
+}
+
+pub fn emoji_press(id: u64, emoji: PickedEmoji) {
+   let Some((session, tag)) = lock(&EMOJI_REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.id == id)
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+   else {
+      return;
+   };
+   let emoji = ui::PickedEmoji {
+      id:       emoji.id,
+      name:     emoji.name,
+      animated: emoji.animated,
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         match instance.emoji.as_ref() {
+            Some(handler) => handler.call_on_emoji_action(accessor, tag, emoji).await,
+            None => Ok(()),
+         }
+      })
+   }));
+}
+
+pub fn sticker_press(id: u64, sticker: PickedSticker) {
+   let format = match sticker.format_type {
+      1 => StickerFormat::Png,
+      2 => StickerFormat::Apng,
+      3 => StickerFormat::Lottie,
+      4 => StickerFormat::Gif,
+      _ => return,
+   };
+   let Some((session, tag)) = lock(&STICKER_REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.id == id)
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+   else {
+      return;
+   };
+   let sticker = StickerItem {
+      id: sticker.id,
+      name: sticker.name,
+      format,
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         match instance.sticker.as_ref() {
+            Some(handler) => handler.call_on_sticker_action(accessor, tag, sticker).await,
             None => Ok(()),
          }
       })

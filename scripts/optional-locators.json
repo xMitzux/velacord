@@ -21,7 +21,11 @@
     "reply start",
     "dm list rows",
     "hover delete",
-    "delete ask"
+    "delete ask",
+    "sticker picker close",
+    "sticker picker upsells",
+    "front session",
+    "emoji picker menu"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -45,7 +49,11 @@
     "installed build",
     "loaded pictures",
     "image viewer",
-    "body layout"
+    "body layout",
+    "sticker picker close",
+    "sticker lock badges",
+    "sticker picker upsells",
+    "front session"
   ],
   "linux-x86_64": [
     "go live",

@@ -43,6 +43,8 @@ wasmtime::component::bindgen!({
       "velacord:plugin/ui.action": crate::wasm::actions::Action,
       "velacord:plugin/ui.completions": crate::wasm::completions::Completions,
       "velacord:plugin/ui.decorator": crate::wasm::decorations::Decorator,
+      "velacord:plugin/ui.emoji-action": crate::wasm::actions::EmojiAction,
+      "velacord:plugin/ui.sticker-action": crate::wasm::actions::StickerAction,
       "velacord:plugin/ui.gif-action": crate::wasm::actions::GifAction,
       "velacord:plugin/ui.mounted": crate::wasm::imports::Mounted,
       "velacord:plugin/ui.node": crate::wasm::imports::Node,

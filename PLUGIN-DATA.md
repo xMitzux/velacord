@@ -12,7 +12,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Copy File Contents | Downloads the file from Discord when you press Copy file contents. Nothing is uploaded |
 | DeArrow | Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app |
 | Dictionary | Sends the word you look up to dictionaryapi.dev for /define or to Urban Dictionary for /urban |
-| Expression Manager | Downloads the emoji from Discord when you copy it, then uploads it to the server you picked. It uses no other site |
+| Expression Manager | Downloads the emoji or sticker from Discord when you copy it, then uploads it to the server you picked. It uses no other site |
 | File Author Check | Downloads the PDF or Office file you just sent from Discord by itself to check it on your PC. Nothing is uploaded |
 | File Hash | Only when you press Look up on VirusTotal, opens virustotal.com in your browser with the file's fingerprint. The file itself is never uploaded |
 | File Upload | Sends the file you pick with /upload, and the token or password you entered, to the service you chose: your Zipline, nest.rip or your WebDAV storage. Use addresses that start with https, otherwise they travel unprotected |
@@ -97,7 +97,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | I Remember You | Saves on this PC a list of your friends, the people in your DMs and everyone who mentions you or replies to you |
 | Ignore Calls | Saves the IDs of the chats whose calls you silence on this PC |
 | Invisible Chat | The hiding is simple and not strong encryption, and anyone with this plugin can open messages hidden with the default password. Your saved passwords are kept as plain text on this PC, so never use a real one |
-| Join Then DM Alert | Keeps the IDs of people it already warned you about on your PC, so it warns only once |
+| Join Then DM Alert | Before it warns you, it asks Discord whether that chat already had an earlier message, so old chats stay quiet. Keeps the IDs of people it already warned you about on your PC, so it warns only once |
 | Keep Current Channel | Saves the channel you were last in on this PC |
 | Keyword Notify | Saves the last 50 matches on this PC, with the author and the start of the message. If you turn on Catch up, it also searches your servers by itself with your account |
 | Last Seen | Saves on this PC when people you come across were last online |
@@ -135,7 +135,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Security Sounds | Saves the kinds of devices your account signed in on, like Windows or Android, on this PC. Nothing is sent anywhere |
 | Server Activity | Saves how many messages people write in your servers on this PC, not the text |
 | Server Growth | Saves the member count of your servers every day on this PC |
-| Session Notifier | Asks Discord for your signed-in devices every 20 minutes by default. Saves their session IDs and the device kinds, without places, on this PC |
+| Session Notifier | Asks Discord for your signed-in devices every 20 minutes by default and right away when Discord reports a new session, only for the account you have open. Saves their session IDs and the device kinds, without places, on this PC |
 | Shared By | Opens the link you click in your browser |
 | Shared Songs | Opens the link you click in your browser |
 | Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
@@ -152,7 +152,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
 | Unsent Typing Log | Saves who typed to you in DMs without sending, on this PC |
-| User Messages Pronouns | Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Turn off Look up pronouns to stop this |
+| User Messages Pronouns | Asks Discord for the profile of people whose messages you see, at most 40 an hour, to read their pronouns. Nothing is saved, it is forgotten when Discord closes. Turn off Look up pronouns to stop this |
 | Valid User | Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC |
 | Visibility Log | Saves when you were online, idle or invisible, on this PC |
 | Voice Activity | Saves who was in voice in your servers and for how long, on this PC |
@@ -161,4 +161,4 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Voice Timeline | Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left |
 | Wallet Lookalike Guard | Saves the first and last characters and a fingerprint of up to 500 wallet addresses you sent, on this PC. Nothing is sent anywhere |
 
-The other 262 plugins have no web access, so they can't contact any site other than Discord.
+The other 261 plugins have no web access, so they can't contact any site other than Discord.

@@ -124,9 +124,46 @@ fn fresh(delivered: bool, age: Duration) -> bool {
    age < if delivered { DELIVERED_TTL } else { WAITING_TTL }
 }
 
-fn account_of(store: *mut c_void) -> Option<u64> {
+const OWNER_KNOWN: Duration = Duration::from_secs(60);
+const OWNER_UNKNOWN: Duration = Duration::from_secs(5);
+const MOST_STORES: usize = 16;
+
+static OWNERS: Mutex<Vec<(usize, Option<u64>, Instant)>> = Mutex::new(Vec::new());
+
+fn still_valid(owner: Option<u64>, age: Duration) -> bool {
+   age < if owner.is_some() { OWNER_KNOWN } else { OWNER_UNKNOWN }
+}
+
+fn looked_up(store: *mut c_void) -> Option<u64> {
    let signed_in = crate::store::accounts(&crate::state()?.files_dir());
    crate::platform()?.store_owner(store, &signed_in)
+}
+
+fn account_of(store: *mut c_void) -> Option<u64> {
+   let known = OWNERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(held, owner, at)| *held == store.addr() && still_valid(*owner, at.elapsed()))
+      .map(|&(_, owner, _)| owner);
+   if let Some(owner) = known {
+      return owner;
+   }
+   let owner = looked_up(store);
+   let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
+   owners.retain(|(held, ..)| *held != store.addr());
+   if owners.len() >= MOST_STORES {
+      owners.clear();
+   }
+   owners.push((store.addr(), owner, Instant::now()));
+   owner
+}
+
+fn on_screen(store: *mut c_void) -> bool {
+   let Some(front) = crate::platform().and_then(|platform| platform.session_account()) else {
+      return true;
+   };
+   meant_for(Some(front), account_of(store))
 }
 
 fn meant_for(only: Option<u64>, account: Option<u64>) -> bool {
@@ -728,6 +765,9 @@ unsafe fn run_detour(
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
 
    let owners = gateway.owners(id);
+   if (owners != 0 || crate::wasm::imports::may_keep(name)) && !on_screen(store) {
+      return call(event);
+   }
    let (true, Some(state), false) = (owners != 0, STATE.get(), IN_JS.get()) else {
       if crate::wasm::imports::may_keep(name)
          && let Some(data) = data()
@@ -830,7 +870,29 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
 
 #[cfg(test)]
 mod account_tests {
-   use super::meant_for;
+   use std::time::Duration;
+
+   use super::{
+      meant_for,
+      still_valid,
+   };
+
+   #[test]
+   fn plugins_hear_only_the_account_on_screen() {
+      let front = Some(11);
+      assert!(meant_for(front, Some(11)));
+      assert!(!meant_for(front, Some(22)));
+      assert!(meant_for(front, None));
+      assert!(meant_for(None, Some(22)));
+   }
+
+   #[test]
+   fn a_known_store_owner_is_kept_longer_than_an_unknown_one() {
+      assert!(still_valid(Some(11), Duration::from_secs(59)));
+      assert!(!still_valid(Some(11), Duration::from_secs(60)));
+      assert!(still_valid(None, Duration::from_secs(4)));
+      assert!(!still_valid(None, Duration::from_secs(5)));
+   }
 
    #[test]
    fn a_change_for_one_account_skips_the_others() {

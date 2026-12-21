@@ -238,6 +238,16 @@ interface ui {
 
    resource gif-action;
 
+   record picked-emoji {
+      id: snowflake,
+      name: string,
+      animated: bool,
+   }
+
+   resource emoji-action;
+
+   resource sticker-action;
+
    record completion {
       name: string,
       insert: string,
@@ -282,6 +292,8 @@ interface ui {
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
    add-role-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   add-emoji-action: func(tag: u32, row: choice) -> result<emoji-action, ui-error>;
+   add-sticker-action: func(tag: u32, row: choice) -> result<sticker-action, ui-error>;
    add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    add-profile-section: func(tag: u32, title: string, priority: s32) -> result<decorator, ui-error>;
@@ -317,6 +329,18 @@ interface gif-handler {
    use ui.{picked-gif};
 
    on-gif-action: async func(tag: u32, gif: picked-gif);
+}
+
+interface emoji-handler {
+   use ui.{picked-emoji};
+
+   on-emoji-action: async func(tag: u32, emoji: picked-emoji);
+}
+
+interface sticker-handler {
+   use entities.{sticker-item};
+
+   on-sticker-action: async func(tag: u32, sticker: sticker-item);
 }
 
 interface ui-handler {

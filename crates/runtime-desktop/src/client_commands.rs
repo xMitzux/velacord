@@ -219,7 +219,7 @@ pub fn user_in(arc: usize) -> Option<u64> {
       .find(|&user| holds_user(arc, user))
 }
 
-fn holds_user(arc: usize, user: u64) -> bool {
+pub fn holds_user(arc: usize, user: u64) -> bool {
    !credentials_in(arc, user).is_empty()
 }
 
@@ -241,7 +241,7 @@ pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
       .collect()
 }
 
-fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
+pub fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
    let Some(client) = phoenix_hook::x86::read_memory(arc, SESSION_SPAN) else {
       return Vec::new();
    };
@@ -282,6 +282,11 @@ fn shared_string(inner: usize) -> Option<Vec<u8>> {
 }
 
 fn main_client(kept: &[usize]) -> Option<usize> {
+   if let Some(user) = crate::front_account::user()
+      && let Some(&arc) = kept.iter().find(|&&arc| holds_user(arc, user))
+   {
+      return Some(arc);
+   }
    let main = phoenix_runtime::store::main_account(&phoenix_runtime::state()?.files_dir())?;
    let cached = MAIN
       .lock()

@@ -399,18 +399,32 @@ enum Outcome {
    Declined(Vec<Permission>),
 }
 
-fn allowed(plugin: &str, adds: &[Permission]) -> bool {
+fn plugin_note(name: &str) -> Option<String> {
+   let listed = match catalog() {
+      Catalog::Loaded(listed) => listed,
+      _ => load_catalog().ok()?,
+   };
+   listed
+      .into_iter()
+      .find(|entry| entry.name == name)?
+      .warning
+      .filter(|note| !note.is_empty())
+}
+
+fn allowed(name: &str, adds: &[Permission]) -> bool {
    let Some(platform) = crate::platform() else {
       return false;
    };
+   let plugin = crate::display::display_name(name);
    let reach = adds
       .iter()
-      .map(|permission| format!("{} ({})", permission.label(), permission.summary()))
+      .map(|permission| format!("- {}: {}", permission.label(), permission.summary()))
       .collect::<Vec<_>>()
-      .join(", ");
+      .join("\n");
+   let why = plugin_note(name).map_or_else(String::new, |note| format!("\n\nWhat it does: {note}"));
    let message = format!(
-      "The update for {plugin} also asks for {reach}. Allow it only if you trust {plugin}, or it \
-       keeps running the copy you have."
+      "The update for {plugin} also asks for:\n{reach}{why}\n\nAllow it only if you trust \
+       {plugin}. If you pick Not Now, it keeps running the copy you have."
    );
    let picked = platform.choose(
       Some(&format!("Allow {plugin}'s update?")),

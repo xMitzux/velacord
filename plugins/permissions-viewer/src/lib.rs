@@ -37,6 +37,8 @@ use velacord::plugin::{
       Component,
       Decorator,
       MessageAction,
+      MenuAction,
+      MenuTarget,
       Mounted,
       Node,
       Piece,
@@ -46,6 +48,7 @@ use velacord::plugin::{
       Stack,
       Text,
       TextStyle,
+      add_menu_action,
       add_message_action,
       add_profile_section,
       copy,
@@ -60,6 +63,7 @@ enum Hook {
    Page,
    Copy,
    Section,
+   Channel,
 }
 
 const EVERYONE: &str = "@everyone";
@@ -148,6 +152,7 @@ struct Role {
    name:        String,
    position:    u32,
    permissions: u64,
+   color:       u32,
 }
 
 #[derive(Default)]
@@ -276,14 +281,7 @@ fn unix_days(year: i64, month: i64, day: i64) -> Option<i64> {
    Some(julian - 2_440_588)
 }
 
-fn compute(
-   guild_id: u64,
-   user_id: u64,
-   guild: &Value,
-   member: &Value,
-   overwrites: Option<&[Value]>,
-   now_ms: u64,
-) -> Permissions {
+fn roles_of(guild: &Value) -> Vec<Role> {
    let list = match guild.get("roles") {
       Some(value) if value.kind() == velacord::plugin::json::Kind::Array => value.items(),
       Some(value) if value.kind() == velacord::plugin::json::Kind::Object => {
@@ -295,7 +293,7 @@ fn compute(
       },
       _ => Vec::new(),
    };
-   let all_roles: Vec<Role> = list
+   list
       .iter()
       .filter_map(|item| {
          let id = big(&item.get("id")?);
@@ -308,14 +306,30 @@ fn compute(
             .get("position")
             .and_then(|value| value.unsigned())
             .unwrap_or(0) as u32;
+         let color = item
+            .get("color")
+            .and_then(|value| value.unsigned())
+            .unwrap_or(0) as u32;
          Some(Role {
             id,
             name,
             position,
             permissions,
+            color,
          })
       })
-      .collect();
+      .collect()
+}
+
+fn compute(
+   guild_id: u64,
+   user_id: u64,
+   guild: &Value,
+   member: &Value,
+   overwrites: Option<&[Value]>,
+   now_ms: u64,
+) -> Permissions {
+   let all_roles = roles_of(guild);
 
    let everyone = all_roles.iter().find(|role| role.id == guild_id).cloned();
 
@@ -494,11 +508,13 @@ fn timeout(granted: &mut Granted) {
       .retain(|bit, _| granted.value & (1 << bit) != 0);
 }
 
+#[derive(Default)]
 struct Section {
-   title:  String,
-   text:   String,
-   accent: Option<u32>,
-   chips:  bool,
+   title:   String,
+   text:    String,
+   accent:  Option<u32>,
+   chips:   bool,
+   pill:    Option<u32>,
 }
 
 fn grouped(prefix: &str, granted: &Granted) -> Vec<Section> {
@@ -520,6 +536,7 @@ fn grouped(prefix: &str, granted: &Granted) -> Vec<Section> {
             text:   lines.join("\n"),
             accent: Some(GREEN),
             chips:  false,
+         ..Default::default()
          });
       }
    }
@@ -529,6 +546,7 @@ fn grouped(prefix: &str, granted: &Granted) -> Vec<Section> {
          text:   "No permissions".to_owned(),
          accent: None,
          chips:  false,
+         ..Default::default()
       });
    }
    sections
@@ -551,6 +569,7 @@ fn build_sections(
          .join(" · "),
       accent: Some(VIOLET),
       chips:  true,
+         ..Default::default()
    });
    if let Some(all) = &permissions.all {
       sections.push(Section {
@@ -558,6 +577,7 @@ fn build_sections(
          text:   format!("{all}, has every permission"),
          accent: Some(GOLD),
          chips:  false,
+         ..Default::default()
       });
    } else {
       sections.extend(grouped("Server", &permissions.server));
@@ -574,6 +594,7 @@ fn build_sections(
                text:   denied.join("\n"),
                accent: Some(RED),
                chips:  false,
+         ..Default::default()
             });
          }
       }
@@ -583,6 +604,7 @@ fn build_sections(
             text:   "Timed out, so only View Channels and Read Message History apply.".to_owned(),
             accent: Some(RED),
             chips:  false,
+         ..Default::default()
          });
       }
    }
@@ -617,6 +639,7 @@ const SUMMARY_LIMIT: usize = 256;
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
+   static MENU: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
@@ -646,7 +669,40 @@ fn node(component: &Component) -> Result<Node, String> {
    Node::create(u32::from(Hook::Section), component).map_err(|err| err.name().to_owned())
 }
 
+fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, String> {
+   Node::create(
+      u32::from(Hook::Section),
+      &Component::Text(Text {
+         value: value.to_owned(),
+         style,
+         color,
+      }),
+   )
+   .map_err(|err| err.name().to_owned())
+}
+
+fn overwrite_card(section: &Section, pill: u32) -> Result<Node, String> {
+   let card = Node::create_card(u32::from(Hook::Section), &Card {
+      title:  None,
+      accent: None,
+   })
+   .or_else(|_| node(&Component::Column(stack(Space::Sm, Align::Stretch))))?;
+   card.insert(&colored(&section.title, TextStyle::Heading, Some(pill))?, None);
+   for line in section.text.lines() {
+      let style = if line.starts_with("Allowed (") || line.starts_with("Denied (") {
+         TextStyle::Label
+      } else {
+         TextStyle::Body
+      };
+      card.insert(&colored(line, style, None)?, None);
+   }
+   Ok(card)
+}
+
 fn section_card(section: &Section) -> Result<Node, String> {
+   if let Some(pill) = section.pill {
+      return overwrite_card(section, pill);
+   }
    let title = (!section.title.is_empty()).then(|| section.title.clone());
    let card = Node::create_card(u32::from(Hook::Section), &Card {
       title:  title.clone(),
@@ -751,7 +807,14 @@ async fn cached_author(message_id: u64) -> Option<Author> {
    })
 }
 
-async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, String> {
+struct Rules {
+   guild_id:   u64,
+   channel:    Channel,
+   guild:      Value,
+   overwrites: Vec<Value>,
+}
+
+async fn rules(channel_id: u64) -> Result<Rules, String> {
    let rows = sql(
       "SELECT k, CAST(v AS TEXT) AS v FROM channels WHERE k LIKE ? LIMIT 1".to_owned(),
       vec![format!("%:{}", pad(channel_id))],
@@ -764,7 +827,7 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    }
    let channel_raw = parse_cell_text(&rows, "v").unwrap_or_default();
    let parsed = Channel::parse(&channel_raw).ok_or("channel is not JSON")?;
-   let channel_value = Channel {
+   let channel = Channel {
       parent_id: parsed.parent_id.filter(|parent| *parent != 0),
       ..parsed
    };
@@ -772,14 +835,9 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
    let guild = row_value("guilds", &pad(guild_id))
       .await?
       .ok_or("Discord hasn't loaded this server yet. Open it once and try again.")?;
-   let member = row_value("members", &format!("{}:{}", pad(guild_id), pad(user_id)))
-      .await?
-      .ok_or(
-         "Discord hasn't loaded this member yet. Open the member list or their profile first.",
-      )?;
 
-   let parent = match channel_value.parent_id {
-      Some(parent) if THREADS.contains(&channel_value.r#type.unwrap_or(0)) => {
+   let parent = match channel.parent_id {
+      Some(parent) if THREADS.contains(&channel.r#type.unwrap_or(0)) => {
          row_value("channels", &format!("{}:{}", pad(guild_id), pad(parent))).await?
       },
       _ => None,
@@ -791,17 +849,33 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       .map(|value| value.items())
       .unwrap_or_default();
 
-   let permissions = compute(
+   Ok(Rules {
       guild_id,
+      channel,
+      guild,
+      overwrites,
+   })
+}
+
+async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, String> {
+   let rules = rules(channel_id).await?;
+   let member = row_value("members", &format!("{}:{}", pad(rules.guild_id), pad(user_id)))
+      .await?
+      .ok_or(
+         "Discord hasn't loaded this member yet. Open the member list or their profile first.",
+      )?;
+
+   let permissions = compute(
+      rules.guild_id,
       user_id,
-      &guild,
+      &rules.guild,
       &member,
-      Some(&overwrites),
+      Some(&rules.overwrites),
       now_ms,
    );
 
    Ok(Loaded {
-      channel: channel_value,
+      channel: rules.channel,
       member,
       permissions,
    })
@@ -849,13 +923,142 @@ fn profile_text(permissions: &Permissions) -> String {
    }
 }
 
+async fn username(user_id: u64) -> Option<String> {
+   let rows = sql(
+      "SELECT json_extract(CAST(v AS TEXT), '$.username') AS u FROM users WHERE k = ? LIMIT 1"
+         .to_owned(),
+      vec![pad(user_id)],
+   )
+   .await
+   .ok()?;
+   parse_cell_text(&rows, "u").filter(|name| !name.is_empty())
+}
+
+fn overwrite_lines(allow: u64, deny: u64) -> Vec<String> {
+   let names = |mask: u64, mark: &str| {
+      GROUPS
+         .iter()
+         .flat_map(|(_, perms)| perms.iter())
+         .filter(|(bit, _)| mask & (1 << bit) != 0)
+         .map(|(_, name)| format!("{mark} {name}"))
+         .collect::<Vec<_>>()
+   };
+   let allowed = names(allow, "✅");
+   let denied = names(deny & !allow, "❌");
+   let mut lines = Vec::new();
+   if !allowed.is_empty() {
+      lines.push(format!("Allowed ({})", allowed.len()));
+      lines.extend(allowed);
+   }
+   if !denied.is_empty() {
+      lines.push(format!("Denied ({})", denied.len()));
+      lines.extend(denied);
+   }
+   lines
+}
+
+async fn overwrite_sections(rules: &Rules) -> Vec<Section> {
+   let roles = roles_of(&rules.guild);
+   let mut role_overwrites = Vec::new();
+   let mut member_overwrites = Vec::new();
+   for overwrite in &rules.overwrites {
+      let id = big_optional(overwrite.get("id"));
+      let allow = big_optional(overwrite.get("allow"));
+      let deny = big_optional(overwrite.get("deny"));
+      match overwrite.get("type").and_then(|ty| ty.unsigned()) {
+         Some(0) => role_overwrites.push((roles.iter().find(|role| role.id == id), allow, deny)),
+         Some(1) => member_overwrites.push((id, allow, deny)),
+         _ => {},
+      }
+   }
+   role_overwrites.sort_by_key(|(role, ..)| std::cmp::Reverse(role.map(|role| role.position)));
+
+   let mut sections = Vec::new();
+   for (role, allow, deny) in role_overwrites {
+      sections.push(overwrite_section(
+         role.map_or_else(|| "Unknown Role".to_owned(), |role| role.name.clone()),
+         role.map(|role| role.color).filter(|color| *color != 0).unwrap_or(VIOLET),
+         allow,
+         deny,
+      ));
+   }
+   for (user_id, allow, deny) in member_overwrites {
+      sections.push(overwrite_section(
+         username(user_id).await.unwrap_or_else(|| "Unknown User".to_owned()),
+         BLUE,
+         allow,
+         deny,
+      ));
+   }
+   sections
+}
+
+fn overwrite_section(title: String, pill: u32, allow: u64, deny: u64) -> Section {
+   let lines = overwrite_lines(allow, deny);
+   Section {
+      title,
+      text: if lines.is_empty() {
+         "No permissions".to_owned()
+      } else {
+         lines.join("\n")
+      },
+      pill: Some(pill),
+      ..Default::default()
+   }
+}
+
+async fn show_channel(channel_id: u64) {
+   let (title, sections) = match rules(channel_id).await {
+      Ok(rules) => {
+         let name = rules.channel.name.as_deref().unwrap_or("channel");
+         let title = format!("Permissions · #{name}");
+         let sections = overwrite_sections(&rules).await;
+         if sections.is_empty() {
+            (title, vec![Section {
+               title:  String::new(),
+               text:   "No permissions to display".to_owned(),
+               accent: Some(BLUE),
+               chips:  false,
+         ..Default::default()
+            }])
+         } else {
+            (title, sections)
+         }
+      },
+      Err(reason) => {
+         let friendly = reason.starts_with(|first: char| first.is_ascii_uppercase()) && reason.ends_with('.');
+         if !friendly {
+            write(Level::Warn, &format!("permissions-viewer: {reason}"));
+         }
+         ("Permissions".to_owned(), vec![Section {
+            title:  "Not available".to_owned(),
+            text:   if friendly {
+               reason
+            } else {
+               "Couldn't read the permissions for this channel. Try again in a moment.".to_owned()
+            },
+            accent: Some(BLUE),
+            chips:  false,
+         ..Default::default()
+         }])
+      },
+   };
+   if let Err(err) = open(&title, &sections) {
+      write(
+         Level::Warn,
+         &format!("permissions-viewer: open page failed: {err}"),
+      );
+      toast("Couldn't open the permissions");
+   }
+}
+
 struct PermissionsViewer;
 
 #[velacord_sdk::plugin(
    grants: [gateway],
    tags: Hook,
-   description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.1.2",
+   description: "Shows someone's roles and permissions on a server and in a channel, and what a channel allows or denies for each role and member",
+   version: "1.2.0",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {
@@ -872,6 +1075,21 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
+      match add_menu_action(u32::from(Hook::Channel), MenuTarget::Channel, &MenuAction {
+         row:         Choice {
+            label:  "View Permissions".to_owned(),
+            icon:   Some(Icon::Mana("PaperLock".to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: false,
+         children:    vec![],
+      }) {
+         Ok(menu) => MENU.set(Some(menu)),
+         Err(err) => {
+            write(Level::Info, &format!("permissions-viewer: no channel menu row: {}", err.name()));
+         },
+      }
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
       SECTION.set(Some(section));
@@ -965,6 +1183,7 @@ impl Plugin for PermissionsViewer {
                },
                accent: Some(BLUE),
                chips:  false,
+         ..Default::default()
             }];
             if let Err(err) = open(&title, &sections) {
                write(
@@ -975,6 +1194,10 @@ impl Plugin for PermissionsViewer {
             }
          },
       }
+   }
+
+   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      show_channel(id).await;
    }
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {

@@ -183,7 +183,7 @@ struct Options {
       key = "renderOwnMessages",
       title = "Include your own messages",
       description = "Also render fake emojis, stickers, and GIFs in your own messages",
-      default = false
+      default = true
    )]
    render_own_messages:  bool,
    #[setting(
@@ -430,7 +430,7 @@ impl Patterns {
          emoji_link:   Pattern::parse(&cdn_links("emojis", "png|jpe?g|webp|gif"), links)?,
          sticker_link: Pattern::parse(&cdn_links("stickers", "png|webp|gif|apng|json"), links)?,
          asset:        Pattern::parse(
-            r"/(emojis|stickers)/(\d{15,22})\.(\w+)",
+            r"/(?:emojis|stickers)/(\d{15,22})\.(\w+)",
             PatternFlags::IGNORE_CASE,
          )?,
          gif_link:     Pattern::parse(r"\[([^\]\n]*)\]\((https?://[^\s)<>]+)\)", global)?,
@@ -1091,6 +1091,9 @@ fn apply_user(account: &Account) {
    let Some(user) = account.id else {
       return;
    };
+   if current_user().is_some_and(|front| front != user) {
+      return;
+   }
    let switched = STATE.with_borrow_mut(|state| {
       let switched = state.user.is_some_and(|previous| previous != user);
       let real_premium = state
@@ -1670,10 +1673,19 @@ struct Fakenitro;
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
    warning: "Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers you send go out as links, and a sticker you pick is sent as a message by the plugin. Your chosen theme is saved on this PC",
-   version: "0.7.9",
+   version: "0.7.11",
    author: "Velacord", enabled: false
 )]
 impl Plugin for Fakenitro {
+   async fn account_switched(user: u64) {
+      STATE.with_borrow_mut(|state| {
+         if state.user != Some(user) {
+            state.premium = None;
+         }
+      });
+      fetch_me(true).await;
+   }
+
    async fn init() -> Result<(), String> {
       let all = || {
          Filter {

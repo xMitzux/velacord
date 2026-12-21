@@ -179,6 +179,8 @@ pub struct Guest {
    table:    ResourceTable,
    holds:    BTreeMap<String, imports::Held>,
    gif_handler:   bool,
+   emoji_handler: bool,
+   sticker_handler: bool,
    voice_handler: bool,
    blocking: bool,
    burst:    Duration,
@@ -217,6 +219,8 @@ pub struct Exports {
    invocations:   Option<handlers::invocations_handler::Guest>,
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
+   emoji:         Option<handlers::emoji_handler::Guest>,
+   sticker:       Option<handlers::sticker_handler::Guest>,
    voice:         Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
    stopping:      Option<handlers::stopping_handler::Guest>,
@@ -257,6 +261,8 @@ impl Exports {
          invocations:   optional!(invocations_handler),
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
+         emoji:         optional!(emoji_handler),
+         sticker:       optional!(sticker_handler),
          voice:         optional!(voice_join_handler),
          account:       optional!(account_handler),
          stopping:      optional!(stopping_handler),
@@ -703,6 +709,8 @@ impl Host {
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
          gif_handler:   false,
+         emoji_handler: false,
+         sticker_handler: false,
          voice_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
@@ -733,6 +741,8 @@ impl Host {
             return;
          }
          store.data_mut().gif_handler = instance.gif.is_some();
+         store.data_mut().emoji_handler = instance.emoji.is_some();
+         store.data_mut().sticker_handler = instance.sticker.is_some();
          store.data_mut().voice_handler = instance.voice.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {

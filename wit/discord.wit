@@ -83,7 +83,17 @@ interface discord-write {
       body: option<string>,
    }
 
+   record upload-request {
+      path: string,
+      fields: list<tuple<string, string>>,
+      file-field: string,
+      file-name: string,
+      file-type: string,
+      file: list<u8>,
+   }
+
    send: async func(request: write) -> result<response, request-error>;
+   upload: async func(request: upload-request) -> result<response, request-error>;
    command: async func(name: string, args: string) -> result<string, string>;
    authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;

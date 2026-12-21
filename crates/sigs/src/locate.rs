@@ -50,6 +50,8 @@ pub mod installed_build;
 #[cfg(desktop_locators)]
 pub mod gif_menu;
 #[cfg(desktop_locators)]
+pub mod emoji_menu;
+#[cfg(desktop_locators)]
 pub mod go_live;
 #[cfg(desktop_locators)]
 pub mod resend;
@@ -117,6 +119,8 @@ pub mod sticker;
 pub mod svg;
 #[cfg(desktop_locators)]
 pub mod stream;
+#[cfg(desktop_locators)]
+pub mod front_account;
 #[cfg(desktop_locators)]
 pub mod user_link;
 #[cfg(desktop_locators)]
@@ -839,9 +843,33 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "sticker queue",
+      families: DESKTOP,
+      run:      |ix| sticker::sticker_queue(ix).and_then(|func| hookable(ix, func)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sticker gates",
       families: DESKTOP,
       run:      |ix| sticker::locked_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "sticker picker close",
+      families: DESKTOP,
+      run:      |ix| sticker::picker_close(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "sticker lock badges",
+      families: DESKTOP,
+      run:      |ix| sticker::lock_badges(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "sticker picker upsells",
+      families: DESKTOP,
+      run:      |ix| sticker::picker_upsells(ix).map(|patches| format!("{patches:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1669,6 +1697,19 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "front session",
+      families: DESKTOP,
+      run:      |ix| {
+         let panel = user_panel::user_panels(ix, modal::div_id(ix)?)?;
+         let found = front_account::front_session(ix, panel.render, panel.args)?;
+         Ok(format!(
+            "accessor {:#x} (window field {:#x}, args {} and {}), reads {:?}",
+            found.accessor, found.field, found.window, found.app, found.reads
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "user panel slot",
       families: DESKTOP,
       run:      |ix| {
@@ -1909,6 +1950,52 @@ pub const LOCATORS: &[Locator] = &[
             return Ok("x86-64 only".to_owned());
          }
          let found = gif_menu::gif_menu(ix)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "emoji menu",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = emoji_menu::emoji_menu(ix, &gif_menu::gif_menu(ix)?)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "emoji picker menu",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let item = menu::message_context_menu(ix)?.layout.size;
+         let items = menu::target_menus(ix, item)?
+            .guild?
+            .items
+            .ok_or("the server menu has no item rows")?;
+         let picker = emoji_menu::picker_menu(ix, items.new, items.size)?;
+         hookable(ix, picker.rows)?;
+         hookable(ix, picker.emoji_picked)?;
+         hookable(ix, picker.sticker_picked)?;
+         Ok(format!("{picker:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "emoji shape",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = emoji_menu::emoji_shape(ix)?;
          hookable(ix, found.build)?;
          Ok(format!("{found:x?}"))
       },

@@ -2,6 +2,26 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 30
+
+### Updates
+- **When a plugin update asks for more:** the window now shows the plugin's name instead of its file name, lists each new permission on its own line and says what the plugin does with it, taken from its note in the catalog.
+
+### Two accounts
+- **The account on screen:** with two accounts signed in, plugins kept making their Discord requests as the account Discord first started with, even after you switched. They now use the account you have open.
+- **Only its messages:** plugins also heard messages and other events of the account in the background. They now only hear the account on screen.
+- Both work on Windows and Linux. On Mac plugins still use the account Discord started with.
+
+### Plugins
+- **Fake Nitro:** stickers you can't use without Nitro stayed locked in Discord's sticker picker. Click any sticker and it is sent right away, then the picker closes. The locks, the Nitro banner and the colored background of locked packs are gone. On Mac the picker still looks and acts like before. Fake emojis sometimes showed up as GIFs instead of emojis, they now show as emojis. The plugin itself stays off until you turn it on. Inside it, "Include your own messages" is now on unless you turned it off, so your own messages show fake emojis and stickers as real ones too.
+- **Expression Manager:** use the message menu to clone an emoji or sticker into one of your servers, under its name or one you pick. On Windows you can also right-click it in the emoji or sticker picker. Only servers where you're allowed to add emojis or stickers are listed. The emoji or sticker is downloaded from Discord and uploaded only to the server you pick.
+- **Message Vault:** with Message Logger on, deleted messages never reached the vault. Every plugin now hears about a deleted message, so both keep it.
+- **Session Notifier:** a new login could show up hours late. It now shows after about 5 seconds, with when that device was last active. For that it now also listens for Discord's note that a new login happened, and then asks Discord for your device list right away, besides the usual check every 20 minutes. After the update it asks you once whether it may do that.
+- **Join Then DM Alert:** it could warn about people you had already talked to. Before it warns you, it now asks Discord for the message before the new one in that chat. If there is one, it stays quiet. After the update it asks you once whether it may read messages from Discord for that.
+- **Permissions Viewer:** right-clicking a channel no longer showed View Permissions. It's back, and each role now has a plain gray card that lists what it's allowed first and what it's denied below.
+- **No Reply Mention:** where Velacord can't change the reply bar, it showed @ON even though replies never ping there. It now tells you once.
+- **Get Past Voice Blocks:** could be installed on Mac and Linux, where it does nothing. It is now offered on Windows only.
+
 ## Beta, Update 29
 
 ### New plugin

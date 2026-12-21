@@ -99,18 +99,20 @@ pub enum StoreError {
 }
 
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+   let front = match crate::platform().map(|platform| platform.front_account()) {
+      Some(crate::account::FrontAccount::User(id)) => Some(id),
+      _ => None,
+   };
+   database_of(files, front)
+}
+
+fn database_of(files: &Path, front: Option<u64>) -> Result<PathBuf, StoreError> {
    let dir = files.join("store");
-   if let Some(path) = main_account(files)
-      .map(|id| dir.join(id).join("cache.sqlite"))
-      .filter(|path| path.is_file())
-   {
+   let cache = |id: &str| Some(dir.join(id).join("cache.sqlite")).filter(|path| path.is_file());
+   if let Some(path) = front.and_then(|id| cache(&id.to_string())) {
       return Ok(path);
    }
-   if let Some(crate::account::FrontAccount::User(id)) =
-      crate::platform().map(|platform| platform.front_account())
-      && let path = dir.join(id.to_string()).join("cache.sqlite")
-      && path.is_file()
-   {
+   if let Some(path) = main_account(files).and_then(|id| cache(&id)) {
       return Ok(path);
    }
    fs::read_dir(&dir)
@@ -327,6 +329,27 @@ mod tests {
          prefs(unusable);
          assert_eq!(database(&files).unwrap(), newest);
       }
+      fs::remove_dir_all(&files).unwrap();
+   }
+
+   #[test]
+   fn the_account_on_screen_beats_the_main_account() {
+      let files = std::env::temp_dir().join(format!("phoenix-store-front-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&files);
+      for id in ["1", "2"] {
+         let dir = files.join("store").join(id);
+         fs::create_dir_all(&dir).unwrap();
+         fs::File::create(dir.join("cache.sqlite")).unwrap();
+      }
+      fs::write(
+         files.join("device_prefs.json"),
+         r#"{"desktop.main_account":"2"}"#,
+      )
+      .unwrap();
+      let of = |id: &str| files.join("store").join(id).join("cache.sqlite");
+      assert_eq!(database_of(&files, Some(1)).unwrap(), of("1"));
+      assert_eq!(database_of(&files, None).unwrap(), of("2"));
+      assert_eq!(database_of(&files, Some(3)).unwrap(), of("2"));
       fs::remove_dir_all(&files).unwrap();
    }
 }

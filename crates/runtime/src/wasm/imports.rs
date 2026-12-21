@@ -1031,6 +1031,8 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
    let mut accepted = None::<String>;
    let mut vouched = Vouched::default();
    let mut edited = false;
+   let mut dropped = false;
+   let removal = matches!(name, "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK");
    for (session, tag) in hooks {
       let Some(session) = session.upgrade() else {
          continue;
@@ -1057,10 +1059,19 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
          verdict
       });
       lease.end();
-      if matches!(verdict, Some(Verdict::Drop)) {
-         return Rewritten::Dropped;
-      }
       let mut doc = lock(&current);
+      if dropped || matches!(verdict, Some(Verdict::Drop)) {
+         if !removal {
+            return Rewritten::Dropped;
+         }
+         dropped = true;
+         if doc.changed
+            && let Ok(tree) = serde_json::from_str(accepted.as_deref().unwrap_or(json))
+         {
+            doc.parsed = tree;
+         }
+         continue;
+      }
       if !doc.changed {
          continue;
       }
@@ -1086,6 +1097,9 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
          return Rewritten::Replaced(text, None);
       };
       doc.parsed = tree;
+   }
+   if dropped {
+      return Rewritten::Dropped;
    }
    let parsed = Some(Parsed(Arc::clone(&current)));
    match accepted {
@@ -1538,18 +1552,75 @@ async fn api(
    path: String,
    body: Option<String>,
 ) -> Result<discord::Response, discord::RequestError> {
+   let headers = body
+      .is_some()
+      .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
+      .into_iter()
+      .collect();
+   api_bytes(plugin, method, path, headers, body.map_or_default(String::into_bytes)).await
+}
+
+fn header_safe(text: &str) -> bool {
+   !text.contains(['"', '\r', '\n'])
+}
+
+fn multipart(request: &discord_write::UploadRequest) -> Option<(String, Vec<u8>)> {
+   let mut named = request
+      .fields
+      .iter()
+      .map(|(name, _)| name.as_str())
+      .chain([
+         request.file_field.as_str(),
+         request.file_name.as_str(),
+         request.file_type.as_str(),
+      ]);
+   if !named.all(header_safe) {
+      return None;
+   }
+   let clashes = |boundary: &str| {
+      let marker = boundary.as_bytes();
+      request.file.windows(marker.len()).any(|window| window == marker)
+         || request.fields.iter().any(|(_, value)| value.contains(boundary))
+   };
+   let boundary = (0u32..)
+      .map(|attempt| format!("velacord-upload-{attempt:08x}"))
+      .find(|boundary| !clashes(boundary))?;
+   let mut body = Vec::with_capacity(request.file.len() + 512);
+   for (name, value) in &request.fields {
+      body.extend_from_slice(
+         format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+         )
+         .as_bytes(),
+      );
+   }
+   body.extend_from_slice(
+      format!(
+         "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n\
+          Content-Type: {}\r\n\r\n",
+         request.file_field, request.file_name, request.file_type
+      )
+      .as_bytes(),
+   );
+   body.extend_from_slice(&request.file);
+   body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+   Some((format!("multipart/form-data; boundary={boundary}"), body))
+}
+
+async fn api_bytes(
+   plugin: &Arc<Shared>,
+   method: &'static str,
+   path: String,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<discord::Response, discord::RequestError> {
    if !path.starts_with('/') {
       return Err(discord::RequestError::BadPath);
    }
    let sent = off_thread(plugin, move || {
       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
-      let headers = body
-         .is_some()
-         .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
-         .into_iter()
-         .collect();
       platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+         .discord(method, &path, headers, body)
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1622,6 +1693,15 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          discord_write::WriteMethod::Delete => "DELETE",
       };
       api(&owner(accessor), method, request.path, request.body).await
+   }
+
+   async fn upload(
+      accessor: &Accessor<T, Self>,
+      request: discord_write::UploadRequest,
+   ) -> Result<discord::Response, discord::RequestError> {
+      let (content_type, body) = multipart(&request).ok_or(discord::RequestError::BadPath)?;
+      let headers = vec![("Content-Type".to_owned(), content_type)];
+      api_bytes(&owner(accessor), "POST", request.path, headers, body).await
    }
 
    async fn command(
@@ -2944,6 +3024,22 @@ impl ui::Host for Guest {
       row: ui::Choice,
    ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
       self.add_gif_action(tag, row)
+   }
+
+   fn add_emoji_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::EmojiAction>, ui::UiError> {
+      self.add_emoji_action(tag, row)
+   }
+
+   fn add_sticker_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::StickerAction>, ui::UiError> {
+      self.add_sticker_action(tag, row)
    }
 
    fn add_completions(

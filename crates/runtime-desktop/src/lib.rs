@@ -27,6 +27,7 @@ mod call_idle;
 mod channel_gate;
 mod channels;
 mod client_commands;
+mod front_account;
 mod commands;
 mod completions;
 mod composer;
@@ -47,6 +48,7 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+mod emoji_menu;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
@@ -195,7 +197,9 @@ use phoenix_runtime::{
    WasmAction,
    WasmCompletions,
    WasmDecorator,
+   WasmEmojiAction,
    WasmGifAction,
+   WasmStickerAction,
    WasmTab,
    account::FrontAccount,
    lists::{
@@ -475,6 +479,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    critical("modal", modal);
    feature("context_menu", || context_menu::install(&image, &ix));
    feature("gif_menu", || gif_menu::install(&image, &ix));
+   feature("emoji_menu", || emoji_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
@@ -828,6 +833,10 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          return FrontAccount::NotReady;
       };
+      if let Some(id) = front_account::user() {
+         return FrontAccount::User(id);
+      }
+      front_account::note_fallback();
       let files = state.files_dir();
       if let Some(id) = phoenix_runtime::store::main_account(&files).and_then(|id| id.parse().ok())
       {
@@ -840,6 +849,10 @@ impl Platform for Desktop {
       last_front(&state.home, None)
          .filter(|id| files.join("store").join(id.to_string()).join("cache.sqlite").is_file())
          .map_or(FrontAccount::Untracked, FrontAccount::User)
+   }
+
+   fn session_account(&self) -> Option<u64> {
+      front_account::user()
    }
 
    fn mount_button(
@@ -2055,6 +2068,22 @@ impl Platform for Desktop {
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
       gif_menu::removed(action.id);
+   }
+
+   fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), UiRefusal> {
+      emoji_menu::added(action)
+   }
+
+   fn emoji_action_removed(&self, action: &WasmEmojiAction) {
+      emoji_menu::removed(action.id);
+   }
+
+   fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), UiRefusal> {
+      emoji_menu::sticker_added(action)
+   }
+
+   fn sticker_action_removed(&self, action: &WasmStickerAction) {
+      emoji_menu::sticker_removed(action.id);
    }
 
    fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {

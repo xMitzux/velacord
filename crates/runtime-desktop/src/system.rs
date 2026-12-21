@@ -104,6 +104,7 @@ mod windows {
       fn SetForegroundWindow(hwnd: isize) -> i32;
       fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
       fn GetLastInputInfo(info: *mut LastInput) -> i32;
+      fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
    }
 
    #[repr(C)]
@@ -218,6 +219,20 @@ mod windows {
          .max_by_key(|&hwnd| area(hwnd))?;
       WINDOW.store(hwnd, Ordering::Release);
       size(hwnd)
+   }
+
+   pub fn press_escape() -> bool {
+      const WM_KEYDOWN: u32 = 0x100;
+      const WM_KEYUP: u32 = 0x101;
+      const VK_ESCAPE: usize = 0x1B;
+      const DOWN: isize = 0x0001_0001;
+      const UP: isize = 0xC001_0001;
+      let Some(hwnd) = main_window() else {
+         return false;
+      };
+      let down = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, DOWN) };
+      let up = unsafe { PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, UP) };
+      down != 0 && up != 0
    }
 
    pub fn bring_to_front() {
@@ -482,6 +497,7 @@ pub use windows::{
    keep_restore_clicks,
    main_window,
    memory_use,
+   press_escape,
    running_programs,
    trim_memory,
    window_focused,
@@ -490,6 +506,11 @@ pub use windows::{
 
 #[cfg(not(windows))]
 pub const fn bring_to_front() {}
+
+#[cfg(not(windows))]
+pub const fn press_escape() -> bool {
+   false
+}
 
 #[cfg(not(windows))]
 pub const fn window_minimized() -> Option<bool> {

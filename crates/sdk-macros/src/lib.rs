@@ -446,6 +446,42 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "emoji-handler",
+         grant:   None,
+         methods: &["emoji_action"],
+         items:   quote! {
+            async fn emoji_action(_tag: Tag, _emoji: #imports::ui::PickedEmoji) {}
+         },
+         forward: quote! {
+            impl #handlers::emoji_handler::Guest for VelacordExports {
+               async fn on_emoji_action(tag: u32, emoji: #imports::ui::PickedEmoji) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::emoji_action(tag, emoji).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "sticker-handler",
+         grant:   None,
+         methods: &["sticker_action"],
+         items:   quote! {
+            async fn sticker_action(_tag: Tag, _sticker: #imports::entities::StickerItem) {}
+         },
+         forward: quote! {
+            impl #handlers::sticker_handler::Guest for VelacordExports {
+               async fn on_sticker_action(tag: u32, sticker: #imports::entities::StickerItem) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::sticker_action(tag, sticker).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "voice-join-handler",
          grant:   None,
          methods: &["voice_join_requested"],
