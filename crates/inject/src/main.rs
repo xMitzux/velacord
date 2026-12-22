@@ -6,6 +6,7 @@
 #[cfg(windows)] mod http;
 #[cfg(any(windows, test))] mod loaders;
 #[cfg(windows)] mod shortcuts;
+#[cfg(windows)] mod signing;
 #[cfg(any(windows, test))] mod version_info;
 
 #[cfg(windows)]
@@ -1064,11 +1065,25 @@ mod windows {
       let check_time = if dll.is_file() { QUICK_CHECK_TIME } else { CHECK_TIME };
       let updated = site().and_then(|root| {
          let site = channel.base(&root);
-         let manifest = crate::http::text(&format!("{site}/version.json"), check_time)?;
+         let mut manifest = signed_manifest(&site, &crate::signing::KEYS, check_time);
+         if manifest.is_err() && !dll.is_file() {
+            thread::sleep(Duration::from_secs(2));
+            manifest = signed_manifest(&site, &crate::signing::KEYS, check_time);
+         }
+         let manifest = manifest?;
+         if dll.is_file()
+            && !switching
+            && loader_version(&manifest)
+               .is_some_and(|listed| crate::loaders::older_release(listed, installed.trim()))
+         {
+            println!("keeping {}, the site lists an older release", installed.trim());
+            return Ok(true);
+         }
          if auto
             && !self_updated
-            && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
-            && self_update(&site, &launcher, expected).unwrap_or(false)
+            && let Some(crc) = listed_crc(&manifest, LAUNCHER_ASSET)
+            && let Some(sha) = crate::loaders::listed_sha(&manifest, LAUNCHER_ASSET)
+            && self_update(&site, &launcher, Expected { crc, sha }).unwrap_or(false)
          {
             return Ok(false);
          }
@@ -1077,10 +1092,15 @@ mod windows {
             .as_deref()
             .and_then(|build| crate::loaders::mapped(&manifest, build, PLATFORM));
          let source = if let Some(old) = mapped {
+            let file = format!("loaders/{}/{LOADER_ASSET}", old.release);
             Source {
-               url:     format!("{root}/loaders/{}/{LOADER_ASSET}", old.release),
-               version: old.version,
-               crc:     old.crc,
+               url:      format!("{root}/{file}"),
+               version:  old.version,
+               expected: Expected {
+                  crc: old.crc,
+                  sha: crate::loaders::listed_sha(&manifest, &file)
+                     .context("version.json lists no SHA-256 for the older loader")?,
+               },
             }
          } else {
             let version = loader_version(&manifest).context("version.json has no loader")?;
@@ -1096,8 +1116,12 @@ mod windows {
             Source {
                url: format!("{site}/plugins/{LOADER_ASSET}"),
                version,
-               crc: listed_crc(&manifest, LOADER_ASSET)
-                  .context("version.json lists no CRC-32 for the loader")?,
+               expected: Expected {
+                  crc: listed_crc(&manifest, LOADER_ASSET)
+                     .context("version.json lists no CRC-32 for the loader")?,
+                  sha: crate::loaders::listed_sha(&manifest, LOADER_ASSET)
+                     .context("version.json lists no SHA-256 for the loader")?,
+               },
             }
          };
          update(&source, home, &dll).map(|()| true)
@@ -1115,6 +1139,27 @@ mod windows {
       }
    }
 
+   fn signed_manifest(
+      site: &str,
+      keys: &[[u8; 32]],
+      limit: Duration,
+   ) -> misstep::Result<String> {
+      let get = |file: &str| crate::http::text(&format!("{site}/{file}"), limit);
+      let (manifest, signature) = thread::scope(|scope| {
+         let signature = scope.spawn(|| get("version.sig"));
+         (get("version.json"), signature.join())
+      });
+      let manifest = manifest?;
+      let Ok(signature) = signature else {
+         misstep::bail!("fetching version.sig failed");
+      };
+      if let Err(err) = crate::signing::signed_by(keys, manifest.as_bytes(), signature?.as_bytes())
+      {
+         misstep::bail!("{err}");
+      }
+      Ok(manifest)
+   }
+
    fn waiting_for(site: &str, build: Option<&str>, check_time: Duration) -> Option<String> {
       let build = build?;
       let pins = crate::http::text(&format!("{site}/discord.json"), check_time).ok()?;
@@ -1127,8 +1172,8 @@ mod windows {
       fs::read(dll).is_ok_and(|bytes| bytes.windows(MARK.len()).any(|window| window == MARK))
    }
 
-   fn self_update(site: &str, launcher: &Path, expected: u32) -> misstep::Result<bool> {
-      if crc32fast::hash(&fs::read(launcher)?) == expected {
+   fn self_update(site: &str, launcher: &Path, expected: Expected<'_>) -> misstep::Result<bool> {
+      if expected.matches(&fs::read(launcher)?) {
          return Ok(false);
       }
       let fresh = launcher.with_file_name(format!("velacord.exe.{}.new", std::process::id()));
@@ -1154,8 +1199,8 @@ mod windows {
       Ok(true)
    }
 
-   fn is_launcher(bytes: &[u8], expected: u32) -> bool {
-      bytes.starts_with(b"MZ") && crc32fast::hash(bytes) == expected
+   fn is_launcher(bytes: &[u8], expected: Expected<'_>) -> bool {
+      bytes.starts_with(b"MZ") && expected.matches(bytes)
    }
 
    fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
@@ -1208,10 +1253,35 @@ mod windows {
          .is_some_and(|(a, b)| a == b)
    }
 
+   #[derive(Clone, Copy)]
+   struct Expected<'a> {
+      crc: u32,
+      sha: &'a str,
+   }
+
+   impl Expected<'_> {
+      fn matches(self, bytes: &[u8]) -> bool {
+         crc32fast::hash(bytes) == self.crc && sha256(bytes).eq_ignore_ascii_case(self.sha)
+      }
+   }
+
+   fn sha256(bytes: &[u8]) -> String {
+      use std::fmt::Write as _;
+
+      use sha2::Digest as _;
+
+      sha2::Sha256::digest(bytes)
+         .iter()
+         .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+         })
+   }
+
    struct Source<'a> {
-      url:     String,
-      version: &'a str,
-      crc:     u32,
+      url:      String,
+      version:  &'a str,
+      expected: Expected<'a>,
    }
 
    fn update(source: &Source<'_>, home: &Path, dll: &Path) -> misstep::Result<()> {
@@ -1220,7 +1290,7 @@ mod windows {
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          return Ok(());
       }
-      let expected = source.crc;
+      let expected = source.expected;
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       let attempts = if dll.is_file() { 1 } else { 3 };
       let url = &source.url;
@@ -1251,7 +1321,7 @@ mod windows {
       Ok(())
    }
 
-   fn is_loader(bytes: &[u8], expected: u32) -> bool {
+   fn is_loader(bytes: &[u8], expected: Expected<'_>) -> bool {
       is_launcher(bytes, expected)
          && bytes
             .windows(16)
@@ -1608,14 +1678,139 @@ mod windows {
          assert_eq!(super::describe(&bare), "no context");
       }
 
+      fn expected<'a>(bytes: &[u8], sha: &'a str) -> super::Expected<'a> {
+         super::Expected { crc: crc32fast::hash(bytes), sha }
+      }
+
       #[test]
       fn checks_a_downloaded_launcher() {
-         assert_eq!(crc32fast::hash(b"123456789"), 0xCBF4_3926);
+         assert_eq!(
+            super::sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+         );
          let exe = b"MZ\x90\0rest";
-         let crc = crc32fast::hash(exe);
-         assert!(super::is_launcher(exe, crc));
-         assert!(!super::is_launcher(exe, crc ^ 1));
-         assert!(!super::is_launcher(b"<html>", crc32fast::hash(b"<html>")));
+         let sha = super::sha256(exe);
+         assert!(super::is_launcher(exe, expected(exe, &sha)));
+         assert!(super::is_launcher(exe, expected(exe, &sha.to_uppercase())));
+         assert!(!super::is_launcher(exe, expected(b"MZ other", &sha)));
+         let page = b"<html>";
+         assert!(!super::is_launcher(page, expected(page, &super::sha256(page))));
+      }
+
+      #[test]
+      fn a_matching_checksum_is_not_enough() {
+         let real = b"MZ phoenix-version:1; real";
+         let fake = b"MZ phoenix-version:1; fake";
+         let sha = super::sha256(real);
+         assert!(super::is_loader(real, expected(real, &sha)));
+         assert!(!super::is_loader(fake, expected(fake, &sha)));
+         assert!(!super::is_launcher(fake, expected(fake, &sha)));
+      }
+
+      fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+         use std::io::{
+            Read as _,
+            Write as _,
+         };
+
+         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+         let site = format!("http://{}", server.local_addr().unwrap());
+         std::thread::spawn(move || {
+            for mut client in server.incoming().map_while(Result::ok) {
+               let mut request = Vec::new();
+               let mut chunk = [0; 1024];
+               while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                  match client.read(&mut chunk) {
+                     Ok(read @ 1..) => request.extend_from_slice(&chunk[..read]),
+                     _ => break,
+                  }
+               }
+               let request = String::from_utf8_lossy(&request).into_owned();
+               let path = request.split(' ').nth(1).unwrap_or_default();
+               let found = files.iter().find(|(name, _)| *name == path);
+               let (status, body) =
+                  found.map_or(("404 Not Found", &[][..]), |(_, body)| ("200 OK", body.as_slice()));
+               let _ = write!(
+                  client,
+                  "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                  body.len()
+               );
+               let _ = client.write_all(body);
+            }
+         });
+         site
+      }
+
+      const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+      fn signature(key: &ed25519_dalek::SigningKey, body: &[u8]) -> Vec<u8> {
+         use base64::Engine as _;
+         use ed25519_dalek::Signer as _;
+
+         let raw = key.sign(body).to_bytes();
+         let mut text = base64::engine::general_purpose::STANDARD.encode(raw);
+         text.push('\n');
+         text.into_bytes()
+      }
+
+      #[test]
+      fn takes_only_a_signed_manifest() {
+         const BODY: &[u8] = b"{\"loader\": \"2026.12.22.0125-2170f9890\"}\n";
+         let ours = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+         let theirs = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+         let keys = [ours.verifying_key().to_bytes(); 2];
+         let fetch = |files| super::signed_manifest(&serve(files), &keys, LIMIT);
+         let good = signature(&ours, BODY);
+
+         let manifest = fetch(vec![("/version.json", BODY.to_vec()), ("/version.sig", good.clone())]);
+         assert_eq!(manifest.unwrap().as_bytes(), BODY);
+
+         let changed = String::from_utf8(BODY.to_vec()).unwrap().replace("0125", "0126");
+         for (name, files) in [
+            ("changed", vec![("/version.json", changed.into_bytes()), ("/version.sig", good.clone())]),
+            ("foreign", vec![
+               ("/version.json", BODY.to_vec()),
+               ("/version.sig", signature(&theirs, BODY)),
+            ]),
+            ("empty", vec![("/version.json", BODY.to_vec()), ("/version.sig", Vec::new())]),
+            ("missing", vec![("/version.json", BODY.to_vec())]),
+            ("no manifest", vec![("/version.sig", good)]),
+         ] {
+            assert!(fetch(files).is_err(), "{name}");
+         }
+         assert!(super::signed_manifest("http://127.0.0.1:1", &keys, LIMIT).is_err());
+      }
+
+      #[test]
+      fn installs_only_the_listed_loader() {
+         let home = std::env::temp_dir().join(format!("velacord-loader-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&home);
+         std::fs::create_dir_all(&home).unwrap();
+         let dll = home.join("phoenix.dll");
+         std::fs::write(&dll, "installed").unwrap();
+         std::fs::write(home.join("version.txt"), "1").unwrap();
+         let real = b"MZ phoenix-version:2; real".to_vec();
+         let fake = b"MZ phoenix-version:2; fake".to_vec();
+         let sha = super::sha256(&real);
+         let install = |served: &[u8]| {
+            let site = serve(vec![("/plugins/phoenix.dll", served.to_vec())]);
+            let source = super::Source {
+               url:      format!("{site}/plugins/phoenix.dll"),
+               version:  "2",
+               expected: expected(served, &sha),
+            };
+            super::update(&source, &home, &dll)
+         };
+
+         assert!(install(&fake).is_err());
+         assert_eq!(std::fs::read_to_string(&dll).unwrap(), "installed");
+         assert_eq!(std::fs::read_to_string(home.join("version.txt")).unwrap(), "1");
+         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 2);
+
+         install(&real).unwrap();
+         assert_eq!(std::fs::read(&dll).unwrap(), real);
+         assert_eq!(std::fs::read_to_string(home.join("version.txt")).unwrap(), "2");
+         std::fs::remove_dir_all(&home).unwrap();
       }
 
       #[test]

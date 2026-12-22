@@ -29,25 +29,17 @@ use crate::{
       Permission,
       Permissions,
    },
+   signing::{
+      KEYS,
+      signed_by,
+   },
 };
+
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 pub const SITE: &str = "https://velacord.dev/";
 pub const ASSETS: &str = "https://assets.velacord.dev/";
 pub const RELEASES: &str = "https://github.com/xMitzux/velacord-releases/releases/latest/download/";
 pub const DISCORD_BUILDS: &str = "https://update.velacord.dev/discord.json";
-
-const SIGNING_KEYS: [[u8; 32]; 2] = [
-   [
-      0x13, 0x2A, 0x8F, 0x81, 0x65, 0xB5, 0x35, 0x6A, 0x1D, 0x75, 0x01, 0xB9, 0x8C, 0x84, 0xAD,
-      0x22, 0xD1, 0x76, 0x1A, 0xAB, 0x9A, 0x00, 0x4E, 0xC7, 0x3D, 0xDE, 0xC3, 0xF9, 0x71, 0xDC,
-      0x9D, 0xFB,
-   ],
-   [
-      0x5C, 0xC3, 0xC6, 0x68, 0xC7, 0xDB, 0x34, 0xA6, 0xFE, 0x02, 0x36, 0x23, 0xD2, 0xC7, 0xBB,
-      0xF8, 0x21, 0xB5, 0x5E, 0x05, 0x3B, 0x57, 0x9D, 0x00, 0x43, 0x72, 0x5E, 0xFF, 0x75, 0xBA,
-      0xA3, 0x2E,
-   ],
-];
 
 static HASHES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
@@ -305,7 +297,7 @@ impl Site {
          crate::fetch::get(&format!("{base}version.json")).map_err(|err| err.to_string())?;
       let signature = crate::fetch::get(&format!("{base}version.sig"))
          .map_err(|err| format!("version.sig: {err}"))?;
-      signed_by(&SIGNING_KEYS, &body, &signature)?;
+      signed_by(&KEYS, &body, &signature)?;
       let site: Self =
          serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
       HASHES
@@ -769,29 +761,6 @@ fn check_sha(asset: &str, bytes: &[u8]) -> Result<(), String> {
       Some(listed) if listed.eq_ignore_ascii_case(&actual) => Ok(()),
       Some(_) => Err(format!("SHA-256 mismatch for {asset}")),
       None => Err(format!("{asset} is not listed in the signed version.json")),
-   }
-}
-
-fn signed_by(keys: &[[u8; 32]], body: &[u8], signature: &[u8]) -> Result<(), String> {
-   use base64::Engine as _;
-   let text = std::str::from_utf8(signature)
-      .map_err(|_| "version.sig is not text".to_owned())?
-      .trim();
-   let raw = base64::engine::general_purpose::STANDARD
-      .decode(text)
-      .map_err(|_| "version.sig is not base64".to_owned())?;
-   let raw: [u8; 64] = raw
-      .try_into()
-      .map_err(|_| "version.sig has the wrong length".to_owned())?;
-   let signature = ed25519_dalek::Signature::from_bytes(&raw);
-   let trusted = keys.iter().any(|key| {
-      ed25519_dalek::VerifyingKey::from_bytes(key)
-         .is_ok_and(|key| key.verify_strict(body, &signature).is_ok())
-   });
-   if trusted {
-      Ok(())
-   } else {
-      Err("version.json is not signed by Velacord".to_owned())
    }
 }
 
@@ -1713,7 +1682,7 @@ mod tests {
 
    #[test]
    fn accepts_release_signatures() {
-      assert!(signed_by(&[SIGNING_KEYS[0], NODE_KEY], NODE_BODY, NODE_SIG).is_ok());
+      assert!(signed_by(&[KEYS[0], NODE_KEY], NODE_BODY, NODE_SIG).is_ok());
    }
 
    #[test]
@@ -1721,7 +1690,7 @@ mod tests {
       let mut changed = NODE_BODY.to_vec();
       changed[11] = b'x';
       assert!(signed_by(&[NODE_KEY], &changed, NODE_SIG).is_err());
-      assert!(signed_by(&SIGNING_KEYS, NODE_BODY, NODE_SIG).is_err());
+      assert!(signed_by(&KEYS, NODE_BODY, NODE_SIG).is_err());
       assert!(signed_by(&[NODE_KEY], NODE_BODY, b"").is_err());
       assert!(signed_by(&[NODE_KEY], NODE_BODY, b"not base64!").is_err());
       assert!(signed_by(&[NODE_KEY], NODE_BODY, b"AAAA").is_err());
@@ -1734,7 +1703,7 @@ mod tests {
       };
       let body = fs::read(site.join("version.json")).unwrap();
       let signature = fs::read(site.join("version.sig")).unwrap();
-      signed_by(&SIGNING_KEYS, &body, &signature).unwrap();
+      signed_by(&KEYS, &body, &signature).unwrap();
       let parsed = serde_json::from_slice::<Site>(&body).unwrap();
       for (name, hash) in &parsed.sha256 {
          let file = site.join("plugins").join(name);
@@ -1749,7 +1718,7 @@ mod tests {
       let mut changed = body.clone();
       let at = changed.len() / 2;
       changed[at] ^= 1;
-      assert!(signed_by(&SIGNING_KEYS, &changed, &signature).is_err());
+      assert!(signed_by(&KEYS, &changed, &signature).is_err());
    }
 
    #[test]

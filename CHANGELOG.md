@@ -2,6 +2,18 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 33
+
+### Security
+- **Windows launcher:** it now checks that the update list is signed by us and that every file it downloads matches that list. Before, it only compared a checksum from the same website, so someone who took over the website could have sent you a changed file. We know of no case where that happened. If a check fails, nothing is installed and Discord starts with the version you have.
+- **Windows launcher:** it no longer goes back to an older release when the website lists one.
+
+### Plugins
+- **Message Logger:** you can clear the logs of a single chat. Right-click the channel, or the person for a DM, go to "Message logger" and click "Clear logs in this channel" or "Clear logs in your DM". Other chats keep their logs, and what Message Vault saved stays too.
+- **Markdown Tables:** when you edited your own message with a table, everyone got the drawn table instead of the one you wrote. Now your table is sent the way you wrote it, with your changes.
+- **Blur NSFW:** when you edited your own message with a covered link, the spoiler marks around it were sent along, so everyone saw them. They now stay in your Discord.
+- **Secret Leak Guard:** when it held back a reply and you pressed Enter again, the message went out as a normal message. It is a reply again now. The same goes for every plugin that holds back a message. Files you attached are not sent on the second try, so attach them again.
+
 ## Beta, Update 32
 
 ### Start

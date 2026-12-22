@@ -64,6 +64,8 @@ mod plugin_platform;
 pub mod remote;
 pub mod repos;
 pub mod seal;
+#[path = "../../inject/src/signing.rs"]
+mod signing;
 pub mod store;
 pub mod traffic;
 pub mod update;

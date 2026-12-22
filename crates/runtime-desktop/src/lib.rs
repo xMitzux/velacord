@@ -72,6 +72,7 @@ mod web_font;
 mod gpui_theme;
 mod headers;
 mod health;
+mod held_send;
 mod holds;
 mod image_metadata;
 mod icons;

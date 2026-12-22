@@ -2817,15 +2817,17 @@ pub fn intercept_send_body(
          Outcome::Nothing => return RequestAction::Drop,
          Outcome::Send(text) => text,
       };
+      let restored = crate::held_send::restore(channel_id, &original, &mut payload);
       let value = match ctx {
          Some(ctx) => intercept_text(ctx, channel_id, value),
          None => Some(value),
       };
       let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
       else {
+         crate::held_send::remember(channel_id, &original, &payload);
          return RequestAction::Drop;
       };
-      if value == original {
+      if value == original && !restored {
          return RequestAction::Pass;
       }
       if let Some(obj) = payload.as_object_mut() {

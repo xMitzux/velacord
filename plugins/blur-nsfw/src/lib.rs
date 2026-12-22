@@ -1,9 +1,15 @@
 use std::{
    cell::RefCell,
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
 };
 
-use exports::velacord::plugin::rewrite_handler;
+use exports::velacord::plugin::{
+   discord_write_handler::RequestVerdict,
+   rewrite_handler,
+};
 use velacord::plugin::{
    discord::{
       Interceptor,
@@ -11,7 +17,10 @@ use velacord::plugin::{
       Request,
       Route,
    },
-   discord_write::intercept_responses,
+   discord_write::{
+      intercept_requests,
+      intercept_responses,
+   },
    entities::{
       Attachment,
       AttachmentFlags,
@@ -83,6 +92,7 @@ enum Hook {
    ChannelPinsGet,
    Search,
    MessagePatch,
+   Edited,
 }
 
 thread_local! {
@@ -92,15 +102,15 @@ thread_local! {
 }
 
 struct State {
-   nsfw:    HashSet<u64>,
-   self_id: Option<u64>,
+   nsfw:      HashSet<u64>,
+   concealed: HashMap<u64, Vec<String>>,
 }
 
 impl State {
    fn new() -> State {
       State {
-         nsfw:    HashSet::new(),
-         self_id: None,
+         nsfw:      HashSet::new(),
+         concealed: HashMap::new(),
       }
    }
 
@@ -228,29 +238,50 @@ fn spoiler_attachment(attachment: &Attachment) -> bool {
    attachment.set_flags(flags | AttachmentFlags::IS_SPOILER).is_ok()
 }
 
+fn concealed_link(url: &str) -> String {
+   format!("|| {url} ||")
+}
+
 fn spoiler_link(message: &Message, url: &str) -> bool {
    let Some(content) = message.content() else {
       return false;
    };
-   if url.is_empty() || !content.contains(url) || content.contains(&format!("|| {url} ||")) {
+   let concealed = concealed_link(url);
+   if url.is_empty() || !content.contains(url) || content.contains(&concealed) {
       return false;
    }
-   let new = content
-      .split(url)
-      .collect::<Vec<_>>()
-      .join(&format!("|| {url} ||"));
-   message.set_content(&new).is_ok()
+   message.set_content(&content.replace(url, &concealed)).is_ok()
+}
+
+fn is_mine(message: &Message) -> bool {
+   let author = message.author().and_then(|author| author.id());
+   author.is_some() && author == current_user()
+}
+
+fn remember(message: &Message, links: Vec<String>) {
+   let (Some(id), Some(_)) = (message.id(), message.content()) else {
+      return;
+   };
+   let mine = is_mine(message);
+   STATE.with_borrow_mut(|state| {
+      if links.is_empty() {
+         state.concealed.remove(&id);
+      } else if mine || state.concealed.contains_key(&id) {
+         state.concealed.insert(id, links);
+      }
+   });
+}
+
+fn revealed(body: &str, links: &[String]) -> Option<String> {
+   let shown = links
+      .iter()
+      .fold(body.to_owned(), |text, url| text.replace(&concealed_link(url), url));
+   (shown != body).then_some(shown)
 }
 
 fn conceal(message: &Message) -> bool {
-   if Options::load().ignore_own_messages {
-      let self_id = STATE.with_borrow(|state| state.self_id);
-      if let Some(self_id) = self_id
-         && let Some(author) = message.author()
-         && author.id() == Some(self_id)
-      {
-         return false;
-      }
+   if Options::load().ignore_own_messages && is_mine(message) {
+      return false;
    }
    let mut changed = false;
    for attachment in message.attachments() {
@@ -289,11 +320,14 @@ fn conceal(message: &Message) -> bool {
          embed_links.push(embed_url);
       }
    }
+   let mut concealed = Vec::new();
    for embed_url in embed_links {
       if spoiler_link(message, &embed_url) {
          changed = true;
+         concealed.push(embed_url);
       }
    }
+   remember(message, concealed);
    for snapshot in message.snapshots() {
       if conceal(&snapshot) {
          changed = true;
@@ -345,7 +379,7 @@ struct BlurNsfw;
 #[velacord_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Blurs all images, videos and GIFs in NSFW channels until clicked, not only what Discord flags as sensitive",
-   version: "0.3.1",
+   version: "0.3.2",
    author: "Velacord",
    enabled: false,
    tags: Hook,
@@ -353,10 +387,6 @@ struct BlurNsfw;
 )]
 impl Plugin for BlurNsfw {
    async fn init() -> Result<(), String> {
-      STATE.with_borrow_mut(|state| {
-         state.self_id = current_user();
-      });
-
       let all = Filter {
          channel: None,
          guild:   None,
@@ -390,6 +420,10 @@ impl Plugin for BlurNsfw {
             endpoint: Api::Search.into(),
          }),
          intercept_responses(Hook::MessagePatch.into(), &Route {
+            method:   Some(Method::Patch),
+            endpoint: Api::Message.into(),
+         }),
+         intercept_requests(Hook::Edited.into(), &Route {
             method:   Some(Method::Patch),
             endpoint: Api::Message.into(),
          }),
@@ -432,6 +466,14 @@ impl Plugin for BlurNsfw {
          },
          _ => {},
       }
+   }
+
+   fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
+      let shown = STATE.with_borrow(|state| {
+         let links = state.concealed.get(&request.message?)?;
+         revealed(&body.text()?, links)
+      });
+      shown.map_or(RequestVerdict::Keep, RequestVerdict::Replace)
    }
 
    async fn discord_rewrite_response(

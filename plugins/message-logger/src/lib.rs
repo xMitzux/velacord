@@ -7,6 +7,7 @@ use std::{
       RefCell,
    },
    collections::{
+      BTreeSet,
       HashMap,
       HashSet,
    },
@@ -195,12 +196,15 @@ enum Hook {
    UserMenu,
    ChannelMenu,
    GuildMenu,
+   Channels,
+   Dms,
 }
 
 const RED: u32 = 0xFFF23F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
+const CACHE_WAIT_MS: u64 = 2_000;
 const SAVED: &str = "history:";
 const SAVED_LIMIT: usize = 512;
 const SAVED_CHARS: usize = 1_000_000;
@@ -1037,7 +1041,53 @@ fn clear_saved() {
    }
 }
 
-async fn confirm_clear() -> bool {
+fn logged_channel_ids() -> BTreeSet<u64> {
+   STATE.with_borrow(|state| {
+      state
+         .seen
+         .values()
+         .filter(|entry| has_history(entry))
+         .filter_map(|entry| entry.channel)
+         .collect()
+   })
+}
+
+fn clear_channel_logs(channels: &BTreeSet<u64>) {
+   let logged_there = |channel: Option<u64>| channel.is_some_and(|channel| channels.contains(&channel));
+   let ids = STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| has_history(entry) && logged_there(entry.channel))
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>()
+   });
+   for id in ids {
+      forget(id);
+   }
+   save();
+   let current = STATE
+      .with_borrow(|state| state.account)
+      .map(|account| format!("{SAVED}{account}"));
+   for key in storage::keys() {
+      if !key.starts_with(SAVED) || current.as_ref() == Some(&key) {
+         continue;
+      }
+      let Some(mut rows) = storage::get(&key).and_then(|text| Vec::<SavedRow>::parse(&text)) else {
+         continue;
+      };
+      let before = rows.len();
+      rows.retain(|row| !logged_there(row.channel));
+      if rows.len() == before {
+         continue;
+      }
+      if let Err(err) = storage::set(&key, &rows.to_json()) {
+         write(Level::Warn, &format!("clearing a channel: {err}"));
+      }
+   }
+}
+
+async fn confirm(title: &str, body: &str) -> bool {
    let options = vec![
       Choice {
          label:  "Clear".to_owned(),
@@ -1050,23 +1100,17 @@ async fn confirm_clear() -> bool {
          danger: false,
       },
    ];
-   let picked = choose(
-      Some("Clear Message Logs?".to_owned()),
-      Some(
-         "Forgets every deleted message and edit history Message Logger kept, saved ones \
-          included"
-            .to_owned(),
-      ),
-      options,
-   )
-   .await;
-   if picked == Some(0) {
-      clear_saved();
-      toast("Message logs cleared");
-      true
-   } else {
-      false
+   choose(Some(title.to_owned()), Some(body.to_owned()), options).await == Some(0)
+}
+
+async fn confirm_clear() -> bool {
+   let body = "Forgets every deleted message and edit history Message Logger kept, saved ones included";
+   if !confirm("Clear Message Logs?", body).await {
+      return false;
    }
+   clear_saved();
+   toast("Message logs cleared");
+   true
 }
 
 fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
@@ -1181,7 +1225,7 @@ struct MessageLogger;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history, warns you about ghost pings and lists everything on a logs page",
-   version: "0.6.3",
+   version: "0.7.0",
    author: "Velacord",
    warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,
@@ -1206,6 +1250,7 @@ impl Plugin for MessageLogger {
          intercept(Hook::Delete.into(), Event::MessageDelete.name(), all)?,
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
+         subscribe(Hook::Channels.into(), Event::ChannelCreate.name(), all)?,
       ];
       let (history, deleted) = match decorate(Hook::History.into(), MARKUP, 1) {
          Ok(history) => {
@@ -1245,6 +1290,7 @@ impl Plugin for MessageLogger {
       define_settings();
       extras::start();
       read_account();
+      defer(Hook::Dms.into(), 0);
       Ok(())
    }
 
@@ -1457,9 +1503,14 @@ impl Plugin for MessageLogger {
       }
    }
 
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
-      if tag == Hook::Ready {
-         read_account();
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      match tag {
+         Hook::Ready => {
+            read_account();
+            defer(Hook::Dms.into(), CACHE_WAIT_MS);
+         },
+         Hook::Channels if payload.json().get("guild_id").is_none() => defer(Hook::Dms.into(), CACHE_WAIT_MS),
+         _ => {},
       }
    }
 
@@ -1653,6 +1704,10 @@ impl Plugin for MessageLogger {
          resolve_names(id).await;
          return;
       }
+      if tag == Hook::Dms {
+         extras::load_dms(id).await;
+         return;
+      }
       if tag == Hook::Fill {
          fill_deleted(id).await;
          return;
@@ -1745,11 +1800,11 @@ impl Plugin for MessageLogger {
 
    async fn menu_action(
       _tag: Hook,
-      _child: Option<u32>,
+      child: Option<u32>,
       target: velacord::plugin::ui::MenuTarget,
       id: u64,
    ) {
-      extras::menu_toggle(target, id);
+      extras::menu_action(child, target, id).await;
    }
 
    fn action_visible(tag: Hook, message: &Message) -> bool {

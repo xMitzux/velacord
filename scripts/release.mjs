@@ -64,12 +64,12 @@ if (places.discord !== checked.builds["windows-x86_64"]) fail(`the list of place
 const keyFile = options.key ?? (process.env.VELACORD_SIGNING_KEY && resolve(process.env.VELACORD_SIGNING_KEY));
 if (!keyFile || !existsSync(keyFile)) fail("no signing key, pass --key or set VELACORD_SIGNING_KEY");
 const signingKey = createPrivateKey(readFileSync(keyFile));
-const trusted = [...(readFileSync(join(repo, "crates/runtime/src/update.rs"), "utf8").match(/const SIGNING_KEYS[\s\S]*?\n\];/)?.[0] ?? "").matchAll(/\[\s*(0x[^\[\]]+)\]/g)]
+const trusted = [...(readFileSync(join(repo, "crates/inject/src/signing.rs"), "utf8").match(/const KEYS[\s\S]*?\n\];/)?.[0] ?? "").matchAll(/\[\s*(0x[^\[\]]+)\]/g)]
    .map((match) => Buffer.from(match[1].split(",").map((byte) => byte.trim()).filter(Boolean).map(Number)))
    .filter((key) => key.length === 32);
-if (!trusted.length) fail("no SIGNING_KEYS in crates/runtime/src/update.rs");
+if (!trusted.length) fail("no KEYS in crates/inject/src/signing.rs");
 const ownKey = createPublicKey(signingKey).export({ format: "der", type: "spki" }).subarray(-32);
-if (!trusted.some((key) => key.equals(ownKey))) fail(`${keyFile} is not one of the keys the runtime trusts`);
+if (!trusted.some((key) => key.equals(ownKey))) fail(`${keyFile} is not one of the keys Velacord trusts`);
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 const LIMIT = Number(readFileSync(join(repo, "crates/runtime/src/fetch.rs"), "utf8").match(/pub const LIMIT: usize = (\d+) << 20;/)?.[1]) * 2 ** 20;

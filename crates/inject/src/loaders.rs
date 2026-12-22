@@ -46,6 +46,16 @@ pub fn older(build: &str, pin: &str) -> bool {
    matches!((parts(build), parts(pin)), (Some(build), Some(pin)) if build < pin)
 }
 
+pub fn listed_sha<'a>(manifest: &'a str, file: &str) -> Option<&'a str> {
+   let listed = string_after(object_after(manifest, "\"sha256\"")?, &format!("\"{file}\""))?;
+   (listed.len() == 64 && listed.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(listed)
+}
+
+pub fn older_release(listed: &str, installed: &str) -> bool {
+   let date = |version: &str| parts(version.split('-').next()?).filter(|parts| parts.len() == 4);
+   matches!((date(listed), date(installed)), (Some(listed), Some(installed)) if listed < installed)
+}
+
 fn parts(version: &str) -> Option<Vec<u32>> {
    version.split('.').map(|part| part.parse().ok()).collect()
 }
@@ -111,6 +121,31 @@ fn object_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn reads_listed_hashes() {
+      let hash = "0a".repeat(32);
+      let manifest = format!(
+         r#"{{"loader_crcs": {{"a.dll": 1}}, "sha256": {{"a.dll": "{hash}", "short": "ab", "bad": "{}"}}}}"#,
+         "zz".repeat(32)
+      );
+      assert_eq!(listed_sha(&manifest, "a.dll"), Some(hash.as_str()));
+      assert_eq!(listed_sha(&manifest, "short"), None);
+      assert_eq!(listed_sha(&manifest, "bad"), None);
+      assert_eq!(listed_sha(&manifest, "b.dll"), None);
+      assert_eq!(listed_sha(r#"{"loader_crcs": {"a.dll": 1}}"#, "a.dll"), None);
+   }
+
+   #[test]
+   fn knows_an_older_release() {
+      assert!(older_release("2026.12.21.0209-dc814c163", "2026.12.22.0125-2170f9890"));
+      assert!(older_release("2026.12.22.0037-388857adc", "2026.12.22.0125-2170f9890"));
+      assert!(!older_release("2026.12.22.0125-2170f9890", "2026.12.22.0125-2170f9890"));
+      assert!(!older_release("2027.01.02.0900-abcdef0", "2026.12.22.0125-2170f9890"));
+      assert!(!older_release("2026.12.21.0209-dc814c163", ""));
+      assert!(!older_release("2026.12.21.0209-dc814c163", "dev"));
+      assert!(!older_release("dev", "2026.12.22.0125-2170f9890"));
+   }
 
    const MANIFEST: &str = r#"{
   "loader": "2026.12.09.1200-abcdef0",

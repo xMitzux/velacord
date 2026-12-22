@@ -1302,8 +1302,11 @@ dependencies = [
 name = "phoenix-inject"
 version = "1.17.0"
 dependencies = [
+ "base64",
  "crc32fast",
+ "ed25519-dalek",
  "misstep",
+ "sha2 0.11.3",
 ]
 
 [[package]]

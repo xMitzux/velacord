@@ -29,7 +29,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
-- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord, Velacord also checks that the update list is signed by us. The Windows launcher and the start scripts for macOS and Linux don't check the signature yet.
+- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks that the update list is signed by us. The start scripts for macOS and Linux don't check the signature yet.
 
 ## Download
 

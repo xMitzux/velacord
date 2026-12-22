@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "blur-nsfw"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "markdown-tables"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "velacord-sdk",
 ]
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "message-logger"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "velacord-sdk",
 ]

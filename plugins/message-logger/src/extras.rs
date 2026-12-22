@@ -18,6 +18,7 @@ use crate::velacord::plugin::{
       defer,
       local_offset,
       now,
+      sleep,
    },
    json::Value,
    log::{
@@ -62,9 +63,13 @@ use super::{
    Options,
    STATE,
    cell_text,
+   clear_channel_logs,
+   confirm,
    confirm_clear,
+   ensure_account,
    fill,
    last_at,
+   logged_channel_ids,
    redraw_all,
    rows,
 };
@@ -73,6 +78,9 @@ const GHOSTS_LIMIT: usize = 200;
 const SHOWN_LIMIT: usize = 100;
 const SNIPPET_CHARS: usize = 160;
 const IGNORED_PREFIX: &str = "menuIgnored:";
+const REGISTERED_CHILDREN: u32 = 1;
+const CLEAR_CHILD: u32 = REGISTERED_CHILDREN + 1;
+const DM_KEYS: &str = "00000000000000000000:%";
 const RED: u32 = 0xED_4245;
 const GOLD: u32 = 0xF6_C453;
 const BLUE: u32 = 0x5B_8DEF;
@@ -132,6 +140,7 @@ struct Ignored {
 struct Extras {
    ghosts:  VecDeque<Ghost>,
    ignored: Ignored,
+   dms:     HashMap<u64, u64>,
    menus:   Vec<Action>,
    command: Option<Command>,
    page:    Option<LogsPage>,
@@ -246,15 +255,88 @@ pub fn start() {
    });
 }
 
+pub async fn load_dms(wait: u64) {
+   sleep(u32::try_from(wait).unwrap_or(0)).await;
+   let query = "SELECT substr(k, 22), json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') FROM \
+                channels WHERE k LIKE ? AND json_extract(CAST(v AS TEXT), '$.type') = 1";
+   let found = rows(query.to_owned(), vec![DM_KEYS.to_owned()]).await;
+   let dms = found
+      .iter()
+      .filter_map(|row| {
+         let channel = cell_text(row.first())?.parse().ok()?;
+         let user = cell_text(row.get(1))?.parse().ok()?;
+         Some((channel, user))
+      })
+      .collect::<Vec<(u64, u64)>>();
+   EXTRAS.with_borrow_mut(|extras| extras.dms.extend(dms));
+}
+
+fn logged_channels(target: MenuTarget, id: u64) -> BTreeSet<u64> {
+   ensure_account();
+   let mut channels = logged_channel_ids();
+   EXTRAS.with_borrow(|extras| {
+      channels.extend(extras.ghosts.iter().filter_map(|ghost| ghost.channel));
+      channels.retain(|channel| {
+         match target {
+            MenuTarget::User => extras.dms.get(channel) == Some(&id),
+            MenuTarget::Channel => *channel == id,
+            MenuTarget::Guild => false,
+         }
+      });
+   });
+   channels
+}
+
+const fn place_name(target: MenuTarget) -> &'static str {
+   match target {
+      MenuTarget::User => "in your DM",
+      MenuTarget::Channel | MenuTarget::Guild => "in this channel",
+   }
+}
+
 pub fn menu_children(target: MenuTarget, id: u64) -> Vec<Choice> {
-   vec![Choice {
+   let mut children = vec![Choice {
       label:  child_label(target, is_ignored(target, id)).to_owned(),
       icon:   None,
       danger: false,
-   }]
+   }];
+   if !logged_channels(target, id).is_empty() {
+      children.push(Choice {
+         label:  format!("Clear logs {}", place_name(target)),
+         icon:   None,
+         danger: true,
+      });
+   }
+   children
 }
 
-pub fn menu_toggle(target: MenuTarget, id: u64) {
+pub async fn menu_action(child: Option<u32>, target: MenuTarget, id: u64) {
+   if child == Some(CLEAR_CHILD) {
+      clear_place(target, id).await;
+   } else {
+      menu_toggle(target, id);
+   }
+}
+
+async fn clear_place(target: MenuTarget, id: u64) {
+   let place = place_name(target);
+   let body = "Message Logger forgets every deleted message, edit history and ghost ping it kept there, saved ones \
+               included. Other chats keep their logs, and so do other plugins like Message Vault.";
+   if !confirm(&format!("Clear the logs {place}?"), body).await {
+      return;
+   }
+   let channels = logged_channels(target, id);
+   clear_channel_logs(&channels);
+   EXTRAS.with_borrow_mut(|extras| {
+      extras
+         .ghosts
+         .retain(|ghost| !ghost.channel.is_some_and(|channel| channels.contains(&channel)));
+   });
+   refresh_page().await;
+   toast(&format!("Logs {place} cleared. Deleted messages can take a few seconds to disappear"));
+}
+
+fn menu_toggle(target: MenuTarget, id: u64) {
    let now_ignored = EXTRAS.with_borrow_mut(|extras| {
       let list = list_mut(&mut extras.ignored, target);
       let ignored = if list.remove(&id) {

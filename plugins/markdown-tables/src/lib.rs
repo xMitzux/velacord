@@ -1,6 +1,14 @@
-use std::cell::RefCell;
+mod table;
 
-use exports::velacord::plugin::rewrite_handler::Verdict;
+use std::{
+   cell::RefCell,
+   collections::HashMap,
+};
+
+use exports::velacord::plugin::{
+   discord_write_handler::RequestVerdict,
+   rewrite_handler::Verdict,
+};
 use velacord::plugin::{
    discord::{
       Interceptor,
@@ -9,13 +17,17 @@ use velacord::plugin::{
       Response,
       Route,
    },
-   discord_write::intercept_responses,
+   discord_write::{
+      intercept_requests,
+      intercept_responses,
+   },
    entities::Body,
    gateway::{
       Filter,
       Payload,
       Subscription,
    },
+   host::current_user,
    json::{
       Kind,
       Value,
@@ -31,7 +43,11 @@ use velacord_sdk::{
    Event,
 };
 
-const FENCE: &str = "```";
+use crate::table::{
+   Pair,
+   render_tables,
+   undraw,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum Look {
@@ -57,13 +73,7 @@ enum Hook {
    Created,
    Updated,
    History,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Align {
-   Left,
-   Center,
-   Right,
+   Edited,
 }
 
 #[derive(Default)]
@@ -71,6 +81,7 @@ struct State {
    hooks:        Vec<Subscription>,
    interceptors: Vec<Interceptor>,
    look:         Option<Look>,
+   own:          HashMap<u64, Vec<Pair>>,
 }
 
 thread_local! {
@@ -81,147 +92,24 @@ fn look() -> Look {
    STATE.with_borrow_mut(|state| *state.look.get_or_insert_with(|| Options::load().look))
 }
 
-fn cells(line: &str) -> Vec<String> {
-   let trimmed = line.trim();
-   let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-   let inner = inner.strip_suffix('|').unwrap_or(inner);
-   let mut found = Vec::new();
-   let mut current = String::new();
-   let mut escaped = false;
-   for letter in inner.chars() {
-      if escaped {
-         current.push(letter);
-         escaped = false;
-      } else if letter == '\\' {
-         escaped = true;
-      } else if letter == '|' {
-         found.push(current.trim().to_owned());
-         current.clear();
-      } else {
-         current.push(letter);
-      }
-   }
-   found.push(current.trim().to_owned());
-   found
-}
-
-fn alignments(line: &str) -> Option<Vec<Align>> {
-   if !line.contains('|') && !line.trim_start().starts_with('-') {
-      return None;
-   }
-   let parts = cells(line);
-   if parts.is_empty() {
-      return None;
-   }
-   parts
-      .iter()
-      .map(|part| {
-         let dashes = part.trim_matches(':');
-         if dashes.len() < 3 || !dashes.chars().all(|letter| letter == '-') {
-            return None;
+fn draw_message(id: Option<u64>, author: Option<u64>, content: &str, look: Look) -> Option<String> {
+   let drawn = render_tables(content, look);
+   if let Some(id) = id {
+      let mine = author.is_some() && author == current_user();
+      STATE.with_borrow_mut(|state| {
+         if !mine && !state.own.contains_key(&id) {
+            return;
          }
-         Some(match (part.starts_with(':'), part.ends_with(':')) {
-            (true, true) => Align::Center,
-            (false, true) => Align::Right,
-            _ => Align::Left,
-         })
-      })
-      .collect()
-}
-
-fn width(text: &str) -> usize {
-   text.chars().count()
-}
-
-fn pad(text: &str, size: usize, align: Align) -> String {
-   let gap = size.saturating_sub(width(text));
-   let (before, after) = match align {
-      Align::Left => (0, gap),
-      Align::Right => (gap, 0),
-      Align::Center => (gap / 2, gap - gap / 2),
-   };
-   format!("{}{text}{}", " ".repeat(before), " ".repeat(after))
-}
-
-fn draw(header: &[String], aligns: &[Align], rows: &[Vec<String>], look: Look) -> String {
-   let columns = aligns.len();
-   let fit = |row: &[String]| {
-      (0..columns)
-         .map(|column| row.get(column).cloned().unwrap_or_default().replace('`', "'"))
-         .collect::<Vec<_>>()
-   };
-   let header = fit(header);
-   let rows = rows.iter().map(|row| fit(row)).collect::<Vec<_>>();
-   let sizes = (0..columns)
-      .map(|column| {
-         rows.iter()
-            .map(|row| width(&row[column]))
-            .chain([width(&header[column])])
-            .max()
-            .unwrap_or(0)
-            .max(1)
-      })
-      .collect::<Vec<_>>();
-   let (bar, rule, cross) = match look {
-      Look::Lines => ("│", "─", "┼"),
-      Look::Plain => ("|", "-", "+"),
-   };
-   let line = |row: &[String]| {
-      row.iter()
-         .enumerate()
-         .map(|(column, text)| pad(text, sizes[column], aligns[column]))
-         .collect::<Vec<_>>()
-         .join(&format!(" {bar} "))
-   };
-   let divider = sizes
-      .iter()
-      .map(|size| rule.repeat(*size))
-      .collect::<Vec<_>>()
-      .join(&format!("{rule}{cross}{rule}"));
-   let mut out = vec![FENCE.to_owned(), line(&header), divider];
-   out.extend(rows.iter().map(|row| line(row)));
-   out.push(FENCE.to_owned());
-   out.join("\n")
-}
-
-fn render_tables(content: &str, look: Look) -> Option<String> {
-   if !content.contains('|') || !content.contains("---") {
-      return None;
+         if let Some(drawn) = &drawn {
+            state.own.insert(id, drawn.pairs.clone());
+         } else if undraw(content, None).is_some() {
+            state.own.insert(id, Vec::new());
+         } else {
+            state.own.remove(&id);
+         }
+      });
    }
-   let lines = content.lines().collect::<Vec<_>>();
-   let mut out = Vec::with_capacity(lines.len());
-   let mut in_code = false;
-   let mut changed = false;
-   let mut at = 0;
-   while at < lines.len() {
-      let current = lines[at];
-      if current.trim_start().starts_with(FENCE) {
-         in_code = !in_code;
-         out.push(current.to_owned());
-         at += 1;
-         continue;
-      }
-      let table = (!in_code && current.contains('|'))
-         .then(|| lines.get(at + 1).and_then(|next| alignments(next)))
-         .flatten()
-         .filter(|aligns| cells(current).len() == aligns.len() && aligns.len() >= 2);
-      let Some(aligns) = table else {
-         out.push(current.to_owned());
-         at += 1;
-         continue;
-      };
-      let header = cells(current);
-      let mut rows = Vec::new();
-      let mut next = at + 2;
-      while let Some(row) = lines.get(next).filter(|row| row.contains('|') && !row.trim().is_empty()) {
-         rows.push(cells(row));
-         next += 1;
-      }
-      out.push(draw(&header, &aligns, &rows, look));
-      changed = true;
-      at = next;
-   }
-   changed.then(|| out.join("\n"))
+   drawn.map(|drawn| drawn.text)
 }
 
 fn json_text(text: &str) -> String {
@@ -246,7 +134,12 @@ fn rewrite_message(message: &Value, look: Look) -> bool {
    let Some(content) = message.get("content").and_then(|content| content.text()) else {
       return false;
    };
-   let Some(drawn) = render_tables(&content, look) else {
+   let id = message.get("id").and_then(|id| id.unsigned());
+   let author = message
+      .get("author")
+      .and_then(|author| author.get("id"))
+      .and_then(|id| id.unsigned());
+   let Some(drawn) = draw_message(id, author, &content, look) else {
       return false;
    };
    message.set("content", &json_text(&drawn))
@@ -259,7 +152,7 @@ struct MarkdownTables;
    settings: Options,
    tags: Hook,
    description: "Shows tables written with | and --- in messages as neat, lined up tables",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -276,10 +169,16 @@ impl Plugin for MarkdownTables {
          intercept(Hook::Updated.into(), Event::MessageUpdate.name(), all)
             .map_err(|_| "This Discord version doesn't let plugins change edited messages".to_owned())?,
       ];
-      let interceptors = vec![intercept_responses(Hook::History.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })];
+      let interceptors = vec![
+         intercept_responses(Hook::History.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: Api::Messages.into(),
+         }),
+         intercept_requests(Hook::Edited.into(), &Route {
+            method:   Some(Method::Patch),
+            endpoint: Api::Message.into(),
+         }),
+      ];
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.interceptors = interceptors;
@@ -291,10 +190,33 @@ impl Plugin for MarkdownTables {
       let Some(content) = payload.content() else {
          return Verdict::Keep;
       };
-      if let Some(drawn) = render_tables(&content, look()) {
+      let message = payload.message();
+      let id = message.as_ref().and_then(|message| message.id());
+      let author = message
+         .as_ref()
+         .and_then(|message| message.author())
+         .and_then(|author| author.id());
+      if let Some(drawn) = draw_message(id, author, &content, look()) {
          let _ = set_content(payload, &drawn);
       }
       Verdict::Keep
+   }
+
+   fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
+      let Some(json) = body.json() else {
+         return RequestVerdict::Keep;
+      };
+      let Some(content) = json.get("content").and_then(|content| content.text()) else {
+         return RequestVerdict::Keep;
+      };
+      let source = STATE.with_borrow(|state| {
+         let known = request.message.and_then(|id| state.own.get(&id));
+         undraw(&content, known.map(Vec::as_slice))
+      });
+      match source {
+         Some(source) if json.set("content", &json_text(&source)) => RequestVerdict::Replace(json.to_text()),
+         _ => RequestVerdict::Keep,
+      }
    }
 
    async fn discord_rewrite_response(
