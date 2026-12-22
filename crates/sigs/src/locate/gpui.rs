@@ -1021,7 +1021,7 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    crate::one("Zed::Window WndProc", &procs)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeyDown {
    pub tag:      u32,
    pub key:      usize,
@@ -1033,7 +1033,7 @@ pub struct KeyDown {
    pub held:     usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KeystrokeDispatch {
    pub dispatch:   usize,
    pub drop_event: usize,

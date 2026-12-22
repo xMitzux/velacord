@@ -182,6 +182,11 @@ use serde_json::{
 
 const FILE: &str = "locators.json";
 
+#[cfg(all(windows, x86_desktop))]
+const SHIPPED: Option<&str> = Some(include_str!("../located/windows-x86_64.json"));
+#[cfg(not(all(windows, x86_desktop)))]
+const SHIPPED: Option<&str> = None;
+
 pub struct LazyIndex<'img> {
    image: &'img Image<'img>,
    index: OnceLock<Index<'img>>,
@@ -644,21 +649,20 @@ pub fn load(image: &Image<'_>, home: &Path) {
    let Some((base, end)) = span(image) else {
       return;
    };
-   let key = key(image);
+   let build = build(image);
+   let key = key(&build, image);
    let path = home.join(FILE);
+   let mut changed = false;
    let results = fs::read(&path)
       .ok()
-      .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-      .filter(|saved| saved.key == key)
-      .map_or_else(Map::new, |mut saved| {
-         let moved = base.wrapping_sub(saved.base);
-         if moved != 0 {
-            for value in saved.results.values_mut() {
-               rebase(value, saved.base..saved.end, moved);
-            }
-         }
-         saved.results
-      });
+      .and_then(|bytes| known(&bytes, &key, base))
+      .or_else(|| {
+         let found = known(SHIPPED?.as_bytes(), &build, base)?;
+         log::info!("locators: {} came with this version of Velacord", found.len());
+         changed = true;
+         Some(found)
+      })
+      .unwrap_or_default();
    *cache() = Some(Cache {
       path,
       saved: Saved {
@@ -667,10 +671,23 @@ pub fn load(image: &Image<'_>, home: &Path) {
          end,
          results,
       },
-      changed: false,
+      changed,
       reused: 0,
       found: 0,
    });
+}
+
+fn known(bytes: &[u8], key: &str, base: u64) -> Option<Map<String, Value>> {
+   let mut saved = serde_json::from_slice::<Saved>(bytes)
+      .ok()
+      .filter(|saved| saved.key == key)?;
+   let moved = base.wrapping_sub(saved.base);
+   if moved != 0 {
+      for value in saved.results.values_mut() {
+         rebase(value, saved.base..saved.end, moved);
+      }
+   }
+   Some(saved.results)
 }
 
 pub fn get<T: Serialize + DeserializeOwned>(
@@ -721,13 +738,17 @@ pub fn save() {
    }
 }
 
-fn key(image: &Image<'_>) -> String {
-   let file = fs::metadata(&image.path).ok();
-   let size = file.as_ref().map_or(0, fs::Metadata::len);
-   let modified = file
+fn key(build: &str, image: &Image<'_>) -> String {
+   let modified = fs::metadata(&image.path)
+      .ok()
       .and_then(|file| file.modified().ok())
       .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
       .map_or(0, |time| time.as_nanos());
+   format!("{build}:{modified}")
+}
+
+fn build(image: &Image<'_>) -> String {
+   let size = fs::metadata(&image.path).map_or(0, |file| file.len());
    let build = image.build_id.as_ref().map_or_else(
       || {
          image
@@ -737,11 +758,45 @@ fn key(image: &Image<'_>) -> String {
       },
       |id| fnv(id.as_bytes()),
    );
-   format!("{}:{size}:{modified}:{build}", phoenix_sigs::SOURCE)
+   format!("{}:{size}:{build}", phoenix_sigs::SOURCE)
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const WINDOWS: &str = include_str!("../located/windows-x86_64.json");
+
+   #[test]
+   fn the_shipped_places_come_from_the_current_search_code() {
+      let saved = serde_json::from_str::<Saved>(WINDOWS).unwrap();
+      let source = saved.key.split(':').next().unwrap();
+      assert_eq!(
+         source,
+         phoenix_sigs::SOURCE,
+         "the search code changed, start Discord with this build and run scripts/ship-places.mjs"
+      );
+      assert!(saved.results.len() > 150, "only {} places", saved.results.len());
+   }
+
+   #[test]
+   fn a_place_list_only_counts_for_its_own_build() {
+      let saved = Saved {
+         key:     "source:10:20".to_owned(),
+         base:    0x1_4000_0000,
+         end:     0x1_5000_0000,
+         results: serde_json::from_str(r#"{"a::b": {"Ok": [5368713216, 136]}}"#).unwrap(),
+      };
+      let bytes = serde_json::to_vec(&saved).unwrap();
+      assert!(known(&bytes, "source:10:21", 0x1_4000_0000).is_none());
+      assert!(known(b"{", "source:10:20", 0x1_4000_0000).is_none());
+      let found = known(&bytes, "source:10:20", 0x7_0000_0000).unwrap();
+      assert_eq!(found["a::b"]["Ok"], serde_json::json!([0x7_0000_1000_u64, 136]));
+   }
 }

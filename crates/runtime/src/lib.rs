@@ -57,6 +57,7 @@ pub mod markup;
 pub mod missing;
 pub mod native;
 pub mod own_voice;
+mod parallel;
 pub mod permissions;
 mod platform;
 mod plugin_platform;

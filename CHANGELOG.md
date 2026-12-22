@@ -2,13 +2,22 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 32
+
+### Start
+- **First start after an update:** about 3 seconds instead of 28 in our test on Windows. Velacord often had to search all of Discord again after an update. It now brings the places it needs along, for the Discord version it was checked with. If Discord updates before Velacord does, and on PTB, Canary, macOS and Linux, Velacord still searches once.
+- **Every start:** about half a second faster in our test on Windows. One search ran on every start, now its result is kept. Plugin files are read at the same time instead of one after another.
+
+### Updates
+- **Plugin updates** are downloaded eight at a time instead of one after another. This helps when an update changes many of your plugins.
+
 ## Beta, Update 31
 
 ### Data folder
 - **One fixed folder on Windows:** Velacord now keeps your plugins and settings in `%LOCALAPPDATA%\VelacordData`, the same folder for Discord, PTB and Canary. Before, it looked for Discord's data folder on every start. Your old folder is copied there once and checked before Velacord switches to it. If you used more than one, the one you used last counts and the others fill in what's missing. The old folder is removed after the next start that went fine.
 
 ### Start
-- **Faster first start after an update:** about 16 seconds instead of 26 to 38. Before it starts Discord, the launcher now waits at most 1.5 seconds for the update check. The last 20 start times are noted in `start-times.txt` in the data folder, only on your PC.
+- **Faster first start after an update:** Velacord searches Discord once for the places it needs. That took about 16 seconds in our test, before it was 26 to 38. Starts after that skip it. Before it starts Discord, the launcher now waits at most 1.5 seconds for the update check. The last 20 start times are noted in `start-times.txt` in the data folder, only on your PC.
 - **Start with Windows:** Discord's own startup entry, which goes through Discord's updater, started Discord without Velacord. When Velacord starts with Windows itself, that entry is now removed. Otherwise it is pointed at Velacord.
 - **Safe mode by mistake:** an error that Discord catches and keeps running after could put Velacord into safe mode. It no longer counts as a crash.
 

@@ -58,6 +58,9 @@ for (const key of ["windows-x86_64", "macos-x86_64", "macos-aarch64", "linux-x86
    if (!desktop || desktop !== checked.builds[key]) fail(`web/discord.json names Discord ${desktop} for ${key}, checked was ${checked.builds[key]}`);
 }
 
+const places = JSON.parse(need(join(repo, "crates/runtime-desktop/located/windows-x86_64.json"), "the list of places for Windows").toString("utf8"));
+if (places.discord !== checked.builds["windows-x86_64"]) fail(`the list of places is for Discord ${places.discord}, checked was ${checked.builds["windows-x86_64"]}, run scripts/ship-places.mjs`);
+
 const keyFile = options.key ?? (process.env.VELACORD_SIGNING_KEY && resolve(process.env.VELACORD_SIGNING_KEY));
 if (!keyFile || !existsSync(keyFile)) fail("no signing key, pass --key or set VELACORD_SIGNING_KEY");
 const signingKey = createPrivateKey(readFileSync(keyFile));

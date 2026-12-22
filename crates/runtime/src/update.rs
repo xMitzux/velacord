@@ -1225,6 +1225,7 @@ fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>, 
 
 const STAGED: &str = "plugins.next";
 const STAGED_FOR: &str = "loader";
+const DOWNLOADS: usize = 8;
 
 #[must_use]
 pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
@@ -1243,8 +1244,9 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
       return vec![format!("create {}: {err}", dir.display())];
    }
    let mut failed = Vec::new();
-   for name in &update.plugins {
-      let staged = download(name, update).and_then(|fetched| {
+   let downloads = crate::parallel::map(&update.plugins, DOWNLOADS, |name| download(name, update));
+   for (name, download) in update.plugins.iter().zip(downloads) {
+      let staged = download.and_then(|fetched| {
          let _guard = crate::initial_plugins::file_lock();
          if crate::reach(name).is_none() {
             return Err(format!("{name} was uninstalled"));

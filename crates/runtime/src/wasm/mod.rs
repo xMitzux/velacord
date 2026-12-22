@@ -96,6 +96,8 @@ const INSTANTIATE_BUDGET: Duration = Duration::from_secs(5);
 
 const COMPILERS: usize = 8;
 
+const READERS: usize = 8;
+
 const BACKOFF: [Duration; 3] = [
    Duration::from_secs(1),
    Duration::from_secs(5),
@@ -395,6 +397,28 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
          cache,
       }
    }))
+}
+
+fn read_plugins(dir: &Path) -> Vec<(String, std::io::Result<Vec<u8>>)> {
+   let files = std::fs::read_dir(dir)
+      .into_iter()
+      .flatten()
+      .filter_map(Result::ok)
+      .map(|entry| entry.path())
+      .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
+      .filter_map(|path| Some((path.file_stem()?.to_str()?.to_owned(), path)))
+      .collect::<Vec<_>>();
+   let threads = thread::available_parallelism()
+      .map_or(1, std::num::NonZero::get)
+      .min(READERS);
+   let contents = crate::parallel::map(&files, threads, |(_, path)| {
+      std::fs::read(path).map(crate::seal::open)
+   });
+   files
+      .into_iter()
+      .zip(contents)
+      .map(|((name, _), bytes)| (name, bytes))
+      .collect()
 }
 
 fn hash(value: &impl std::hash::Hash) -> u64 {
@@ -855,6 +879,7 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
+      let began = Instant::now();
       lock(&self.bundled).extend(
          bundled
             .iter()
@@ -864,26 +889,14 @@ impl Host {
          .into_iter()
          .map(|(name, bytes)| (name, Ok(bytes)))
          .collect::<BTreeMap<_, _>>();
-      for path in std::fs::read_dir(dir)
-         .into_iter()
-         .flatten()
-         .filter_map(Result::ok)
-         .map(|entry| entry.path())
-      {
-         let Some(name) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
-         else {
-            continue;
-         };
-         found.insert(name.to_owned(), std::fs::read(&path).map(crate::seal::open));
-      }
+      found.extend(read_plugins(dir));
+      let (count, read) = (found.len(), began.elapsed());
       let mut saved = SavedChoices::read(choices_path);
       if let Ok(saved) = &saved {
          self.compile_missing(&found, saved);
       }
       self.sweep_cache(&found);
+      let compiled = began.elapsed();
       let mut names = Vec::new();
       for (name, bytes) in found {
          let loaded = bytes
@@ -911,6 +924,12 @@ impl Host {
             Err(err) => log::error!("{err}, loading the other plugins"),
          }
       }
+      log::info!(
+         "wasm: {count} plugins read in {read:?}, compiled in {:?}, {} started in {:?}",
+         compiled.saturating_sub(read),
+         names.len(),
+         began.elapsed().saturating_sub(compiled)
+      );
       names
    }
 
@@ -1363,6 +1382,24 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
 #[cfg(test)]
 mod platform_tests {
    use super::*;
+
+   #[test]
+   fn reads_every_plugin_file_once_under_its_name() {
+      let dir = std::env::temp_dir().join(format!("velacord-read-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      for number in 0..37 {
+         std::fs::write(dir.join(format!("plugin-{number}.wasm")), [number]).unwrap();
+      }
+      std::fs::write(dir.join("notes.txt"), "no plugin").unwrap();
+      let found = read_plugins(&dir);
+      assert_eq!(found.len(), 37);
+      let found = found.into_iter().collect::<BTreeMap<_, _>>();
+      for number in 0..37 {
+         assert_eq!(found[&format!("plugin-{number}")].as_ref().unwrap(), &[number]);
+      }
+      std::fs::remove_dir_all(&dir).unwrap();
+      assert!(read_plugins(&dir).is_empty());
+   }
 
    #[test]
    fn foreign_component_stays_listed_without_a_session() {

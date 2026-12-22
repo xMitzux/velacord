@@ -22,8 +22,13 @@ fn main() {
       let name = path
          .strip_prefix(&manifest)
          .unwrap_or(path)
-         .to_string_lossy();
-      let bytes = fs::read(path).unwrap_or_default();
+         .to_string_lossy()
+         .replace('\\', "/");
+      let bytes = fs::read(path)
+         .unwrap_or_default()
+         .into_iter()
+         .filter(|&byte| byte != b'\r')
+         .collect::<Vec<_>>();
       fnv(fnv(hash, name.as_bytes()), &bytes)
    });
    println!("cargo:rustc-env=PHOENIX_SIGS_SOURCE={hash:016x}");

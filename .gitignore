@@ -40,6 +40,8 @@
 !crates/plugin-harness/tests/plugins/*.rs
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
+!crates/runtime-desktop/located/
+!crates/runtime-desktop/located/*.json
 !crates/runtime/phoenix.d.ts
 !crates/runtime/src/seal.mask
 !crates/runtime/src/seal.lock
