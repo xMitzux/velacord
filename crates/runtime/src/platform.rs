@@ -804,6 +804,7 @@ pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
+   EmojiStyle(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1177,6 +1178,14 @@ pub trait Platform: Sync {
    }
 
    fn import_font(&self, _plugin: &str) -> Result<bool, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn get_emoji_style(&self, _into: &Path) -> Result<u32, LookError> {
+      Err(LookError::NotOnThisPlatform)
+   }
+
+   fn add_font(&self, _into: &Path, _link: &str) -> Result<String, LookError> {
       Err(LookError::NotOnThisPlatform)
    }
 

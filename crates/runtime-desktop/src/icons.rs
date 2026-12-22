@@ -108,6 +108,17 @@ unsafe extern "C" fn load_detour(sret: *mut Loaded, path: *const u8, len: usize)
          return sret;
       }
    }
+   if !path.is_null() && len < 128 && !sret.is_null() {
+      let bytes = unsafe { std::slice::from_raw_parts(path, len) };
+      if bytes.starts_with(b"emoji/")
+         && let Ok(path) = std::str::from_utf8(bytes)
+         && let Some(picture) = crate::emoji_style::picture(path)
+         && let Some(owned) = copy_bytes(&picture)
+      {
+         unsafe { sret.write(owned) };
+         return sret;
+      }
+   }
    let Some(orig) = ORIG_LOAD.get().copied() else {
       return sret;
    };
@@ -120,11 +131,15 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       .unwrap_or_else(PoisonError::into_inner)
       .get(path)?
       .clone();
-   let ptr = gpui::host_alloc(svg.len().max(1), 1)?;
-   unsafe { std::ptr::copy_nonoverlapping(svg.as_ptr(), ptr, svg.len()) };
+   copy_bytes(&svg)
+}
+
+fn copy_bytes(bytes: &[u8]) -> Option<Loaded> {
+   let ptr = gpui::host_alloc(bytes.len().max(1), 1)?;
+   unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
    Some(Loaded {
-      cap: svg.len(),
+      cap: bytes.len(),
       ptr,
-      len: svg.len(),
+      len: bytes.len(),
    })
 }

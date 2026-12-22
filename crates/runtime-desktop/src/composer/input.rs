@@ -7,10 +7,6 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
-      atomic::{
-         AtomicU64,
-         Ordering,
-      },
       mpsc,
    },
    thread::{
@@ -49,7 +45,6 @@ static INPUT: OnceLock<ComposerInput> = OnceLock::new();
 static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
-static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 struct Edit {
    channel: u64,
@@ -160,7 +155,7 @@ pub fn insert_soon(text: &str) -> bool {
 }
 
 pub fn drawn_channel() -> Option<u64> {
-   Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+   crate::place::COMPOSER.last().map(|(channel, _)| channel)
 }
 
 fn request(
@@ -253,7 +248,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    if channel != 0 {
-      DRAWN.store(channel as u64, Ordering::Relaxed);
+      crate::place::COMPOSER.draw(channel as u64);
    }
    let window = ptr::with_exposed_provenance::<*const usize>(window);
    let active = unsafe {

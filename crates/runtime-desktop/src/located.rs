@@ -481,8 +481,43 @@ pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
       locate::folder_icon::folder_grid(ix, img.new)
    });
 
+pub static SCROLL_HANDLE: Locator<locate::scroll::ScrollHandle> =
+   Locator::new("scroll::scroll_handle", |ix| locate::scroll::scroll_handle(ix));
+pub static MOUSE_MOVE: Locator<locate::scroll::MouseMove> =
+   Locator::new("scroll::mouse_move", |ix| locate::scroll::mouse_move(ix));
+pub static LOCK_BADGES: Locator<Vec<locate::CodePatch>> =
+   Locator::new("sticker::lock_badges2", |ix| locate::sticker::lock_badges(ix));
+pub static CLICKABLE: Locator<locate::clickable::Clickable> =
+   Locator::new("clickable::clickable", |ix| locate::clickable::clickable(ix));
+pub static SETTINGS_VISIBILITY: Locator<Vec<locate::settings::VisibilityGuard>> =
+   Locator::new("locate::settings_visibility", |ix| locate::settings::settings_visibility(ix));
+#[cfg(target_arch = "x86_64")]
+pub static PLUGIN_REQUESTS: Locator<locate::http::PluginRequests> =
+   Locator::new("http::plugin_requests", |ix| {
+      let transport = get("http::http_transport", || locate::http::http_transport(ix))?;
+      locate::http::plugin_requests(ix, &transport)
+   });
+
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
+      &FAVORITE_MEDIA,
+      &TARGET_MENUS,
+      #[cfg(target_arch = "x86_64")]
+      &PLUGIN_REQUESTS,
+      &VOICE_NAME,
+      #[cfg(x86_desktop)]
+      &DM_LIST,
+      #[cfg(x86_desktop)]
+      &PICKER_MENU,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &WINDOW_FRAMES,
+      &MESSAGE_CONTEXT_MENU,
+      &LOCK_BADGES,
+      &CLICKABLE,
+      &SCROLL_HANDLE,
+      &MOUSE_MOVE,
+      &SETTINGS_VISIBILITY,
+      &RAIL_PILL,
       &ACCESS_GATE,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
@@ -498,8 +533,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &LINUX_EVENT_LOOP,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_CLIPBOARD,
-      &MESSAGE_CONTEXT_MENU,
-      &TARGET_MENUS,
       &DM_ROW,
       &MODAL,
       &HITBOX_BEHAVIOR,
@@ -525,10 +558,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
-      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-      &WINDOW_FRAMES,
       &AVATAR_VIEWER,
-      &FAVORITE_MEDIA,
       #[cfg(x86_desktop)]
       &GIF_MENU,
       #[cfg(x86_desktop)]
@@ -536,18 +566,13 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &EMOJI_MENU,
       #[cfg(x86_desktop)]
-      &PICKER_MENU,
-      #[cfg(x86_desktop)]
       &EMOJI_SHAPE,
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &SELECTABLE,
-      &VOICE_NAME,
       &SELECTION_COPY,
       &RAIL_ITEM,
-      #[cfg(x86_desktop)]
-      &DM_LIST,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &BODY_LAYOUT,
@@ -663,7 +688,12 @@ pub fn get<T: Serialize + DeserializeOwned>(
       }
       return found;
    }
+   let started = std::time::Instant::now();
    let found = locate();
+   let took = started.elapsed();
+   if took > std::time::Duration::from_millis(300) {
+      log::info!("locators: {name} took {took:?}");
+   }
    if let Some(cache) = cache().as_mut()
       && let Ok(value) = serde_json::to_value(&found)
    {

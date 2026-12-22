@@ -795,6 +795,13 @@ impl Platform for Recorder {
       Ok(false)
    }
 
+   fn add_font(&self, _into: &Path, link: &str) -> Result<String, LookError> {
+      if !self.asked("add_font", format!("add_font {link:?}")) {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(link.trim().to_owned())
+   }
+
    fn set_face(&self, plugin: &str, face: Face) -> Result<(), LookError> {
       if !self.asked("set_face", format!("set_face {plugin:?} {face:?}")) {
          return Err(LookError::NotOnThisPlatform);

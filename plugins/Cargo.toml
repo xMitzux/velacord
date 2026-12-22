@@ -88,6 +88,7 @@ members  = [
   "emoji-inventory",
   "emoji-origin",
   "emoji-spam",
+  "emoji-style",
   "emoji-stats",
   "event-overview",
   "exact-timestamps",

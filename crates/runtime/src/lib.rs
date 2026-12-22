@@ -1409,15 +1409,23 @@ impl State {
    }
 
    pub fn files_dir(&self) -> PathBuf {
-      self
-         .home
-         .parent()
-         .map_or_else(|| self.home.clone(), Path::to_path_buf)
+      FILES.get().cloned().unwrap_or_else(|| {
+         self
+            .home
+            .parent()
+            .map_or_else(|| self.home.clone(), Path::to_path_buf)
+      })
    }
 
    pub fn plugins_dir(&self) -> PathBuf {
       self.home.join("plugins")
    }
+}
+
+static FILES: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_files_dir(dir: PathBuf) {
+   let _ = FILES.set(dir);
 }
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {

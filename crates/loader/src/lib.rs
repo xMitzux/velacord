@@ -1,6 +1,7 @@
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
+#[cfg(windows)] mod data_home;
 #[cfg(target_os = "android")] mod faults;
 
 use std::{
@@ -106,6 +107,8 @@ fn desktop() {
       }
       return;
    }
+   #[cfg(windows)]
+   windows::mark_loaded();
    let started = std::time::Instant::now();
    match panic::catch_unwind(AssertUnwindSafe(|| {
       phoenix_runtime_desktop::prepare(&home())
@@ -116,6 +119,8 @@ fn desktop() {
    }
    phoenix_runtime::native::load_early(&home());
    log::info!("hooked Discord in {:?}", started.elapsed());
+   #[cfg(windows)]
+   windows::mark_hooked(started.elapsed());
    let _ = std::thread::Builder::new()
       .name("velacord-init".to_owned())
       .spawn(run);
@@ -123,8 +128,6 @@ fn desktop() {
 
 fn run() {
    match panic::catch_unwind(AssertUnwindSafe(|| {
-      #[cfg(windows)]
-      windows::settled_home();
       let home = home();
       #[cfg(target_os = "android")]
       let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
@@ -138,6 +141,12 @@ fn run() {
       start(home, plugins)
    })) {
       Ok(Ok(started)) => {
+         #[cfg(windows)]
+         windows::record_start(started.plugins.len());
+         #[cfg(windows)]
+         if !started.plugins.is_empty() {
+            windows::clean_up_old_homes();
+         }
          log::info!(
             "phoenix started on {} ({}), plugins: {:?}",
             started.target,
@@ -228,16 +237,7 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      env::current_exe()
-         .ok()
-         .and_then(|exe| channel::data_dir(exe.parent()?))
-         .unwrap_or_else(|| {
-            env::var_os("LOCALAPPDATA")
-               .filter(|dir| !dir.is_empty())
-               .map_or_else(env::temp_dir, PathBuf::from)
-               .join("DiscordPhoenix")
-         })
-         .join("velacord")
+      windows::home()
    }
 }
 
@@ -374,7 +374,6 @@ mod windows {
          },
       },
       time::{
-         Duration,
          Instant,
          SystemTime,
       },
@@ -386,11 +385,11 @@ mod windows {
       fn GetModuleHandleW(name: *const u16) -> *mut c_void;
       fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
       fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+      fn GetCurrentProcess() -> *mut c_void;
+      fn GetProcessTimes(process: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
    }
 
    static CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
-   static MOVED_CRASH_FILE: OnceLock<PathBuf> = OnceLock::new();
-   static LOADED: OnceLock<SystemTime> = OnceLock::new();
    static SEEN: AtomicUsize = AtomicUsize::new(0);
 
    fn image(base: *mut c_void) -> (usize, usize) {
@@ -403,254 +402,6 @@ mod windows {
          *((nt + 0x50) as *const u32) as usize
       };
       (start, start + size)
-   }
-
-   const MOVE_WAIT: Duration = Duration::from_secs(15);
-
-   pub fn settled_home() {
-      if env::var_os("PHOENIX_HOME").is_some() {
-         return;
-      }
-      let Some(moved) = env::current_exe()
-         .ok()
-         .and_then(|exe| crate::channel::moved_data_dir(crate::channel::root(exe.parent()?)?))
-      else {
-         return;
-      };
-      let root = moved.parent().zip(moved.file_name()).and_then(|(parent, name)| {
-         let name = name.to_str()?.strip_suffix("-PhoenixData")?;
-         Some(parent.join(name))
-      });
-      if !moved.is_dir() && moves_data() {
-         let old_log = root.as_ref().map(|root| root.join("phoenix").join("logs").join("discord-desktop.log"));
-         let deadline = Instant::now() + MOVE_WAIT;
-         while !moved.is_dir() && !old_log.as_deref().is_some_and(written_this_session) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-         }
-         log::info!("data folder: {} is there: {}", moved.display(), moved.is_dir());
-      }
-      if let Some(root) = root {
-         adopt_left_behind(&root.join("phoenix").join("velacord"), &super::home());
-      }
-      let _ = MOVED_CRASH_FILE.set(super::home().join("last-crash.txt"));
-   }
-
-   const LEFT_IN_PLACE: [&str; 7] = [
-      "debug-shell-token",
-      "locators.json",
-      "last-crash.txt",
-      "unclean-starts",
-      "cache",
-      "dev",
-      "velacord.log",
-   ];
-
-   fn has_plugins(home: &Path) -> bool {
-      std::fs::read_dir(home.join("plugins")).is_ok_and(|entries| {
-         entries.flatten().any(|entry| {
-            entry
-               .path()
-               .extension()
-               .is_some_and(|ext| ext == "wasm" || ext == "js")
-         })
-      })
-   }
-
-   const ADOPTED_MARK: &str = "took-old-folder";
-
-   const CHOICES: &str = "plugins.json";
-
-   fn adopt_left_behind(old: &Path, home: &Path) {
-      if old == home || home.join(ADOPTED_MARK).exists() || !has_plugins(old) {
-         return;
-      }
-      let copied = match copy_missing(old, home, true) {
-         Ok(copied) => copied,
-         Err(err) => {
-            log::warn!("data folder: couldn't take the plugins from {}: {err}", old.display());
-            return;
-         },
-      };
-      if let Err(err) = merge_choices(&old.join(CHOICES), &home.join(CHOICES)) {
-         log::warn!("data folder: couldn't add the plugin choices from {}: {err}", old.display());
-         return;
-      }
-      if let Err(err) = std::fs::write(home.join(ADOPTED_MARK), old.display().to_string()) {
-         log::warn!("data folder: {ADOPTED_MARK}: {err}");
-      }
-      log::info!(
-         "data folder: took {copied} missing files from {} after Discord moved its data",
-         old.display()
-      );
-   }
-
-   fn copy_missing(from: &Path, to: &Path, top: bool) -> std::io::Result<usize> {
-      std::fs::create_dir_all(to)?;
-      let mut copied = 0;
-      for entry in std::fs::read_dir(from)? {
-         let entry = entry?;
-         let name = entry.file_name();
-         if top
-            && name
-               .to_str()
-               .is_some_and(|name| name == CHOICES || name == ADOPTED_MARK || LEFT_IN_PLACE.contains(&name))
-         {
-            continue;
-         }
-         let target = to.join(&name);
-         let kind = entry.file_type()?;
-         if kind.is_dir() {
-            copied += copy_missing(&entry.path(), &target, false)?;
-         } else if kind.is_file() && !target.exists() {
-            std::fs::copy(entry.path(), &target)?;
-            copied += 1;
-         }
-      }
-      Ok(copied)
-   }
-
-   fn merge_choices(old: &Path, home: &Path) -> Result<(), String> {
-      let Ok(old_text) = std::fs::read_to_string(old) else {
-         return Ok(());
-      };
-      let old_choices: serde_json::Value =
-         serde_json::from_str(&old_text).map_err(|err| format!("{}: {err}", old.display()))?;
-      let merged = match std::fs::read_to_string(home) {
-         Ok(text) => {
-            let mut choices: serde_json::Value =
-               serde_json::from_str(&text).map_err(|err| format!("{}: {err}", home.display()))?;
-            add_old_choices(&mut choices, &old_choices);
-            choices
-         },
-         Err(_) => old_choices,
-      };
-      let text = serde_json::to_string(&merged).map_err(|err| err.to_string())?;
-      std::fs::write(home, text).map_err(|err| format!("{}: {err}", home.display()))
-   }
-
-   fn add_old_choices(choices: &mut serde_json::Value, old: &serde_json::Value) {
-      let (Some(choices), Some(old)) = (choices.as_object_mut(), old.as_object()) else {
-         return;
-      };
-      let listed = |choices: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<serde_json::Value> {
-         choices.get(key).and_then(|list| list.as_array()).cloned().unwrap_or_default()
-      };
-      let enabled = listed(choices, "enabled");
-      let disabled = listed(choices, "disabled");
-      for (key, other) in [("enabled", &disabled), ("disabled", &enabled)] {
-         let mut list = listed(choices, key);
-         for name in listed(old, key) {
-            if !list.contains(&name) && !other.contains(&name) {
-               list.push(name);
-            }
-         }
-         choices.insert(key.to_owned(), serde_json::Value::Array(list));
-      }
-      if let Some(old_settings) = old.get("settings").and_then(|settings| settings.as_object()) {
-         let settings = choices
-            .entry("settings")
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-         if let Some(settings) = settings.as_object_mut() {
-            for (plugin, value) in old_settings {
-               settings.entry(plugin.clone()).or_insert_with(|| value.clone());
-            }
-         }
-      }
-      for (key, value) in old {
-         choices.entry(key.clone()).or_insert_with(|| value.clone());
-      }
-   }
-
-   #[cfg(test)]
-   mod adopt_tests {
-      use super::*;
-
-      fn fresh(name: &str) -> PathBuf {
-         let dir = env::temp_dir().join(format!("velacord-adopt-{name}-{}", std::process::id()));
-         let _ = std::fs::remove_dir_all(&dir);
-         dir
-      }
-
-      fn json(path: &Path) -> serde_json::Value {
-         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-      }
-
-      #[test]
-      fn plugins_left_behind_come_along_when_the_new_home_has_none() {
-         let base = fresh("move");
-         let old = base.join("Discord/phoenix/velacord");
-         let home = base.join("Discord-PhoenixData/velacord");
-         std::fs::create_dir_all(old.join("plugins")).unwrap();
-         std::fs::create_dir_all(old.join("storage/notes.files")).unwrap();
-         std::fs::write(old.join("plugins/notes.wasm"), b"wasm").unwrap();
-         std::fs::write(old.join(CHOICES), br#"{"enabled":["notes"],"disabled":[],"settings":{}}"#).unwrap();
-         std::fs::write(old.join("storage/notes.files/a.txt"), b"a").unwrap();
-         std::fs::write(old.join("debug-shell-token"), b"secret").unwrap();
-         std::fs::create_dir_all(home.join("plugins")).unwrap();
-         adopt_left_behind(&old, &home);
-         assert_eq!(std::fs::read(home.join("plugins/notes.wasm")).unwrap(), b"wasm");
-         assert_eq!(json(&home.join(CHOICES))["enabled"], serde_json::json!(["notes"]));
-         assert_eq!(std::fs::read(home.join("storage/notes.files/a.txt")).unwrap(), b"a");
-         assert!(!home.join("debug-shell-token").exists());
-         assert!(old.join("plugins/notes.wasm").is_file());
-         std::fs::remove_dir_all(base).unwrap();
-      }
-
-      #[test]
-      fn plugins_installed_after_the_move_stay_and_the_old_ones_join_them() {
-         let base = fresh("merge");
-         let old = base.join("old");
-         let home = base.join("home");
-         std::fs::create_dir_all(old.join("plugins")).unwrap();
-         std::fs::create_dir_all(home.join("plugins")).unwrap();
-         std::fs::write(old.join("plugins/a.wasm"), b"old a").unwrap();
-         std::fs::write(old.join("plugins/b.wasm"), b"old b").unwrap();
-         std::fs::write(home.join("plugins/b.wasm"), b"new b").unwrap();
-         std::fs::write(
-            old.join(CHOICES),
-            br#"{"enabled":["a","b","c"],"disabled":["d"],"settings":{"a":{"x":1},"b":{"x":1}}}"#,
-         )
-         .unwrap();
-         std::fs::write(home.join(CHOICES), br#"{"enabled":["b"],"disabled":["c"],"settings":{"b":{"x":2}}}"#)
-            .unwrap();
-         adopt_left_behind(&old, &home);
-         assert_eq!(std::fs::read(home.join("plugins/a.wasm")).unwrap(), b"old a");
-         assert_eq!(std::fs::read(home.join("plugins/b.wasm")).unwrap(), b"new b");
-         let choices = json(&home.join(CHOICES));
-         assert_eq!(choices["enabled"], serde_json::json!(["b", "a"]));
-         assert_eq!(choices["disabled"], serde_json::json!(["c", "d"]));
-         assert_eq!(choices["settings"]["a"]["x"], 1);
-         assert_eq!(choices["settings"]["b"]["x"], 2);
-         std::fs::remove_dir_all(base).unwrap();
-      }
-
-      #[test]
-      fn it_happens_only_once() {
-         let base = fresh("once");
-         let old = base.join("old");
-         let home = base.join("home");
-         std::fs::create_dir_all(old.join("plugins")).unwrap();
-         std::fs::write(old.join("plugins/a.wasm"), b"a").unwrap();
-         adopt_left_behind(&old, &home);
-         std::fs::remove_file(home.join("plugins/a.wasm")).unwrap();
-         adopt_left_behind(&old, &home);
-         assert!(!home.join("plugins/a.wasm").exists(), "an uninstalled plugin stays gone");
-         std::fs::remove_dir_all(base).unwrap();
-      }
-   }
-
-   fn written_this_session(file: &Path) -> bool {
-      let Some(&loaded) = LOADED.get() else {
-         return false;
-      };
-      std::fs::metadata(file)
-         .and_then(|meta| meta.modified())
-         .is_ok_and(|modified| modified >= loaded)
-   }
-
-   fn moves_data() -> bool {
-      const NAME: &[u8] = b"-PhoenixData";
-      phoenix_runtime::target().is_ok_and(|image| !image.find_bytes(NAME).is_empty())
    }
 
    fn own_image() -> (usize, usize) {
@@ -702,14 +453,145 @@ mod windows {
          }
          at += 8;
       }
-      if let Some(path) = MOVED_CRASH_FILE.get().or_else(|| CRASH_FILE.get()) {
+      if let Some(path) = CRASH_FILE.get() {
          let _ = std::fs::write(path, text);
       }
       KEEP_SEARCHING
    }
 
+   static HOME: OnceLock<crate::data_home::Settled> = OnceLock::new();
+
+   fn old_home() -> PathBuf {
+      env::current_exe()
+         .ok()
+         .and_then(|exe| crate::channel::data_dir(exe.parent()?))
+         .unwrap_or_else(|| local().unwrap_or_else(env::temp_dir).join("DiscordPhoenix"))
+         .join("velacord")
+   }
+
+   fn local() -> Option<PathBuf> {
+      env::var_os("VELACORD_LOCALAPPDATA")
+         .or_else(|| env::var_os("LOCALAPPDATA"))
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from)
+   }
+
+   fn settle() -> crate::data_home::Settled {
+      if let Some(home) = env::var_os("PHOENIX_HOME").filter(|home| !home.is_empty()) {
+         return crate::data_home::Settled {
+            home:  PathBuf::from(home),
+            moved: Vec::new(),
+         };
+      }
+      let old = old_home();
+      if let Some(files) = old.parent() {
+         phoenix_runtime::set_files_dir(files.to_path_buf());
+      }
+      let Some(local) = local() else {
+         log::warn!("data folder: LOCALAPPDATA is unset, using {}", old.display());
+         return crate::data_home::Settled { home: old, moved: Vec::new() };
+      };
+      let started = Instant::now();
+      match crate::data_home::settle(&local, &old) {
+         Ok(settled) => {
+            if settled.moved.is_empty() {
+               log::info!("data folder: {}", settled.home.display());
+            } else {
+               log::info!(
+                  "data folder: {}, moved in from {:?} in {:?}",
+                  settled.home.display(),
+                  settled.moved,
+                  started.elapsed()
+               );
+            }
+            settled
+         },
+         Err(err) => {
+            log::warn!("data folder: staying in {} this time, the move failed: {err}", old.display());
+            crate::data_home::Settled { home: old, moved: Vec::new() }
+         },
+      }
+   }
+
+   pub fn home() -> PathBuf {
+      HOME.get_or_init(settle).home.clone()
+   }
+
+   pub fn clean_up_old_homes() {
+      let Some(settled) = HOME.get() else {
+         return;
+      };
+      if !settled.moved.is_empty() || !settled.home.ends_with(crate::data_home::FOLDER) {
+         return;
+      }
+      for line in crate::data_home::clean_up(&settled.home) {
+         log::info!("data folder: {line}");
+      }
+   }
+
+   static LOADED_AT: OnceLock<SystemTime> = OnceLock::new();
+   static HOOKED_IN: OnceLock<std::time::Duration> = OnceLock::new();
+   const START_TIMES: &str = "start-times.txt";
+   const KEPT_STARTS: usize = 20;
+
+   pub fn mark_loaded() {
+      let _ = LOADED_AT.set(SystemTime::now());
+   }
+
+   pub fn mark_hooked(took: std::time::Duration) {
+      let _ = HOOKED_IN.set(took);
+   }
+
+   fn process_created() -> Option<SystemTime> {
+      const UNIX_EPOCH_IN_TICKS: u64 = 116_444_736_000_000_000;
+      let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+      let ok = unsafe {
+         GetProcessTimes(GetCurrentProcess(), &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user)
+      };
+      let ticks = created.checked_sub(UNIX_EPOCH_IN_TICKS).filter(|_| ok != 0)?;
+      SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+   }
+
+   fn launched_at() -> Option<SystemTime> {
+      let millis = env::var("VELACORD_LAUNCHED_AT").ok()?.parse::<u64>().ok()?;
+      SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(millis))
+   }
+
+   fn seconds(from: SystemTime, to: SystemTime) -> String {
+      to.duration_since(from)
+         .map_or_else(|_| "?".to_owned(), |took| format!("{:.1}s", took.as_secs_f64()))
+   }
+
+   pub fn record_start(plugins: usize) {
+      let now = SystemTime::now();
+      let Some(created) = process_created() else {
+         return;
+      };
+      let launcher = launched_at()
+         .filter(|at| created.duration_since(*at).is_ok_and(|gap| gap < std::time::Duration::from_secs(120)))
+         .map_or_else(|| "-".to_owned(), |at| seconds(at, created));
+      let loaded = LOADED_AT.get().map_or_else(|| "?".to_owned(), |at| seconds(created, *at));
+      let hooked = HOOKED_IN.get().map_or_else(|| "?".to_owned(), |took| format!("{:.1}s", took.as_secs_f64()));
+      let stamp = now
+         .duration_since(SystemTime::UNIX_EPOCH)
+         .map_or(0, |since| since.as_secs());
+      let line = format!(
+         "{stamp} launcher {launcher} | discord to velacord {loaded} | hooking {hooked} | ready {} | {plugins} plugins",
+         seconds(created, now)
+      );
+      log::info!("start times: {line}");
+      let path = home().join(START_TIMES);
+      let mut lines: Vec<String> = std::fs::read_to_string(&path)
+         .unwrap_or_default()
+         .lines()
+         .map(str::to_owned)
+         .collect();
+      lines.push(line);
+      let keep = lines.len().saturating_sub(KEPT_STARTS);
+      let _ = std::fs::write(&path, lines[keep..].join("\n") + "\n");
+   }
+
    pub fn record_crashes(home: &Path) {
-      let _ = LOADED.set(SystemTime::now());
       let _ = CRASH_FILE.set(home.join("last-crash.txt"));
       unsafe { AddVectoredExceptionHandler(1, on_exception) };
    }

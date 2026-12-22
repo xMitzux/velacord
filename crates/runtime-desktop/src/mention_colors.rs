@@ -1,6 +1,9 @@
 use std::{
    cell::Cell,
-   collections::HashMap,
+   collections::{
+      BTreeSet,
+      HashMap,
+   },
    sync::{
       Condvar,
       LazyLock,
@@ -309,6 +312,24 @@ type ThemeFn = unsafe extern "C" fn(usize) -> usize;
 
 static GROUP: OnceLock<GroupFn> = OnceLock::new();
 static GROUP_LAYOUT: OnceLock<MemberGroup> = OnceLock::new();
+static GROUP_ROLES: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+const MOST_GROUP_ROLES: usize = 512;
+
+fn remember_group(role: u64) {
+   let mut roles = GROUP_ROLES.lock().unwrap_or_else(PoisonError::into_inner);
+   if roles.len() >= MOST_GROUP_ROLES {
+      roles.clear();
+   }
+   roles.insert(role);
+}
+
+fn redraw_groups(changed: impl IntoIterator<Item = u64>) {
+   let roles = GROUP_ROLES.lock().unwrap_or_else(PoisonError::into_inner);
+   if changed.into_iter().any(|id| roles.contains(&id)) {
+      #[cfg(x86_desktop)]
+      crate::members::rows_cache::mark_groups();
+   }
+}
 
 fn install_groups(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let colors = match crate::located::get("mention_color::composer", || composer_mention(ix)) {
@@ -370,10 +391,15 @@ unsafe extern "C" fn group_detour(
    cx: usize,
 ) -> usize {
    let original = GROUP.get().copied().expect("member group original");
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::capture_listed(crate::redraw::Target::MemberGroups);
    let role = (title != 0 && (1..=20).contains(&len))
       .then(|| unsafe { std::slice::from_raw_parts(title as *const u8, len) })
       .and_then(|bytes| std::str::from_utf8(bytes).ok())
       .and_then(|text| text.parse::<u64>().ok());
+   if let Some(role) = role {
+      remember_group(role);
+   }
    let color = role.filter(|_| active()).and_then(color_now);
    let slot = color.and_then(|_| unsafe { header_slot(cx) });
    let (Some(color), Some(slot)) = (color, slot) else {
@@ -419,7 +445,13 @@ fn redraw() {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    {
       use crate::redraw::Target;
-      crate::redraw::invalidate_or_fallback(&[Target::Messages, Target::Channels, Target::Voice, Target::Members]);
+      crate::redraw::invalidate_or_fallback(&[
+         Target::Messages,
+         Target::Channels,
+         Target::Voice,
+         Target::Members,
+         Target::MemberGroups,
+      ]);
    }
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    crate::accessories::redraw();
@@ -436,6 +468,13 @@ pub fn redecorate(user: Option<u64>) {
          Some(user) => cache.outdate(user),
          None => cache.entries.clear(),
       }
+   }
+   match user {
+      Some(user) => redraw_groups([user]),
+      #[cfg(x86_desktop)]
+      None => crate::members::rows_cache::mark_groups(),
+      #[cfg(not(x86_desktop))]
+      None => {},
    }
    redraw();
 }
@@ -459,7 +498,7 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
 fn render_requests(rx: &mpsc::Receiver<u64>) {
    let mut tries = HashMap::<u64, u8>::new();
    while let Ok(user) = rx.recv() {
-      let mut changed = false;
+      let mut changed = Vec::new();
       let mut retry = Vec::new();
       for user in batch(user, rx) {
          if !active() {
@@ -478,13 +517,17 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
             }
          }
          tries.remove(&user);
-         changed |= CACHE
+         if CACHE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .answer(user, round, look_from(&rendered));
+            .answer(user, round, look_from(&rendered))
+         {
+            changed.push(user);
+         }
       }
       SETTLED.notify_all();
-      if changed {
+      if !changed.is_empty() {
+         redraw_groups(changed);
          redraw();
       }
       if !retry.is_empty() {

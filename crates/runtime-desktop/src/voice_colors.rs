@@ -85,9 +85,7 @@ fn install_channel(image: &Image<'static>, channel: Option<(usize, [usize; 2])>)
 unsafe extern "C" fn channel_row_detour(props: usize, theme: usize, scale: f32, a4: usize, a5: usize) -> usize {
    let row = *CHANNEL_ROW.get().expect("a detour only runs once hooked");
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe {
-      crate::redraw::capture_known(crate::redraw::Target::Voice, &[props, theme, a4, a5]);
-   }
+   crate::redraw::capture_listed(crate::redraw::Target::Voice);
    let user = (props != 0)
       .then(|| unsafe {
          let user = (props as *const u8).add(CHANNEL_USER).cast::<u64>().read_unaligned();
@@ -166,6 +164,8 @@ fn install_name(image: &Image<'static>, name: Option<(usize, usize, usize)>) {
 
 unsafe extern "C" fn name_detour(out: usize, data: usize, a3: usize, cx: usize) -> usize {
    let name = *NAME.get().expect("a detour only runs once hooked");
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::capture_listed(crate::redraw::Target::Voice);
    let colors = THEME_COLORS.load(std::sync::atomic::Ordering::Relaxed);
    let (Some(&(user, hover)), Some(&[first, second])) = (NAME_LAYOUT.get(), CHANNEL_SLOTS.get()) else {
       return unsafe { name(out, data, a3, cx) };
@@ -246,9 +246,7 @@ unsafe extern "C" fn row_detour(
       .then(|| unsafe { (a5 as *const u8).add(ROW_USER).cast::<u64>().read_unaligned() })
       .filter(|&user| user >= SMALLEST_ID);
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe {
-      crate::redraw::capture_known(crate::redraw::Target::Voice, &[a1, a2, a3, a4, a5, a6, a7, a8, a9]);
-   }
+   crate::redraw::capture_listed(crate::redraw::Target::Voice);
    let before = USER.replace(user);
    let result = unsafe { row(a1, a2, a3, a4, a5, a6, a7, a8, a9) };
    USER.set(before);

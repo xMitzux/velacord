@@ -10,6 +10,7 @@ use crate::{
 };
 
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
+const EMOJI_SHEET: &[u8] = b"spritesheet-emoji-";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SvgBuilders {
@@ -171,4 +172,15 @@ pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
          .any(|step| matches!(step.op, Op::Branch(_)))
    });
    Ok(loaders.one("asset loader")?.start)
+}
+
+pub fn emoji_sheet_url(ix: &Index<'_>) -> Found<usize> {
+   let hits = ix.text(EMOJI_SHEET);
+   let mut starts = hits
+      .iter()
+      .flat_map(|&hit| ix.loaders(hit.saturating_sub(1)..hit + 1).into_iter().map(|func| func.start))
+      .collect::<Vec<_>>();
+   starts.sort_unstable();
+   starts.dedup();
+   one("emoji sheet lookup", &starts)
 }

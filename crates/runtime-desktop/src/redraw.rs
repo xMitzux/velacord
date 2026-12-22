@@ -24,6 +24,7 @@ use phoenix_sigs::locate::gpui::{
 
 const MAX_REGISTRATIONS: usize = 256;
 const MAX_MEMBER_ROWS: usize = 128;
+const MAX_VOICE_NAMES: usize = 64;
 const MAX_PENDING: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -37,6 +38,7 @@ pub enum Target {
    Composer { client: usize, channel: u64 },
    Messages,
    Members,
+   MemberGroups,
    Dms,
    #[cfg(x86_desktop)]
    DmList,
@@ -73,20 +75,16 @@ impl Queue {
          *current = key;
          return;
       }
-      let oldest_member = (key == Target::Members)
-         .then(|| self.registrations.iter().position(|&(target, _)| target == key))
-         .flatten();
-      let members = self
-         .registrations
-         .iter()
-         .filter(|&&(target, _)| target == Target::Members)
-         .count();
-      if key == Target::Members && members >= MAX_MEMBER_ROWS {
-         if let Some(at) = oldest_member {
-            self.registrations.remove(at);
-         }
-      } else if self.registrations.len() == MAX_REGISTRATIONS {
-         self.registrations.remove(oldest_member.unwrap_or(0));
+      let most = match key {
+         Target::Members => Some(MAX_MEMBER_ROWS),
+         Target::Voice => Some(MAX_VOICE_NAMES),
+         _ => None,
+      };
+      let same = |&(target, _): &(Target, EntityId)| target == key;
+      let oldest = most.and_then(|_| self.registrations.iter().position(same));
+      let full = most.is_some_and(|most| self.registrations.iter().filter(|&held| same(held)).count() >= most);
+      if full || self.registrations.len() == MAX_REGISTRATIONS {
+         self.registrations.remove(oldest.unwrap_or(0));
       }
       self.registrations.push((key, entity));
    }
@@ -343,6 +341,35 @@ pub unsafe fn capture_known(target: Target, args: &[usize]) {
    if window != 0 && args.contains(&window) {
       unsafe { capture(target, ptr::with_exposed_provenance_mut(window)) };
    }
+}
+
+pub fn capture_listed(target: Target) {
+   let window = LIST_WINDOW.load(Ordering::Relaxed);
+   if window != 0
+      && let Some(entity) = checked_view(window)
+   {
+      register(target, entity);
+   }
+}
+
+fn checked_view(window: usize) -> Option<EntityId> {
+   const MOST_NESTED: usize = 1024;
+   let view = &LAYOUT.get()?.view;
+   let word = |at: usize| {
+      let bytes = phoenix_hook::x86::read_memory(at, size_of::<usize>())?;
+      Some(usize::from_ne_bytes(bytes.try_into().ok()?))
+   };
+   let entities = word(window.checked_add(view.entity_stack_ptr)?)?;
+   let last = word(window.checked_add(view.entity_stack_len)?)?
+      .checked_sub(1)
+      .filter(|&last| entities != 0 && last < MOST_NESTED)?;
+   let at = entities.checked_add(last * size_of::<EntityId>())?;
+   let bytes = phoenix_hook::x86::read_memory(at, size_of::<EntityId>())?;
+   let (generation, idx) = bytes.split_first_chunk::<4>()?;
+   Some(EntityId {
+      generation: u32::from_ne_bytes(*generation),
+      idx:        u32::from_ne_bytes(idx.try_into().ok()?),
+   })
 }
 
 pub unsafe fn capture(target: Target, window: *mut c_void) {

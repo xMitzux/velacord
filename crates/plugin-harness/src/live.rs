@@ -251,11 +251,20 @@ impl Live<'_> {
             path: path.to_owned(),
          }
       };
-      let home = self.data.join("velacord");
-      let token = wait("the debug shell's token", START, || {
-         fs::read_to_string(home.join("debug-shell-token"))
-            .ok()
-            .filter(|token| !token.trim().is_empty())
+      let homes = [Some(self.data.join("velacord")), std::env::var_os("PHOENIX_HOME").map(Into::into)]
+         .into_iter()
+         .flatten()
+         .chain(
+            std::env::var_os("LOCALAPPDATA").map(|local| std::path::Path::new(&local).join("VelacordData")),
+         )
+         .collect::<Vec<std::path::PathBuf>>();
+      let (home, token) = wait("the debug shell's token", START, || {
+         homes.iter().find_map(|home| {
+            fs::read_to_string(home.join("debug-shell-token"))
+               .ok()
+               .filter(|token| !token.trim().is_empty())
+               .map(|token| (home.clone(), token))
+         })
       })?;
       let token = token.trim();
       wait("the account signing in", START, || {

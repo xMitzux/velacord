@@ -140,6 +140,9 @@ interface appearance {
    import-design: async func() -> result<option<imported-design>, look-error>;
    pick-picture: async func() -> result<option<string>, look-error>;
    import-font: async func() -> result<bool, look-error>;
+   add-font: async func(link: string) -> result<string, look-error>;
+   get-emoji-style: async func(style: string) -> result<u32, look-error>;
+   set-emoji-style: func(style: string) -> result<look, look-error>;
    set-face: async func(face: face) -> result<_, look-error>;
    restart: func() -> result<_, look-error>;
 }

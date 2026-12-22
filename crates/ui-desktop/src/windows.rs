@@ -210,6 +210,7 @@ unsafe extern "system" {
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+   fn AddFontResourceW(file: *const u16) -> i32;
    fn CreateDIBSection(
       hdc: *mut c_void,
       bmi: *const BitmapInfoHeader,
@@ -984,6 +985,7 @@ fn claim_startup() -> Result<(), Error> {
    let launcher = installed_launcher()?.display().to_string();
    let launcher_lower = launcher.to_lowercase();
    let phoenix = phoenix_exe()?;
+   let updater = channel_updater();
    let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
    spawn_watch("discord startup", watched, move || {
       let ours = read_value(RUN_KEY, RUN_VALUE).is_some();
@@ -991,18 +993,41 @@ fn claim_startup() -> Result<(), Error> {
          if name == RUN_VALUE {
             continue;
          }
-         let lower = command.to_lowercase();
-         if ours && (lower.contains(&phoenix) || lower.contains(&launcher_lower)) {
+         let args = discord_entry_args(&command, &phoenix, updater.as_deref());
+         if ours && (args.is_some() || command.to_lowercase().contains(&launcher_lower)) {
             write_value(RUN_KEY, &name, None)?;
-         } else if let Some(args) =
-            lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
-         {
-            let rerouted = format!("\"{launcher}\"{}", args.trim_start_matches('"'));
-            write_value(RUN_KEY, &name, Some(&rerouted))?;
+         } else if let Some(args) = args {
+            write_value(RUN_KEY, &name, Some(&format!("\"{launcher}\"{args}")))?;
          }
       }
       Ok(())
    })
+}
+
+fn discord_entry_args(command: &str, phoenix: &str, updater: Option<&str>) -> Option<String> {
+   let lower = command.to_lowercase();
+   if let Some(at) = lower.find(phoenix) {
+      return Some(command.get(at + phoenix.len()..)?.trim_start_matches('"').to_owned());
+   }
+   let updater = updater?;
+   if !lower.contains(updater) || !lower.contains("--processstart") {
+      return None;
+   }
+   Some(if lower.contains("--start-minimized") {
+      " -- --start-minimized".to_owned()
+   } else {
+      String::new()
+   })
+}
+
+fn channel_updater() -> Option<String> {
+   let exe = std::env::current_exe().ok()?;
+   let build = exe.parent()?;
+   if !build.file_name()?.to_str()?.starts_with("phoenix-") {
+      return None;
+   }
+   let updater = build.parent()?.join("Update.exe");
+   updater.is_file().then(|| updater.display().to_string().to_lowercase())
 }
 
 fn phoenix_exe() -> Result<String, Error> {
@@ -1180,6 +1205,18 @@ fn open_key(sub_key: &str, access: u32) -> Result<isize, Error> {
    } else {
       Err(reg_err("RegCreateKeyExW", opened))
    }
+}
+
+const FONTS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+
+pub fn add_user_font(name: &str, path: &std::path::Path) -> Result<(), Error> {
+   let path = path.to_string_lossy();
+   write_value(FONTS_KEY, &format!("{name} (TrueType)"), Some(&path))?;
+   let file = wide(&path);
+   if unsafe { AddFontResourceW(file.as_ptr()) } == 0 {
+      return Err(os_err("AddFontResourceW"));
+   }
+   Ok(())
 }
 
 fn reg_err(what: &str, code: i32) -> Error {
@@ -1712,5 +1749,27 @@ mod toast {
          };
          (updated == S_OK).then_some(())
       })
+   }
+}
+
+#[cfg(test)]
+mod startup_tests {
+   #[test]
+   fn finds_discord_startup_entries() {
+      let phoenix = r"c:\a\discord\phoenix-2.0.1\discord.exe";
+      let updater = Some(r"c:\a\discord\update.exe");
+      for (command, args) in [
+         (r#""C:\A\Discord\phoenix-2.0.1\Discord.exe" --start-minimized"#, Some(" --start-minimized")),
+         (r#""C:\A\Discord\Update.exe" --processStart Discord.exe"#, Some("")),
+         (
+            r#""C:\A\Discord\Update.exe" --processStart Discord.exe --process-start-args --start-minimized"#,
+            Some(" -- --start-minimized"),
+         ),
+         (r#""C:\A\DiscordPTB\Update.exe" --processStart DiscordPTB.exe"#, None),
+         (r#""C:\A\FACEIT\update.exe" --processStart "FACEIT.exe""#, None),
+         (r#""C:\A\Discord\Update.exe" --squirrel-firstrun"#, None),
+      ] {
+         assert_eq!(super::discord_entry_args(command, phoenix, updater).as_deref(), args, "{command}");
+      }
    }
 }

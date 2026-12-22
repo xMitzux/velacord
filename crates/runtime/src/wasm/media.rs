@@ -184,7 +184,7 @@ fn download(plugin: &Arc<Shared>, url: String) -> Result<Vec<u8>, AudioError> {
    }
 }
 
-fn allowed(plugin: &Shared, permission: Permission) -> bool {
+pub(super) fn allowed(plugin: &Shared, permission: Permission) -> bool {
    plugin.permissions.allows(permission)
 }
 

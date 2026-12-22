@@ -1309,6 +1309,7 @@ mod arm64 {
 pub mod rows_cache {
    use std::cell::Cell;
    use std::collections::HashSet;
+   use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
    use std::sync::{Mutex, OnceLock, PoisonError};
 
    use phoenix_hook::image::Image;
@@ -1316,8 +1317,10 @@ pub mod rows_cache {
    const ENTRY: usize = 168;
    const ENTRY_WIDTH: usize = 160;
    const STATE_FLAG: usize = 16;
-   const STATE_CTRL: usize = if cfg!(target_os = "linux") { 0x608 } else { 0x5F8 };
-   const STATE_MASK: usize = STATE_CTRL + 8;
+   const STATE_SEARCHED: std::ops::Range<usize> = 0x400..0x900;
+   const TABLE_WORDS: usize = 4;
+   const LARGEST_TABLE: usize = 1 << 12;
+   const MOST_SEARCHES: u32 = 4000;
    const MOST_HOLDERS: usize = 8;
 
    type RowFn = unsafe extern "C" fn(usize, *const usize, usize, usize) -> usize;
@@ -1330,9 +1333,13 @@ pub mod rows_cache {
 
    #[derive(Default)]
    struct Dirty {
-      all:   bool,
-      users: HashSet<u64>,
+      all:    bool,
+      groups: bool,
+      users:  HashSet<u64>,
    }
+
+   static TABLE: AtomicUsize = AtomicUsize::new(0);
+   static SEARCHES: AtomicU32 = AtomicU32::new(0);
    static DIRTY: Mutex<Option<Dirty>> = Mutex::new(None);
    static SHOWN: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
    const MOST_SHOWN: usize = 256;
@@ -1366,7 +1373,73 @@ pub mod rows_cache {
       SHOWN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect()
    }
 
+   pub fn words(bytes: &[u8]) -> Vec<usize> {
+      bytes
+         .chunks_exact(size_of::<usize>())
+         .map(|word| usize::from_ne_bytes(word.try_into().expect("a chunk is one word")))
+         .collect()
+   }
+
+   pub fn table_candidates(state: &[usize]) -> Vec<(usize, usize, usize)> {
+      state
+         .windows(TABLE_WORDS)
+         .enumerate()
+         .filter_map(|(at, window)| {
+            let &[ctrl, mask, room, items] = window else { return None };
+            let slots = mask.checked_add(1).filter(|slots| slots.is_power_of_two() && *slots <= LARGEST_TABLE)?;
+            let filled = room.checked_add(items)?;
+            (ctrl > 0xFFFF && ctrl % 16 == 0 && items > 0 && filled <= slots).then_some((at, ctrl, slots))
+         })
+         .collect()
+   }
+
+   pub fn holds_member(ctrl: &[u8], entries: &[u8], shown: &HashSet<u64>) -> bool {
+      let slots = ctrl.len();
+      (0..slots).filter(|&slot| ctrl[slot] & 0x80 == 0).any(|slot| {
+         let Some(entry) = entries.get((slots - slot - 1) * ENTRY..).and_then(|rest| rest.get(..ENTRY)) else {
+            return false;
+         };
+         let key = u64::from_ne_bytes(entry[..8].try_into().expect("a key is eight bytes"));
+         let width = f32::from_ne_bytes(entry[ENTRY_WIDTH..ENTRY_WIDTH + 4].try_into().expect("a width is four bytes"));
+         shown.contains(&key) && (16.0..8192.0).contains(&width)
+      })
+   }
+
+   fn find_table(state: usize) -> Option<usize> {
+      let from = state.checked_add(STATE_SEARCHED.start)?;
+      let bytes = phoenix_hook::x86::read_memory(from, STATE_SEARCHED.len())?;
+      let shown = shown();
+      table_candidates(&words(&bytes)).into_iter().find_map(|(at, ctrl, slots)| {
+         let tags = phoenix_hook::x86::read_memory(ctrl, slots).filter(|tags| tags.len() == slots)?;
+         let size = slots * ENTRY;
+         let entries = phoenix_hook::x86::read_memory(ctrl.checked_sub(size)?, size).filter(|all| all.len() == size)?;
+         holds_member(&tags, &entries, &shown).then_some(STATE_SEARCHED.start + at * size_of::<usize>())
+      })
+   }
+
+   fn table(state: usize) -> Option<usize> {
+      match TABLE.load(Ordering::Relaxed) {
+         0 => {
+            let searches = SEARCHES.fetch_add(1, Ordering::Relaxed);
+            if searches >= MOST_SEARCHES {
+               SEARCHES.store(MOST_SEARCHES, Ordering::Relaxed);
+               return None;
+            }
+            if searches + 1 == MOST_SEARCHES {
+               log::warn!("desktop members: list row table not found, member list updates on scroll only");
+            }
+            let found = find_table(state)?;
+            TABLE.store(found, Ordering::Relaxed);
+            log::info!("desktop members: list row table at {found:#x} after {} rows", searches + 1);
+            Some(found)
+         },
+         found => Some(found),
+      }
+   }
+
    pub fn adopt_current(user: u64) {
+      let state = CURRENT.with(Cell::get);
+      let table = (state != 0).then(|| table(state)).flatten();
       {
          let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
          if !shown.contains(&user) {
@@ -1376,8 +1449,7 @@ pub mod rows_cache {
             }
          }
       }
-      let state = CURRENT.with(Cell::get);
-      if state == 0 || !unsafe { plausible(state) } {
+      if !table.is_some_and(|table| unsafe { plausible(state, table) }) {
          return;
       }
       HOLDERS.with(|holders| {
@@ -1403,12 +1475,12 @@ pub mod rows_cache {
       });
    }
 
-   unsafe fn plausible(state: usize) -> bool {
+   unsafe fn plausible(state: usize, table: usize) -> bool {
       const MOST: usize = 1 << 20;
       let read = |offset: usize| unsafe { (state as *const u8).add(offset).cast::<usize>().read() };
       let (strong, weak) = (read(0), read(8));
-      let (ctrl, mask) = (read(STATE_CTRL), read(STATE_MASK));
-      let (room, items) = (read(STATE_MASK + 8), read(STATE_MASK + 16));
+      let (ctrl, mask) = (read(table), read(table + 8));
+      let (room, items) = (read(table + 16), read(table + 24));
       state % 8 == 0
          && (1..MOST).contains(&strong)
          && (1..MOST).contains(&weak)
@@ -1430,11 +1502,24 @@ pub mod rows_cache {
       }
    }
 
+   pub fn mark_groups() {
+      DIRTY
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get_or_insert_with(Dirty::default)
+         .groups = true;
+   }
+
    pub fn flush() -> Vec<(u32, u32)> {
       let mut rows = Vec::new();
       let Some(dirty) = DIRTY.lock().unwrap_or_else(PoisonError::into_inner).take() else {
          return rows;
       };
+      let table = match TABLE.load(Ordering::Relaxed) {
+         0 => return rows,
+         table => table,
+      };
+      let members = if dirty.groups { shown() } else { HashSet::new() };
       let mut busy = false;
       HOLDERS.with(|holders| {
          for &state in holders.borrow().iter() {
@@ -1443,15 +1528,15 @@ pub mod rows_cache {
                if (state as *const usize).read() == 0 {
                   continue;
                }
-               if !plausible(state) {
+               if !plausible(state, table) {
                   continue;
                }
                if base.add(STATE_FLAG).cast::<isize>().read() != 0 {
                   busy = true;
                   continue;
                }
-               let ctrl = base.add(STATE_CTRL).cast::<*mut u8>().read();
-               let mask = base.add(STATE_MASK).cast::<usize>().read();
+               let ctrl = base.add(table).cast::<*mut u8>().read();
+               let mask = base.add(table + 8).cast::<usize>().read();
                if ctrl.is_null() || mask >= 1 << 20 {
                   continue;
                }
@@ -1461,7 +1546,7 @@ pub mod rows_cache {
                   }
                   let entry = ctrl.sub((slot + 1) * ENTRY);
                   let key = entry.cast::<u64>().read();
-                  if dirty.all || dirty.users.contains(&key) {
+                  if dirty.all || dirty.users.contains(&key) || (dirty.groups && !members.contains(&key)) {
                      entry.add(ENTRY_WIDTH).cast::<f32>().write(f32::NAN);
                      rows.push((entry.add(88).cast::<u32>().read(), entry.add(92).cast::<u32>().read()));
                   }
@@ -1473,6 +1558,7 @@ pub mod rows_cache {
          let mut slot = DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
          let merged = slot.get_or_insert_with(Dirty::default);
          merged.all |= dirty.all;
+         merged.groups |= dirty.groups;
          merged.users.extend(dirty.users);
          drop(slot);
          crate::redraw::retry_soon();
@@ -1496,6 +1582,26 @@ mod tests {
       let mut items = texts.iter().map(|item| text(item)).collect();
       fit(&mut items);
       items.into_iter().map(|item| item.text).collect()
+   }
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn a_row_table_is_only_taken_with_a_member_inside() {
+      use rows_cache::{holds_member, table_candidates, words};
+      const USER: u64 = 1_097_467_242_263_879_770;
+      let state = [7, 0x20_0000, 3, 1, 2, 0x20_0008, 3, 1, 2, 0x20_0000, 4, 1, 2, 0x20_0000, 3, 3, 0].map(usize::to_ne_bytes);
+      assert_eq!(table_candidates(&words(&state.concat())), [(1, 0x20_0000, 4)]);
+
+      let ctrl = [0xFF, 0x12, 0x80, 0xFF];
+      let mut entries = vec![0u8; 4 * 168];
+      let at = 2 * 168;
+      entries[at..at + 8].copy_from_slice(&USER.to_ne_bytes());
+      entries[at + 160..at + 164].copy_from_slice(&264.0f32.to_ne_bytes());
+      assert!(holds_member(&ctrl, &entries, &[USER].into()));
+      assert!(!holds_member(&ctrl, &entries, &[USER + 1].into()));
+      assert!(!holds_member(&[0xFF; 4], &entries, &[USER].into()));
+      entries[at + 160..at + 164].copy_from_slice(&f32::NAN.to_ne_bytes());
+      assert!(!holds_member(&ctrl, &entries, &[USER].into()));
    }
 
    #[test]

@@ -28,6 +28,8 @@ const PAUSED_FILE: &str = "paused-for";
 
 const CRASH_FILE: &str = "last-crash.txt";
 
+const SURVIVED_FILE: &str = "survived-crash.txt";
+
 const STEADY_MARK: &str = "steady";
 
 const HEALTHY: Duration = Duration::from_mins(30);
@@ -169,6 +171,7 @@ fn watch(streak: u32) {
    let (mut hung, mut frozen) = (0, false);
    loop {
       std::thread::sleep(POLL);
+      set_aside_survived_crash();
       if !healthy && !frozen && started.elapsed() >= HEALTHY {
          write_steady(0);
          healthy = true;
@@ -182,6 +185,22 @@ fn watch(streak: u32) {
          log::info!("safe mode: Discord's window answers again");
          write_steady(streak);
          frozen = false;
+      }
+   }
+}
+
+fn set_aside_survived_crash() {
+   if let Some(home) = HOME.get() {
+      set_aside_in(home);
+   }
+}
+
+fn set_aside_in(home: &Path) {
+   let crash = home.join(CRASH_FILE);
+   if crash.is_file() {
+      match std::fs::rename(&crash, home.join(SURVIVED_FILE)) {
+         Ok(()) => log::info!("safe mode: Discord kept running after a caught access violation, not counted as a crash"),
+         Err(err) => log::warn!("safe mode: {SURVIVED_FILE}: {err}"),
       }
    }
 }
@@ -252,6 +271,20 @@ mod tests {
       wait();
       std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
       assert_eq!(read_streak(&home), 2, "two late crashes in a row pause Velacord");
+      std::fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn a_caught_access_violation_discord_survives_does_not_count() {
+      let home = std::env::temp_dir().join(format!("velacord-survived-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&home);
+      std::fs::create_dir_all(&home).unwrap();
+      std::fs::write(home.join(STREAK_FILE), "1 steady").unwrap();
+      std::thread::sleep(Duration::from_millis(1100));
+      std::fs::write(home.join(CRASH_FILE), "access violation").unwrap();
+      set_aside_in(&home);
+      assert_eq!(read_streak(&home), 1);
+      assert!(home.join(SURVIVED_FILE).is_file() && !home.join(CRASH_FILE).exists());
       std::fs::remove_dir_all(home).unwrap();
    }
 }

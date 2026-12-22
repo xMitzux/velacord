@@ -15,6 +15,7 @@ mod badges;
 pub mod blur;
 mod brand;
 mod picker;
+mod place;
 #[cfg(x86_desktop)] mod image_zoom;
 #[cfg(x86_desktop)] mod volume_boost;
 #[cfg(x86_desktop)] mod reaction_faces;
@@ -49,6 +50,7 @@ mod edge_scroll;
 mod double_click;
 mod emoji;
 mod emoji_menu;
+mod emoji_style;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
@@ -66,6 +68,7 @@ mod gpui;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
 mod gpui_font;
+mod web_font;
 mod gpui_theme;
 mod headers;
 mod health;
@@ -427,7 +430,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
+   let prefetching = std::time::Instant::now();
    located::prefetch(&ix);
+   log::info!("locators: prefetch done in {:?}", prefetching.elapsed());
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image, &ix);
    match config::read(home) {
@@ -514,6 +519,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
+   feature("emoji_style", || emoji_style::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
@@ -1151,32 +1157,21 @@ impl Platform for Desktop {
          id: String,
       }
 
-      #[derive(serde::Deserialize)]
-      struct Selected {
-         channel_id: String,
-      }
-
       let Some(database) = phoenix_runtime::state()
          .and_then(|state| store::database(&state.files_dir()).ok())
       else {
          return Here::default();
       };
-      #[cfg(any(x86_desktop, arm64_desktop))]
-      let drawn = composer::input::drawn_channel();
-      #[cfg(not(any(x86_desktop, arm64_desktop)))]
-      let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
-      let channel = drawn.map(|channel| channel.to_string()).or_else(|| {
-         meta("selected")
-            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id)
-      });
+      let (channel, guild) = place::shown(
+         place::COMPOSER.last(),
+         place::CHANNEL_LIST.last(),
+         meta("selected").and_then(|raw| serde_json::from_str(&raw).ok()),
+         |channel| guild_of(&database, channel),
+      );
       Here {
-         guild:   channel
-            .as_deref()
-            .and_then(|channel| channel.parse::<u64>().ok())
-            .and_then(|channel| guild_of(&database, channel)),
          channel,
+         guild,
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
             .map(|me| me.id),
@@ -1415,6 +1410,7 @@ impl Platform for Desktop {
             looks::set_fonts(owner, main, mono);
             Ok(())
          },
+         Look::EmojiStyle(dir) => looks::set_emoji(owner, dir).map_err(LookError::Failed),
       }
    }
 
@@ -1446,9 +1442,30 @@ impl Platform for Desktop {
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
       if !gpui_font::is_supported() {
-         return Err(LookError::NotOnThisPlatform);
+         return Err(LookError::Failed(
+            "Fonts can't be changed right now. Restart Discord and try again.".to_owned(),
+         ));
       }
       Ok(gpui_font::families())
+   }
+
+   fn get_emoji_style(&self, into: &Path) -> Result<u32, LookError> {
+      if !emoji_style::supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      emoji_style::prepare(into).map_err(LookError::Failed)
+   }
+
+   fn add_font(&self, into: &Path, link: &str) -> Result<String, LookError> {
+      if !cfg!(windows) {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      if !gpui_font::is_supported() {
+         return Err(LookError::Failed(
+            "Fonts can't be changed right now. Restart Discord and try again.".to_owned(),
+         ));
+      }
+      web_font::add(into, link).map_err(LookError::Failed)
    }
 
    fn restart(&self) -> Result<(), LookError> {
@@ -2596,11 +2613,10 @@ fn account_of(files: &std::path::Path, channel: u64) -> Option<u64> {
 }
 
 fn guild_of(database: &std::path::Path, channel: u64) -> Option<String> {
-   static KNOWN: std::sync::Mutex<Option<(u64, Option<String>)>> = std::sync::Mutex::new(None);
+   const MOST_KNOWN: usize = 256;
+   static KNOWN: std::sync::Mutex<Vec<(u64, Option<String>)>> = std::sync::Mutex::new(Vec::new());
    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-   if let Some((seen, guild)) = known.as_ref()
-      && *seen == channel
-   {
+   if let Some((_, guild)) = known.iter().find(|(seen, _)| *seen == channel) {
       return guild.clone();
    }
    let rows = store::query(
@@ -2616,7 +2632,10 @@ fn guild_of(database: &std::path::Path, channel: u64) -> Option<String> {
       .and_then(|guild| guild.parse::<u64>().ok())
       .filter(|&guild| guild != 0)
       .map(|guild| guild.to_string());
-   *known = Some((channel, guild.clone()));
+   if known.len() >= MOST_KNOWN {
+      known.clear();
+   }
+   known.push((channel, guild.clone()));
    guild
 }
 

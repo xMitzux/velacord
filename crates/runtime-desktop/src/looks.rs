@@ -37,6 +37,7 @@ static ARRANGED: Mutex<Option<Owner>> = Mutex::new(None);
 static SERVER_BAR: Mutex<Option<Owner>> = Mutex::new(None);
 static LAYOUT: Mutex<Option<Owner>> = Mutex::new(None);
 static FONTS: Mutex<Option<Owner>> = Mutex::new(None);
+static EMOJI: Mutex<Option<Owner>> = Mutex::new(None);
 
 pub fn themes_dir() -> PathBuf {
    phoenix_runtime::state().map_or_else(
@@ -94,6 +95,13 @@ pub fn clear_fonts() {
    gpui_font::clear();
 }
 
+pub fn set_emoji(owner: Owner, dir: &std::path::Path) -> Result<(), String> {
+   let mut held = EMOJI.lock().unwrap_or_else(PoisonError::into_inner);
+   crate::emoji_style::set(dir)?;
+   *held = Some(owner);
+   Ok(())
+}
+
 pub fn arrange(owner: Owner, arrangement: &Arrangement) {
    let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
    *arranged = Some(owner);
@@ -147,6 +155,11 @@ pub fn release(owner: &Owner) {
    let fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(owner);
    if fonts {
       clear_fonts();
+   }
+   let mut emoji = EMOJI.lock().unwrap_or_else(PoisonError::into_inner);
+   if emoji.as_ref() == Some(owner) {
+      *emoji = None;
+      crate::emoji_style::clear();
    }
 }
 

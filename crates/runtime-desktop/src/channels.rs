@@ -189,8 +189,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
       redraw::remember_list_window(window);
    }
    LEADING.set(None);
-   if !(CHANNELS.active() || lists::marking(SideList::Channels)) || item.is_null() || frame.is_null()
-   {
+   if frame.is_null() {
       return;
    }
    let channel_id = unsafe {
@@ -200,6 +199,10 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
          .read_unaligned()
    };
    if channel_id < MIN_SNOWFLAKE {
+      return;
+   }
+   crate::place::CHANNEL_LIST.draw(channel_id);
+   if !(CHANNELS.active() || lists::marking(SideList::Channels)) || item.is_null() {
       return;
    }
    let Some(mut pieces) = pieces_for(channel_id) else {

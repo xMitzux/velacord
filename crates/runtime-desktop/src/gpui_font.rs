@@ -230,7 +230,7 @@ mod dwrite {
          let collection_of: unsafe extern "system" fn(Com, *mut Com, i32) -> i32 =
             method(factory, 3);
          let mut collection: Com = std::ptr::null_mut();
-         if collection_of(factory, &raw mut collection, 0) >= 0 && !collection.is_null() {
+         if collection_of(factory, &raw mut collection, 1) >= 0 && !collection.is_null() {
             let count: unsafe extern "system" fn(Com) -> u32 = method(collection, 3);
             let family_at: unsafe extern "system" fn(Com, u32, *mut Com) -> i32 =
                method(collection, 4);

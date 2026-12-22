@@ -12,10 +12,12 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Copy File Contents | Downloads the file from Discord when you press Copy file contents. Nothing is uploaded |
 | DeArrow | Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app |
 | Dictionary | Sends the word you look up to dictionaryapi.dev for /define or to Urban Dictionary for /urban |
+| Emoji Style | Only when you pick Apple, downloads the Apple emoji pictures (about 20 MB) once, straight from jsDelivr (cdn.jsdelivr.net). jsDelivr sees your IP address, Velacord does not. The pictures are saved on this PC. They belong to Apple and are for personal use only. Nothing else is sent |
 | Expression Manager | Downloads the emoji or sticker from Discord when you copy it, then uploads it to the server you picked. It uses no other site |
 | File Author Check | Downloads the PDF or Office file you just sent from Discord by itself to check it on your PC. Nothing is uploaded |
 | File Hash | Only when you press Look up on VirusTotal, opens virustotal.com in your browser with the file's fingerprint. The file itself is never uploaded |
 | File Upload | Sends the file you pick with /upload, and the token or password you entered, to the service you chose: your Zipline, nest.rip or your WebDAV storage. Use addresses that start with https, otherwise they travel unprotected |
+| Font Changer | Only when you add a font from a link, downloads it straight from Google Fonts or the link you paste. They see your IP address, Velacord does not. The font is saved on this PC and added to your Windows fonts, so other programs can use it too. Nothing else is sent |
 | GIF Collections | Opening your collections can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves your collections with the GIF links on this PC |
 | GIF Names | Naming a GIF or opening the library can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves the names you give with the GIF links on this PC |
 | GIF Provider Switcher | With Tenor or Giphy picked, sends your GIF searches and your language there and asks them for popular GIFs when you open the GIF picker. Tenor is the default. The keys for both are built into the plugin and the same for everyone. Klipy is Discord's own search |
@@ -161,4 +163,4 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Voice Timeline | Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left |
 | Wallet Lookalike Guard | Saves the first and last characters and a fingerprint of up to 500 wallet addresses you sent, on this PC. Nothing is sent anywhere |
 
-The other 261 plugins have no web access, so they can't contact any site other than Discord.
+The other 260 plugins have no web access, so they can't contact any site other than Discord.

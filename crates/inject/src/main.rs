@@ -86,7 +86,7 @@ mod windows {
 
    const DOWNLOAD_TIME: Duration = Duration::from_secs(300);
    const CHECK_TIME: Duration = Duration::from_secs(10);
-   const QUICK_CHECK_TIME: Duration = Duration::from_secs(3);
+   const QUICK_CHECK_TIME: Duration = Duration::from_millis(1500);
 
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -174,6 +174,11 @@ mod windows {
    }
 
    const CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+
+   #[link(name = "gdi32")]
+   unsafe extern "system" {
+      fn RemoveFontResourceW(file: *const u16) -> i32;
+   }
 
    #[link(name = "user32")]
    unsafe extern "system" {
@@ -735,7 +740,13 @@ mod windows {
       })
    }
 
+   const DATA_FOLDER: &str = "VelacordData";
+
    fn conf_path(local: &Path, app: &Path) -> PathBuf {
+      let data = local.join(DATA_FOLDER);
+      if data.is_dir() {
+         return data.join("launcher.conf");
+      }
       crate::discord::data_dir(local, app)
          .join("velacord")
          .join("launcher.conf")
@@ -787,6 +798,9 @@ mod windows {
          .map(PathBuf::from)
          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
       let home = local.join("Velacord");
+      let launched_at = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map_or(0, |since| since.as_millis());
       let (self_updated, channel_var) = take_env();
       let mut args = env::args_os().skip(1).peekable();
       if let Some(pid) = wait_pid(&mut args)? {
@@ -889,6 +903,7 @@ mod windows {
       };
       let exe = crate::discord::client(&app).unwrap_or(exe);
       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
+      unsafe { env::set_var("VELACORD_LAUNCHED_AT", launched_at.to_string()) };
       launch(&exe, &app, &dll, &args).context(
          "Velacord couldn't start Discord. If an antivirus blocked it, allow Velacord and open it \
           again.",
@@ -1275,6 +1290,12 @@ mod windows {
          }
          known
       });
+      if let Some(dir) = settings
+         && let Err(err) = release_fonts(dir)
+      {
+         eprintln!("fonts: {err}");
+         left.push("Some fonts added by Velacord could not be removed from Windows.".to_owned());
+      }
       for dir in [Some(home), settings].into_iter().flatten() {
          if let Err(err) = fs::remove_dir_all(dir)
             && err.kind() != io::ErrorKind::NotFound
@@ -1328,6 +1349,7 @@ mod windows {
    }
 
    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+   const FONTS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
    const LINK_KEY: &str = r"Software\Classes\discord\shell\open\command";
 
    fn release_registry(launcher: &Path, client: Option<&Path>) -> io::Result<()> {
@@ -1351,6 +1373,23 @@ mod windows {
          }
       }
       Ok(())
+   }
+
+   fn release_fonts(settings: &Path) -> io::Result<()> {
+      for (name, file) in text_values(FONTS_KEY)? {
+         if inside(Path::new(&file), settings) {
+            unsafe { RemoveFontResourceW(wide(&file).as_ptr()) };
+            set_text(FONTS_KEY, &name, None)?;
+         }
+      }
+      Ok(())
+   }
+
+   fn inside(file: &Path, dir: &Path) -> bool {
+      let file = file.to_string_lossy().to_lowercase().replace('/', "\\");
+      let dir = dir.to_string_lossy().to_lowercase().replace('/', "\\");
+      let dir = dir.trim_end_matches('\\');
+      !dir.is_empty() && file.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\'))
    }
 
    fn handed_back(command: &str, launcher: &Path, client: &Path, drop: &str) -> Option<String> {
@@ -1446,7 +1485,9 @@ mod windows {
 
    fn is_settings(dir: &Path) -> bool {
       dir.is_absolute()
-         && dir.file_name().is_some_and(|name| name == "velacord")
+         && dir
+            .file_name()
+            .is_some_and(|name| name == "velacord" || name == DATA_FOLDER)
          && ["plugins.json", "unclean-starts"].iter().any(|name| dir.join(name).is_file())
    }
 
@@ -1491,7 +1532,25 @@ mod windows {
          std::fs::write(root.join("plugins.json"), "{}").unwrap();
          assert!(super::is_settings(&settings));
          assert!(!super::is_settings(&root));
+         let data = root.join(super::DATA_FOLDER);
+         std::fs::create_dir_all(&data).unwrap();
+         std::fs::write(data.join("plugins.json"), "{}").unwrap();
+         assert!(super::is_settings(&data));
          std::fs::remove_dir_all(&root).unwrap();
+      }
+
+      #[test]
+      fn removes_only_fonts_inside_the_settings() {
+         let settings = super::Path::new(r"C:\Users\A\AppData\Local\VelacordData");
+         for (file, inside) in [
+            (r"C:\Users\A\AppData\Local\VelacordData\storage\font-changer.files\fonts\Ubuntu-Bold.ttf", true),
+            (r"c:/users/a/appdata/local/velacorddata/storage/x.ttf", true),
+            (r"C:\Users\A\AppData\Local\VelacordDataOld\x.ttf", false),
+            (r"C:\Users\A\AppData\Local\Microsoft\Windows\Fonts\Ubuntu-Bold.ttf", false),
+            ("Ubuntu-Bold.ttf", false),
+         ] {
+            assert_eq!(super::inside(super::Path::new(file), settings), inside, "{file}");
+         }
       }
 
       #[test]

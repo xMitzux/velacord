@@ -341,7 +341,7 @@ struct RoleColorEverywhere;
    settings: Options,
    tags: Hook,
    description: "Shows role colors for people in voice channels, on mentions in chat and on role headers in the member list (Windows and Linux)",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    enabled: false,
 )]
@@ -540,6 +540,10 @@ impl Plugin for RoleColorEverywhere {
       for id in changed {
          invalidate(Some(id));
       }
+   }
+
+   async fn account_switched(_user: u64) {
+      defer(Hook::Roles.into(), 0);
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {

@@ -12,6 +12,7 @@ use wasmtime::component::{
 use crate::{
    Face,
    LookError,
+   permissions::Permission,
    wasm::{
       Guest,
       bindings::velacord::plugin::appearance::{
@@ -232,6 +233,11 @@ impl appearance::Host for Guest {
       self.look(&crate::Look::Fonts { main, mono })
    }
 
+   fn set_emoji_style(&mut self, style: String) -> Result<Resource<Look>, appearance::LookError> {
+      let dir = emoji_dir(&super::files::dir_for(&self.plugin.storage), &style)?;
+      self.look(&crate::Look::EmojiStyle(dir))
+   }
+
    fn arrange(
       &mut self,
       arrangement: appearance::Arrangement,
@@ -362,6 +368,33 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
          .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }
 
+   async fn add_font(
+      accessor: &Accessor<T, Self>,
+      link: String,
+   ) -> Result<String, appearance::LookError> {
+      let plugin = owner(accessor);
+      if !super::media::allowed(&plugin, Permission::Http) {
+         return Err(appearance::LookError::Failed(
+            "Adding fonts from a link needs the web permission.".to_owned(),
+         ));
+      }
+      let dir = super::files::dir_for(&plugin.storage).join("fonts");
+      off_thread(&plugin, move || Ok(platform()?.add_font(&dir, &link)?))
+         .await
+         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+   }
+
+   async fn get_emoji_style(
+      accessor: &Accessor<T, Self>,
+      style: String,
+   ) -> Result<u32, appearance::LookError> {
+      let plugin = owner(accessor);
+      let dir = emoji_dir(&super::files::dir_for(&plugin.storage), &style)?;
+      off_thread(&plugin, move || Ok(platform()?.get_emoji_style(&dir)?))
+         .await
+         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+   }
+
    async fn set_face(
       accessor: &Accessor<T, Self>,
       face: appearance::Face,
@@ -376,5 +409,12 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
       off_thread(&plugin, move || Ok(platform()?.set_face(&name, face)?))
          .await
          .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+   }
+}
+
+fn emoji_dir(files: &std::path::Path, style: &str) -> Result<std::path::PathBuf, appearance::LookError> {
+   match style {
+      "apple" => Ok(files.join("emoji").join(style)),
+      _ => Err(appearance::LookError::Failed(format!("{style} is not an emoji style Velacord knows."))),
    }
 }

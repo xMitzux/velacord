@@ -764,6 +764,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "emoji sheet lookup",
+      families: DESKTOP,
+      run:      |ix| svg::emoji_sheet_url(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "gif picker",
       families: DESKTOP,
       run:      |ix| gif_picker::gif_picker(ix).map(|found| format!("{found:x?}")),

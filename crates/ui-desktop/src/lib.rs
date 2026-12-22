@@ -437,6 +437,11 @@ pub fn claim_startup() -> Result<(), Error> {
    Os::claim_startup()
 }
 
+#[cfg(windows)]
+pub fn add_user_font(name: &str, path: &std::path::Path) -> Result<(), Error> {
+   windows::add_user_font(name, path)
+}
+
 static NOTIFICATION_HANDLER: OnceLock<fn(&str, &str)> = OnceLock::new();
 
 pub fn set_notification_handler(handler: fn(&str, &str)) {

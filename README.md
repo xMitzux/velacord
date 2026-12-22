@@ -21,14 +21,15 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **408 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **409 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
 - **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
 - **Theme Studio:** your own colors, pictures and font. Drag the server bar, lists, panel and chat where you want them, also to the bottom or the middle. Type /theme, every change shows right away. Your pictures and themes stay on your PC until you save a theme as a file and send it to someone.
+- **Fonts and emojis:** add any font from Google Fonts with its name or link (Font Changer), and show Discord's emojis in the Apple style (Emoji Style). Both download only when you ask, straight from Google Fonts or jsDelivr, and keep the files on your PC. Windows only for now.
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust (or JavaScript). See [Write a plugin](https://velacord.dev/write-a-plugin/).
-- **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins.
-- **Automatic updates:** every downloaded file is checked against a published checksum before it is used.
+- **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
+- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord, Velacord also checks that the update list is signed by us. The Windows launcher and the start scripts for macOS and Linux don't check the signature yet.
 
 ## Download
 
@@ -45,7 +46,7 @@ All release files are on [velacord-releases](https://github.com/xMitzux/velacord
 ## FAQ
 
 **Is Velacord safe?**
-The code is right here. Plugins run in a sandbox with the permissions listed on their page. Velacord itself does not send your messages, your token or your files anywhere. Some plugins use another service to do their job, for example Translate sends the text you translate to Google or Kagi. [PLUGIN-DATA.md](PLUGIN-DATA.md) lists what each plugin sends, downloads or keeps. Get Past Voice Blocks, if you turn it on, sends two tiny empty packets to the Discord voice server each time a call starts, so calls get past some provider blocks.
+The code is right here. Plugins run in a sandbox with the permissions listed on their page. Velacord itself does not send your messages, your token or your files anywhere. Some plugins use another service to do their job, for example Translate sends the text you translate to Google or Kagi. [PLUGIN-DATA.md](PLUGIN-DATA.md) lists what each plugin sends, downloads or keeps. Get Past Voice Blocks, if you turn it on, sends two tiny empty packets to the Discord voice server each time a call starts, so calls get past some provider blocks. Font Changer and Emoji Style download fonts or emoji pictures only when you ask them to, straight from Google Fonts or jsDelivr. Those services see your IP address, Velacord does not.
 
 **What about the Velacord badge?**
 It comes with the Global Badges plugin and is off until you turn it on. Velacord asks you once, and your ID is only sent after you say yes. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 7 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
@@ -56,8 +57,19 @@ Using any client mod is against Discord's Terms of Service. We have not heard of
 **Why does my antivirus warn me?**
 The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.
 
+**Where are my plugins and settings stored?**
+On Windows in `%LOCALAPPDATA%\VelacordData`, one folder for Discord, PTB and Canary. It stays on your computer. If you used an older version, Velacord moves your old folder there once and removes the old one after the next start. It also notes how long its last 20 starts took in `start-times.txt` there, only on your computer.
+
+**What does it change in Windows?**
+Discord's own files stay as they are. Velacord adds its own shortcuts to your desktop and Start menu, and it takes over two entries that belong to Discord, so Discord opens with Velacord there too:
+
+- **Start with Windows:** if Discord starts with Windows, it starts through Velacord. If you turned on "Start Velacord on login", Discord's own entry is removed, so Discord doesn't start twice.
+- **Links:** `discord://` links, like invites you open from your browser, go through Velacord.
+
+If you have the older Discord Phoenix app, its shortcuts open Velacord too. Uninstalling gives the entries back to Discord. Only an entry that was removed doesn't come back by itself, turn it on again in Discord's settings.
+
 **How do I uninstall it?**
-Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay.
+Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay. If you delete your settings, fonts you added with Font Changer are removed from Windows too.
 
 Two things to do first: if you use **Show Hidden Channels**, turn it off and wait about 10 seconds, otherwise the hidden channels can stay in your channel list. If you have a Velacord badge, turn it off, otherwise your ID stays on velacord.dev for up to 7 days.
 

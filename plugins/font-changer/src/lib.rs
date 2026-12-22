@@ -5,6 +5,7 @@ use velacord::plugin::{
       Face,
       Look,
       LookError,
+      add_font,
       fonts,
       import_font,
       restart,
@@ -132,17 +133,72 @@ async fn search(slot: &str, query: &str) {
 }
 
 fn define_desktop() {
-   define(
-      &SLOTS
-         .map(|(key, title)| {
-            Spec {
-               key:         key.to_owned(),
-               title:       title.to_owned(),
-               description: Some("Font name to search for, empty for default".to_owned()),
-               kind:        Kind::Text(String::new()),
-            }
-         }),
-   );
+   let mut specs = SLOTS
+      .map(|(key, title)| {
+         Spec {
+            key:         key.to_owned(),
+            title:       title.to_owned(),
+            description: Some("Font name to search for, empty for default".to_owned()),
+            kind:        Kind::Text(String::new()),
+         }
+      })
+      .to_vec();
+   specs.push(Spec {
+      key:         "add".to_owned(),
+      title:       "Add a font from a link".to_owned(),
+      description: Some(
+         "Paste a Google Fonts link or a name, like Ubuntu. It is downloaded once and kept on this PC."
+            .to_owned(),
+      ),
+      kind:        Kind::Text(String::new()),
+   });
+   define(&specs);
+}
+
+async fn add(link: &str) {
+   if link.trim().is_empty() {
+      return;
+   }
+   let family = match add_font(link.trim().to_owned()).await {
+      Ok(family) => family,
+      Err(LookError::NotOnThisPlatform) => {
+         return toast("Adding fonts from a link works on Windows only for now.");
+      },
+      Err(err) => return failed(&err),
+   };
+   if let Ok(families) = fonts() {
+      FAMILIES.set(families);
+   }
+   let picked = choose(
+      Some(format!("{family} is added")),
+      Some("Where do you want to use it?".to_owned()),
+      vec![row("Main font"), row("Code font"), row("Both"), row("Not now")],
+   )
+   .await;
+   let slots: &[&str] = match picked {
+      Some(0) => &["main"],
+      Some(1) => &["mono"],
+      Some(2) => &["main", "mono"],
+      _ => return toast(&format!("{family} is added. Type its name in Main font or Code font.")),
+   };
+   for slot in slots {
+      if let Err(err) = storage::set(slot, &quoted(&family)) {
+         write(Level::Warn, &format!("saving {slot}: {}", err.name()));
+         return toast("Could not save the font");
+      }
+   }
+   show_fonts();
+   let restart_now = choose(
+      Some("Restart Discord?".to_owned()),
+      Some(format!("Discord shows {family} after a restart.")),
+      vec![row("Restart"), row("Later")],
+   )
+   .await;
+   if restart_now == Some(0)
+      && let Err(err) = restart()
+   {
+      failed(&err);
+   }
 }
 
 fn define_phone() {
@@ -207,9 +263,10 @@ struct FontChanger;
 
 #[velacord_sdk::plugin(
    platform: ["android", "desktop"],
-   grants: [],
-   description: "Change Discord's fonts on desktop or import a font on Android",
-   version: "0.2.1",
+   grants: [http],
+   description: "Change Discord's fonts, add fonts from Google Fonts on Windows or import a font on Android",
+   warning: "Only when you add a font from a link, downloads it straight from Google Fonts or the link you paste. They see your IP address, Velacord does not. The font is saved on this PC and added to your Windows fonts, so other programs can use it too. Nothing else is sent",
+   version: "0.3.0",
    author: "Velacord",
 )]
 impl Plugin for FontChanger {
@@ -228,7 +285,10 @@ impl Plugin for FontChanger {
                select(face(&saved), false).await;
             }
          },
-         Err(err) => failed(&err),
+         Err(LookError::Failed(why)) => {
+            write(Level::Warn, &why);
+            define_desktop();
+         },
       }
       Ok(())
    }
@@ -240,6 +300,7 @@ impl Plugin for FontChanger {
       match key.as_str() {
          "font" => select(face(&text), true).await,
          slot @ ("main" | "mono") => search(slot, &text).await,
+         "add" => add(&text).await,
          _ => {},
       }
    }

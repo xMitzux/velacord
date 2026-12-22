@@ -2,6 +2,33 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 31
+
+### Data folder
+- **One fixed folder on Windows:** Velacord now keeps your plugins and settings in `%LOCALAPPDATA%\VelacordData`, the same folder for Discord, PTB and Canary. Before, it looked for Discord's data folder on every start. Your old folder is copied there once and checked before Velacord switches to it. If you used more than one, the one you used last counts and the others fill in what's missing. The old folder is removed after the next start that went fine.
+
+### Start
+- **Faster first start after an update:** about 16 seconds instead of 26 to 38. Before it starts Discord, the launcher now waits at most 1.5 seconds for the update check. The last 20 start times are noted in `start-times.txt` in the data folder, only on your PC.
+- **Start with Windows:** Discord's own startup entry, which goes through Discord's updater, started Discord without Velacord. When Velacord starts with Windows itself, that entry is now removed. Otherwise it is pointed at Velacord.
+- **Safe mode by mistake:** an error that Discord catches and keeps running after could put Velacord into safe mode. It no longer counts as a crash.
+
+### Member list and role colors
+- **Member list:** since Discord 2.0.101989, changes to platform icons, badges and colored role headers only showed after you scrolled. They show right away again. Discord had moved the place where it keeps these rows. Velacord now looks it up instead of using a fixed one.
+- **Role Color Everywhere, wrong server:** on pages without a message box, like Members, names in voice channels got their colors from the server you had open before, or none at all. Plugins now go by the server whose channel list you see.
+- **Role Color Everywhere, switching accounts:** names and role headers stayed gray after you switched accounts. They now get their colors right away.
+- **Role Color Everywhere, voice channels:** names could turn gray after you changed servers or a setting, and stayed gray. They now get their color back by themselves.
+
+### New plugin
+- **Emoji Style:** show Discord's emojis in the Apple style, in chat, in the text box and in the emoji picker. Pick Apple in its settings. The pictures (about 20 MB) are downloaded once, straight from jsDelivr, and kept on your PC. jsDelivr sees your IP address, Velacord does not. Emojis already on screen change after a restart. A few of the newest emojis have no Apple picture yet and keep Discord's look. Windows only for now. It turns on when installed and changes nothing until you pick Apple.
+
+### Plugins
+- **Font Changer:** add any font from Google Fonts. Type its name, like Ubuntu, or paste its link in "Add a font from a link". A link to a .ttf or .otf file works too. The font is downloaded once, straight from Google Fonts or that link, kept on your PC and added to your Windows fonts for your account, so other programs can use it too. They see your IP address, Velacord does not. Then you pick where Discord uses it. Discord shows it after a restart. Windows only for now.
+- **Font Changer** now needs web access to add a font, so it asks you once after the update. If you press Not Now, you keep the version you have. No plugin can load a font from a link without that permission.
+- **Font Changer:** in safe mode it showed the Android settings. It now shows the normal ones and says that fonts can't be changed right now.
+
+### Uninstall
+- If you delete your Velacord settings when you uninstall, fonts you added with Font Changer are removed from Windows too.
+
 ## Beta, Update 30
 
 ### Updates
