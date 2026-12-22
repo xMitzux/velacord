@@ -329,7 +329,7 @@ fn level([wide, tall]: [f32; 2], area: [u32; 2], zoom: f32) -> [u32; 2] {
    [wide, tall].map(|side| ((side * share).round() as u32).max(1))
 }
 
-fn read(path: &Path) -> Result<DynamicImage, String> {
+pub fn read(path: &Path) -> Result<DynamicImage, String> {
    let size = fs::metadata(path).map_err(|err| err.to_string())?.len();
    if size > MOST_FILE {
       return Err(format!("the picture file is bigger than {} MB", MOST_FILE >> 20));

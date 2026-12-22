@@ -16,6 +16,7 @@ use crate::{
 
 const CODE_START: &str = "VELA2";
 const NOT_OWN: &str = "x";
+const BOARD_MARK: char = '+';
 const PICTURE_MARK: char = '|';
 const LAYOUT_MARK: char = '=';
 pub const ROUND_MOST: f32 = 200.0;
@@ -38,7 +39,8 @@ const BLACK: u32 = 0x00_0000;
 const DARK_RED: u32 = 0xB3_261E;
 const LIGHT_RED: u32 = 0xF8_7E7A;
 const WHITE: u32 = 0xFF_FFFF;
-const AREAS: usize = 13;
+const AREAS: usize = 14;
+const IN_CODE: usize = AREAS - 1;
 const SEE_THROUGH: [&str; 3] = ["app-frame-background", "app-frame-border", "border-subtle"];
 const IN_ACCENT: [&str; 14] = [
    "reaction-border-reacted-default",
@@ -76,6 +78,7 @@ const CARDS: &str = "background-base-low";
 const FAINT: &str = "01";
 const NEARLY_SOLID: &str = "fe";
 const OVER_GRADIENT: &str = "velacord-over-gradient";
+const SOUNDBOARD: &str = "velacord-soundboard";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -90,6 +93,7 @@ pub enum Area {
    Settings,
    Profile,
    Call,
+   Soundboard,
    Accent,
    Text,
 }
@@ -107,6 +111,7 @@ impl Area {
       Self::Settings,
       Self::Profile,
       Self::Call,
+      Self::Soundboard,
       Self::Accent,
       Self::Text,
    ];
@@ -145,6 +150,7 @@ impl Area {
          Self::Settings => "settings",
          Self::Profile => "profile",
          Self::Call => "call",
+         Self::Soundboard => "soundboard",
          Self::Accent => "accent",
          Self::Text => "text",
       }
@@ -163,6 +169,7 @@ impl Area {
          Self::Settings => "Settings and windows",
          Self::Profile => "Profile cards",
          Self::Call => "Calls",
+         Self::Soundboard => "Soundboard",
          Self::Accent => "Buttons and links",
          Self::Text => "Text",
       }
@@ -187,11 +194,12 @@ impl Area {
             | Self::Panel
             | Self::Box
             | Self::Call
+            | Self::Soundboard
       )
    }
 
    const fn solid_in_list(self) -> bool {
-      self.can_be_clear() && !matches!(self, Self::Call)
+      self.can_be_clear() && !matches!(self, Self::Call | Self::Soundboard)
    }
 }
 
@@ -581,7 +589,7 @@ impl Preset {
       let floats = self.gap > 0.0;
       let bars = if floats { chat } else { lists };
       let design = Design {
-         own:            [true; AREAS],
+         own:            Area::ALL.map(|area| area != Area::Soundboard),
          colors:         [
             if floats { mix(lists, BLACK, 0.4) } else { lists },
             bars,
@@ -594,6 +602,7 @@ impl Preset {
             panel,
             panel,
             if contrast(WHITE, lists) < READABLE { text } else { lists },
+            BLACK,
             accent,
             text,
          ],
@@ -667,6 +676,7 @@ impl Design {
    }
 
    const fn take(&mut self, area: Area) {
+      self.colors[area.index()] = self.color(area);
       self.own[area.index()] = true;
    }
 
@@ -804,6 +814,9 @@ impl Design {
    }
 
    pub const fn color(&self, area: Area) -> u32 {
+      if matches!(area, Area::Soundboard) && !self.is_own(area) {
+         return self.colors[Area::Call.index()];
+      }
       self.colors[area.index()]
    }
 
@@ -850,7 +863,7 @@ impl Design {
       let Some(part) = part else {
          let untouched = Area::ALL
             .into_iter()
-            .filter(|area| area.can_be_clear() && *area != Area::Frame)
+            .filter(|area| area.can_be_clear() && !matches!(area, Area::Frame | Area::Soundboard))
             .all(|area| self.solid(area) > 99.0);
          if untouched {
             for area in [Area::Servers, Area::Channels, Area::Chat, Area::Members, Area::Box] {
@@ -1016,6 +1029,11 @@ impl Design {
       for (name, area) in clear {
          add(area, name, with_alpha(self.color(area), self.solid(area)));
       }
+      add(
+         Area::Soundboard,
+         SOUNDBOARD,
+         with_alpha(self.color(Area::Soundboard), self.solid(Area::Soundboard)),
+      );
       if self.is_own(Area::Chat) && !self.is_own(Area::Panel) && self.solid(Area::Chat) < 100.0 {
          let cards = with_alpha(self.color(Area::Panel), self.solid(Area::Chat));
          css.push_str(&format!(" --{CARDS}: {cards};"));
@@ -1039,16 +1057,26 @@ impl Design {
    }
 
    fn base_code(&self) -> String {
+      let color = |area: Area| {
+         if self.is_own(area) && !area.solid_in_list() && self.solid(area) < 100.0 {
+            format!("{:06X}{:02X}", self.color(area), alpha(self.solid(area)))
+         } else if self.is_own(area) {
+            format!("{:06X}", self.color(area))
+         } else {
+            NOT_OWN.to_owned()
+         }
+      };
       let colors = Area::ALL
+         .into_iter()
+         .filter(|area| *area != Area::Soundboard)
          .map(|area| {
-            if self.is_own(area) && area == Area::Call && self.solid(area) < 100.0 {
-               format!("{:06X}{:02X}", self.color(area), alpha(self.solid(area)))
-            } else if self.is_own(area) {
-               format!("{:06X}", self.color(area))
+            if area == Area::Call && self.is_own(Area::Soundboard) {
+               format!("{}{BOARD_MARK}{}", color(area), color(Area::Soundboard))
             } else {
-               NOT_OWN.to_owned()
+               color(area)
             }
          })
+         .collect::<Vec<_>>()
          .join("-");
       let solid = Area::ALL
          .into_iter()
@@ -1096,34 +1124,48 @@ impl Design {
       if sections.next().is_some() {
          return None;
       }
-      let mut parts = code.splitn(AREAS + 14, '-');
+      let mut parts = code.splitn(IN_CODE + 14, '-');
       if parts.next()? != CODE_START {
          return None;
       }
       let Self {
-         mut own, mut colors, ..
+         mut own,
+         mut colors,
+         mut solid,
+         ..
       } = Self::stock();
-      let mut call_solid = 100.0;
-      for ((own, color), area) in own.iter_mut().zip(&mut colors).zip(Area::ALL) {
-         let part = parts.next()?;
-         *own = part != NOT_OWN;
-         if *own && area == Area::Call && part.len() == 8 {
-            *color = parse(part.get(..6)?)?;
+      let mut read = |area: Area, part: &str| {
+         if part == NOT_OWN {
+            return Some(());
+         }
+         let at = area.index();
+         own[at] = true;
+         if !area.solid_in_list() && area.can_be_clear() && part.len() == 8 {
+            colors[at] = parse(part.get(..6)?)?;
             let alpha = u8::from_str_radix(part.get(6..)?, 16).ok()?;
-            call_solid = (f32::from(alpha) / 2.55).round();
-         } else if *own {
-            *color = parse(part)?;
+            solid[at] = (f32::from(alpha) / 2.55).round();
+         } else {
+            colors[at] = parse(part)?;
+         }
+         Some(())
+      };
+      for area in Area::ALL.into_iter().filter(|area| *area != Area::Soundboard) {
+         let part = parts.next()?;
+         match part.split_once(BOARD_MARK).filter(|_| area == Area::Call) {
+            Some((call, board)) if board != NOT_OWN => {
+               read(area, call)?;
+               read(Area::Soundboard, board)?;
+            },
+            _ => read(area, part)?,
          }
       }
       let mut number = |most: f32| {
          let value = f32::from(parts.next()?.parse::<u16>().ok()?);
          (value <= most).then_some(value)
       };
-      let mut solid = [100.0; AREAS];
       for area in Area::ALL.into_iter().filter(|area| area.solid_in_list()) {
          solid[area.index()] = number(100.0)?;
       }
-      solid[Area::Call.index()] = call_solid;
       let round = number(ROUND_MOST)?;
       let gap = number(GAP_MOST)?;
       let edges = number(EDGES_MOST)?;
@@ -1419,7 +1461,7 @@ mod tests {
 
    #[test]
    fn menus_windows_cards_and_calls_leave_everything_else_alone() {
-      for area in [Area::Menus, Area::Settings, Area::Profile, Area::Call] {
+      for area in [Area::Menus, Area::Settings, Area::Profile, Area::Call, Area::Soundboard] {
          let mut design = Design::stock();
          design.set_color(area, 0x10_2030);
          let owned = Area::ALL.into_iter().filter(|area| design.is_own(*area)).collect::<Vec<_>>();
@@ -1578,6 +1620,44 @@ mod tests {
       let again = Design::from_code(&old).expect("old code still reads");
       assert_eq!(again.solid(Area::Call), 100.0);
       assert_eq!(again.code(), old);
+   }
+
+   #[test]
+   fn the_soundboard_follows_the_call_until_it_gets_its_own_look() {
+      let mut design = preset("Crimson");
+      let old = design.code();
+      design.set_color(Area::Call, 0x10_2030);
+      design.set_solid(Area::Call, 0.0);
+      assert_eq!(design.color(Area::Soundboard), 0x10_2030);
+      assert_eq!(design.solid(Area::Soundboard), 100.0);
+      assert_eq!(design.paint(Area::Soundboard), 0);
+      assert!(!design.css().unwrap_or_default().contains(SOUNDBOARD));
+      assert!(!design.code().contains(BOARD_MARK));
+
+      design.set_solid(Area::Soundboard, 80.0);
+      assert_eq!(design.color(Area::Soundboard), 0x10_2030);
+      assert_eq!(design.solid(Area::Call), 0.0);
+      let css = design.css().unwrap_or_default().to_lowercase();
+      assert!(css.contains("--velacord-soundboard: #102030cc;"), "{css}");
+      let code = design.code();
+      assert!(code.contains("-10203000+102030CC-"), "{code}");
+      assert_eq!(Design::from_code(&code), Some(design.clone()));
+
+      design.set_color(Area::Call, 0x40_5060);
+      assert_eq!(design.color(Area::Soundboard), 0x10_2030);
+      assert_eq!(Design::from_code(&old).map(|again| again.code()), Some(old));
+   }
+
+   #[test]
+   fn a_soundboard_look_works_without_a_call_look() {
+      let mut design = Design::stock();
+      design.set_solid(Area::Soundboard, 60.0);
+      let code = design.code();
+      assert!(code.contains("-x+12121499-"), "{code}");
+      assert_eq!(Design::from_code(&code), Some(design));
+      for wrong in ["-x+-", "-x+x-", "-x+12121-", "-x+121214ZZ-", "-x+121214+121214-", "-+121214-"] {
+         assert_eq!(Design::from_code(&code.replace("-x+12121499-", wrong)), None, "{wrong}");
+      }
    }
 
    #[test]

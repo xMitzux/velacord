@@ -1,3 +1,12 @@
+mod catalog;
+mod codes;
+mod files;
+mod kit;
+mod menus;
+mod page;
+mod profile;
+mod video;
+
 use std::{
    borrow::Cow,
    cell::RefCell,
@@ -12,8 +21,20 @@ use exports::velacord::plugin::{
    discord_write_handler::RequestVerdict,
    messages_handler,
    rewrite_handler,
+   ui_handler::Event as UiEvent,
 };
 use velacord::plugin::{
+   commands::{
+      Command,
+      CommandOption,
+      CommandShape,
+      Invocation,
+      OptionKind,
+      OptionValue,
+      Outcome,
+      Suggestion,
+      declare_command,
+   },
    discord::{
       Endpoint,
       Interceptor,
@@ -80,10 +101,19 @@ use velacord::plugin::{
       sql,
    },
    types::{
+      Icon,
       Place,
       Platform,
    },
-   ui::toast,
+   ui::{
+      Action,
+      Choice,
+      MenuAction,
+      MenuTarget,
+      PickedEmoji,
+      add_menu_action,
+      toast,
+   },
 };
 use velacord_sdk::{
    Api,
@@ -118,6 +148,24 @@ enum StickerSize {
    Px512,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+enum SendAs {
+   #[choice(value = "link", label = "Link")]
+   Link,
+   #[choice(value = "file", label = "Image file")]
+   File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
+enum Sharpen {
+   #[choice(value = "off", label = "Off")]
+   Off,
+   #[choice(value = "any", label = "On, any graphics card")]
+   AnyCard,
+   #[choice(value = "nvidia", label = "On, NVIDIA RTX")]
+   Nvidia,
+}
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
@@ -133,6 +181,53 @@ struct Options {
    )]
    stream_quality:       bool,
    #[setting(
+      key = "streamHeight",
+      title = "Your stream's height",
+      description = "In pixels, for example 900 or 1440. 0 keeps what you pick in Discord. New \
+                     numbers count from your next stream on at the latest",
+      default = 0.0
+   )]
+   stream_height:        f64,
+   #[setting(
+      key = "streamRate",
+      title = "Your stream's FPS",
+      description = "From 5 to 144. 0 keeps what you pick in Discord",
+      default = 0.0
+   )]
+   stream_rate:          f64,
+   #[setting(
+      key = "streamMegabits",
+      title = "Your stream's highest bitrate",
+      description = "In Mbit/s, from 0.5 to 50. 0 keeps Discord's limit of 3.5 or 9. Your upload \
+                     has to be faster than this",
+      default = 0.0
+   )]
+   stream_megabits:      f64,
+   #[setting(
+      key = "sharpenStreams",
+      title = "Sharpen other people's streams",
+      description = "Makes a stream sharper when you watch it bigger than it was sent. Only you \
+                     see it. NVIDIA RTX needs RTX Video Enhancement turned on in the NVIDIA app",
+      default = Sharpen::Off
+   )]
+   sharpen:              Sharpen,
+   #[setting(
+      key = "chooseCameraBackground",
+      title = "Choose your camera background",
+      description = "Choose a picture here. Then open Discord's Voice & Video settings and pick \
+                     any video background without a play symbol, your picture shows up instead. \
+                     It stays on this PC, people in the call see it in your video"
+   )]
+   #[expect(dead_code, reason = "a button holds no value")]
+   choose_camera:        (),
+   #[setting(
+      key = "removeCameraBackground",
+      title = "Remove your camera background",
+      description = "Deletes the picture, Discord's own backgrounds look normal again"
+   )]
+   #[expect(dead_code, reason = "a button holds no value")]
+   remove_camera:        (),
+   #[setting(
       key = "enableAppearanceBypass",
       title = "Unlock Nitro themes and app icons",
       description = "Allow Nitro color themes and app icons in Settings, Appearance, on this \
@@ -140,6 +235,14 @@ struct Options {
       default = true
    )]
    appearance:           bool,
+   #[setting(
+      key = "sendAs",
+      title = "Send emojis and stickers as",
+      description = "An image file also works where links show no picture, but sending takes a \
+                     moment longer",
+      default = SendAs::Link
+   )]
+   send_as:              SendAs,
    #[setting(key = "emojiSize", title = "Emoji size", default = EmojiSize::Px48)]
    emoji_size:           EmojiSize,
    #[setting(
@@ -187,6 +290,30 @@ struct Options {
    )]
    render_own_messages:  bool,
    #[setting(
+      key = "renderFakeProfiles",
+      title = "Show profile extras",
+      description = "Show the colors, effects, frames, avatar decorations, nameplates and name \
+                     styles that people hid in their bio or pronouns",
+      default = true
+   )]
+   profile_extras:       bool,
+   #[setting(
+      key = "showPictures",
+      title = "Show custom avatars and banners",
+      description = "Also show the avatars and banners people hid in their bio. They load from \
+                     Imgur, which sees your IP address",
+      default = false
+   )]
+   pictures:             bool,
+   #[setting(
+      key = "openProfileExtras",
+      title = "Choose your profile extras",
+      description = "Pick colors, a name style, a decoration, a nameplate, an effect, a frame, an \
+                     avatar and a banner, and save them in your bio"
+   )]
+   #[expect(dead_code, reason = "a button holds no value")]
+   open_extras:          (),
+   #[setting(
       key = "forceFake",
       title = "Always spoof emojis",
       description = "Send external and animated emojis as links even when you have Nitro (useful \
@@ -214,7 +341,7 @@ impl Options {
    }
 }
 
-#[derive(Clone, Copy, velacord_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
    Message,
    GuildCreate,
@@ -230,8 +357,86 @@ enum Hook {
    Perks,
    SettingsProto,
    SettingsPush,
+   Profile,
+   Members,
+   Outbox,
+   Sound,
+   HideExtras,
+   ShowExtras,
+   OwnAccount,
+   OwnHeight,
+   OwnRate,
+   OwnBitrate,
+   SharpenRow,
+   PickCamera,
+   ForgetCamera,
+   OpenExtras,
+   SendAsRow,
+   Page(u32),
 }
 
+const PLAIN_HOOKS: [Hook; 29] = [
+   Hook::Message,
+   Hook::GuildCreate,
+   Hook::ChannelCreate,
+   Hook::EmojisUpdate,
+   Hook::StickersUpdate,
+   Hook::Ready,
+   Hook::UserUpdate,
+   Hook::ReadySupplemental,
+   Hook::Reload,
+   Hook::Tier,
+   Hook::Sticker,
+   Hook::Perks,
+   Hook::SettingsProto,
+   Hook::SettingsPush,
+   Hook::Profile,
+   Hook::Members,
+   Hook::Outbox,
+   Hook::Sound,
+   Hook::HideExtras,
+   Hook::ShowExtras,
+   Hook::OwnAccount,
+   Hook::OwnHeight,
+   Hook::OwnRate,
+   Hook::OwnBitrate,
+   Hook::SharpenRow,
+   Hook::PickCamera,
+   Hook::ForgetCamera,
+   Hook::OpenExtras,
+   Hook::SendAsRow,
+];
+const PAGE_TAGS: u32 = 1000;
+
+impl From<Hook> for u32 {
+   fn from(hook: Hook) -> Self {
+      if let Hook::Page(number) = hook {
+         return PAGE_TAGS + number;
+      }
+      (0..)
+         .zip(PLAIN_HOOKS)
+         .find(|&(_, known)| known == hook)
+         .map_or(Self::MAX, |(tag, _)| tag)
+   }
+}
+
+impl TryFrom<u32> for Hook {
+   type Error = u32;
+
+   fn try_from(tag: u32) -> Result<Self, u32> {
+      if tag >= PAGE_TAGS {
+         return Ok(Self::Page(tag - PAGE_TAGS));
+      }
+      usize::try_from(tag)
+         .ok()
+         .and_then(|at| PLAIN_HOOKS.get(at).copied())
+         .ok_or(tag)
+   }
+}
+
+const EXTRAS_KEY: &str = "openProfileExtras";
+const CAMERA_KEY: &str = "chooseCameraBackground";
+const NO_CAMERA_KEY: &str = "removeCameraBackground";
 const SETTLE_MS: u64 = 300_000;
 const RELOAD_GAP_MS: u64 = 15_000;
 const PARSE_CHUNK: usize = 10;
@@ -470,6 +675,8 @@ struct Live {
    patterns:      Patterns,
    _hooks:        Vec<Subscription>,
    _interceptors: Vec<Interceptor>,
+   _sound:        Option<Command>,
+   _person:       [Option<Action>; 2],
    _send:         SendHook,
    _picks:        [PickHook; 2],
 }
@@ -668,7 +875,89 @@ fn sticker_link(id: u64, sticker: &Sticker, options: &Options) -> String {
    options.linked(&sticker.name, url)
 }
 
+fn emoji_picture(emoji: &Emoji, options: &Options) -> files::Picture {
+   let ending = if emoji.animated { "gif" } else { "png" };
+   files::Picture {
+      url:  format!(
+         "https://cdn.discordapp.com/emojis/{}.{ending}?size={}",
+         emoji.id,
+         options.emoji_size.as_str()
+      ),
+      name: format!("{}.{ending}", files::safe_name(&emoji.name)),
+   }
+}
+
+fn sticker_picture(id: u64, sticker: &Sticker, options: &Options) -> files::Picture {
+   let ending = if matches!(sticker.format, StickerFormat::Gif) {
+      "gif"
+   } else {
+      "png"
+   };
+   files::Picture {
+      url:  format!(
+         "https://media.discordapp.net/stickers/{id}.{ending}?size={}",
+         options.sticker_size.as_str()
+      ),
+      name: format!("{}.{ending}", files::safe_name(&sticker.name)),
+   }
+}
+
 fn link_emojis(text: &str, guild: Option<u64>, resolved: bool) -> Option<String> {
+   swap_emojis(text, guild, resolved, |emoji, options, gap| {
+      let mut out = String::from(if gap.0 { " " } else { "" });
+      out.push_str(&emoji_link(emoji, options));
+      out.push_str(if gap.1 { " " } else { "" });
+      out
+   })
+}
+
+fn cut_emojis(text: &str, guild: Option<u64>) -> Option<(String, Vec<files::Picture>)> {
+   let mut pictures = Vec::new();
+   let cut = swap_emojis(text, guild, true, |emoji, options, _| {
+      let picture = emoji_picture(emoji, options);
+      if !pictures.contains(&picture) {
+         pictures.push(picture);
+      }
+      files::GAP.to_string()
+   })?;
+   Some((files::close_gaps(&cut), pictures))
+}
+
+fn send_as_files(
+   channel: u64,
+   guild: Option<u64>,
+   content: &str,
+   body: &Body,
+   attached: usize,
+) -> bool {
+   let Some((text, pictures)) = cut_emojis(content, guild) else {
+      return false;
+   };
+   if pictures.is_empty() || pictures.len() + attached > files::MOST_FILES {
+      return false;
+   }
+   let (Some(json), Some(linked)) = (body.text(), link_emojis(content, guild, true)) else {
+      return false;
+   };
+   let Some(job) = files::queue(files::Job {
+      channel,
+      json,
+      text,
+      linked,
+      pictures,
+   }) else {
+      return false;
+   };
+   defer(Hook::Outbox.into(), job);
+   true
+}
+
+fn swap_emojis(
+   text: &str,
+   guild: Option<u64>,
+   resolved: bool,
+   mut swap: impl FnMut(&Emoji, &Options, (bool, bool)) -> String,
+) -> Option<String> {
    let options = Options::load();
    let rewritten = LIVE.with_borrow(|live| {
       let patterns = &live.as_ref()?.patterns;
@@ -701,19 +990,12 @@ fn link_emojis(text: &str, guild: Option<u64>, resolved: bool) -> Option<String>
                emojis.into_iter().find(|emoji| emoji.available)?
             };
             let (start, end) = (hit.whole.start as usize, hit.whole.end as usize);
-            let mut out = String::new();
-            if start > 0
+            let before = start > 0
                && linked != Some(start)
-               && !whitespace_at(whole.get(..start)?.chars().next_back())
-            {
-               out.push(' ');
-            }
-            out.push_str(&emoji_link(emoji, &options));
-            if end < whole.len() && !whitespace_at(whole.get(end..)?.chars().next()) {
-               out.push(' ');
-            }
+               && !whitespace_at(whole.get(..start)?.chars().next_back());
+            let after = end < whole.len() && !whitespace_at(whole.get(end..)?.chars().next());
             linked = Some(end);
-            Some(out)
+            Some(swap(emoji, &options, (before, after)))
          });
          Some(out)
       })
@@ -1205,17 +1487,24 @@ async fn read_tier() {
 
 async fn send_sticker(id: u64) {
    let options = Options::load();
-   let Some((channel, name, link)) = STATE.with_borrow_mut(|state| {
+   let Some((channel, name, link, picture)) = STATE.with_borrow_mut(|state| {
       let channel = state.pending_stickers.remove(&id)?;
       let sticker = state.stickers.get(&id)?;
       Some((
          channel,
          sticker.name.clone(),
          sticker_link(id, sticker, &options),
+         sticker_picture(id, sticker, &options),
       ))
    }) else {
       return;
    };
+   if options.send_as == SendAs::File {
+      match files::send_one(channel, picture).await {
+         Ok(()) => return,
+         Err(why) => write(Level::Info, &format!("sending {name} as a link: {why}")),
+      }
+   }
    let body = Outgoing { content: link }.to_json();
    let request = Write {
       method: WriteMethod::Post,
@@ -1313,7 +1602,7 @@ fn revoke_perks(user: &Value) {
    perks.set("active_perks_bitmask", &format!("[{}]", list.join(",")));
 }
 
-fn patch_user(user: &Value, appearance: bool) {
+fn patch_user(user: &Value, options: &Options) {
    let id = user.get("id").and_then(|id| id.unsigned());
    let mobile = is_mobile();
    if mobile && let Some(id) = id {
@@ -1329,7 +1618,10 @@ fn patch_user(user: &Value, appearance: bool) {
       let text = user.to_text();
       STATE.with_borrow_mut(|state| state.base_user = Some((id, text)));
    }
-   if appearance {
+   if options.profile_extras && !profile::dress_own(user) {
+      defer(Hook::Perks.into(), 0);
+   }
+   if options.appearance {
       if mobile {
          set_tier(user, NITRO);
       }
@@ -1365,9 +1657,9 @@ fn remember_cached_user(text: &str) {
    });
 }
 
-async fn sync_perks(appearance: bool) {
+async fn sync_own(appearance: bool, extras: bool) {
    if STATE.with_borrow(|state| state.base_user.is_none()) {
-      if !appearance {
+      if !appearance && !extras {
          return;
       }
       read_tier().await;
@@ -1401,8 +1693,11 @@ async fn sync_perks(appearance: bool) {
          revoke_perks(&user);
       }
    }
+   if extras {
+      profile::dress_own_fully(&user).await;
+   }
    if let Err(err) = enqueue(Event::UserUpdate.name(), &user.to_text()) {
-      write(Level::Warn, &format!("syncing perks: {}", err.name()));
+      write(Level::Warn, &format!("syncing your account: {}", err.name()));
    }
 }
 
@@ -1583,17 +1878,57 @@ fn restore_theme(settings: &str, key: &str) -> Result<Option<String>, &'static s
    Ok(Some(to_base64(&out)))
 }
 
-fn remember_sent_theme(body: &Body) {
-   if !Options::load().appearance {
-      return;
+fn without_theme(settings: &str) -> Result<Option<String>, &'static str> {
+   let proto = from_base64(settings).ok_or("settings are not base64")?;
+   let mut out = Vec::with_capacity(proto.len());
+   let mut stripped = false;
+   for field in parse_proto(&proto)? {
+      let appearance = field
+         .data
+         .clone()
+         .filter(|_| field.number == APPEARANCE_FIELD)
+         .map(|range| &proto[range]);
+      let Some(appearance) = appearance else {
+         out.extend_from_slice(&proto[field.start..field.end]);
+         continue;
+      };
+      let mut inner = Vec::with_capacity(appearance.len());
+      for part in parse_proto(appearance)? {
+         if part.number == CLIENT_THEME_FIELD {
+            stripped = true;
+         } else {
+            inner.extend_from_slice(&appearance[part.start..part.end]);
+         }
+      }
+      length_delimited(&mut out, APPEARANCE_FIELD, &inner);
    }
-   let Some(settings) = body.json().and_then(|json| json.get("settings")?.text()) else {
-      return;
+   Ok(stripped.then(|| to_base64(&out)))
+}
+
+fn keep_theme_here(body: &Body) -> RequestVerdict {
+   let Some(json) = body.json() else {
+      return RequestVerdict::Keep;
    };
-   let key = theme_key(STATE.with_borrow(|state| state.user));
-   if let Err(err) = remember_theme(&settings, &key) {
+   let Some(settings) = json.get("settings").and_then(|settings| settings.text()) else {
+      return RequestVerdict::Keep;
+   };
+   let (user, premium) = STATE.with_borrow(|state| (state.user, state.premium));
+   if Options::load().appearance
+      && let Err(err) = remember_theme(&settings, &theme_key(user))
+   {
       write(Level::Warn, &format!("reading the sent theme: {err}"));
    }
+   if premium == Some(NITRO) {
+      return RequestVerdict::Keep;
+   }
+   match without_theme(&settings) {
+      Ok(Some(stripped)) => {
+         json.set("settings", &format!("\"{stripped}\""));
+      },
+      Ok(None) => {},
+      Err(err) => write(Level::Warn, &format!("keeping the theme on this device: {err}")),
+   }
+   RequestVerdict::Keep
 }
 
 fn restore_pushed_theme(update: &Value) {
@@ -1640,12 +1975,15 @@ fn restore_received_theme(body: &Body) {
 }
 
 fn patch_ready(ready: &Value) {
-   let appearance = Options::load().appearance;
+   let options = Options::load();
    let user = ready.get("user");
    if let Some(user) = &user {
-      patch_user(user, appearance);
+      patch_user(user, &options);
    }
-   if !appearance {
+   if options.profile_extras {
+      profile::dress_start(ready);
+   }
+   if !options.appearance {
       return;
    }
    let Some(proto) = ready
@@ -1664,16 +2002,78 @@ fn patch_ready(ready: &Value) {
    }
 }
 
+const SOUND_OPTION: &str = "sound";
+const SERVER_OPTION: &str = "server";
+
+fn given(invocation: &Invocation, option: &str) -> Option<String> {
+   invocation
+      .arguments
+      .iter()
+      .find(|argument| argument.name == option)
+      .and_then(|argument| {
+         match &argument.value {
+            OptionValue::Text(text) => Some(text.clone()),
+            _ => None,
+         }
+      })
+      .filter(|text| !text.trim().is_empty())
+}
+
+fn sound_command() -> Option<Command> {
+   let option = |name: &str, description: &str, required| {
+      CommandOption {
+         name: name.to_owned(),
+         description: description.to_owned(),
+         kind: OptionKind::Text,
+         required,
+         autocomplete: true,
+         ..Default::default()
+      }
+   };
+   let shape = CommandShape::Options(vec![
+      option(SOUND_OPTION, "The soundboard sound to send", true),
+      option(SERVER_OPTION, "Take the sound from another server", false),
+   ]);
+   declare_command(
+      Hook::Sound.into(),
+      "sound",
+      "Send a soundboard sound as a file",
+      None,
+      &shape,
+   )
+   .inspect_err(|err| write(Level::Info, &format!("no /sound: {err:?}")))
+   .ok()
+}
+
+fn person_row(hook: Hook, label: &str) -> Option<Action> {
+   let row = MenuAction {
+      row:         Choice {
+         label:  label.to_owned(),
+         icon:   Some(Icon::Mana("Eye".to_owned())),
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   };
+   add_menu_action(hook.into(), MenuTarget::User, &row)
+      .inspect_err(|err| write(Level::Warn, &format!("no row in the user menu: {}", err.name())))
+      .ok()
+}
+
 struct Fakenitro;
 
 #[velacord_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite, discord_write, messages],
-   description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
-                 stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   warning: "Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers you send go out as links, and a sticker you pick is sent as a message by the plugin. Your chosen theme is saved on this PC",
-   version: "0.7.11",
+   grants: [rewrite, discord_write, messages, http],
+   description: "Unlocks Nitro stream quality, themes and app icons, lets you set your own \
+                 stream size and camera background, sends custom emojis, stickers and \
+                 soundboard sounds without Nitro, and shows the profile extras people hid in \
+                 their bio",
+   warning: "Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers go out as links or image files and sounds as files, sent as messages from your account. Profile extras you save are added to your real bio as invisible characters. Custom avatars and banners load from Imgur, which sees your IP address, so they stay off until you turn them on. Your theme, your camera background and the extras you have seen are saved on this PC",
+   version: "0.9.0",
+   min_velacord: "2026.12.22.0400",
    author: "Velacord", enabled: false
 )]
 impl Plugin for Fakenitro {
@@ -1704,6 +2104,11 @@ impl Plugin for Fakenitro {
             (Hook::Ready, Event::Ready.name()),
             (Hook::UserUpdate, Event::UserUpdate.name()),
             (Hook::SettingsPush, Event::UserSettingsProtoUpdate.name()),
+            (Hook::Members, "GUILD_MEMBER_ADD"),
+            (Hook::Members, "GUILD_MEMBER_UPDATE"),
+            (Hook::Members, "GUILD_MEMBERS_CHUNK"),
+            (Hook::Members, "GUILD_MEMBER_LIST_UPDATE"),
+            (Hook::Members, "PRESENCE_UPDATE"),
          ]
          .into_iter()
          .filter_map(|(tag, event)| intercept(tag.into(), event, all()).ok()),
@@ -1746,6 +2151,7 @@ impl Plugin for Fakenitro {
             method:   None,
             endpoint: Api::Search.into(),
          }),
+         intercept_responses(Hook::Profile.into(), &route(Method::Get, Api::Profile.into())),
       ];
       let settings_proto = |method| {
          route(
@@ -1762,12 +2168,35 @@ impl Plugin for Fakenitro {
          intercept_responses(proto, &settings_proto(Method::Patch)),
          intercept_responses(proto, &settings_proto(Method::Get)),
       ]);
+      let own_account = |prefix: &str| {
+         route(
+            Method::Patch,
+            Endpoint::Path(PathPattern {
+               prefix: prefix.to_owned(),
+               suffix: None,
+            }),
+         )
+      };
+      interceptors.push(intercept_requests(Hook::OwnAccount.into(), &own_account("/users/@me")));
+      let options = Options::load();
+      video::apply(&options);
+      video::restore_camera();
+      menus::show(&options);
+      profile::show_pictures(options.pictures);
+      if options.profile_extras {
+         profile::load();
+      }
 
       LIVE.set(Some(Live {
          patterns:      Patterns::parse()?,
          _hooks:        hooks,
          _interceptors: interceptors,
          _send:         hook_send(message),
+         _sound:        sound_command(),
+         _person:       [
+            person_row(Hook::HideExtras, "Hide profile extras"),
+            person_row(Hook::ShowExtras, "Show profile extras"),
+         ],
          _picks:        [hook_emoji_picks(message), hook_sticker_picks(message)],
       }));
       let at = now();
@@ -1787,14 +2216,136 @@ impl Plugin for Fakenitro {
          Hook::Reload => load().await,
          Hook::Tier => read_tier().await,
          Hook::Sticker => send_sticker(id).await,
-         Hook::Perks => sync_perks(Options::load().appearance).await,
+         Hook::Outbox => files::send_queued(id).await,
+         Hook::Perks => {
+            let options = Options::load();
+            sync_own(options.appearance, options.profile_extras).await;
+         },
          _ => {},
       }
    }
 
+   async fn stopping() {
+      sync_own(false, false).await;
+   }
+
+   async fn option_suggestions(
+      _tag: Hook,
+      invocation: Invocation,
+      option: String,
+      typed: String,
+      place: Place,
+   ) -> Vec<Suggestion> {
+      if option == SERVER_OPTION {
+         return files::servers(&typed).await;
+      }
+      let guild = given(&invocation, SERVER_OPTION)
+         .and_then(|id| id.parse().ok())
+         .or(place.guild);
+      files::suggest(&files::sounds(guild).await, &typed)
+   }
+
+   async fn invoked(_tag: Hook, invocation: Invocation, place: Place) -> Outcome {
+      let (Some(channel), Some(wanted)) = (place.channel, given(&invocation, SOUND_OPTION)) else {
+         return Outcome::None;
+      };
+      let guild = given(&invocation, SERVER_OPTION)
+         .and_then(|id| id.parse().ok())
+         .or(place.guild);
+      let sounds = files::sounds(guild).await;
+      let Some(sound) = files::pick(&sounds, &wanted) else {
+         toast("No sound with that name. Pick one from the list.");
+         return Outcome::None;
+      };
+      if let Err(why) = files::send_sound(channel, sound).await {
+         toast(&format!("Couldn't send the sound: {why}"));
+      }
+      Outcome::None
+   }
+
+   async fn setting_pressed(key: String) {
+      match key.as_str() {
+         EXTRAS_KEY => page::open().await,
+         CAMERA_KEY => video::choose_camera().await,
+         NO_CAMERA_KEY => video::forget_camera(),
+         _ => {},
+      }
+   }
+
+   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+      if let Some(visible) = menus::visible(tag, id) {
+         return visible;
+      }
+      let fits = match tag {
+         Hook::HideExtras => profile::can_hide(id),
+         Hook::ShowExtras => profile::is_hidden(id),
+         _ => false,
+      };
+      fits && target == MenuTarget::User && Options::load().profile_extras && current_user() != Some(id)
+   }
+
+   fn menu_children(tag: Hook, _target: MenuTarget, _id: u64) -> Vec<Choice> {
+      menus::children(tag)
+   }
+
+   async fn emoji_action(_tag: Hook, _emoji: PickedEmoji) {
+      toast(menus::swap_send_as());
+   }
+
+   async fn sticker_action(_tag: Hook, _sticker: StickerItem) {
+      toast(menus::swap_send_as());
+   }
+
+   async fn menu_action(tag: Hook, child: Option<u32>, _target: MenuTarget, id: u64) {
+      if menus::pressed(tag, child).await {
+         return;
+      }
+      let hide = match tag {
+         Hook::HideExtras => true,
+         Hook::ShowExtras => false,
+         _ => return,
+      };
+      toast(match (profile::set_hidden(id, hide), hide) {
+         (true, true) => "Extras hidden. Chats follow in a moment, the profile after about a minute.",
+         (true, false) => "Extras shown again. Chats follow in a moment, the profile after about a minute.",
+         (false, _) => "Couldn't save that. Try again.",
+      });
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+      if let Hook::Page(number) = tag {
+         page::event(number, event).await;
+      }
+   }
+
    async fn setting_changed(key: OptionsKey, options: Options) {
-      if matches!(key, OptionsKey::Appearance) {
-         sync_perks(options.appearance).await;
+      if matches!(
+         key,
+         OptionsKey::StreamHeight
+            | OptionsKey::StreamRate
+            | OptionsKey::StreamMegabits
+            | OptionsKey::Sharpen
+            | OptionsKey::SendAs
+      ) {
+         menus::show(&options);
+      }
+      match key {
+         OptionsKey::StreamHeight
+         | OptionsKey::StreamRate
+         | OptionsKey::StreamMegabits
+         | OptionsKey::Sharpen => video::apply(&options),
+         OptionsKey::Appearance | OptionsKey::ProfileExtras | OptionsKey::Pictures => {
+            profile::show_pictures(options.pictures);
+            if key == OptionsKey::ProfileExtras {
+               if options.profile_extras {
+                  profile::load();
+               } else {
+                  profile::forget();
+               }
+            }
+            sync_own(options.appearance, options.profile_extras).await;
+         },
+         _ => {},
       }
    }
 
@@ -1853,19 +2404,43 @@ impl Plugin for Fakenitro {
          | Hook::Sticker
          | Hook::Perks
          | Hook::SettingsProto
-         | Hook::SettingsPush => {},
+         | Hook::SettingsPush
+         | Hook::Profile
+         | Hook::Members
+         | Hook::Outbox
+         | Hook::Sound
+         | Hook::HideExtras
+         | Hook::ShowExtras
+         | Hook::OwnAccount
+         | Hook::OwnHeight
+         | Hook::OwnRate
+         | Hook::OwnBitrate
+         | Hook::SharpenRow
+         | Hook::PickCamera
+         | Hook::ForgetCamera
+         | Hook::OpenExtras
+         | Hook::SendAsRow
+         | Hook::Page(_) => {},
       }
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
       match tag {
          Hook::Ready => patch_ready(&payload.json()),
-         Hook::UserUpdate => patch_user(&payload.json(), Options::load().appearance),
+         Hook::UserUpdate => patch_user(&payload.json(), &Options::load()),
          Hook::SettingsPush => restore_pushed_theme(&payload.json()),
+         Hook::Members => {
+            if Options::load().profile_extras {
+               profile::dress_members(&payload.json());
+            }
+         },
          _ => {
             refresh();
             if let Some(message) = payload.message() {
                render(&message);
+            }
+            if Options::load().profile_extras {
+               profile::dress_message(&payload.json());
             }
          },
       }
@@ -1874,7 +2449,12 @@ impl Plugin for Fakenitro {
 
    fn discord_request(tag: Hook, request: Request, body: &Body) -> RequestVerdict {
       if matches!(tag, Hook::SettingsProto) {
-         remember_sent_theme(body);
+         return keep_theme_here(body);
+      }
+      if matches!(tag, Hook::OwnAccount) {
+         if let Some(change) = body.json() {
+            profile::keep_pictures_here(&change);
+         }
          return RequestVerdict::Keep;
       }
       let Some(message) = body.messages().into_iter().next() else {
@@ -1886,10 +2466,18 @@ impl Plugin for Fakenitro {
       let guild = request
          .channel
          .and_then(|channel| STATE.with_borrow(|state| state.channel_guild.get(&channel).copied()));
-      if let Some(linked) = link_emojis(&content, guild, true) {
+      let as_files = matches!(request.method, Method::Post)
+         && Options::load().send_as == SendAs::File
+         && request.channel.is_some_and(|channel| {
+            send_as_files(channel, guild, &content, body, message.attachments().len())
+         });
+      if !as_files && let Some(linked) = link_emojis(&content, guild, true) {
          let _ = message.set_content(&linked);
       }
       STATE.with_borrow_mut(|state| state.picked.clear());
+      if as_files {
+         return RequestVerdict::Drop;
+      }
       RequestVerdict::Keep
    }
 
@@ -1905,7 +2493,22 @@ impl Plugin for Fakenitro {
          }
          return None;
       }
-      if !(200..300).contains(&status) || !Options::load().rendering() {
+      if !(200..300).contains(&status) {
+         return None;
+      }
+      let options = Options::load();
+      if matches!(tag, Hook::Profile) {
+         if options.profile_extras {
+            profile::dress(&body.json()?).await;
+         }
+         return None;
+      }
+      if options.profile_extras {
+         for message in body.messages() {
+            profile::dress_message(&message.json());
+         }
+      }
+      if !options.rendering() {
          return None;
       }
       let worth = body.text().is_some_and(|text| {
@@ -1922,7 +2525,7 @@ impl Plugin for Fakenitro {
    fn send(_tag: Hook, text: String, place: Place) -> messages_handler::Verdict {
       defer(Hook::Tier.into(), 0);
       refresh();
-      if !text.contains(':') {
+      if !text.contains(':') || Options::load().send_as == SendAs::File {
          return messages_handler::Verdict::Keep;
       }
       let guild = STATE.with_borrow(|state| state.guild_of(&place));
@@ -1970,5 +2573,68 @@ impl Plugin for Fakenitro {
          defer(Hook::Sticker.into(), sticker);
       }
       taken
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Hook,
+      PLAIN_HOOKS,
+      from_base64,
+      to_base64,
+      without_theme,
+   };
+
+   const VERSIONS: [u8; 4] = [10, 2, 24, 12];
+   const LOCALE: [u8; 4] = [130, 1, 1, 7];
+
+   fn settings(appearance: &[u8]) -> String {
+      let mut proto = VERSIONS.to_vec();
+      proto.extend([106, u8::try_from(appearance.len()).unwrap()]);
+      proto.extend_from_slice(appearance);
+      proto.extend(LOCALE);
+      to_base64(&proto)
+   }
+
+   #[test]
+   fn a_nitro_theme_is_cut_out_and_the_rest_stays() {
+      let sent = settings(&[8, 1, 26, 4, 10, 2, 8, 5, 32, 1]);
+      let stripped = without_theme(&sent).unwrap().unwrap();
+      assert_eq!(stripped, settings(&[8, 1, 32, 1]));
+   }
+
+   #[test]
+   fn an_empty_theme_is_cut_out_too() {
+      let stripped = without_theme(&settings(&[8, 2, 26, 0])).unwrap().unwrap();
+      assert_eq!(stripped, settings(&[8, 2]));
+   }
+
+   #[test]
+   fn settings_without_a_theme_go_out_as_they_are() {
+      assert_eq!(without_theme(&settings(&[8, 1])), Ok(None));
+      assert_eq!(without_theme(&to_base64(&VERSIONS)), Ok(None));
+   }
+
+   #[test]
+   fn every_hook_keeps_its_number() {
+      for hook in PLAIN_HOOKS.into_iter().chain([Hook::Page(0), Hook::Page(107)]) {
+         assert!(Hook::try_from(u32::from(hook)) == Ok(hook));
+      }
+      assert!(Hook::try_from(29).is_err());
+   }
+
+   #[test]
+   fn broken_settings_are_reported() {
+      assert!(without_theme("***").is_err());
+      assert!(without_theme(&to_base64(&[106, 9, 8])).is_err());
+   }
+
+   #[test]
+   fn base64_survives_a_round_trip() {
+      for length in 0..9u8 {
+         let bytes = (0..length).map(|byte| byte.wrapping_mul(37)).collect::<Vec<_>>();
+         assert_eq!(from_base64(&to_base64(&bytes)), Some(bytes));
+      }
    }
 }

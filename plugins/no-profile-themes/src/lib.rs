@@ -49,7 +49,8 @@ const THEMING: [&str; 5] = [
    "profile_effect",
 ];
 
-const EVENTS: [&str; 15] = [
+const EVENTS: [&str; 16] = [
+   Event::Ready.name(),
    Event::ReadySupplemental.name(),
    "INITIAL_GUILD",
    Event::GuildCreate.name(),
@@ -78,7 +79,7 @@ fn strip(json: &Value) {
       .keep_own
       .then(|| SELF.with_borrow(|own| *own))
       .flatten();
-   json.remove_deep(&THEMING.map(str::to_owned), keep);
+   json.clear_deep(&THEMING.map(str::to_owned), keep);
 }
 
 struct NoProfileThemes;
@@ -86,7 +87,7 @@ struct NoProfileThemes;
 #[velacord_sdk::plugin(
       grants: [rewrite, discord_write],
    description: "Strips profile themes, effects, avatar decorations, and name styles",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "Velacord",
    enabled: false,
    tags: Hook,
@@ -123,7 +124,17 @@ impl Plugin for NoProfileThemes {
    }
 
    fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      strip(&payload.json());
+      let json = payload.json();
+      if payload.event() == Event::Ready.name() {
+         let own = json
+            .get("user")
+            .and_then(|user| user.get("id"))
+            .and_then(|id| id.unsigned());
+         if own.is_some() {
+            SELF.set(own);
+         }
+      }
+      strip(&json);
       rewrite_handler::Verdict::Keep
    }
 

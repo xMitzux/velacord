@@ -75,17 +75,27 @@ fn emoji_key(emoji: &Value) -> Option<String> {
    }
 }
 
+fn own_reactions(reaction: &Value) -> Vec<String> {
+   let Some(emoji) = reaction.get("emoji").as_ref().and_then(emoji_key) else {
+      return Vec::new();
+   };
+   let mine = |key: &str| reaction.get(key).and_then(|mine| mine.boolean()) == Some(true);
+   let normal = mine("me").then(|| emoji.clone());
+   let burst = mine("me_burst").then(|| format!("{emoji}/1"));
+   normal.into_iter().chain(burst).collect()
+}
+
 fn retry_after(body: &str) -> u32 {
    let seconds = Value::parse(body).and_then(|answer| answer.get("retry_after")?.number()).unwrap_or(1.0);
    let ms = (seconds.clamp(0.2, 60.0) * 1000.0).ceil();
    format!("{ms:.0}").parse().unwrap_or(1000)
 }
 
-async fn remove(channel: u64, message: u64, emoji: &str) -> bool {
+async fn remove(channel: u64, message: u64, reaction: &str) -> bool {
    for _ in 0..MOST_RETRIES {
       let request = Write {
          method: WriteMethod::Delete,
-         path:   format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
+         path:   format!("/channels/{channel}/messages/{message}/reactions/{reaction}/@me"),
          body:   None,
       };
       match send(request).await {
@@ -142,20 +152,16 @@ async fn clean(channel: u64, wanted: i64) -> (u64, u64, bool) {
             if STOPPING.get() || fails_in_a_row >= MOST_FAILS_IN_A_ROW {
                return (removed, failed, false);
             }
-            if reaction.get("me").and_then(|me| me.boolean()) != Some(true) {
-               continue;
+            for mine in own_reactions(&reaction) {
+               if remove(channel, id, &mine).await {
+                  removed += 1;
+                  fails_in_a_row = 0;
+               } else {
+                  failed += 1;
+                  fails_in_a_row += 1;
+               }
+               sleep(PAUSE_MS).await;
             }
-            let Some(emoji) = reaction.get("emoji").as_ref().and_then(emoji_key) else {
-               continue;
-            };
-            if remove(channel, id, &emoji).await {
-               removed += 1;
-               fails_in_a_row = 0;
-            } else {
-               failed += 1;
-               fails_in_a_row += 1;
-            }
-            sleep(PAUSE_MS).await;
          }
          if looked >= wanted {
             break;
@@ -187,7 +193,7 @@ struct ReactionCleaner;
    tags: Hook,
    grants: [gateway, discord_write],
    description: "Takes back your reactions on the newest 200 messages of the chat you have open with /reactioncleanup (up to 2000 if you ask), so they don't show where you have been reading",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

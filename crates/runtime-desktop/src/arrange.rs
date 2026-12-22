@@ -519,7 +519,32 @@ pub fn dress(div: &mut RawDiv, id: &[u8]) {
    let room = panel_width();
    if apart() && room > 0.0 {
       style_div(div, |style| style.length(style.at.max_size[0], gpui_px(room)));
+   } else if second_bar() > 0.0 && room > 0.0 {
+      style_div(div, |style| {
+         style.lengths(&[style.at.size[0], style.at.min_size[0], style.at.max_size[0]], gpui_px(room));
+      });
    }
+}
+
+#[cfg(all(windows, x86_desktop))]
+fn second_bar() -> f32 {
+   crate::folders::room()
+}
+
+#[cfg(not(all(windows, x86_desktop)))]
+const fn second_bar() -> f32 {
+   0.0
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub fn rail_wide() -> f32 {
+   RAIL.get().map_or(0.0, |rail| unsafe { rail() })
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub fn under_list() -> f32 {
+   let gap = half_gap();
+   if gap > 0.0 { 2.0_f32.mul_add(gap, past_panel()) } else { 0.0 }
 }
 
 pub fn window_width() -> f32 {
@@ -1077,7 +1102,7 @@ fn panel_width() -> f32 {
    } else {
       0.0
    };
-   crate::sidebar::last_width() - rail - 2.0 * PANEL_MARGIN
+   crate::sidebar::last_width() + second_bar() - rail - 2.0 * PANEL_MARGIN
 }
 
 fn panel_height() -> f32 {
@@ -1089,6 +1114,10 @@ fn panel_height() -> f32 {
 
 fn list_reserve() -> f32 {
    panel_height() - PANEL_MARGIN
+}
+
+fn past_panel() -> f32 {
+   panel_height() + 0.75 * PANEL_MARGIN - list_reserve()
 }
 
 fn half_gap() -> f32 {
@@ -1206,7 +1235,7 @@ fn dress_rail(div: &mut RawDiv) {
    } else if apart() || gap == 0.0 {
       (gap, -list_reserve())
    } else {
-      (gap, panel_height() + 0.75 * PANEL_MARGIN - list_reserve())
+      (gap, past_panel())
    };
    let surfaces = *SURFACES.lock().unwrap_or_else(PoisonError::into_inner);
    let tall = layout::solved()
@@ -1414,11 +1443,15 @@ unsafe extern "C" fn row_detour(
    slots: *const c_void,
    cx: *const c_void,
 ) -> *mut u8 {
+   #[cfg(all(windows, x86_desktop))]
+   crate::redraw::capture_listed(crate::redraw::Target::WindowRow);
    let row = *ROW.wait();
    let built = unsafe { row(root, slots, cx) };
    if !built.is_null() {
       let free = panic::catch_unwind(AssertUnwindSafe(|| unsafe { rearrange(built) }));
       if free.unwrap_or(false) {
+         #[cfg(all(windows, x86_desktop))]
+         crate::folders::make_room(None);
          return built;
       }
    }
@@ -1428,7 +1461,60 @@ unsafe extern "C" fn row_detour(
    if turned && !built.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe { turn(built, servers, channels) }));
    }
+   #[cfg(all(windows, x86_desktop))]
+   if !built.is_null() {
+      let plain = !turned && !own_bar() && !layout::active();
+      let widened = panic::catch_unwind(AssertUnwindSafe(|| unsafe { widen(built, plain) }));
+      if widened.is_err() {
+         crate::folders::make_room(None);
+      }
+   }
    built
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub fn redraw_row() {
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::WindowRow]);
+}
+
+#[cfg(all(windows, x86_desktop))]
+unsafe fn widen(root: *mut u8, plain: bool) {
+   let found = FOUND.get().filter(|_| plain);
+   let slot = found.and_then(|found| Some((found, unsafe { bar_style(root, found) }?)));
+   let rail = rail_wide();
+   let room = crate::folders::make_room(slot.as_ref().map(|_| rail));
+   let Some((found, slot)) = slot.filter(|_| room > 0.0) else {
+      return;
+   };
+   slot.length(slot.at.size[0], gpui_px(rail + room));
+   slot.float(slot.at.flex_shrink, 0.0);
+   let Some(body) = (unsafe { children(root, found) })
+      .last()
+      .and_then(|&column| unsafe { children(column, found) }.last().copied())
+   else {
+      return;
+   };
+   for child in unsafe { children(body, found) } {
+      unsafe { styled(child, found, |style| widen_panel(style, room)) };
+   }
+}
+
+#[cfg(all(windows, x86_desktop))]
+fn widen_panel(style: &Style, room: f32) {
+   if style.read(style.at.position) != ABSOLUTE {
+      return;
+   }
+   let [_, _, _, left] = style.at.inset;
+   let start = style.read_length(left);
+   if start as u32 != 0 {
+      return;
+   }
+   let set = px_of(style.read_length(style.at.size[0]));
+   let [start, wide] = crate::folders::panel_place(f32::from_bits((start >> 32) as u32), set.unwrap_or(0.0), room);
+   style.length(left, gpui_px(start));
+   if set.is_some() {
+      style.length(style.at.size[0], gpui_px(wide));
+   }
 }
 
 fn rail_px() -> f32 {
@@ -1464,12 +1550,12 @@ fn scene(channels: bool) -> Option<Scene> {
    Some(Scene {
       window,
       usual: Usual {
-         servers:     usual_bar_px().max(usual),
+         servers:     usual_bar_px().max(usual) + second_bar(),
          servers_bar: usual_bar_px(),
          channels:    crate::sidebar::last_width() - rail_px(),
          members:     USUAL_MEMBERS,
          panel:       [
-            crate::sidebar::last_width(),
+            crate::sidebar::last_width() + second_bar(),
             tall(ScreenPart::Panel, USUAL_PANEL_HEIGHT) + PANEL_MARGIN,
          ],
          title:       USUAL_TITLE,

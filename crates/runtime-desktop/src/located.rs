@@ -316,6 +316,17 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
    let item = MESSAGE_CONTEXT_MENU.get(ix)?.layout.size;
    menu::target_menus(ix, item)
 });
+pub static STREAM_MENUS: Locator<locate::stream_menu::StreamMenus> =
+   Locator::new("stream_menu::stream_menus", |ix| {
+      let menu = MESSAGE_CONTEXT_MENU.get(ix)?;
+      locate::stream_menu::stream_menus(ix, menu.layout.size, menu.props_new)
+   });
+pub static FOLDER_MENU: Locator<locate::folder_menu::FolderMenu> =
+   Locator::new("folder_menu::folder_menu", |ix| {
+      let server = TARGET_MENUS.get(ix)?.guild?;
+      let items = server.items.ok_or("the server menu has no item rows")?;
+      locate::folder_menu::folder_menu(ix, server.build, items)
+   });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
@@ -421,6 +432,12 @@ pub static RAIL_ENTRIES: Locator<RailEntries> = Locator::new("rail_entries::entr
    rail_entries::entries(ix, RAIL_ITEM.get(ix)?)
 });
 #[cfg(all(windows, x86_desktop))]
+pub static RAIL_FOLDERS: Locator<locate::rail_folders::RailFolders> =
+   Locator::new("rail_folders::folders", |ix| locate::rail_folders::folders(ix, RAIL_ITEM.get(ix)?));
+#[cfg(all(windows, x86_desktop))]
+pub static RAIL_ROWS: Locator<locate::rail_folders::RailRows> =
+   Locator::new("rail_folders::rows", |ix| locate::rail_folders::rows(ix, RAIL_ITEM.get(ix)?, RAIL_FOLDERS.get(ix)?.open));
+#[cfg(all(windows, x86_desktop))]
 pub static RAIL_TIPS: Locator<locate::rail::RailTips> = Locator::new("rail::tips", |ix| locate::rail::tips(ix));
 pub static RAIL_ZONE: Locator<usize> = Locator::new("rail::drop_zone", |ix| locate::rail::drop_zone(ix));
 pub static BLOB_MASK: Locator<locate::blob_mask::BlobMask> =
@@ -447,6 +464,12 @@ pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
    });
 pub static STREAM_QUALITY: Locator<StreamQuality> =
    Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
+pub static STREAM_SHAPE: Locator<locate::stream_picture::StreamShape> =
+   Locator::new("stream_picture::shape", |ix| locate::stream_picture::shape(ix));
+pub static STREAM_UPSCALE: Locator<locate::stream_picture::StreamUpscale> =
+   Locator::new("stream_picture::upscale", |ix| locate::stream_picture::upscale(ix));
+pub static CAMERA_PICTURE: Locator<usize> =
+   Locator::new("camera::picture_decoder", |ix| locate::camera::picture_decoder(ix));
 pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static HEADER: Locator<locate::header::MessageHeader> =
@@ -523,6 +546,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MOUSE_MOVE,
       &SETTINGS_VISIBILITY,
       &RAIL_PILL,
+      #[cfg(all(windows, x86_desktop))]
+      &RAIL_FOLDERS,
+      #[cfg(all(windows, x86_desktop))]
+      &RAIL_ROWS,
       &ACCESS_GATE,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
@@ -584,6 +611,11 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SIDE_PANEL,
       &PAGE,
       &STREAM_QUALITY,
+      &STREAM_SHAPE,
+      &STREAM_UPSCALE,
+      &STREAM_MENUS,
+      &FOLDER_MENU,
+      &CAMERA_PICTURE,
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,

@@ -16,7 +16,10 @@ use velacord::plugin::{
       Level,
       write,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Align,
       Button,
@@ -233,15 +236,19 @@ struct Usrbg;
 
 #[velacord_sdk::plugin(
    tags: Hook,
+   min_velacord: "2026.12.22.0400",
    grants: [http],
-   description: "Shows free profile banners from USRBG in a Banner tab on profiles",
-   warning: "When you open the Banner tab, loads the banner list and that person's banner from USRBG, which can see whose banner you look at",
-   version: "1.1.1",
+   description: "Shows free profile banners from USRBG. On a computer, right-click a message and pick Banner. On a phone, open the Banner tab on a profile",
+   warning: "When you open Banner, loads the banner list and that person's banner from USRBG, which can see whose banner you look at",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for Usrbg {
    async fn init() -> Result<(), String> {
       let tab = add_profile_tab(Hook::Tab.into(), "Banner", 0).map_err(|err| err.name().to_owned())?;
+      if let Err(err) = tab.set_icon(&Icon::Mana("Image".to_owned())) {
+         write(Level::Info, &format!("usrbg: no icon for the Banner row: {}", err.name()));
+      }
       TAB.set(Some(tab));
       Ok(())
    }

@@ -82,14 +82,60 @@ fn voice_of(state: &Value) -> Option<(u64, Voice)> {
    }))
 }
 
-fn seed_list(list: Option<Value>) {
-   let Some(list) = list.filter(|list| list.kind() == Kind::Array) else {
+const LISTS: [&str; 3] = ["voice_states", "updated_voice_states", "guilds"];
+
+fn voices_in(json: &Value) -> Vec<(u64, Voice)> {
+   match json.kind() {
+      Kind::Array => json.items().iter().flat_map(voices_in).collect(),
+      Kind::Object if json.get("user_id").is_some() => voice_of(json).into_iter().collect(),
+      Kind::Object => {
+         LISTS
+            .into_iter()
+            .filter_map(|key| json.get(key))
+            .flat_map(|list| voices_in(&list))
+            .collect()
+      },
+      _ => Vec::new(),
+   }
+}
+
+impl State {
+   fn learn(&mut self, me: Option<u64>, user: u64, voice: Voice) -> Option<Voice> {
+      if Some(user) == me {
+         self.mine = voice.channel;
+      }
+      self.voices.insert(user, voice)
+   }
+
+   fn beside_me(&self, before: Option<Voice>, after: Voice) -> Option<Voice> {
+      before.filter(|before| {
+         self.mine.is_some() && after.channel == self.mine && before.channel == after.channel
+      })
+   }
+}
+
+fn seed(json: &Value, fresh: bool) {
+   let me = current_user();
+   let found = voices_in(json);
+   STATE.with_borrow_mut(|state| {
+      if fresh {
+         state.voices.clear();
+         state.mine = None;
+      }
+      for (user, voice) in found {
+         state.learn(me, user, voice);
+      }
+   });
+}
+
+fn forget(users: Option<Value>) {
+   let Some(users) = users else {
       return;
    };
    STATE.with_borrow_mut(|state| {
-      for item in list.items() {
-         if let Some((user, voice)) = voice_of(&item) {
-            state.voices.insert(user, voice);
+      for user in users.items() {
+         if let Some(user) = id_of(Some(user)) {
+            state.voices.remove(&user);
          }
       }
    });
@@ -157,21 +203,12 @@ async fn handle_update(state: &Value) {
    };
    let me = current_user();
    let before = STATE.with_borrow_mut(|stored| {
-      if Some(user) == me {
-         stored.mine = voice.channel;
-      }
-      stored.voices.insert(user, voice)
+      let before = stored.learn(me, user, voice);
+      stored.beside_me(before, voice)
    });
-   if Some(user) == me {
-      return;
-   }
-   let mine = STATE.with_borrow(|stored| stored.mine);
-   let Some(before) = before else {
+   let Some(before) = before.filter(|_| Some(user) != me) else {
       return;
    };
-   if mine.is_none() || voice.channel != mine || before.channel != voice.channel {
-      return;
-   }
    let found = changes(before, voice, &Options::load());
    if found.is_empty() {
       return;
@@ -191,7 +228,7 @@ struct ScreenshareAlert;
    grants: [gateway],
    settings: Options,
    description: "Alerts you when someone in your voice call starts streaming or turns on their camera",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for ScreenshareAlert {
@@ -201,8 +238,15 @@ impl Plugin for ScreenshareAlert {
          guild:   None,
          author:  None,
       };
-      let hooks = [Event::VoiceStateUpdate.name(), Event::GuildCreate.name(), Event::Ready.name()]
+      let hooks = [
+         Event::VoiceStateUpdate,
+         Event::ReadySupplemental,
+         Event::GuildCreate,
+         Event::CallCreate,
+         Event::PassiveUpdateV2,
+      ]
          .into_iter()
+         .map(|event| event.name())
          .filter_map(|event| {
             subscribe(0, event, all)
                .inspect_err(|err| write(Level::Info, &format!("screenshare-alert: no {event}: {err:?}")))
@@ -220,15 +264,51 @@ impl Plugin for ScreenshareAlert {
       let json = payload.json();
       match payload.event().as_str() {
          "VOICE_STATE_UPDATE" => handle_update(&json).await,
-         "GUILD_CREATE" => seed_list(json.get("voice_states")),
-         "READY" => {
-            if let Some(guilds) = json.get("guilds") {
-               for guild in guilds.items() {
-                  seed_list(guild.get("voice_states"));
-               }
-            }
+         "READY_SUPPLEMENTAL" => seed(&json, true),
+         "GUILD_CREATE" | "CALL_CREATE" => seed(&json, false),
+         "PASSIVE_UPDATE_V2" => {
+            seed(&json, false);
+            forget(json.get("removed_voice_states"));
          },
          _ => {},
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      State,
+      Voice,
+   };
+
+   const ME: Option<u64> = Some(1);
+
+   fn voice(channel: u64, stream: bool) -> Voice {
+      Voice {
+         channel: Some(channel),
+         stream,
+         video: false,
+      }
+   }
+
+   #[test]
+   fn someone_who_was_there_before_counts() {
+      let mut state = State::default();
+      state.learn(ME, 2, voice(10, false));
+      state.learn(ME, 1, voice(10, false));
+      let before = state.learn(ME, 2, voice(10, true));
+      assert!(state.beside_me(before, voice(10, true)).is_some_and(|before| !before.stream));
+   }
+
+   #[test]
+   fn other_channels_and_newcomers_stay_quiet() {
+      let mut state = State::default();
+      state.learn(ME, 2, voice(10, false));
+      assert!(state.beside_me(Some(voice(10, false)), voice(10, true)).is_none());
+      state.learn(ME, 1, voice(20, false));
+      assert!(state.beside_me(Some(voice(10, false)), voice(10, true)).is_none());
+      assert!(state.beside_me(Some(voice(10, false)), voice(20, false)).is_none());
+      assert!(state.beside_me(None, voice(20, false)).is_none());
    }
 }

@@ -318,6 +318,11 @@ impl Platform for Mobile {
          | Tweak::ReplyPingFor(_)
          | Tweak::ReplyPingRole(_)
          | Tweak::QuickDeleteButton
+         | Tweak::SharperStreams
+         | Tweak::SharperStreamsNvidia
+         | Tweak::StreamHeight(_)
+         | Tweak::StreamRate(_)
+         | Tweak::StreamKilobits(_)
          | Tweak::VoiceUnblock => Err(UiRefusal::NotOnThisPlatform),
       }
    }
@@ -376,6 +381,8 @@ impl Platform for Mobile {
          },
          Look::Arrangement(_)
          | Look::ServerBar(_)
+         | Look::Folders(_)
+         | Look::CameraPicture(_)
          | Look::Layout(_)
          | Look::Fonts { .. }
          | Look::EmojiStyle(_) => Err(LookError::NotOnThisPlatform),

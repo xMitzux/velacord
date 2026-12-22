@@ -26,6 +26,10 @@ const ICON: &[u8] = include_bytes!("velacord.ico");
 
 fn main() {
    println!("cargo:rerun-if-changed=velacord.ico");
+   let target = |name: &str| std::env::var(format!("CARGO_CFG_TARGET_{name}"));
+   if target("OS").as_deref() == Ok("windows") && target("ENV").as_deref() == Ok("gnu") {
+      println!("cargo:rustc-link-arg-bins=-Wl,--no-insert-timestamp");
+   }
    winres::embed(
       winres::Kind::App,
       "velacord.exe",

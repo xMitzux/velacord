@@ -30,11 +30,16 @@ use phoenix_runtime::{
 };
 use phoenix_sigs::{
    layout,
-   locate::menu::{
-      ItemMenu,
-      MenuLayout,
-      SubmenuLayout,
-      icon_names,
+   locate::{
+      folder_menu::FolderMenu,
+      menu::{
+         ItemMenu,
+         MenuLayout,
+         SubmenuLayout,
+         TargetMenu,
+         icon_names,
+      },
+      stream_menu::StartMenu,
    },
 };
 
@@ -53,6 +58,16 @@ pub struct RawMenuVec {
    cap: usize,
    ptr: *mut c_void,
    len: usize,
+}
+
+impl RawMenuVec {
+   const fn empty() -> Self {
+      Self {
+         cap: 0,
+         ptr: ptr::without_provenance_mut(align_of::<u64>()),
+         len: 0,
+      }
+   }
 }
 
 type RawMenuItem = Scratch<{ layout::SCRATCH_CAP }>;
@@ -89,6 +104,22 @@ type MenuRowsFn = unsafe extern "C" fn(
    s2: u64,
    s3: u64,
 ) -> *mut c_void;
+
+type QualityRowsFn = unsafe extern "C" fn(*mut RawMenuVec, *mut c_void) -> *mut RawMenuVec;
+type WatchedRowsFn =
+   unsafe extern "C" fn(*mut RawMenuVec, usize, usize, usize) -> *mut RawMenuVec;
+type StartMenuFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type BoxRowsFn = unsafe extern "C" fn(*mut RawMenuVec) -> *mut c_void;
+type FolderRowsFn = unsafe extern "C" fn(
+   *mut RawMenuVec,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut RawMenuVec;
+type FolderOpenFn =
+   unsafe extern "C" fn(*mut RawMenuVec, usize, usize, *const u8, usize) -> *mut RawMenuVec;
 
 type Text = [u64; 3];
 type ItemPushFn = unsafe extern "C" fn(*mut RawMenuVec, *mut RawMenuItem);
@@ -134,19 +165,46 @@ unsafe impl Sync for MenuSymbols {}
 
 static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
-static ROWS_ORIG: [OnceLock<MenuRowsFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
+const TARGET_MENUS: usize = 4;
+const CAMERA_MENU: usize = 3;
+static ROWS_ORIG: [OnceLock<MenuRowsFn>; TARGET_MENUS] = [const { OnceLock::new() }; TARGET_MENUS];
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; TARGET_MENUS] =
+   [const { OnceLock::new() }; TARGET_MENUS];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; TARGET_MENUS] =
+   [const { OnceLock::new() }; TARGET_MENUS];
+static TARGET_ID_ARG: [OnceLock<usize>; TARGET_MENUS] = [const { OnceLock::new() }; TARGET_MENUS];
+static ROWS_ITEMS: [OnceLock<ItemMenu>; TARGET_MENUS] = [const { OnceLock::new() }; TARGET_MENUS];
+static QUALITY_ROWS: OnceLock<(QualityRowsFn, usize)> = OnceLock::new();
+static WATCHED_ROWS: OnceLock<WatchedRowsFn> = OnceLock::new();
+static START_MENU: OnceLock<StartMenuFn> = OnceLock::new();
+static BOX_ROWS: OnceLock<BoxRowsFn> = OnceLock::new();
+static SELECT_ORIG: [OnceLock<(ItemSelectFn, u64)>; ITEM_MENUS] =
+   [const { OnceLock::new() }; ITEM_MENUS];
+static FOLDER_ROWS: OnceLock<(FolderRowsFn, FolderMenu)> = OnceLock::new();
+static FOLDER_OPEN: OnceLock<(FolderOpenFn, FolderMenu)> = OnceLock::new();
+const ITEM_MENUS: usize = 2;
+const SERVER_ITEMS: usize = 0;
+const FOLDER_ITEMS: usize = 1;
 const ITEM_ID: &str = "sb-";
+const SUBMENU_ID: &str = "sm-";
+const PICK_BYTES: usize = 0x18;
+const RC_HEAD: usize = 16;
+const CHECK_ROW: u8 = 1;
+const RADIO_ROW: u8 = 2;
+
+fn mark_of(icon: Option<&str>) -> Option<(u8, bool)> {
+   match icon? {
+      "velacord:check-on" => Some((CHECK_ROW, true)),
+      "velacord:check-off" => Some((CHECK_ROW, false)),
+      "velacord:radio-on" => Some((RADIO_ROW, true)),
+      "velacord:radio-off" => Some((RADIO_ROW, false)),
+      _ => None,
+   }
+}
 
 thread_local! {
    static BUILDING: std::cell::Cell<Option<(usize, Target)>> = const { std::cell::Cell::new(None) };
+   static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn supports(target: MenuTarget) -> bool {
@@ -156,11 +214,17 @@ pub fn supports(target: MenuTarget) -> bool {
       MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
       MenuTarget::Role => ROLE_OPEN.get().is_some(),
+      MenuTarget::StreamQuality => {
+         QUALITY_ROWS.get().is_some() || START_MENU.get().is_some()
+      },
+      MenuTarget::WatchedStream => WATCHED_ROWS.get().is_some(),
+      MenuTarget::Camera => TARGET_ORIG[CAMERA_MENU].get().is_some(),
+      MenuTarget::Folder => FOLDER_ROWS.get().is_some(),
    }
 }
 
 pub fn supports_target_menus() -> bool {
-   TARGET_ORIG.iter().any(|slot| slot.get().is_some())
+   TARGET_ORIG[..CAMERA_MENU].iter().any(|slot| slot.get().is_some())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +234,7 @@ pub enum Target {
    Channel(u64),
    Guild(u64),
    Role(u64),
+   Place(MenuTarget),
 }
 
 impl Target {
@@ -180,6 +245,7 @@ impl Target {
          Self::Channel(_) => MenuTarget::Channel,
          Self::Guild(_) => MenuTarget::Guild,
          Self::Role(_) => MenuTarget::Role,
+         Self::Place(place) => place,
       }
    }
 
@@ -190,11 +256,12 @@ impl Target {
          | Self::Channel(id)
          | Self::Guild(id)
          | Self::Role(id) => id,
+         Self::Place(place) => slot(place) as u64,
       }
    }
 }
 
-const KINDS: usize = 5;
+const KINDS: usize = 9;
 
 const fn slot(kind: MenuTarget) -> usize {
    match kind {
@@ -203,6 +270,10 @@ const fn slot(kind: MenuTarget) -> usize {
       MenuTarget::Channel => 2,
       MenuTarget::Guild => 3,
       MenuTarget::Role => 4,
+      MenuTarget::StreamQuality => 5,
+      MenuTarget::WatchedStream => 6,
+      MenuTarget::Camera => 7,
+      MenuTarget::Folder => 8,
    }
 }
 
@@ -219,20 +290,14 @@ pub struct ActionMeta {
    pub kind:        MenuTarget,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
    Js,
    Wasm { action: u64, child: Option<u32> },
    Tab(u64),
 }
 
-static ACTIVE_COUNT: [AtomicUsize; KINDS] = [
-   AtomicUsize::new(0),
-   AtomicUsize::new(0),
-   AtomicUsize::new(0),
-   AtomicUsize::new(0),
-   AtomicUsize::new(0),
-];
+static ACTIVE_COUNT: [AtomicUsize; KINDS] = [const { AtomicUsize::new(0) }; KINDS];
 
 fn active(kind: MenuTarget) -> usize {
    ACTIVE_COUNT[slot(kind)].load(Ordering::Acquire)
@@ -241,7 +306,7 @@ static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new
 static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PendingClick {
    action: u64,
    target: Target,
@@ -266,6 +331,22 @@ impl<T> ClickTable<T> {
       self.order.push_back(token);
       self.map.insert(token, value);
       token
+   }
+}
+
+impl<T: PartialEq> ClickTable<T> {
+   fn keep(&mut self, value: T) -> u64 {
+      let known = self
+         .order
+         .iter()
+         .rposition(|token| self.map.get(token) == Some(&value));
+      match known.and_then(|at| self.order.remove(at)) {
+         Some(token) => {
+            self.order.push_back(token);
+            token
+         },
+         None => self.insert(value),
+      }
    }
 }
 
@@ -316,10 +397,7 @@ pub fn wasm_added(action: &WasmAction) {
       ActionMeta {
          id: NEXT.fetch_add(1, Ordering::Relaxed),
          label: choice.label.clone(),
-         icon: match &choice.icon {
-            Some(IconSpec::Mana(name)) => Some(name.clone()),
-            Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
-         },
+         icon: icon_of(choice.icon.as_ref()),
          danger: choice.danger,
          priority: action.priority,
          has_visible: action.conditional && parent.is_none(),
@@ -346,12 +424,19 @@ pub fn wasm_added(action: &WasmAction) {
    merge();
 }
 
+fn icon_of(icon: Option<&IconSpec>) -> Option<String> {
+   match icon? {
+      IconSpec::Mana(name) => Some(name.clone()),
+      IconSpec::Svg(_) | IconSpec::Url(_) => None,
+   }
+}
+
 pub fn tab_added(tab: &WasmTab) {
    static NEXT: AtomicU64 = AtomicU64::new(1 << 56);
    let row = ActionMeta {
       id:          NEXT.fetch_add(1, Ordering::Relaxed),
       label:       tab.title.clone(),
-      icon:        None,
+      icon:        icon_of(tab.icon.as_ref()),
       danger:      false,
       priority:    tab.priority,
       has_visible: false,
@@ -439,7 +524,11 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                });
                let message = match click.target {
                   Target::Message { id, channel } => Some((id, channel)),
-                  Target::User(_) | Target::Channel(_) | Target::Guild(_) | Target::Role(_) => None,
+                  Target::User(_)
+                  | Target::Channel(_)
+                  | Target::Guild(_)
+                  | Target::Role(_)
+                  | Target::Place(_) => None,
                };
                match (owner, message) {
                   (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
@@ -671,6 +760,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    );
    install_target_menus(image, ix);
    install_role_menu(image, ix);
+   install_stream_menus(image, ix);
+   install_folder_menu(image, ix);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,7 +884,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    };
    for (slot, &step) in unique.iter().enumerate() {
       if let Some(items) = items_of(step) {
-         if !hook_select(image, &items) {
+         if !hook_select::<SERVER_ITEMS>(image, items.select, items.action_tag) {
             continue;
          }
          let _ = ROWS_ITEMS[slot].set(items);
@@ -838,21 +929,360 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
    }
 }
 
-fn hook_select(image: &Image<'static>, items: &ItemMenu) -> bool {
-   if SELECT_ORIG.get().is_some() {
+fn install_stream_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let menus = match crate::located::STREAM_MENUS.get(ix) {
+      Ok(menus) => menus,
+      Err(err) => return log::warn!("desktop context menu: {err}, no rows on streams"),
+   };
+   match &menus.quality {
+      Ok(found) => {
+         if let Some(original) = unsafe {
+            crate::hook_sret::<QualityRowsFn>(
+               image,
+               found.rows,
+               quality_rows as *const () as usize,
+               "desktop context menu: stream quality hook failed",
+            )
+         } {
+            let _ = QUALITY_ROWS.set((original, found.checked));
+            crate::stream::found_pick(found.pick);
+            log::info!("desktop context menu: hooked the stream quality menu @ {:#x}", found.rows);
+         }
+      },
+      Err(err) => log::warn!("desktop context menu: no rows on the stream quality menu: {err}"),
+   }
+   match &menus.watched {
+      Ok(at) => {
+         if let Some(original) = unsafe {
+            crate::hook_sret::<WatchedRowsFn>(
+               image,
+               *at,
+               watched_rows as *const () as usize,
+               "desktop context menu: watched stream hook failed",
+            )
+         } {
+            let _ = WATCHED_ROWS.set(original);
+            log::info!("desktop context menu: hooked the menu of watched streams @ {at:#x}");
+         }
+      },
+      Err(err) => log::warn!("desktop context menu: no rows on watched streams: {err}"),
+   }
+   match &menus.start {
+      Ok(menu) => install_start_menu(image, menu),
+      Err(err) => log::warn!("desktop context menu: no rows before a stream starts: {err}"),
+   }
+   match &menus.camera {
+      Ok(menu) => install_camera_menu(image, menu),
+      Err(err) => log::warn!("desktop context menu: no rows on the camera menu: {err}"),
+   }
+}
+
+fn install_start_menu(image: &Image<'static>, menu: &StartMenu) {
+   let Some(rows) = (unsafe {
+      crate::hook::<BoxRowsFn>(
+         image,
+         menu.boxed,
+         box_rows as *const () as usize,
+         "desktop context menu: stream options rows hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = BOX_ROWS.set(rows);
+   if let Some(build) = unsafe {
+      crate::hook_sret::<StartMenuFn>(
+         image,
+         menu.build,
+         start_menu as *const () as usize,
+         "desktop context menu: stream options hook failed",
+      )
+   } {
+      let _ = START_MENU.set(build);
+      log::info!("desktop context menu: hooked the stream options @ {:#x}", menu.build);
+   }
+}
+
+unsafe extern "C" fn start_menu(out: *mut c_void, app: *mut c_void) -> *mut c_void {
+   let build = START_MENU.wait();
+   let held = STARTING.replace(active(MenuTarget::StreamQuality) > 0);
+   let made = unsafe { build(out, app) };
+   STARTING.set(held);
+   made
+}
+
+unsafe extern "C" fn box_rows(rows: *mut RawMenuVec) -> *mut c_void {
+   let original = BOX_ROWS.wait();
+   if !rows.is_null()
+      && STARTING.replace(false)
+      && let Some(syms) = MENU_SYMS.get()
+   {
+      let _ = std::panic::catch_unwind(|| {
+         append_plugin_actions(syms, rows, Target::Place(MenuTarget::StreamQuality));
+      });
+   }
+   unsafe { original(rows) }
+}
+
+fn install_camera_menu(image: &Image<'static>, menu: &TargetMenu) {
+   let Some(rows) = (unsafe {
+      crate::hook::<MenuRowsFn>(
+         image,
+         menu.rows,
+         rows_detour::<CAMERA_MENU> as *const () as usize,
+         "desktop context menu: camera menu rows hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = ROWS_ORIG[CAMERA_MENU].set(rows);
+   if let Some(build) = unsafe {
+      crate::hook::<BuildTargetFn>(
+         image,
+         menu.build,
+         target_detour::<CAMERA_MENU> as *const () as usize,
+         "desktop context menu: camera menu hook failed",
+      )
+   } {
+      let _ = TARGET_ROWS_SLOT[CAMERA_MENU].set(CAMERA_MENU);
+      let _ = TARGET_ORIG[CAMERA_MENU].set(build);
+      log::info!("desktop context menu: hooked the camera menu @ {:#x}", menu.build);
+   }
+}
+
+unsafe extern "C" fn quality_rows(out: *mut RawMenuVec, app: *mut c_void) -> *mut RawMenuVec {
+   let &(original, checked) = QUALITY_ROWS.wait();
+   let made = unsafe { original(out, app) };
+   if let Some(syms) = MENU_SYMS.get()
+      && !out.is_null()
+   {
+      let _ = std::panic::catch_unwind(|| {
+         if let Some((kind, value)) = unsafe { picked_quality(syms, out, checked) } {
+            crate::stream::showed(kind, value);
+         }
+         append_plugin_actions(syms, out, Target::Place(MenuTarget::StreamQuality));
+      });
+   }
+   made
+}
+
+unsafe extern "C" fn watched_rows(
+   out: *mut RawMenuVec,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+) -> *mut RawMenuVec {
+   let original = WATCHED_ROWS.wait();
+   let made = unsafe { original(out, a1, a2, a3) };
+   if let Some(syms) = MENU_SYMS.get()
+      && !out.is_null()
+      && unsafe { (*out).len } > 0
+   {
+      let _ = std::panic::catch_unwind(|| {
+         append_plugin_actions(syms, out, Target::Place(MenuTarget::WatchedStream));
+      });
+   }
+   made
+}
+
+unsafe fn picked_quality(
+   syms: &MenuSymbols,
+   vec: *const RawMenuVec,
+   checked: usize,
+) -> Option<(u32, u32)> {
+   let at = &syms.layout;
+   let vec = unsafe { &*vec };
+   if vec.len == 0 || vec.ptr.is_null() || at.props + checked >= at.size {
+      return None;
+   }
+   let items = unsafe { std::slice::from_raw_parts(vec.ptr.cast::<u8>(), vec.len * at.size) };
+   items.chunks_exact(at.size).find_map(|item| {
+      let word = |offset: usize| {
+         item
+            .get(offset..offset + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, usize::from_le_bytes)
+      };
+      if word(0) as u64 != at.action_tag || item[at.props + checked] != 1 {
+         return None;
+      }
+      let (rc, vtbl) = (word(at.on_click) as *const u8, word(at.on_click + 8) as *const RcFnVtbl);
+      if rc.is_null() || vtbl.is_null() || unsafe { (*vtbl).size } != PICK_BYTES {
+         return None;
+      }
+      let [kind, value] = unsafe { rc.add(RC_HEAD).cast::<[u32; 2]>().read_unaligned() };
+      crate::stream::can_pick(kind).then_some((kind, value))
+   })
+}
+
+fn install_folder_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let menu = match crate::located::FOLDER_MENU.get(ix) {
+      Ok(menu) => menu,
+      Err(err) => return log::warn!("desktop context menu: {err}, no rows on folders"),
+   };
+   if !hook_select::<FOLDER_ITEMS>(image, menu.select, menu.action_tag) {
+      return;
+   }
+   let Some(open) = (unsafe {
+      crate::hook_sret::<FolderOpenFn>(
+         image,
+         menu.open,
+         folder_open as *const () as usize,
+         "desktop context menu: folder submenu hook failed",
+      )
+   }) else {
+      return;
+   };
+   let _ = FOLDER_OPEN.set((open, menu));
+   if let Some(rows) = unsafe {
+      crate::hook_sret::<FolderRowsFn>(
+         image,
+         menu.build,
+         folder_rows as *const () as usize,
+         "desktop context menu: folder menu hook failed",
+      )
+   } {
+      log::info!("desktop context menu: hooked the folder menu @ {:#x}", menu.build);
+      let _ = FOLDER_ROWS.set((rows, menu));
+   }
+}
+
+unsafe extern "C" fn folder_rows(
+   out: *mut RawMenuVec,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+) -> *mut RawMenuVec {
+   let (original, menu) = FOLDER_ROWS.wait();
+   let made = unsafe { original(out, a1, a2, a3, a4, a5) };
+   if !out.is_null() && active(MenuTarget::Folder) > 0 {
+      let _ = std::panic::catch_unwind(|| append_folder_rows(menu, out));
+   }
+   made
+}
+
+unsafe extern "C" fn folder_open(
+   out: *mut RawMenuVec,
+   a1: usize,
+   a2: usize,
+   id: *const u8,
+   len: usize,
+) -> *mut RawMenuVec {
+   let (original, menu) = FOLDER_OPEN.wait();
+   let pending = (!out.is_null() && !id.is_null() && len < size_of::<Text>())
+      .then(|| unsafe { std::slice::from_raw_parts(id, len) })
+      .and_then(|id| std::str::from_utf8(id).ok()?.strip_prefix(SUBMENU_ID)?.parse().ok())
+      .map(|parent| {
+         PendingSubmenu {
+            parent,
+            target: Target::Place(MenuTarget::Folder),
+         }
+      });
+   let Some(pending) = pending else {
+      return unsafe { original(out, a1, a2, id, len) };
+   };
+   unsafe { out.write(RawMenuVec::empty()) };
+   let _ = std::panic::catch_unwind(|| {
+      let rows = ItemRows::new(&menu.items);
+      for child in submenu_actions(pending) {
+         rows.push_action(out, &child, pending.target, Some(menu.mark));
+      }
+   });
+   out
+}
+
+fn append_folder_rows(menu: &FolderMenu, vec: *mut RawMenuVec) {
+   let target = Target::Place(MenuTarget::Folder);
+   let (actions, visible) = menu_actions(target);
+   if visible.is_empty() {
+      return;
+   }
+   let rows = ItemRows::new(&menu.items);
+   if let Some(tag) = menu.separator
+      && unsafe { (*vec).len } > 0
+   {
+      let mut line = RawMenuItem::zeroed();
+      line.put(0, tag);
+      unsafe { (rows.push)(vec, &raw mut line) };
+   }
+   for action in &visible {
+      if actions.iter().any(|child| child.parent == Some(action.id)) {
+         let mut row = rows.row(&format!("{SUBMENU_ID}{}", action.id), &action.label);
+         row.put(menu.submenu, 1u8);
+         unsafe { (rows.push)(vec, &raw mut row) };
+      } else {
+         rows.push_action(vec, action, target, Some(menu.mark));
+      }
+   }
+}
+
+struct ItemRows {
+   push: ItemPushFn,
+   new:  ItemNewFn,
+   text: TextFn,
+}
+
+impl ItemRows {
+   fn new(layout: &ItemMenu) -> Self {
+      unsafe {
+         Self {
+            push: std::mem::transmute::<usize, ItemPushFn>(layout.push),
+            new:  std::mem::transmute::<usize, ItemNewFn>(layout.new),
+            text: std::mem::transmute::<usize, TextFn>(layout.text),
+         }
+      }
+   }
+
+   fn row(&self, id: &str, name: &str) -> RawMenuItem {
+      let mut label: Text = [0; 3];
+      let mut item = RawMenuItem::zeroed();
+      unsafe {
+         (self.text)(&raw mut label, name.as_ptr(), name.len());
+         (self.new)(&raw mut item, id.as_ptr(), id.len(), &raw const label);
+      }
+      item
+   }
+
+   fn push_action(
+      &self,
+      vec: *mut RawMenuVec,
+      action: &ActionMeta,
+      target: Target,
+      mark_at: Option<usize>,
+   ) {
+      let token = CLICKS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .keep(PendingClick {
+            action: action.id,
+            target,
+            owner: is_dynamic_row(action.id).then_some(action.owner),
+         });
+      let mut item = self.row(&format!("{ITEM_ID}{token}"), &action.label);
+      if let (Some(at), Some((row, on))) = (mark_at, mark_of(action.icon.as_deref())) {
+         item.put(at, row);
+         item.put(at + 1, u8::from(on));
+      }
+      unsafe { (self.push)(vec, &raw mut item) };
+   }
+}
+
+fn hook_select<const MENU: usize>(image: &Image<'static>, at: usize, action_tag: u64) -> bool {
+   if SELECT_ORIG[MENU].get().is_some() {
       return true;
    }
    let Some(select) = (unsafe {
       crate::hook::<ItemSelectFn>(
          image,
-         items.select,
-         select_detour as *const () as usize,
-         "desktop context menu: server menu click hook failed",
+         at,
+         select_detour::<MENU> as *const () as usize,
+         "desktop context menu: menu click hook failed",
       )
    }) else {
       return false;
    };
-   SELECT_ORIG.set((select, items.action_tag)).is_ok()
+   SELECT_ORIG[MENU].set((select, action_tag)).is_ok()
 }
 
 unsafe extern "C" fn target_detour<const KIND: usize>(
@@ -877,6 +1307,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    let target = match KIND {
       0 => Target::User(id),
       1 => Target::Channel(id),
+      CAMERA_MENU => Target::Place(MenuTarget::Camera),
       _ => Target::Guild(id),
    };
    let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
@@ -1178,13 +1609,6 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
 
 fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
    let (actions, visible) = menu_actions(target);
-   let (push, new, text) = unsafe {
-      (
-         std::mem::transmute::<usize, ItemPushFn>(layout.push),
-         std::mem::transmute::<usize, ItemNewFn>(layout.new),
-         std::mem::transmute::<usize, TextFn>(layout.text),
-      )
-   };
    let mut rows = Vec::new();
    for action in &visible {
       let mut children = actions
@@ -1202,24 +1626,13 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
          rows.extend(children);
       }
    }
-   for action in rows {
-      let token = register_click(PendingClick {
-         action: action.id,
-         target,
-         owner: None,
-      });
-      let id = format!("{ITEM_ID}{token}");
-      let mut label: Text = [0; 3];
-      let mut item = RawMenuItem::zeroed();
-      unsafe {
-         text(&raw mut label, action.label.as_ptr(), action.label.len());
-         new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
-         push(vec, &raw mut item);
-      }
+   let made = ItemRows::new(layout);
+   for action in &rows {
+      made.push_action(vec, action, target, None);
    }
 }
 
-unsafe extern "C" fn select_detour(
+unsafe extern "C" fn select_detour<const MENU: usize>(
    out: *mut [usize; 3],
    handler: *const c_void,
    id: *const u8,
@@ -1229,7 +1642,7 @@ unsafe extern "C" fn select_detour(
    s2: u64,
    s3: u64,
 ) -> *mut [usize; 3] {
-   let Some(&(select, tag)) = SELECT_ORIG.get() else {
+   let Some(&(select, tag)) = SELECT_ORIG[MENU].get() else {
       return out;
    };
    let token = unsafe {
@@ -1270,8 +1683,14 @@ fn finish_item(
 ) -> RawMenuItem {
    let label_ss = SharedString::from_str(&action.label);
    let id_str = gpui::intern_str(&format!("velacord-msg-action-{}", action.id));
+   let mark = mark_of(action.icon.as_deref());
    unsafe {
-      (syms.props_new)(item.as_mut_ptr().add(props), &raw const label_ss, 0, 0);
+      (syms.props_new)(
+         item.as_mut_ptr().add(props),
+         &raw const label_ss,
+         mark.map_or(0, |(row, _)| row),
+         mark.map_or(0, |(_, on)| u8::from(on)),
+      );
 
       let mut next = RawMenuItem::zeroed();
       (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
@@ -1279,6 +1698,7 @@ fn finish_item(
 
       let icon = match (&action.icon, action.parent) {
          (None, Some(_)) => None,
+         _ if mark.is_some() => None,
          (icon, _) => map_icon(icon.as_deref()),
       };
       if let Some(icon_id) = icon {
@@ -1519,16 +1939,27 @@ fn ask_children(owner: Owner, parent: u64, target: Target) -> Option<Vec<ChoiceS
    }
 }
 
+fn submenu_actions(pending: PendingSubmenu) -> Vec<ActionMeta> {
+   let children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+      |_| Vec::new(),
+      |guard| {
+         guard
+            .iter()
+            .filter(|child| child.parent == Some(pending.parent))
+            .cloned()
+            .collect()
+      },
+   );
+   let rows = submenu_rows(&children, pending);
+   fill_submenu(children, rows.as_deref())
+}
+
 unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *mut RawMenuVec {
    if out.is_null() {
       return out;
    }
    unsafe {
-      out.write(RawMenuVec {
-         cap: 0,
-         ptr: ptr::without_provenance_mut(align_of::<u64>()),
-         len: 0,
-      });
+      out.write(RawMenuVec::empty());
    }
    let _ = std::panic::catch_unwind(|| {
       let (Some(syms), false) = (MENU_SYMS.get(), data.is_null()) else {
@@ -1544,19 +1975,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
       else {
          return;
       };
-      let children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
-         |_| Vec::new(),
-         |guard| {
-            guard
-               .iter()
-               .filter(|child| child.parent == Some(pending.parent))
-               .cloned()
-               .collect()
-         },
-      );
-      let rows = submenu_rows(&children, pending);
-      let children = fill_submenu(children, rows.as_deref());
-      for child in &children {
+      for child in &submenu_actions(pending) {
          if let Some(mut item) = action_item(syms, child, pending.target) {
             unsafe { (syms.vec_push)(out, &raw mut item) };
          }
@@ -1889,6 +2308,43 @@ mod tests {
          icon:   icon.map(|name| IconSpec::Mana(name.to_owned())),
          danger: false,
       }
+   }
+
+   #[test]
+   fn a_rebuilt_menu_keeps_the_names_of_its_rows() {
+      let mut table = ClickTable {
+         order: VecDeque::new(),
+         map:   HashMap::new(),
+      };
+      let click = |action| {
+         PendingClick {
+            action,
+            target: Target::Place(MenuTarget::Folder),
+            owner: None,
+         }
+      };
+      let first = table.keep(click(1));
+      let second = table.keep(click(2));
+      assert_ne!(first, second);
+      assert_eq!(table.keep(click(1)), first);
+      assert_eq!(table.keep(click(2)), second);
+      assert_eq!(table.order.len(), 2);
+      for action in 10..10 + MAX_PENDING_CLICKS as u64 - 1 {
+         table.keep(click(action));
+      }
+      assert_eq!(table.keep(click(2)), second);
+      assert_ne!(table.keep(click(1)), first);
+      assert_eq!(table.order.len(), table.map.len());
+   }
+
+   #[test]
+   fn only_our_marks_draw_a_box_or_a_dot() {
+      assert_eq!(mark_of(Some("velacord:check-on")), Some((CHECK_ROW, true)));
+      assert_eq!(mark_of(Some("velacord:check-off")), Some((CHECK_ROW, false)));
+      assert_eq!(mark_of(Some("velacord:radio-on")), Some((RADIO_ROW, true)));
+      assert_eq!(mark_of(Some("velacord:radio-off")), Some((RADIO_ROW, false)));
+      assert_eq!(mark_of(Some("Trash")), None);
+      assert_eq!(mark_of(None), None);
    }
 
    #[test]

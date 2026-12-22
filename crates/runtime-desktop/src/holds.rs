@@ -43,6 +43,10 @@ pub enum Hold {
    AvatarViewer,
    FavoriteMedia,
    StreamQuality,
+   StreamHeight(u16),
+   StreamRate(u16),
+   StreamKilobits(u32),
+   SharperStreams(crate::upscale::Upscaler),
    CollapsedChannels,
    ExpandRoles,
    StayAfterForward,
@@ -86,6 +90,8 @@ impl Hold {
          Self::AvatarViewer => "avatar viewer",
          Self::FavoriteMedia => "favorite media",
          Self::StreamQuality => "stream quality",
+         Self::StreamHeight(_) | Self::StreamRate(_) | Self::StreamKilobits(_) => "stream size",
+         Self::SharperStreams(_) => "sharper streams",
          Self::CollapsedChannels => "channel sidebar",
          Self::ExpandRoles => "profile roles",
          Self::StayAfterForward => "forwarding",
@@ -200,6 +206,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       #[cfg(not(x86_desktop))]
       Hold::FavoriteMedia => false,
       Hold::StreamQuality => stream::ready(),
+      Hold::StreamHeight(_) | Hold::StreamRate(_) | Hold::StreamKilobits(_) => stream::shapes(),
+      Hold::SharperStreams(_) => crate::upscale::ready(),
       Hold::SuperReactions => super_reactions::ready(),
       Hold::HiddenCalls => call_buttons::ready(),
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
@@ -273,6 +281,9 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::QuickDeleteButton
          | Hold::VoiceUnblock
          | Hold::StreamQuality
+         | Hold::StreamHeight(_)
+         | Hold::StreamRate(_)
+         | Hold::StreamKilobits(_)
          | Hold::SuperReactions
          | Hold::HiddenCalls
          | Hold::HiddenRow(_)
@@ -282,6 +293,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NoF1
          | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
+         | Hold::SharperStreams(_)
          | Hold::CallIdleOff(_) => {},
       }
       false
@@ -297,6 +309,10 @@ fn quick_reactions(held: &[Held]) -> Option<u8> {
    held.iter().rev().find_map(|entry| {
       if let Hold::QuickReactions(count) = entry.hold { Some(count) } else { None }
    })
+}
+
+fn newest<T>(held: &[Held], pick: impl Fn(Hold) -> Option<T>) -> Option<T> {
+   held.iter().rev().find_map(|entry| pick(entry.hold))
 }
 
 fn apply(held: &[Held]) {
@@ -342,6 +358,14 @@ fn apply(held: &[Held]) {
    crate::hover_delete::enable(held.iter().any(|entry| entry.hold == Hold::QuickDeleteButton));
    #[cfg(windows)]
    crate::voice_unblock::enable(held.iter().any(|entry| entry.hold == Hold::VoiceUnblock));
+   stream::reshape(stream::Shape {
+      height:   newest(held, |hold| if let Hold::StreamHeight(at) = hold { Some(at) } else { None }),
+      rate:     newest(held, |hold| if let Hold::StreamRate(at) = hold { Some(at) } else { None }),
+      kilobits: newest(held, |hold| if let Hold::StreamKilobits(at) = hold { Some(at) } else { None }),
+   });
+   crate::upscale::set(newest(held, |hold| {
+      if let Hold::SharperStreams(upscaler) = hold { Some(upscaler) } else { None }
+   }));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));

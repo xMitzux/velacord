@@ -93,6 +93,8 @@ pub use platform::{
    Arrangement,
    Edge,
    Dock,
+   FolderIcon,
+   FolderRules,
    Hold,
    ImportedDesign,
    ScreenPart,

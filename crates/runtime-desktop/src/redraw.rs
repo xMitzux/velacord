@@ -46,6 +46,8 @@ pub enum Target {
    Panel,
    Voice,
    ServerRail,
+   #[cfg(all(windows, x86_desktop))]
+   WindowRow,
    ServerTooltip(u64),
    View(usize),
    Settings,

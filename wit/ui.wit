@@ -225,6 +225,13 @@ interface ui {
       guild,
    }
 
+   enum menu-place {
+      stream-quality,
+      watched-stream,
+      camera,
+      folder,
+   }
+
    type menu-action = message-action;
 
    resource action;
@@ -282,6 +289,7 @@ interface ui {
 
    resource profile-tab {
       show: func(user: snowflake, root: borrow<node>) -> result<mounted, ui-error>;
+      set-icon: func(icon: icon) -> result<_, ui-error>;
    }
 
    mount: func(slot: string, root: borrow<node>) -> result<mounted, ui-error>;
@@ -291,6 +299,7 @@ interface ui {
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
    add-role-action: func(tag: u32, action: menu-action) -> result<action, ui-error>;
+   add-place-action: func(tag: u32, place: menu-place, action: menu-action) -> result<action, ui-error>;
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
    add-emoji-action: func(tag: u32, row: choice) -> result<emoji-action, ui-error>;
    add-sticker-action: func(tag: u32, row: choice) -> result<sticker-action, ui-error>;

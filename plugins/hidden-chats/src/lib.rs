@@ -92,7 +92,10 @@ use velacord::plugin::{
       window_focused,
       window_minimized,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
       Choice,
@@ -903,11 +906,11 @@ pub async fn finish(done: Done) {
    }
 }
 
-fn menu_row(label: &str) -> MenuAction {
+fn menu_row(label: &str, icon: &str) -> MenuAction {
    MenuAction {
       row:         Choice {
          label:  label.to_owned(),
-         icon:   None,
+         icon:   Some(Icon::Mana(icon.to_owned())),
          danger: false,
       },
       priority:    0,
@@ -916,18 +919,21 @@ fn menu_row(label: &str) -> MenuAction {
    }
 }
 
+const HIDE: (&str, &str) = ("Hide with Hidden Chats", "Lock");
+const SHOW: (&str, &str) = ("Stop hiding (Hidden Chats)", "LockUnlocked");
+
 fn add_menus() -> Vec<Action> {
    [
-      (Hook::AddPerson, MenuTarget::User, "🔒 Hide with Hidden Chats"),
-      (Hook::RemovePerson, MenuTarget::User, "🔓 Stop hiding (Hidden Chats)"),
-      (Hook::AddGroup, MenuTarget::Channel, "🔒 Hide with Hidden Chats"),
-      (Hook::RemoveGroup, MenuTarget::Channel, "🔓 Stop hiding (Hidden Chats)"),
-      (Hook::AddServer, MenuTarget::Guild, "🔒 Hide with Hidden Chats"),
-      (Hook::RemoveServer, MenuTarget::Guild, "🔓 Stop hiding (Hidden Chats)"),
+      (Hook::AddPerson, MenuTarget::User, HIDE),
+      (Hook::RemovePerson, MenuTarget::User, SHOW),
+      (Hook::AddGroup, MenuTarget::Channel, HIDE),
+      (Hook::RemoveGroup, MenuTarget::Channel, SHOW),
+      (Hook::AddServer, MenuTarget::Guild, HIDE),
+      (Hook::RemoveServer, MenuTarget::Guild, SHOW),
    ]
    .into_iter()
-   .filter_map(|(hook, target, label)| {
-      add_menu_action(hook.into(), target, &menu_row(label))
+   .filter_map(|(hook, target, (label, icon))| {
+      add_menu_action(hook.into(), target, &menu_row(label, icon))
          .inspect_err(|err| write(Level::Info, &format!("no menu row: {}", err.name())))
          .ok()
    })
@@ -1160,7 +1166,7 @@ struct HiddenChats;
    grants: [rewrite, discord_write, navigation],
    description: "Hides chosen chats, servers and people: add them with a right-click, hide them all with a hotkey (lists, friends, search, mentions, counters and notifications) and bring them back with your PIN. Includes a panic key and, on Windows, a decoy screen.",
    warning: "Hidden chats aren't encrypted. The PIN only locks the screen, it does not protect your files, and turning this plugin off shows everything again. While hidden, it clears Discord's image cache and removes their IDs from Discord's log files and analytics. It saves a check value of your PIN and a code for each hidden chat on this PC",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]

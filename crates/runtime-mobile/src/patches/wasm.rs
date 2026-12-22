@@ -201,7 +201,7 @@ pub fn tab_added(tab: &WasmTab) {
       plugin:      tab.plugin.clone(),
       target:      Target::Tab,
       label:       tab.title.clone(),
-      icon:        None,
+      icon:        uri(tab.icon.as_ref()),
       tint:        None,
       danger:      false,
       priority:    tab.priority,

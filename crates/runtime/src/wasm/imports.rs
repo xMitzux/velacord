@@ -549,6 +549,48 @@ impl settings::Host for Guest {
          Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
    }
+
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let chosen = match value {
+         settings::Value::Switch(on) => Chosen::Switch(on),
+         settings::Value::Text(text) => Chosen::Text(text),
+         settings::Value::Number(number) => Chosen::Number(number),
+         settings::Value::None => return false,
+      };
+      let known = lock(&self.plugin.specs)
+         .iter()
+         .any(|spec| spec.key == key && fits(&spec.kind, &chosen));
+      if !known {
+         return false;
+      }
+      lock(&self.plugin.chosen).insert(key.clone(), chosen);
+      let shared = self.plugin.clone();
+      std::thread::Builder::new()
+         .name("velacord-option".to_owned())
+         .spawn(move || {
+            let Some(chosen) = lock(&shared.chosen).get(&key).cloned() else {
+               return;
+            };
+            crate::set_setting(&shared.name, &key, chosen);
+            crate::refresh_settings();
+         })
+         .is_ok()
+   }
+}
+
+fn fits(kind: &settings::Kind, chosen: &Chosen) -> bool {
+   match (kind, chosen) {
+      (settings::Kind::Switch(_), Chosen::Switch(_))
+      | (
+         settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+         Chosen::Text(_),
+      ) => true,
+      (settings::Kind::Select(select), Chosen::Text(value)) => {
+         select.options.iter().any(|option| option.value == *value)
+      },
+      (settings::Kind::Number(_), Chosen::Number(number)) => number.is_finite(),
+      _ => false,
+   }
 }
 
 struct Hook {
@@ -564,13 +606,18 @@ static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 pub const KEPT_EVENT: &str = "READY_SUPPLEMENTAL";
 static PRESENCES: Mutex<BTreeMap<String, Json>> = Mutex::new(BTreeMap::new());
+static VOICES: Mutex<Voices> = Mutex::new(BTreeMap::new());
 const LIST_EVENT: &str = "GUILD_MEMBER_LIST_UPDATE";
 const PRESENCE_EVENT: &str = "PRESENCE_UPDATE";
+const VOICE_EVENT: &str = "VOICE_STATE_UPDATE";
 const READY_EVENT: &str = "READY";
 const SESSIONS_EVENT: &str = "SESSIONS_REPLACE";
 const PRESENCES_KEPT: usize = 2000;
+const VOICES_KEPT: usize = 4000;
 const LISTS_KEPT: usize = 48;
 const LISTS_BYTES: usize = 24 * 1024 * 1024;
+
+type Voices = BTreeMap<(Option<String>, String), Json>;
 
 struct Kept {
    event: EventId,
@@ -583,14 +630,14 @@ struct Kept {
 pub fn may_keep(name: &str) -> bool {
    matches!(
       name,
-      KEPT_EVENT | LIST_EVENT | PRESENCE_EVENT | READY_EVENT | SESSIONS_EVENT
+      KEPT_EVENT | LIST_EVENT | PRESENCE_EVENT | READY_EVENT | SESSIONS_EVENT | VOICE_EVENT
    )
 }
 
 #[must_use]
 pub fn keeps(name: &str, json: &str) -> bool {
    match name {
-      KEPT_EVENT | READY_EVENT | SESSIONS_EVENT => true,
+      KEPT_EVENT | READY_EVENT | SESSIONS_EVENT | VOICE_EVENT => true,
       LIST_EVENT => json.contains("\"SYNC\""),
       PRESENCE_EVENT => !json.contains("\"guild_id\":\""),
       _ => false,
@@ -632,6 +679,72 @@ fn with_presences(ready: &Json, presences: &BTreeMap<String, Json>) -> Option<Js
    friends.retain(|friend| user_key(friend).is_none_or(|user| !presences.contains_key(&user)));
    friends.extend(presences.values().cloned());
    Some(ready)
+}
+
+fn id_text(json: &Json, key: &str) -> Option<String> {
+   match json.get(key)? {
+      Json::String(id) => Some(id.clone()),
+      Json::Number(id) => Some(id.to_string()),
+      _ => None,
+   }
+}
+
+fn remember_voice(voices: &mut Voices, state: &Json) {
+   let Some(user) = user_key(state) else {
+      return;
+   };
+   let key = (id_text(state, "guild_id"), user);
+   if voices.len() < VOICES_KEPT || voices.contains_key(&key) {
+      voices.insert(key, state.clone());
+   }
+}
+
+fn with_voices(ready: &Json, voices: &Voices) -> Option<Json> {
+   if voices.is_empty() {
+      return None;
+   }
+   let mut newest = BTreeMap::<Option<String>, Vec<Json>>::new();
+   for ((guild, _), state) in voices {
+      let states = newest.entry(guild.clone()).or_default();
+      if id_text(state, "channel_id").is_some() {
+         states.push(state.clone());
+      }
+   }
+   let mut ready = ready.clone();
+   let calls = newest.remove(&None).unwrap_or_default();
+   let guilds = ready.get_mut("guilds")?.as_array_mut()?;
+   for guild in guilds.iter_mut() {
+      let id = id_text(guild, "id");
+      let Some(fresh) = newest.remove(&id) else {
+         continue;
+      };
+      let Some(fields) = guild.as_object_mut() else {
+         continue;
+      };
+      let states = fields
+         .entry("voice_states")
+         .or_insert_with(|| Json::Array(Vec::new()));
+      if let Some(states) = states.as_array_mut() {
+         states.retain(|state| {
+            user_key(state).is_none_or(|user| !voices.contains_key(&(id.clone(), user)))
+         });
+         states.extend(fresh);
+      }
+   }
+   guilds.extend(newest.into_iter().filter(|(_, states)| !states.is_empty()).map(|(id, states)| {
+      serde_json::json!({ "id": id, "voice_states": states })
+   }));
+   if !calls.is_empty() {
+      ready
+         .as_object_mut()?
+         .insert("voice_states".to_owned(), Json::Array(calls));
+   }
+   Some(ready)
+}
+
+fn brought_up_to_date(ready: &Json) -> Option<Json> {
+   let with_friends = with_presences(ready, &lock(&PRESENCES));
+   with_voices(with_friends.as_ref().unwrap_or(ready), &lock(&VOICES)).or(with_friends)
 }
 
 fn synced_list(json: &Json) -> Option<String> {
@@ -693,8 +806,13 @@ fn store(event: EventId, name: &str, bytes: usize, doc: &Arc<Mutex<Doc>>) -> boo
       remember_presence(&lock(doc).parsed);
       return false;
    }
+   if name == VOICE_EVENT {
+      remember_voice(&mut lock(&VOICES), &lock(doc).parsed);
+      return false;
+   }
    if name == KEPT_EVENT {
       lock(&PRESENCES).clear();
+      lock(&VOICES).clear();
       store_newest(event, bytes, doc);
       return true;
    }
@@ -758,7 +876,7 @@ impl Guest {
             .filter(|kept| kept.event == event && matches(&filter, &lock(&kept.doc).parsed))
             .map(|kept| {
                let fresh = (name == KEPT_EVENT)
-                  .then(|| with_presences(&lock(&kept.doc).parsed, &lock(&PRESENCES)))
+                  .then(|| brought_up_to_date(&lock(&kept.doc).parsed))
                   .flatten();
                fresh.map_or_else(|| Arc::clone(&kept.doc), Doc::shared)
             })
@@ -3018,6 +3136,15 @@ impl ui::Host for Guest {
       self.add_role_row(tag, action)
    }
 
+   fn add_place_action(
+      &mut self,
+      tag: u32,
+      place: ui::MenuPlace,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_place_row(tag, place, action)
+   }
+
    fn add_gif_action(
       &mut self,
       tag: u32,
@@ -3250,14 +3377,17 @@ mod tests {
       Links,
       PanelButtonId,
       Permissions,
+      Voices,
       Vouched,
       button_ids,
       keeps,
       ready_sessions,
       remember,
+      remember_voice,
       synced_list,
       user_key,
       with_presences,
+      with_voices,
       written,
    };
 
@@ -3432,6 +3562,42 @@ mod tests {
          .map(|friend| format!("{} {}", friend["user_id"].as_str().unwrap(), friend["status"].as_str().unwrap()))
          .collect::<Vec<_>>();
       assert_eq!(states, ["2 dnd", "1 offline", "3 idle"]);
+   }
+
+   #[test]
+   fn late_plugins_get_the_newest_calls() {
+      let parse = |text: &str| serde_json::from_str::<Json>(text).unwrap();
+      let ready = parse(
+         r#"{"guilds":[{"id":"10","voice_states":[{"user_id":"1","channel_id":"100"},{"user_id":"2","channel_id":"100"}]},{"id":"20"}]}"#,
+      );
+      let mut voices = Voices::new();
+      assert_eq!(with_voices(&ready, &voices), None);
+      for state in [
+         r#"{"guild_id":"10","user_id":"1","channel_id":null}"#,
+         r#"{"guild_id":"20","user_id":"1","channel_id":"200"}"#,
+         r#"{"guild_id":"30","user_id":"4","channel_id":"300","self_stream":true}"#,
+         r#"{"guild_id":"40","user_id":"4","channel_id":null}"#,
+         r#"{"user_id":"3","channel_id":"900"}"#,
+         r#"{"user_id":"5","channel_id":null}"#,
+      ] {
+         remember_voice(&mut voices, &parse(state));
+      }
+      let fresh = with_voices(&ready, &voices).unwrap();
+      let users = |states: &Json| {
+         states
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|state| state["user_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+      };
+      let guilds = fresh["guilds"].as_array().unwrap();
+      assert_eq!(guilds.len(), 3);
+      assert_eq!(users(&guilds[0]["voice_states"]), ["2"]);
+      assert_eq!(users(&guilds[1]["voice_states"]), ["1"]);
+      assert_eq!(guilds[2]["id"], "30");
+      assert_eq!(guilds[2]["voice_states"][0]["self_stream"], true);
+      assert_eq!(users(&fresh["voice_states"]), ["3"]);
    }
 
    #[test]

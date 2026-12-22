@@ -44,7 +44,10 @@ use velacord::plugin::{
       Cell,
       sql,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Choice,
       Mounted,
@@ -577,9 +580,10 @@ async fn wipe_all() {
 struct OnlinePatterns;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.22.0400",
    grants: [gateway],
-   description: "Adds an Online times tab to your friends' profiles showing at which hours they are usually online",
-   version: "1.0.2",
+   description: "Shows at which hours your friends are usually online. On a computer, right-click one of their messages and pick Online times. On a phone, open the Online times tab on their profile",
+   version: "1.0.3",
    author: "Velacord",
    warning: "Saves on this PC at which times your friends were online, for the last 28 days",
    enabled: false,
@@ -610,6 +614,9 @@ impl Plugin for OnlinePatterns {
       let tab = add_profile_tab(TAB, "Online times", 0)
          .inspect_err(|err| write(Level::Info, &format!("no profile tab: {}", err.name())))
          .ok();
+      if let Some(Err(err)) = tab.as_ref().map(|tab| tab.set_icon(&Icon::Mana("UserClock".to_owned()))) {
+         write(Level::Info, &format!("no icon for the Online times row: {}", err.name()));
+      }
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.tab = tab;

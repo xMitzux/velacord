@@ -6,6 +6,7 @@ pub use velacord_sdk_macros::{
    ToJson,
    plugin,
 };
+pub mod status;
 pub mod tone;
 
 #[doc(hidden)]
@@ -137,6 +138,8 @@ names! {
       ReplyPingExcept = "reply-ping-except",
       QuickDeleteButton = "quick-delete-button",
       VoiceUnblock = "voice-unblock",
+      SharperStreams = "sharper-streams",
+      SharperStreamsNvidia = "sharper-streams-nvidia",
    }
 }
 
@@ -150,6 +153,21 @@ pub fn quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
+}
+
+#[must_use]
+pub fn stream_height(pixels: u16) -> String {
+   format!("stream-height-{pixels}")
+}
+
+#[must_use]
+pub fn stream_rate(frames: u16) -> String {
+   format!("stream-rate-{frames}")
+}
+
+#[must_use]
+pub fn stream_kilobits(kilobits: u32) -> String {
+   format!("stream-kilobits-{kilobits}")
 }
 
 #[must_use]

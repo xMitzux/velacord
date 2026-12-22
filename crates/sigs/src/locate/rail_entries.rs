@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use iced_x86::{
    Code,
    Decoder,
@@ -38,7 +40,7 @@ pub struct RailEntries {
    pub guild_id:   isize,
 }
 
-fn decode(ix: &Index<'_>, start: usize, end: usize, most: usize) -> Vec<Instruction> {
+pub(super) fn decode(ix: &Index<'_>, start: usize, end: usize, most: usize) -> Vec<Instruction> {
    let Some(code) = ix.image.read(start, end.saturating_sub(start)) else {
       return Vec::new();
    };
@@ -54,7 +56,7 @@ fn decode(ix: &Index<'_>, start: usize, end: usize, most: usize) -> Vec<Instruct
    out
 }
 
-fn memory_at(insn: &Instruction, operand: u32) -> Option<(Register, Register, u32, isize)> {
+pub(super) fn memory_at(insn: &Instruction, operand: u32) -> Option<(Register, Register, u32, isize)> {
    (insn.op_kind(operand) == OpKind::Memory).then(|| {
       (
          insn.memory_base(),
@@ -69,14 +71,25 @@ fn gpr64(register: Register) -> bool {
    register.is_gpr64()
 }
 
-struct Head {
-   entries: isize,
-   len:     isize,
-   slot:    Option<(Register, isize)>,
-   table:   usize,
+pub(super) struct Head {
+   entries:          isize,
+   pub(super) len:   isize,
+   slot:             Option<(Register, isize)>,
+   pub(super) table: usize,
 }
 
-fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
+pub(super) fn targets(ix: &Index<'_>, table: usize, within: Range<usize>) -> Vec<(u32, usize)> {
+   (0..MOST_CASES as u32)
+      .map_while(|tag| {
+         let raw = ix.image.read(table + 4 * tag as usize, 4)?;
+         let delta = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+         let target = table.wrapping_add_signed(delta as isize);
+         within.contains(&target).then_some((tag, target))
+      })
+      .collect()
+}
+
+pub(super) fn head(ix: &Index<'_>, start: usize, end: usize) -> Found<Head> {
    let insns = decode(ix, start, end, HEAD_INSNS);
    let (at, rail, len) = insns
       .iter()
@@ -347,20 +360,10 @@ pub fn entries(ix: &Index<'_>, item: usize) -> Found<RailEntries> {
    }
    let func = ix.func(item)?;
    let head = head(ix, func.start, func.end)?;
-   let mut cases = Vec::new();
-   for tag in 0..MOST_CASES as u32 {
-      let Some(raw) = ix.image.read(head.table + 4 * tag as usize, 4) else {
-         break;
-      };
-      let delta = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-      let target = head.table.wrapping_add_signed(delta as isize);
-      if !(func.start..func.end).contains(&target) {
-         break;
-      }
-      if let Some(case) = guild_case(ix, tag, target, func.end) {
-         cases.push(case);
-      }
-   }
+   let cases = targets(ix, head.table, func.start..func.end)
+      .into_iter()
+      .filter_map(|(tag, target)| guild_case(ix, tag, target, func.end))
+      .collect::<Vec<_>>();
    let case = one("the server tile case", &cases)?;
    let payload = match (head.slot, case.payload) {
       (Some((frame, at)), Some((base, offset))) if frame == base && offset >= at => 4 + offset - at,

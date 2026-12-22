@@ -22,5 +22,6 @@ interface json {
       set: func(key: string, json: string) -> bool;
       remove: func(key: string) -> bool;
       remove-deep: func(keys: list<string>, keep: option<snowflake>) -> bool;
+      clear-deep: func(keys: list<string>, keep: option<snowflake>) -> bool;
    }
 }

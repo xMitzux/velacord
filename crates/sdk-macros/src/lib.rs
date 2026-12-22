@@ -1089,6 +1089,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          generate_all,
       });
 
+      #[cfg(target_arch = "wasm32")]
       #[global_allocator]
       static VELACORD_ALLOCATOR: ::velacord_sdk::talc::wasm::WasmDynamicTalc =
          ::velacord_sdk::talc::wasm::new_wasm_dynamic_allocator();

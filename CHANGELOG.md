@@ -2,6 +2,60 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 34
+
+### New plugin
+- **Better Folders:** the servers of your open folders get their own bar next to the server list. It can also open and close folders for you, for example only one open folder at a time. Right-click a folder to change it. Windows only, off until you turn it on.
+
+### Fake Nitro
+- **Profile extras:** pick profile colors, a name style, an avatar decoration, a nameplate, a profile effect, a frame, an avatar and a banner in one window. Right-click yourself and click "Choose your profile extras". They are saved as invisible characters at the end of your real bio, and you can remove them there again. Only people with a plugin that reads them see your extras, everyone else sees your normal profile. In chats and lists they show up once someone has opened your profile.
+- **Custom avatars and banners** load from Imgur, which sees your IP address. That's why you don't see other people's until you turn on "Show custom avatars and banners".
+- **Hide someone's extras:** right-click the person and click "Hide profile extras".
+- **Send as image file:** emojis and stickers can go out as an image instead of a link. Right-click an emoji or a server sticker in the picker to change it.
+- **Soundboard sounds:** /sound sends a soundboard sound as a file.
+- **Themes:** without Nitro, a Nitro theme you pick now stays on this PC. Before, the plugin sent your choice to Discord.
+- **Your own stream size:** set the height, frames per second and bitrate of your streams right in Discord's stream menus: behind the gear before you go live, and under Stream Quality while you stream. "Discord's choice" leaves it to Discord. Discord can still limit it on its side.
+- **Sharper streams:** other people's streams look sharper when you watch them bigger than they were sent. Right-click the stream and pick any graphics card or NVIDIA RTX, or use the same stream menus. Only you see it. Off until you turn it on.
+- **Your own camera background:** choose a picture in Discord's camera menu, then pick any video background without a play symbol in Discord, and your picture shows instead. The picture stays on this PC, others only see it in your video.
+- Stream size, sharper streams and the camera background don't work on Macs with an Apple chip yet.
+
+### Questify
+- **Update list:** a new button in /quests gets your quests from Discord right away. Before, the list only changed when Discord loaded it, for example on its quests page.
+- **New quests by themselves:** with "Update by itself" in the same window, Questify asks Discord every 6 hours or once a day and tells you about new ones. Off until you turn it on.
+- **Open in browser:** every quest has a button that shows it on discord.com. You still accept and claim quests yourself, Questify never does that for you.
+
+### Theme Studio
+- **Soundboard:** it has its own color and its own "Solid" slider now. Pick Soundboard under "What do you want to color?". Before, it took over how see-through your calls are, so with calls at 0 it had no background and you could barely read it. Until you change it, it takes the color of your calls and stays solid. A theme code with your own soundboard look needs this update on the other side too.
+
+### Server list
+- **Hide Servers, Hide Muted Servers and Focus Servers:** they said a server was hidden, but it stayed in the list. Hidden servers are gone now, inside folders too, and a folder with only hidden servers disappears with them. The red number on a folder still counts pings from servers you hid in it. Fixed on Windows, on Linux and macOS servers can still stay visible.
+
+### Sticker picker
+- **Server pictures:** the bar on the left and the title of each pack show your servers' pictures now. They were missing because of a bug in Discord itself, with or without Velacord. This works on its own, there is nothing to turn on. Tested on Windows so far.
+
+### Windows launcher
+- **Saved logins:** the launcher no longer looks through the logins saved in Windows. It did that only to keep you signed in when it brought the old separate Phoenix app to a newer Discord. If you still use that app, you may have to sign in once after such an update.
+- The same code now always gives exactly the same file.
+
+### Plugin settings
+- A plugin's window now opens at the top. Before, it could open halfway down the page.
+
+### Plugins
+- **USRBG, GitHub Repos, Online Patterns, Say It Too, Hidden Chats and Shield:** their entries in the right-click menu have a fitting icon instead of a puzzle piece.
+- **USRBG, GitHub Repos and Online Patterns:** the description now says where to find them on a computer: right-click a message.
+- **Fake Presence, Status Presets, Status Schedule, Status While Active and Auto Dnd While Playing:** when they changed your status, your custom status was deleted and activity sharing was turned back on if you had it off. Now they only change what they should. If you use one of them, check once in Discord's settings whether activity sharing is still the way you want it.
+- **The same five plugins:** if Discord asks for a short break, they wait and try again. Before, you could stay on Do Not Disturb after a call or a game.
+- **Fake Presence:** with "Clear activities" on, your custom status is taken away while others see your fake status and put back afterwards.
+- **Status Presets:** /statuspreset list shows one message instead of two.
+- **Status While Active:** the first call after you turn the plugin on now counts too. Before, it was skipped.
+- **Screenshare Alert:** missed the first stream or camera of people who were already in the call when you opened Discord or turned the plugin on. It knows them now.
+- **LeakAudit:** if you turned it on during a call, it said "not connected" until something in the call changed. It shows your call right away now.
+- **Voice plugins you turn on later** now know who is in which voice channel at that moment. Before, some of them only knew it as it was when you opened Discord.
+- **Reaction Cleaner and Reaction Tools:** they remove your super reactions too. Before, those stayed on the message.
+- **Reaction Stats:** it also counts reactions that Discord sends in groups, as it can do when many people react at once.
+- **No Profile Themes:** name styles, avatar decorations and nameplates are gone in your friends list and your DMs too. Restart Discord after you turn it on.
+- **Platform Indicators:** the icon next to your own name disappears when you go invisible.
+
 ## Beta, Update 33
 
 ### Security

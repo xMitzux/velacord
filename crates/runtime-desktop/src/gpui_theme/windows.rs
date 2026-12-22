@@ -41,6 +41,7 @@ pub fn card_mark(profile: u32) -> u32 {
 struct Backgrounds {
    pages: [u32; 3],
    cards: [u32; 2],
+   board: u32,
 }
 
 fn solid<const N: usize>(colors: [u32; N]) -> [Option<[f32; 4]>; N] {
@@ -70,8 +71,9 @@ pub(super) fn fill(
    let backgrounds = Backgrounds {
       pages: crate::mana_theme::page_colors(),
       cards: crate::mana_theme::card_colors(),
+      board: crate::mana_theme::soundboard_color(),
    };
-   let shadows = if surfaces.call == 0 { Vec::new() } else { shadows() };
+   let shadows = if board_paint(surfaces.call, backgrounds.board).is_some() { shadows() } else { Vec::new() };
    recolor(quads, surfaces, backgrounds, &shadows, save);
 }
 
@@ -90,7 +92,8 @@ fn recolor(
    let menus = argb_to_hsla(surfaces.menus | SOLID);
    let windows = argb_to_hsla(surfaces.windows | SOLID);
    let profile = argb_to_hsla(surfaces.profile | SOLID);
-   let call = call_paint(surfaces.call);
+   let call = own_paint(surfaces.call);
+   let board = board_paint(surfaces.call, backgrounds.board);
    let size = quads
       .chunks_exact(QUAD_SIZE)
       .map(|quad| read4(quad, MASK))
@@ -122,15 +125,24 @@ fn recolor(
       let under_cover = covered.is_some_and(|outer| holds(outer, bounds));
       let [hue, saturation, lightness, alpha] = if inside && (surfaces.menus != 0 && same(color, menus) || one_of(&cards, color)) {
          profile
-      } else if surfaces.call != 0 && popup.is_some_and(|(outer, fill)| holds(outer, bounds) && (same(color, fill) || is_black(color) || one_of(&panel_pages, color))) {
-         [call[0], call[1], call[2], 0.0]
-      } else if surfaces.call != 0 && popup.is_some_and(|(outer, _)| holds(outer, bounds)) && is_neutral(color) {
-         [color[0], color[1], color[2], color[3] * (call[3] + POPUP_BUTTON).min(1.0)]
+      } else if let Some(board) = board
+         && popup.is_some_and(|(outer, fill)| holds(outer, bounds) && (same(color, fill) || is_black(color) || one_of(&panel_pages, color)))
+      {
+         [board[0], board[1], board[2], 0.0]
+      } else if let Some(board) = board
+         && popup.is_some_and(|(outer, _)| holds(outer, bounds))
+         && is_neutral(color)
+      {
+         [color[0], color[1], color[2], color[3] * (board[3] + POPUP_BUTTON).min(1.0)]
       } else if surfaces.call != 0 && is_stage(bounds, color, size) {
          call
-      } else if surfaces.call != 0 && !under_cover && is_popup(bounds, read4(quad, MASK), color, panel_gray) {
+      } else if let Some(board) = board
+         && !under_cover
+         && !is_stage(bounds, color, size)
+         && is_popup(bounds, read4(quad, MASK), color, panel_gray)
+      {
          popup = Some((bounds, color));
-         call
+         board
       } else if in_window && surfaces.windows != 0 && is_faint(color, faint) {
          let [hue, saturation, lightness, _] = windows;
          [hue, saturation, lightness, (color[3] / faint[3]).min(1.0)]
@@ -254,9 +266,16 @@ fn seen([x, y, w, h]: [f32; 4], [left, top, wide, tall]: [f32; 4]) -> [f32; 4] {
    [near, high, (x + w).min(left + wide) - near, (y + h).min(top + tall) - high]
 }
 
-fn call_paint(argb: u32) -> [f32; 4] {
+fn own_paint(argb: u32) -> [f32; 4] {
    let [hue, saturation, lightness, _] = argb_to_hsla(argb | SOLID);
    [hue, saturation, lightness, f32::from(argb.to_be_bytes()[0]) / 255.0]
+}
+
+fn board_paint(call: u32, board: u32) -> Option<[f32; 4]> {
+   if board != 0 {
+      return Some(own_paint(board));
+   }
+   (call != 0).then(|| own_paint(call | SOLID))
 }
 
 fn holds(outer: [f32; 4], inner: [f32; 4]) -> bool {
@@ -407,6 +426,7 @@ mod tests {
    const USUAL: Backgrounds = Backgrounds {
       pages: [0xFF10_1011, 0xFF14_1417, 0xFF18_181A],
       cards: [0xFF1A_1A1D, 0xFF1C_1C1F],
+      board: 0,
    };
 
    #[test]
@@ -509,6 +529,7 @@ mod tests {
       let backgrounds = Backgrounds {
          pages: [look.windows & RGB | FAINT, look.chat & RGB | NEARLY_SOLID, look.panel],
          cards: [look.menus; 2],
+         board: 0,
       };
       let quads = [
          quad(INSIDE, argb_to_hsla(look.panel)),
@@ -578,13 +599,13 @@ mod tests {
 
    #[test]
    fn a_call_color_with_no_alpha_is_fully_see_through() {
-      assert_eq!(call_paint(0x0002_0202)[3], 0.0);
-      assert!((call_paint(0x2E02_0202)[3] - 46.0 / 255.0).abs() < 0.001);
-      assert_eq!(call_paint(0xFF10_2030)[3], 1.0);
+      assert_eq!(own_paint(0x0002_0202)[3], 0.0);
+      assert!((own_paint(0x2E02_0202)[3] - 46.0 / 255.0).abs() < 0.001);
+      assert_eq!(own_paint(0xFF10_2030)[3], 1.0);
    }
 
    #[test]
-   fn the_black_soundboard_of_a_call_gets_the_call_color() {
+   fn the_black_soundboard_of_a_call_stays_solid_over_a_see_through_call() {
       let black = [0.0, 0.0, 0.0, 1.0];
       let gray = argb_to_hsla(0xFF18_181A);
       let mut quads = [
@@ -600,9 +621,34 @@ mod tests {
       let look = Surfaces { call: 0x4010_2030, ..NOTHING };
       recolor(&mut quads, &look, Backgrounds::default(), &[], &mut |_, _| {});
       let colors = quads.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect::<Vec<_>>();
-      let call = call_paint(0x4010_2030);
-      let clear = [call[0], call[1], call[2], 0.0];
-      assert_eq!(colors, [gray, call, call, clear, clear, black, [gray[0], gray[1], gray[2], call[3] + POPUP_BUTTON]]);
+      let call = own_paint(0x4010_2030);
+      let board = own_paint(0xFF10_2030);
+      let clear = [board[0], board[1], board[2], 0.0];
+      assert_eq!(colors, [gray, call, board, clear, clear, black, gray]);
+   }
+
+   #[test]
+   fn an_own_soundboard_color_leaves_the_call_alone() {
+      let black = [0.0, 0.0, 0.0, 1.0];
+      let gray = argb_to_hsla(0xFF18_181A);
+      let quads = [
+         quad([0.0, 0.0, 1767.0, 882.0], gray),
+         quad([0.0, 0.0, 1000.0, 330.0], black),
+         quad([575.0, 8.0, 380.0, 520.0], black),
+         quad([600.0, 104.0, 147.0, 40.0], gray),
+      ]
+      .concat();
+      let colors = |call: u32, board: u32| {
+         let mut all = quads.clone();
+         let look = Surfaces { call, ..NOTHING };
+         recolor(&mut all, &look, Backgrounds { board, ..Backgrounds::default() }, &[], &mut |_, _| {});
+         all.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect::<Vec<_>>()
+      };
+      let own = own_paint(0x8030_2010);
+      let button = [gray[0], gray[1], gray[2], own[3] + POPUP_BUTTON];
+      assert_eq!(colors(0x0010_2030, 0x8030_2010), [gray, own_paint(0x0010_2030), own, button]);
+      assert_eq!(colors(0, 0x8030_2010), [gray, black, own, button]);
+      assert_eq!(colors(0, 0), [gray, black, black, gray]);
    }
 
    #[test]
@@ -624,13 +670,13 @@ mod tests {
       let shadows = [[menu[0] + 2.0, menu[1] + 4.0, menu[2], menu[3]]];
       recolor(&mut quads, &look, Backgrounds::default(), &shadows, &mut |_, _| {});
       let colors = quads.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect::<Vec<_>>();
-      let call = call_paint(0x4010_2030);
-      let clear = [call[0], call[1], call[2], 0.0];
-      assert_eq!(colors, [gray, call, clear, black, black, [0.0, 0.0, 0.0, 0.5], black]);
+      let board = own_paint(0xFF10_2030);
+      let clear = [board[0], board[1], board[2], 0.0];
+      assert_eq!(colors, [gray, board, clear, black, black, [0.0, 0.0, 0.0, 0.5], black]);
    }
 
    #[test]
-   fn the_gray_soundboard_of_the_voice_panel_gets_the_call_color() {
+   fn the_gray_soundboard_of_the_voice_panel_stays_solid_too() {
       let gray = argb_to_hsla(0xFF18_181A);
       let clipped = |bounds: [f32; 4], color| {
          let mut quad = quad(bounds, color);
@@ -649,10 +695,9 @@ mod tests {
       let backgrounds = Backgrounds { pages: [0xFF10_1011, 0xFF14_1417, 0xFF18_181A], ..Backgrounds::default() };
       recolor(&mut quads, &look, backgrounds, &[], &mut |_, _| {});
       let colors = quads.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect::<Vec<_>>();
-      let call = call_paint(0x4010_2030);
-      let button = argb_to_hsla(0xFF1A_1A1D);
-      let clear = [call[0], call[1], call[2], 0.0];
-      assert_eq!(colors, [gray, call, clear, [button[0], button[1], button[2], call[3] + POPUP_BUTTON], clear]);
+      let board = own_paint(0xFF10_2030);
+      let clear = [board[0], board[1], board[2], 0.0];
+      assert_eq!(colors, [gray, board, clear, argb_to_hsla(0xFF1A_1A1D), clear]);
    }
 
    #[test]

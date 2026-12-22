@@ -1,4 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use velacord::plugin::{
    commands::{
@@ -20,7 +23,11 @@ use velacord::plugin::{
       WriteMethod,
       send,
    },
-   host::now,
+   host::{
+      current_user,
+      now,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
@@ -30,9 +37,21 @@ use velacord::plugin::{
    types::Place,
    ui::toast,
 };
+use velacord_sdk::status::{
+   Field,
+   TRIES,
+   bytes_of,
+   change,
+   custom_in,
+   fields,
+   number_of,
+   push_bytes,
+   push_fixed64,
+   retry_after,
+   status_in,
+};
 
 const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
-const STATUS_FIELD: u64 = 11;
 const PRESETS_KEY: &str = "presets";
 const LONGEST_NAME: usize = 32;
 const MOST_SUGGESTIONS: usize = 25;
@@ -48,119 +67,10 @@ struct Preset {
 
 thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static LOADS: Cell<u32> = const { Cell::new(0) };
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in text.bytes() {
-      if byte == b'=' {
-         break;
-      }
-      let value = match byte {
-         b'A'..=b'Z' => byte - b'A',
-         b'a'..=b'z' => byte - b'a' + 26,
-         b'0'..=b'9' => byte - b'0' + 52,
-         b'+' | b'-' => 62,
-         b'/' | b'_' => 63,
-         b'\n' | b'\r' | b' ' => continue,
-         _ => return None,
-      };
-      buffer = (buffer << 6) | u32::from(value);
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
-      for at in 0..4 {
-         if at <= chunk.len() {
-            let index = (joined >> (18 - 6 * at)) & 0x3F;
-            out.push(char::from(ALPHABET[index as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
-fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-   let mut value = 0u64;
-   for shift in (0..64).step_by(7) {
-      let byte = *bytes.get(*at)?;
-      *at += 1;
-      value |= u64::from(byte & 0x7F) << shift;
-      if byte & 0x80 == 0 {
-         return Some(value);
-      }
-   }
-   None
-}
-
-enum Wire<'a> {
-   Number(u64),
-   Bytes(&'a [u8]),
-}
-
-fn fields(bytes: &[u8]) -> Option<Vec<(u64, Wire<'_>)>> {
-   let mut at = 0;
-   let mut found = Vec::new();
-   while at < bytes.len() {
-      let key = varint(bytes, &mut at)?;
-      let (number, wire) = (key >> 3, key & 7);
-      match wire {
-         0 => found.push((number, Wire::Number(varint(bytes, &mut at)?))),
-         1 => {
-            let raw = bytes.get(at..at + 8)?;
-            found.push((number, Wire::Number(u64::from_le_bytes(raw.try_into().ok()?))));
-            at += 8;
-         },
-         2 => {
-            let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
-            let end = at.checked_add(length)?;
-            found.push((number, Wire::Bytes(bytes.get(at..end)?)));
-            at = end;
-         },
-         5 => at += 4,
-         _ => return None,
-      }
-   }
-   Some(found)
-}
-
-fn bytes_of<'a>(list: &[(u64, Wire<'a>)], wanted: u64) -> Option<&'a [u8]> {
-   list.iter().rev().find_map(|(number, wire)| {
-      match wire {
-         Wire::Bytes(body) if *number == wanted => Some(*body),
-         _ => None,
-      }
-   })
-}
-
-fn number_of(list: &[(u64, Wire<'_>)], wanted: u64) -> Option<u64> {
-   list.iter().rev().find_map(|(number, wire)| {
-      match wire {
-         Wire::Number(value) if *number == wanted => Some(*value),
-         _ => None,
-      }
-   })
-}
-
-fn text_of(list: &[(u64, Wire<'_>)], wanted: u64) -> Option<String> {
+fn text_of(list: &[Field<'_>], wanted: u64) -> Option<String> {
    bytes_of(list, wanted)
       .map(|body| String::from_utf8_lossy(body).into_owned())
       .filter(|text| !text.is_empty())
@@ -173,23 +83,10 @@ struct Current {
    emoji_name: Option<String>,
 }
 
-fn read_current(proto: &str) -> Option<Current> {
-   let bytes = decode_base64(proto)?;
-   let top = fields(&bytes)?;
-   let Some(settings) = bytes_of(&top, STATUS_FIELD) else {
-      return Some(Current {
-         status:     "online".to_owned(),
-         text:       None,
-         emoji_id:   None,
-         emoji_name: None,
-      });
-   };
-   let settings = fields(settings)?;
-   let status = bytes_of(&settings, 1)
-      .and_then(fields)
-      .and_then(|wrapper| text_of(&wrapper, 1))
-      .unwrap_or_else(|| "online".to_owned());
-   let custom = bytes_of(&settings, 2).and_then(fields).unwrap_or_default();
+fn read_current(settings: &str) -> Option<Current> {
+   let status = status_in(settings)?.unwrap_or_else(|| "online".to_owned());
+   let custom = custom_in(settings)?;
+   let custom = fields(&custom)?;
    let expires = number_of(&custom, 4).unwrap_or(0);
    let expired = expires != 0 && expires <= now();
    let (text, emoji_id, emoji_name) = if expired {
@@ -209,53 +106,18 @@ fn read_current(proto: &str) -> Option<Current> {
    })
 }
 
-fn push_varint(out: &mut Vec<u8>, mut value: u64) {
-   loop {
-      let byte = u8::try_from(value & 0x7F).unwrap_or(0);
-      value >>= 7;
-      if value == 0 {
-         out.push(byte);
-         return;
-      }
-      out.push(byte | 0x80);
-   }
-}
-
-fn length_delimited(out: &mut Vec<u8>, number: u64, body: &[u8]) {
-   push_varint(out, (number << 3) | 2);
-   push_varint(out, body.len() as u64);
-   out.extend_from_slice(body);
-}
-
-fn fixed64(out: &mut Vec<u8>, number: u64, value: u64) {
-   push_varint(out, (number << 3) | 1);
-   out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn preset_proto(preset: &Preset) -> String {
-   let mut wrapper = Vec::new();
-   length_delimited(&mut wrapper, 1, preset.status.as_bytes());
+fn custom_of(preset: &Preset) -> Vec<u8> {
    let mut custom = Vec::new();
-   let has_custom = preset.text.is_some() || preset.emoji_id.is_some() || preset.emoji_name.is_some();
-   if has_custom {
-      if let Some(text) = &preset.text {
-         length_delimited(&mut custom, 1, text.as_bytes());
-      }
-      if let Some(id) = preset.emoji_id.as_ref().and_then(|id| id.parse::<u64>().ok()) {
-         fixed64(&mut custom, 2, id);
-      }
-      if let Some(name) = &preset.emoji_name {
-         length_delimited(&mut custom, 3, name.as_bytes());
-      }
-   } else {
-      fixed64(&mut custom, 4, now().max(1));
+   if let Some(text) = &preset.text {
+      push_bytes(&mut custom, 1, text.as_bytes());
    }
-   let mut settings = Vec::new();
-   length_delimited(&mut settings, 1, &wrapper);
-   length_delimited(&mut settings, 2, &custom);
-   let mut top = Vec::new();
-   length_delimited(&mut top, STATUS_FIELD, &settings);
-   encode_base64(&top)
+   if let Some(id) = preset.emoji_id.as_ref().and_then(|id| id.parse::<u64>().ok()) {
+      push_fixed64(&mut custom, 2, id);
+   }
+   if let Some(name) = &preset.emoji_name {
+      push_bytes(&mut custom, 3, name.as_bytes());
+   }
+   custom
 }
 
 fn label(status: &str) -> &str {
@@ -306,14 +168,13 @@ fn same_name(left: &str, right: &str) -> bool {
    left.trim().eq_ignore_ascii_case(right.trim())
 }
 
-async fn fetch_current() -> Option<Current> {
+async fn fetch_settings() -> Option<String> {
    let response = get(SETTINGS_PATH.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
       write(Level::Warn, &format!("status-presets: settings returned {}", response.status));
       return None;
    }
-   let proto = Value::parse(&response.body)?.get("settings")?.text()?;
-   read_current(&proto)
+   Value::parse(&response.body)?.get("settings")?.text()
 }
 
 async fn save(name: String) {
@@ -322,7 +183,7 @@ async fn save(name: String) {
       toast("Give the preset a name");
       return;
    }
-   let Some(current) = fetch_current().await else {
+   let Some(current) = fetch_settings().await.as_deref().and_then(read_current) else {
       toast("Couldn't read your current status. Try again in a moment.");
       return;
    };
@@ -353,26 +214,49 @@ async fn apply(name: String) {
       toast("There is no preset with that name");
       return;
    };
-   let body = format!("{{\"settings\":\"{}\"}}", preset_proto(&preset));
-   let result = send(Write {
-      method: WriteMethod::Patch,
-      path:   SETTINGS_PATH.to_owned(),
-      body:   Some(body),
-   })
-   .await;
-   match result {
-      Ok(response) if (200..300).contains(&response.status) => {
-         toast(&format!("Status set to \"{}\": {}", preset.name, summary(&preset)));
-      },
-      Ok(response) => {
-         write(Level::Warn, &format!("status-presets: HTTP {}", response.status));
-         toast("Discord didn't accept that status. Try again in a moment.");
-      },
-      Err(err) => {
-         write(Level::Warn, &format!("status-presets: {err:?}"));
-         toast("Couldn't reach Discord to change your status");
-      },
+   let account = current_user();
+   let load = LOADS.get().wrapping_add(1);
+   LOADS.set(load);
+   for attempt in 0..TRIES {
+      let changed = fetch_settings()
+         .await
+         .and_then(|settings| change(&settings, &preset.status, Some(&custom_of(&preset)), now()));
+      if LOADS.get() != load || current_user() != account {
+         return;
+      }
+      let Some(body) = changed else {
+         toast("Couldn't read your current status. Try again in a moment.");
+         return;
+      };
+      let result = send(Write {
+         method: WriteMethod::Patch,
+         path:   SETTINGS_PATH.to_owned(),
+         body:   Some(body),
+      })
+      .await;
+      match result {
+         Ok(response) if (200..300).contains(&response.status) => {
+            toast(&format!("Status set to \"{}\": {}", preset.name, summary(&preset)));
+            return;
+         },
+         Ok(response) if response.status == 429 => {
+            if attempt == 0 {
+               toast("Discord wants a short break. Your status changes in a moment.");
+            }
+            sleep(retry_after(&response.body)).await;
+         },
+         Ok(response) => {
+            write(Level::Warn, &format!("status-presets: HTTP {}", response.status));
+            break;
+         },
+         Err(err) => {
+            write(Level::Warn, &format!("status-presets: {err:?}"));
+            toast("Couldn't reach Discord to change your status");
+            return;
+         },
+      }
    }
+   toast("Discord didn't accept that status. Try again in a moment.");
 }
 
 fn delete(name: &str) {
@@ -391,10 +275,8 @@ fn delete(name: &str) {
 fn list() -> Outcome {
    let presets = load_presets();
    if presets.is_empty() {
-      toast("No status presets yet");
       return Outcome::Reply("You have no status presets yet. Save your current status with /statuspreset save.".to_owned());
    }
-   toast(&format!("{} status presets", presets.len()));
    let lines = presets
       .iter()
       .map(|preset| format!("**{}**: {}", preset.name, summary(preset)))
@@ -452,7 +334,7 @@ struct StatusPresets;
 #[velacord_sdk::plugin(
    grants: [discord_write],
    description: "Saves your status and custom status as presets you can switch back to with /statuspreset",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for StatusPresets {

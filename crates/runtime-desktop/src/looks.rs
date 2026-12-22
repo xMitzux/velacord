@@ -1,5 +1,8 @@
 use std::{
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
       Mutex,
       PoisonError,
@@ -8,12 +11,14 @@ use std::{
 
 use phoenix_runtime::{
    Arrangement,
+   FolderRules,
    ScreenPiece,
    ServerBar,
 };
 
 use crate::{
    arrange,
+   camera,
    gpui_font,
    gpui_theme,
    layout,
@@ -36,6 +41,8 @@ static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 static ARRANGED: Mutex<Option<Owner>> = Mutex::new(None);
 static SERVER_BAR: Mutex<Option<Owner>> = Mutex::new(None);
 static LAYOUT: Mutex<Option<Owner>> = Mutex::new(None);
+static FOLDERS: Mutex<Option<Owner>> = Mutex::new(None);
+static CAMERA: Mutex<Option<Owner>> = Mutex::new(None);
 static FONTS: Mutex<Option<Owner>> = Mutex::new(None);
 static EMOJI: Mutex<Option<Owner>> = Mutex::new(None);
 
@@ -115,6 +122,30 @@ pub fn set_server_bar(owner: Owner, bar: &ServerBar) -> bool {
    drawn
 }
 
+pub fn set_folders(owner: Owner, rules: FolderRules) -> bool {
+   let mut held = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+   let followed = follow_folders(Some(rules));
+   *held = Some(owner);
+   followed
+}
+
+#[cfg(all(windows, x86_desktop))]
+fn follow_folders(rules: Option<FolderRules>) -> bool {
+   crate::folders::set(rules)
+}
+
+#[cfg(not(all(windows, x86_desktop)))]
+const fn follow_folders(_rules: Option<FolderRules>) -> bool {
+   false
+}
+
+pub fn set_camera(owner: Owner, file: &Path) -> Result<(), String> {
+   let mut held = CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
+   camera::show(Some(file))?;
+   *held = Some(owner);
+   Ok(())
+}
+
 pub fn set_layout(owner: Owner, pieces: &[ScreenPiece]) -> bool {
    let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
    let drawn = layout::set(pieces);
@@ -123,6 +154,20 @@ pub fn set_layout(owner: Owner, pieces: &[ScreenPiece]) -> bool {
 }
 
 pub fn release(owner: &Owner) {
+   {
+      let mut held = CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
+      if held.as_ref() == Some(owner) {
+         *held = None;
+         let _ = camera::show(None);
+      }
+   }
+   {
+      let mut held = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+      if held.as_ref() == Some(owner) {
+         *held = None;
+         follow_folders(None);
+      }
+   }
    {
       let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
       if held.as_ref() == Some(owner) {

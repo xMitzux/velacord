@@ -7,7 +7,7 @@ use velacord::plugin::{
    gateway::{Filter, Payload, Subscription},
    gateway_send::{SendHook, intercept, resend_presence},
    rewrite::intercept as intercept_event,
-   host::{defer, now},
+   host::{current_user, defer, now, sleep},
    json::Value as Json,
    log::{Level, write},
    settings::{Choice as SettingChoice, Kind, Select, Spec, SwitchSpec, Value, define, get},
@@ -19,7 +19,11 @@ use velacord::plugin::{
       UiError, mount, open_dialog, toast,
    },
 };
-use velacord_sdk::{SendOp, Slot};
+use velacord_sdk::{
+   SendOp,
+   Slot,
+   status::{TRIES, change, custom_in, decode_base64, encode_base64, fields, number_of, retry_after, status_in},
+};
 
 const STATUS: &str = "status";
 const CLEAR_ACTIVITIES: &str = "clearActivities";
@@ -30,8 +34,8 @@ const OPEN_MENU: &str = "openMenu";
 const TOGGLE_NOW: &str = "toggleNow";
 const DEFAULT_SHORTCUT: &str = "Ctrl+F10";
 const SETTINGS_PATH: &str = "/users/@me/settings-proto/1";
-const STATUS_FIELD: u64 = 11;
 const PREVIOUS_KEY: &str = "realStatus";
+const TEXT_KEY: &str = "realCustomStatus";
 const GREEN: u32 = 0x23_A55A;
 const GREY: u32 = 0x80_848E;
 const STATUSES: [(&str, &str); 4] = [
@@ -77,166 +81,83 @@ thread_local! {
    static CLEAR: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-   let mut out = Vec::with_capacity(text.len() * 3 / 4);
-   let mut buffer = 0u32;
-   let mut bits = 0;
-   for byte in text.bytes() {
-      if byte == b'=' {
-         break;
-      }
-      let value = match byte {
-         b'A'..=b'Z' => byte - b'A',
-         b'a'..=b'z' => byte - b'a' + 26,
-         b'0'..=b'9' => byte - b'0' + 52,
-         b'+' | b'-' => 62,
-         b'/' | b'_' => 63,
-         b'\n' | b'\r' | b' ' => continue,
-         _ => return None,
-      };
-      buffer = (buffer << 6) | u32::from(value);
-      bits += 6;
-      if bits >= 8 {
-         bits -= 8;
-         out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
-      }
-   }
-   Some(out)
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-   for chunk in bytes.chunks(3) {
-      let joined = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
-      for at in 0..4 {
-         if at <= chunk.len() {
-            let index = (joined >> (18 - 6 * at)) & 0x3F;
-            out.push(char::from(ALPHABET[index as usize]));
-         } else {
-            out.push('=');
-         }
-      }
-   }
-   out
-}
-
-fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-   let mut value = 0u64;
-   for shift in (0..64).step_by(7) {
-      let byte = *bytes.get(*at)?;
-      *at += 1;
-      value |= u64::from(byte & 0x7F) << shift;
-      if byte & 0x80 == 0 {
-         return Some(value);
-      }
-   }
-   None
-}
-
-fn field(bytes: &[u8], wanted: u64) -> Option<Option<&[u8]>> {
-   let mut at = 0;
-   let mut found = None;
-   while at < bytes.len() {
-      let key = varint(bytes, &mut at)?;
-      let (number, wire) = (key >> 3, key & 7);
-      match wire {
-         0 => {
-            varint(bytes, &mut at)?;
-         },
-         1 => at += 8,
-         2 => {
-            let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
-            let end = at.checked_add(length)?;
-            let body = bytes.get(at..end)?;
-            if number == wanted {
-               found = Some(body);
-            }
-            at = end;
-         },
-         5 => at += 4,
-         _ => return None,
-      }
-   }
-   Some(found)
-}
-
-fn status_in(proto: &str) -> Option<Option<String>> {
-   let bytes = decode_base64(proto)?;
-   let Some(settings) = field(&bytes, STATUS_FIELD)? else {
-      return Some(None);
-   };
-   let Some(wrapper) = field(settings, 1)? else {
-      return Some(None);
-   };
-   let Some(text) = field(wrapper, 1)? else {
-      return Some(None);
-   };
-   Some(Some(String::from_utf8_lossy(text).into_owned()))
-}
-
-fn push_varint(out: &mut Vec<u8>, mut value: u64) {
-   loop {
-      let byte = u8::try_from(value & 0x7F).unwrap_or(0);
-      value >>= 7;
-      if value == 0 {
-         out.push(byte);
-         return;
-      }
-      out.push(byte | 0x80);
-   }
-}
-
-fn length_delimited(number: u64, body: &[u8]) -> Vec<u8> {
-   let mut out = Vec::with_capacity(body.len() + 4);
-   push_varint(&mut out, (number << 3) | 2);
-   push_varint(&mut out, body.len() as u64);
-   out.extend_from_slice(body);
-   out
-}
-
-fn status_proto(status: &str) -> String {
-   let wrapper = length_delimited(1, status.as_bytes());
-   let settings = length_delimited(1, &wrapper);
-   encode_base64(&length_delimited(STATUS_FIELD, &settings))
-}
-
-async fn current_status() -> Option<String> {
+async fn current_settings() -> Option<String> {
    let response = discord_get(SETTINGS_PATH.to_owned()).await.ok()?;
    if !(200..300).contains(&response.status) {
       write(Level::Warn, &format!("reading status HTTP {}", response.status));
       return None;
    }
-   let found = Json::parse(&response.body)
-      .and_then(|body| body.get("settings"))
-      .and_then(|proto| proto.text())
-      .and_then(|proto| status_in(&proto))?;
-   Some(found.unwrap_or_else(|| "online".to_owned()))
+   Json::parse(&response.body)?.get("settings")?.text()
 }
 
-async fn set_status(status: &str) -> bool {
-   let body = format!("{{\"settings\":\"{}\"}}", status_proto(status));
-   let result = discord_send(Write {
-      method: WriteMethod::Patch,
-      path:   SETTINGS_PATH.to_owned(),
-      body:   Some(body),
-   })
-   .await;
-   match result {
-      Ok(response) if (200..300).contains(&response.status) => true,
-      Ok(response) => {
-         write(Level::Warn, &format!("setting status HTTP {}", response.status));
-         false
-      },
-      Err(err) => {
-         write(Level::Warn, &format!("setting status {err:?}"));
-         false
-      },
+async fn current_status() -> Option<String> {
+   Some(status_in(&current_settings().await?)?.unwrap_or_else(|| "online".to_owned()))
+}
+
+fn kept_text() -> Option<Vec<u8>> {
+   let text = storage::get(TEXT_KEY)
+      .and_then(|text| Json::parse(&text))
+      .and_then(|value| value.text())?;
+   let custom = decode_base64(&text)?;
+   let ends_at = number_of(&fields(&custom)?, 4).unwrap_or(0);
+   (ends_at == 0 || ends_at > now()).then_some(custom)
+}
+
+fn text_change(settings: &str, hide: bool) -> Option<Option<Vec<u8>>> {
+   let current = custom_in(settings)?;
+   if hide {
+      if !current.is_empty()
+         && let Err(err) = storage::set(TEXT_KEY, &format!("\"{}\"", encode_base64(&current)))
+      {
+         write(Level::Warn, &format!("saving the custom status failed: {}", err.name()));
+         return None;
+      }
+      return Some(Some(Vec::new()));
    }
+   Some(kept_text().filter(|_| current.is_empty()))
+}
+
+async fn set_status(status: &str, active: bool) -> bool {
+   let account = current_user();
+   for _ in 0..TRIES {
+      let hide = active && status != "invisible" && clear_activities();
+      let body = current_settings().await.and_then(|settings| {
+         let text = text_change(&settings, hide)?;
+         change(&settings, status, text.as_deref(), now())
+      });
+      let Some(body) = body else {
+         write(Level::Warn, "the current settings could not be read, status left alone");
+         return false;
+      };
+      if ACTIVE.get() != active || current_user() != account {
+         return false;
+      }
+      let result = discord_send(Write {
+         method: WriteMethod::Patch,
+         path:   SETTINGS_PATH.to_owned(),
+         body:   Some(body),
+      })
+      .await;
+      match result {
+         Ok(response) if (200..300).contains(&response.status) => {
+            if !hide {
+               storage::delete(TEXT_KEY);
+            }
+            return true;
+         },
+         Ok(response) if response.status == 429 => sleep(retry_after(&response.body)).await,
+         Ok(response) => {
+            write(Level::Warn, &format!("setting status HTTP {}", response.status));
+            return false;
+         },
+         Err(err) => {
+            write(Level::Warn, &format!("setting status {err:?}"));
+            return false;
+         },
+      }
+   }
+   write(Level::Warn, "setting status: Discord kept asking to wait");
+   false
 }
 
 fn previous() -> Option<String> {
@@ -257,13 +178,13 @@ async fn sync_status() {
             write(Level::Warn, &format!("saving status failed: {}", err.name()));
          }
       }
-      if !set_status(&status()).await {
+      if !set_status(&status(), true).await && ACTIVE.get() {
          toast("FakePresence: Discord did not accept the status, try again");
       }
    } else if let Some(real) = previous() {
-      if set_status(&real).await {
+      if set_status(&real, false).await {
          storage::delete(PREVIOUS_KEY);
-      } else {
+      } else if !ACTIVE.get() {
          toast("FakePresence: could not set your real status back, try again");
       }
    }
@@ -685,8 +606,8 @@ struct FakePresence;
    platform: "desktop",
    grants: [gateway_send, discord_write, rewrite],
    description: "Toggle a fake presence status (default invisible) via hotkey (default Ctrl+F10). Discord and everyone else sees you as the chosen status, while you keep using Discord normally. Can also clear your activities (games / Spotify / custom status) from what others see while it is on.",
-   warning: "Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays",
-   version: "1.1.3",
+   warning: "Changes the real status setting of your account while it is on, and takes your custom status away for that time if it should be hidden. Switch it off before you disable the plugin, or it stays that way",
+   version: "1.1.4",
    author: "Velacord",
    enabled: false,
 )]
@@ -766,6 +687,7 @@ impl Plugin for FakePresence {
          (Hook::MenuClear, UiEvent::Toggled(on)) => {
             CLEAR.set(Some(on));
             if ACTIVE.get() {
+               defer(Hook::Sync.into(), 0);
                resend();
             }
          },
@@ -800,6 +722,7 @@ impl Plugin for FakePresence {
          CLEAR_ACTIVITIES => {
             CLEAR.set(None);
             if ACTIVE.get() {
+               defer(Hook::Sync.into(), 0);
                if resend() {
                   toast("Saved. This applies now");
                } else {

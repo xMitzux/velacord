@@ -18,10 +18,14 @@ enum Shape {
    Text,
    Number,
    Select,
+   Button,
 }
 
 impl Shape {
    fn of(ty: &Type) -> Self {
+      if matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty()) {
+         return Self::Button;
+      }
       let Type::Path(path) = ty else {
          return Self::Select;
       };
@@ -101,12 +105,16 @@ impl Setting {
       let missing = |what: &str| syn::Error::new(field.span(), format!("#[setting({what} = ..)]"));
       let key = self.key.ok_or_else(|| missing("key"))?;
       let title = self.title.ok_or_else(|| missing("title"))?;
-      let default = self.default.ok_or_else(|| missing("default"))?;
       let description = self
          .description
          .map_or_else(|| quote!(None), |text| quote!(Some(#text.to_owned())));
       let field_ty = &field.ty;
       let shape = Shape::of(field_ty);
+      let default = match (self.default, &shape) {
+         (Some(default), _) => quote!(#default),
+         (None, Shape::Button) => quote!(()),
+         (None, _) => return Err(missing("default")),
+      };
       let ids = match (&self.ids, &shape) {
          (None, _) => None,
          (Some(kind), Shape::Text) if !self.secret && !self.multiline => {
@@ -181,6 +189,7 @@ impl Setting {
                }),
             )
          },
+         Shape::Button => (quote!(#settings::Kind::Button(None)), quote!(#default)),
          Shape::Select => {
             (
                quote!(#settings::Kind::Select(#settings::Select {

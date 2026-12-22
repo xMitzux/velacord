@@ -25,7 +25,9 @@
     "sticker picker close",
     "sticker picker upsells",
     "front session",
-    "emoji picker menu"
+    "emoji picker menu",
+    "server folders",
+    "server list rows"
   ],
   "macos-aarch64": [
     "hitbox behavior",
@@ -53,7 +55,12 @@
     "sticker picker close",
     "sticker lock badges",
     "sticker picker upsells",
-    "front session"
+    "front session",
+    "server folders",
+    "server list rows",
+    "stream shape",
+    "stream upscaler",
+    "camera picture"
   ],
   "linux-x86_64": [
     "go live",
@@ -64,6 +71,8 @@
     "reply start",
     "dm list rows",
     "hover delete",
-    "delete ask"
+    "delete ask",
+    "server folders",
+    "server list rows"
   ]
 }

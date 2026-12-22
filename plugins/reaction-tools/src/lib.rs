@@ -53,6 +53,7 @@ struct Reaction {
    image: Option<String>,
    count: u64,
    mine:  bool,
+   burst: bool,
 }
 
 struct Shown {
@@ -108,6 +109,7 @@ fn reactions_in(json: &Value) -> Vec<Reaction> {
             image,
             count: reaction.get("count").and_then(|count| count.unsigned()).unwrap_or(0),
             mine: reaction.get("me").and_then(|me| me.boolean()).unwrap_or(false),
+            burst: reaction.get("me_burst").and_then(|me| me.boolean()).unwrap_or(false),
          })
       })
       .take(MOST_REACTIONS)
@@ -245,7 +247,22 @@ async fn change(message: &Message, add: bool) {
    let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
       return;
    };
-   let wanted: Vec<&Reaction> = reactions.iter().filter(|reaction| reaction.mine != add).collect();
+   let mut wanted = Vec::new();
+   for reaction in &reactions {
+      let key = encode(&reaction.key);
+      if add {
+         if !reaction.mine && !reaction.burst {
+            wanted.push(key);
+         }
+         continue;
+      }
+      if reaction.burst {
+         wanted.push(format!("{key}/1"));
+      }
+      if reaction.mine {
+         wanted.push(key);
+      }
+   }
    if wanted.is_empty() {
       toast(if add { "You already have all of these reactions" } else { "You haven't reacted to this message" });
       return;
@@ -257,7 +274,7 @@ async fn change(message: &Message, add: bool) {
       }
       let request = Write {
          method: if add { WriteMethod::Put } else { WriteMethod::Delete },
-         path:   format!("/channels/{channel}/messages/{id}/reactions/{}/@me", encode(&reaction.key)),
+         path:   format!("/channels/{channel}/messages/{id}/reactions/{reaction}/@me"),
          body:   None,
       };
       match send(request).await {
@@ -311,7 +328,7 @@ struct ReactionTools;
 #[velacord_sdk::plugin(
    grants: [discord_write],
    description: "Adds a Reactions row to messages that shows who reacted, copies the reactions, adds the same ones or removes all of yours",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

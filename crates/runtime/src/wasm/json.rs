@@ -182,7 +182,21 @@ impl HostValue for Guest {
          return false;
       };
       value
-         .edit_value(|json| remove_deep(json, &keys, keep, None).then_some(true))
+         .edit_value(|json| strip_deep(json, &keys, keep, None, Strip::Remove).then_some(true))
+         .unwrap_or(false)
+   }
+
+   fn clear_deep(
+      &mut self,
+      value: Resource<Entity>,
+      keys: Vec<String>,
+      keep: Option<u64>,
+   ) -> bool {
+      let Ok(value) = self.table.get(&value) else {
+         return false;
+      };
+      value
+         .edit_value(|json| strip_deep(json, &keys, keep, None, Strip::Clear).then_some(true))
          .unwrap_or(false)
    }
 
@@ -192,11 +206,32 @@ impl HostValue for Guest {
    }
 }
 
-fn remove_deep(json: &mut Json, keys: &[String], keep: Option<u64>, parent: Option<u64>) -> bool {
+#[derive(Clone, Copy)]
+enum Strip {
+   Remove,
+   Clear,
+}
+
+impl Strip {
+   fn apply(self, object: &mut serde_json::Map<String, Json>, key: &str) -> bool {
+      match self {
+         Self::Remove => object.remove(key).is_some(),
+         Self::Clear => {
+            object
+               .get_mut(key)
+               .filter(|value| !value.is_null())
+               .map(Json::take)
+               .is_some()
+         },
+      }
+   }
+}
+
+fn strip_deep(json: &mut Json, keys: &[String], keep: Option<u64>, parent: Option<u64>, how: Strip) -> bool {
    match json {
       Json::Array(items) => {
-         items.iter_mut().fold(false, |removed, item| {
-            remove_deep(item, keys, keep, parent) | removed
+         items.iter_mut().fold(false, |changed, item| {
+            strip_deep(item, keys, keep, parent, how) | changed
          })
       },
       Json::Object(object) => {
@@ -206,16 +241,55 @@ fn remove_deep(json: &mut Json, keys: &[String], keep: Option<u64>, parent: Opti
             .or_else(|| object.get("id"))
             .and_then(snowflake)
             .or(parent);
-         let mut removed = false;
+         let mut changed = false;
          if keep.is_none() || owner != keep {
             for key in keys {
-               removed |= object.remove(key).is_some();
+               changed |= how.apply(object, key);
             }
          }
-         object.values_mut().fold(removed, |removed, child| {
-            remove_deep(child, keys, keep, owner) | removed
+         object.values_mut().fold(changed, |changed, child| {
+            strip_deep(child, keys, keep, owner, how) | changed
          })
       },
       _ => false,
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use serde_json::json;
+
+   use super::{
+      Strip,
+      strip_deep,
+   };
+
+   fn payload() -> serde_json::Value {
+      json!({
+         "user": { "id": "1", "effect": "mine" },
+         "users": [
+            { "id": "1", "effect": "mine" },
+            { "id": "2", "effect": { "sku": 5 }, "name": "two" },
+            { "id": "3", "effect": null },
+         ],
+      })
+   }
+
+   #[test]
+   fn clearing_empties_the_field_and_keeps_your_own() {
+      let mut json = payload();
+      assert!(strip_deep(&mut json, &["effect".to_owned()], Some(1), None, Strip::Clear));
+      assert_eq!(json["user"]["effect"], "mine");
+      assert_eq!(json["users"][0]["effect"], "mine");
+      assert_eq!(json["users"][1], json!({ "id": "2", "effect": null, "name": "two" }));
+      assert!(!strip_deep(&mut json, &["effect".to_owned()], Some(1), None, Strip::Clear));
+   }
+
+   #[test]
+   fn removing_drops_the_field() {
+      let mut json = payload();
+      assert!(strip_deep(&mut json, &["effect".to_owned()], None, None, Strip::Remove));
+      assert_eq!(json["users"][1], json!({ "id": "2", "name": "two" }));
+      assert_eq!(json["user"], json!({ "id": "1" }));
    }
 }

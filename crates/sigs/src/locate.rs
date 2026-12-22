@@ -14,6 +14,8 @@ pub mod build_expiry;
 #[cfg(desktop_locators)]
 pub mod calls;
 #[cfg(desktop_locators)]
+pub mod camera;
+#[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
 pub mod chat;
@@ -39,6 +41,8 @@ pub mod favorite_media;
 pub mod serde_layout;
 #[cfg(desktop_locators)]
 pub mod folder_icon;
+#[cfg(desktop_locators)]
+pub mod folder_menu;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
@@ -92,6 +96,8 @@ pub mod dm_list;
 pub mod rail;
 #[cfg(desktop_locators)]
 pub mod rail_entries;
+#[cfg(desktop_locators)]
+pub mod rail_folders;
 pub mod rail_pill;
 #[cfg(desktop_locators)]
 pub mod reactions;
@@ -119,6 +125,10 @@ pub mod sticker;
 pub mod svg;
 #[cfg(desktop_locators)]
 pub mod stream;
+#[cfg(desktop_locators)]
+pub mod stream_menu;
+#[cfg(desktop_locators)]
+pub mod stream_picture;
 #[cfg(desktop_locators)]
 pub mod front_account;
 #[cfg(desktop_locators)]
@@ -879,6 +889,21 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "sticker server icons",
+      families: DESKTOP,
+      run:      |ix| {
+         sticker::server_icons(ix).and_then(|found| {
+            Ok(format!(
+               "rail {}, header {}, from_str {:#x}",
+               hookable(ix, found.rail)?,
+               hookable(ix, found.header)?,
+               found.from_str
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "stream quality",
       families: DESKTOP,
       run:      |ix| {
@@ -891,6 +916,76 @@ pub const LOCATORS: &[Locator] = &[
             Ok(format!(
                "hd {hd}, perks={perks}, mid=+{:#x}, high=+{:#x}",
                found.stream_mid, found.stream_high
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream shape",
+      families: DESKTOP,
+      run:      |ix| {
+         stream_picture::shape(ix).and_then(|found| {
+            Ok(format!("{}, stream=+{:#x}", hookable(ix, found.settle)?, found.is_stream))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream menus",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            let menu = menu::message_context_menu(ix)?;
+            let menus = stream_menu::stream_menus(ix, menu.layout.size, menu.props_new)?;
+            let quality = menus.quality?;
+            hookable(ix, quality.rows)?;
+            let camera = menus.camera?;
+            hookable(ix, camera.rows)?;
+            let start = menus.start?;
+            hookable(ix, start.boxed)?;
+            Ok(format!(
+               "{quality:x?}, {start:x?}, watched={:#x}, camera={camera:x?}",
+               menus.watched?
+            ))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "folder menu",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            let menu = menu::message_context_menu(ix)?;
+            let server = menu::target_menus(ix, menu.layout.size)?.guild?;
+            let items = server.items.ok_or("the server menu has no item rows")?;
+            let found = folder_menu::folder_menu(ix, server.build, items)?;
+            Ok(format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "camera picture",
+      families: DESKTOP,
+      run:      |ix| camera::picture_decoder(ix).and_then(|at| hookable(ix, at)),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream upscaler",
+      families: DESKTOP,
+      run:      |ix| {
+         stream_picture::upscale(ix).and_then(|found| {
+            Ok(format!(
+               "{}, renew={:#x}, platform={:#x}",
+               hookable(ix, found.mode)?,
+               found.refresh,
+               found.platform
             ))
          })
       },
@@ -2075,6 +2170,21 @@ pub const LOCATORS: &[Locator] = &[
       name:     "server list entries",
       families: DESKTOP,
       run:      |ix| rail_entries::entries(ix, rail::item(ix)?).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server folders",
+      families: DESKTOP,
+      run:      |ix| rail_folders::folders(ix, rail::item(ix)?).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list rows",
+      families: DESKTOP,
+      run:      |ix| {
+         let item = rail::item(ix)?;
+         rail_folders::rows(ix, item, rail_folders::folders(ix, item)?.open).map(|found| format!("{found:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

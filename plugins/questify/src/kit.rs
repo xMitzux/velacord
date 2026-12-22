@@ -1,6 +1,8 @@
 use crate::velacord::plugin::{
    ui::{
       Align,
+      Button,
+      ButtonStyle,
       Card,
       Component,
       Node,
@@ -19,6 +21,32 @@ pub fn column(tag: u32, gap: Space) -> Option<Node> {
          gap,
          align: Align::Stretch,
          wrap: false,
+      }),
+   )
+   .ok()
+}
+
+pub fn row() -> Option<Node> {
+   Node::create(
+      0,
+      &Component::Row(Stack {
+         gap:   Space::Md,
+         align: Align::Center,
+         wrap:  true,
+      }),
+   )
+   .ok()
+}
+
+pub fn button(tag: u32, label: &str, style: ButtonStyle, disabled: bool) -> Option<Node> {
+   Node::create(
+      tag,
+      &Component::Button(Button {
+         label: label.to_owned(),
+         icon: None,
+         style,
+         active: false,
+         disabled,
       }),
    )
    .ok()

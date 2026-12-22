@@ -21,7 +21,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | GIF Collections | Opening your collections can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves your collections with the GIF links on this PC |
 | GIF Names | Naming a GIF or opening the library can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves the names you give with the GIF links on this PC |
 | GIF Provider Switcher | With Tenor or Giphy picked, sends your GIF searches and your language there and asks them for popular GIFs when you open the GIF picker. Tenor is the default. The keys for both are built into the plugin and the same for everyone. Klipy is Discord's own search |
-| GitHub Repos | Sends the GitHub name or ID linked on someone's profile to api.github.com when you open the GitHub tab there |
+| GitHub Repos | Sends the GitHub name or ID linked on someone's profile to api.github.com when you open GitHub for that person |
 | Global Badges | Only if you turn on your own Velacord badge, tells velacord.dev your Discord ID so others can see it. To show badges it sends the IDs of people on your screen to velacord.dev, and downloads the list of community badges from an external badge service. The badge list, and a key that lets Velacord delete your ID again, are saved on this PC |
 | Lag Check | When you press Check now, it opens discord.com and discordstatus.com without your account. Both see your IP address, like with every website. Nothing is saved |
 | Link Destination | After you press Check the links, contacts every site the links lead through. Those sites see your IP address. It stops before known IP loggers, but it can't know all of them |
@@ -38,7 +38,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Spotify Controls | Uses the Spotify account connected to Discord and asks Spotify every few seconds what you are playing. Button presses are sent to Spotify |
 | Spotify Share Commands | Asks Spotify what you are playing when you use a command, through the Spotify account connected to Discord |
 | Translate | Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google. Google is asked with a key that is built into the plugin, not with your Google account |
-| USRBG | When you open the Banner tab, loads the banner list and that person's banner from USRBG, which can see whose banner you look at |
+| USRBG | When you open Banner, loads the banner list and that person's banner from USRBG, which can see whose banner you look at |
 | Voice Messages | Uploads the audio file you pick to Discord and sends it as a voice message. No other service is contacted |
 | Wiki Search | Sends the topic you look up to Wikipedia |
 | ZIP Preview | Downloads parts of a ZIP file from Discord by itself when one is shown in a chat, to list what is inside. Nothing is uploaded |
@@ -55,6 +55,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Auto Dnd While Playing | Changes the status of your account by itself when a game starts and ends. If Discord closes during a game, the status stays changed |
 | Avatar History | Saves the user ID and avatar ID of up to 20,000 people you come across on this PC |
 | Away Presence | Everyone who can see your activity sees your away reason and when you are back. It replaces your other activity while it shows |
+| Better Folders | Saves only its settings on this PC and sends nothing itself. Discord remembers which folders are open, as it does when you click them |
 | Better Sessions | Keeps the names you give your devices and which logins you have seen on this PC |
 | Birthday Book | Saves the user IDs and birthdays you enter, and which reminders were sent, on this PC |
 | Birthday Marks | Saves the user IDs and birthdays you enter, and who you already greeted today, on this PC |
@@ -82,7 +83,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Fake Live | While it is on, others see you streaming, but they only see your text. The hotkey works in all apps, also in games, and is active right after you install the plugin |
 | Fake Presence | Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays |
 | Fake Typing | While it is on, your account keeps sending typing signals to the chats you picked |
-| Fake Nitro | Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers you send go out as links, and a sticker you pick is sent as a message by the plugin. Your chosen theme is saved on this PC |
+| Fake Nitro | Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers go out as links or image files and sounds as files, sent as messages from your account. For a file, the plugin downloads it from Discord and uploads it to the chat again. Profile extras you save are added to your real bio as invisible characters. Custom avatars and banners load from Imgur, which sees your IP address, so they stay off until you turn them on. Your theme, your camera background, the extras you have seen with the IDs of those people, and the IDs of people whose extras you hid are saved on this PC |
 | Fix Embeds | Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it |
 | Focus Servers | While focus is on, saves the IDs of your servers on this PC so they can come back |
 | Friend Anniversaries | Saves the IDs of friends you were already reminded about on this PC |
@@ -124,7 +125,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Payment Detail Watch | Saves who sent you payment details and a fingerprint of each on this PC, not the details themselves |
 | Ping Inbox | Saves your last 300 mentions, replies and direct messages on this PC, with the sender and up to 200 characters of each |
 | Purchase Alert | Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC |
-| Questify | Saves your quest list and progress on this PC and sends nothing. It only reads what Discord loads and never plays, watches or finishes a quest for you. Reading that needs the permission to write to Discord, but it writes nothing |
+| Questify | Saves your quest list and progress on this PC. It reads what Discord loads, and asks Discord for your quest list when you press Update list. It only asks by itself if you turn that on in the /quests window or in the settings. It never accepts, plays, watches, finishes or claims a quest for you. Reading what Discord loads needs the permission to write to Discord, but it writes nothing |
 | Raid Alert | Saves the last 20 waves of joins on this PC, with up to 12 names each |
 | RAM Saver | Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off |
 | Reaction Stats | Saves who reacted to your messages and with which emoji on this PC |

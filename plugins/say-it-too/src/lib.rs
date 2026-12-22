@@ -6,6 +6,7 @@ use velacord::plugin::{
       Level,
       write,
    },
+   types::Icon,
    ui::{
       Action,
       Choice,
@@ -35,7 +36,7 @@ struct SayItToo;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Adds a Say it too row to messages that puts the same text into your message box, for joining in on a chant or a +1",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -44,7 +45,7 @@ impl Plugin for SayItToo {
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Say it too".to_owned(),
-            icon:   None,
+            icon:   Some(Icon::Mana("ChatPlus".to_owned())),
             danger: false,
          },
          priority:    0,

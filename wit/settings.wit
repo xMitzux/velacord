@@ -62,6 +62,7 @@ interface settings {
    define: func(specs: list<spec>);
    define-id-lists: func(lists: list<id-list>);
    get: func(key: string) -> value;
+   set: func(key: string, value: value) -> bool;
    request-restart: func();
    cancel-restart: func();
 }

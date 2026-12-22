@@ -1652,11 +1652,11 @@ struct ThemeStudio;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   min_velacord: "2026.12.16.2030",
+   min_velacord: "2026.12.22.0400",
    grants: [],
    description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
    warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.2.2",
+   version: "0.2.3",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {

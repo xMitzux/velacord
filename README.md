@@ -21,7 +21,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 
 ## Features
 
-- **409 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
+- **410 plugins** for security, privacy and quality of life. Each one has its own page with what it does and which permissions it needs: [velacord.dev/plugins](https://velacord.dev/plugins/).
 - **Shield:** warnings for scam messages, phishing links, fake invites and dangerous files, right in your chats.
 - **Privacy tools:** QuickBlur (blur anything on screen with one key), Secret Leak Guard (asks before you send a password, token, email address or PayPal account), StreamProof, Hidden Chats, FakeLive and more.
 - **Theme Studio:** your own colors, pictures and font. Drag the server bar, lists, panel and chat where you want them, also to the bottom or the middle. Type /theme, every change shows right away. Your pictures and themes stay on your PC until you save a theme as a file and send it to someone.
@@ -71,7 +71,11 @@ If you have the older Discord Phoenix app, its shortcuts open Velacord too. Unin
 **How do I uninstall it?**
 Open Discord's settings, go to **Velacord** and press **Uninstall** at the bottom. You are asked first, and you choose if your Velacord settings are deleted too. Discord closes, and Discord itself and your login stay. If you delete your settings, fonts you added with Font Changer are removed from Windows too.
 
-Two things to do first: if you use **Show Hidden Channels**, turn it off and wait about 10 seconds, otherwise the hidden channels can stay in your channel list. If you have a Velacord badge, turn it off, otherwise your ID stays on velacord.dev for up to 7 days.
+Three things to do first:
+
+- If you use **Show Hidden Channels**, turn it off and wait about 10 seconds, otherwise the hidden channels can stay in your channel list.
+- If you have a Velacord badge, turn it off, otherwise your ID stays on velacord.dev for up to 7 days.
+- If you saved profile extras with **Fake Nitro**, remove them in the same window, otherwise they stay in your bio as invisible characters.
 
 If Discord doesn't open anymore, you can do it without it. On Windows, quit Discord and run `%LOCALAPPDATA%\Velacord\velacord.exe --uninstall`. On macOS, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --uninstall`. On Linux, run `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh | sh -s -- --uninstall`. This keeps your Velacord settings.
 

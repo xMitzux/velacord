@@ -107,7 +107,7 @@ static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
 static HEIGHTS: OnceLock<Heights> = OnceLock::new();
 static REMEASURE: AtomicBool = AtomicBool::new(false);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
-static ENTRIES: OnceLock<RailEntries> = OnceLock::new();
+pub static ENTRIES: OnceLock<RailEntries> = OnceLock::new();
 type HandleFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
 type MarkFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
@@ -232,8 +232,12 @@ pub fn measures() -> bool {
 }
 
 pub fn refilter() {
-   REMEASURE.store(true, Ordering::Release);
+   remeasure();
    invalidate();
+}
+
+pub fn remeasure() {
+   REMEASURE.store(true, Ordering::Release);
 }
 
 unsafe fn read<T: Copy>(base: *const u8, offset: isize) -> T {
@@ -269,18 +273,35 @@ unsafe fn server_at(rail: *const u8, index: usize, at: &RailEntries) -> Option<u
    }
 }
 
-fn shown_index(rail: *const u8, index: usize) -> usize {
+pub fn hides_row(rail: *const u8, index: usize) -> bool {
    if rail.is_null() || index == HOME || !lists::hides(SideList::Servers) {
-      return index;
+      return false;
    }
    let Some(at) = ENTRIES.get() else {
-      return index;
+      return false;
    };
    let hidden = panic::catch_unwind(|| {
-      unsafe { server_at(rail, index, at) }
-         .is_some_and(|server| lists::hidden(SideList::Servers, server))
+      let listed = unsafe { server_at(rail, index, at) }
+         .is_some_and(|server| lists::hidden(SideList::Servers, server));
+      #[cfg(all(windows, x86_desktop))]
+      let listed = listed || unsafe { crate::folders::hides_row(rail, index) };
+      listed
    });
-   if hidden.unwrap_or(false) { NO_ENTRY } else { index }
+   hidden.unwrap_or(false)
+}
+
+fn shown_index(rail: *const u8, index: usize) -> usize {
+   if hides_row(rail, index) { NO_ENTRY } else { index }
+}
+
+fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
+   #[cfg(all(windows, x86_desktop))]
+   return crate::folders::without_hidden(rail, index, draw);
+   #[cfg(not(all(windows, x86_desktop)))]
+   {
+      let _ = (rail, index);
+      draw()
+   }
 }
 
 pub fn ready() -> bool {
@@ -320,6 +341,8 @@ pub fn invalidate() {
 extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
+   #[cfg(all(windows, x86_desktop))]
+   unsafe { crate::folders::follow(rail, cx) };
    let heights = HEIGHTS.wait();
    if !rail.is_null() && REMEASURE.swap(false, Ordering::AcqRel) {
       unsafe {
@@ -339,7 +362,24 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
          }
       }
    }
-   crate::arrange::draw_bar(|| unsafe { (heights.render)(out, rail, window, cx) })
+   let drawn = crate::arrange::draw_bar(|| unsafe { (heights.render)(out, rail, window, cx) });
+   #[cfg(all(windows, x86_desktop))]
+   unsafe { crate::folders::add_bar(drawn, rail, window, cx) };
+   drawn
+}
+
+#[cfg(all(windows, x86_desktop))]
+pub unsafe fn native_row(
+   rail: *mut u8,
+   index: usize,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> Option<RawAnyElement> {
+   let original = ORIGINAL.get()?;
+   let mut built = MaybeUninit::<RawAnyElement>::uninit();
+   let (window, cx) = (window.expose_provenance(), cx.expose_provenance());
+   without_hidden(rail, index, || unsafe { original(built.as_mut_ptr(), rail, index, 0, 0, 0, window, cx) });
+   Some(unsafe { built.assume_init() })
 }
 
 #[derive(Clone, Copy)]
@@ -593,8 +633,10 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       MARK.set(Some((0, 0)));
       let mut built = MaybeUninit::<RawAnyElement>::uninit();
       let state = if fresh { lend(index) } else { 0 };
-      let (_, entry) = crate::arrange::watch_entry(|| unsafe {
-         ORIGINAL.wait()(built.as_mut_ptr(), rail, index, a3, a4, state, window, cx)
+      let (_, entry) = crate::arrange::watch_entry(|| {
+         without_hidden(rail, index, || unsafe {
+            ORIGINAL.wait()(built.as_mut_ptr(), rail, index, a3, a4, state, window, cx)
+         })
       });
       let mut built = unsafe { built.assume_init() };
       let (mark, id) = MARK.take().unwrap_or_default();
@@ -609,6 +651,8 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
          continue;
       }
       if index == HOME && !cells.flat() {
+         #[cfg(all(windows, x86_desktop))]
+         crate::folders::wrap_home(&raw mut built);
          decorate(&raw mut built);
       }
       let mut cell = if cells.flat() {
@@ -616,6 +660,10 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       } else {
          tall_cell(cells, index, &mut built, entry)?
       };
+      #[cfg(all(windows, x86_desktop))]
+      if index == HOME && cells.flat() {
+         crate::folders::listen_home(&mut cell);
+      }
       if let Some(mark) = cell_mark(cells, index, entry, mark) {
          cell = push_div(cell, mark);
       }
@@ -1055,8 +1103,14 @@ fn entry(
 ) -> *mut RawAnyElement {
    let original = *ORIGINAL.wait();
    let shown = shown_index(rail.cast_const(), index);
-   let returned = unsafe { original(out, rail, shown, a3, a4, a5, a6, a7) };
+   let draw = || unsafe { original(out, rail, shown, a3, a4, a5, a6, a7) };
+   #[cfg(all(windows, x86_desktop))]
+   let returned = crate::folders::draw_row(rail, shown, draw);
+   #[cfg(not(all(windows, x86_desktop)))]
+   let returned = draw();
    if index == HOME && !returned.is_null() {
+      #[cfg(all(windows, x86_desktop))]
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folders::wrap_home(returned)));
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
    }
    returned

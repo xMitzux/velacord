@@ -24,6 +24,8 @@ impl Seen {
    pub fn draw(&self, channel: u64) {
       self.channel.store(channel, Ordering::Relaxed);
       self.at.store(STEP.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
+      #[cfg(all(windows, x86_desktop))]
+      crate::folders::channel_drawn(channel);
    }
 
    pub fn last(&self) -> Option<(u64, u64)> {

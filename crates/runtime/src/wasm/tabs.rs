@@ -10,16 +10,21 @@ use std::sync::{
 use wasmtime::component::Resource;
 
 use crate::{
+   IconSpec,
    WasmTab,
    wasm::{
       Guest,
       bindings::{
          exports::velacord::plugin::ui_handler::Event as UiEvent,
-         velacord::plugin::ui,
+         velacord::plugin::{
+            types::Icon,
+            ui,
+         },
       },
       imports::{
          Mounted,
          Node,
+         icon_uri,
          place_here,
          refusal,
       },
@@ -61,6 +66,7 @@ impl Guest {
          id: NEXT.fetch_add(1, Ordering::Relaxed),
          plugin: self.plugin.name.clone(),
          title,
+         icon: None,
          priority,
       };
       lock(&TABS).push(Registration {
@@ -93,6 +99,27 @@ impl ui::HostProfileTab for Guest {
          .0
          .clone();
       self.show_page(tab.title.clone(), &root, Some((&tab, user)))
+   }
+
+   fn set_icon(&mut self, tab: Resource<ProfileTab>, icon: Icon) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if icon_uri(&icon).is_some_and(|uri| !self.plugin.permissions.image(uri)) {
+         return Err(ui::UiError::Refused);
+      }
+      let tab = &mut self
+         .table
+         .get_mut(&tab)
+         .map_err(|_| ui::UiError::Failed)?
+         .0;
+      tab.icon = Some(IconSpec::from(icon));
+      if let Some(registration) = lock(&TABS)
+         .iter_mut()
+         .find(|registration| registration.tab.id == tab.id)
+      {
+         registration.tab = tab.clone();
+      }
+      platform.tab_removed(tab);
+      platform.tab_added(tab).map_err(refusal)
    }
 
    fn drop(&mut self, tab: Resource<ProfileTab>) -> wasmtime::Result<()> {

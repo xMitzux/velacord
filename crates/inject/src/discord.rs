@@ -1,13 +1,10 @@
 use std::{
-   ffi::c_void,
    fs,
    io,
    path::{
       Path,
       PathBuf,
    },
-   ptr,
-   slice,
 };
 
 use misstep::ResultExt as _;
@@ -178,7 +175,7 @@ fn swap_staged(home: &Path, app: &Path) -> misstep::Result<()> {
       }
       let _ = fs::remove_dir_all(&manual);
       let _ = fs::remove_file(dir.join(MANUAL_LABEL));
-      return carry_login();
+      return Ok(());
    }
    let Some((version, staged)) = newest_staged(&dir) else {
       return Ok(());
@@ -195,98 +192,10 @@ fn swap_staged(home: &Path, app: &Path) -> misstep::Result<()> {
          let _ = fs::remove_file(old);
       }
       let _ = fs::remove_dir_all(&staged);
-      return carry_login();
+      return Ok(());
    }
    let _ = fs::remove_dir_all(&staged);
    Ok(())
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Credential {
-   flags:           u32,
-   kind:            u32,
-   target_name:     *mut u16,
-   comment:         *mut u16,
-   last_written:    [u32; 2],
-   blob_size:       u32,
-   blob:            *mut u8,
-   persist:         u32,
-   attribute_count: u32,
-   attributes:      *mut c_void,
-   target_alias:    *mut u16,
-   user_name:       *mut u16,
-}
-
-const CRED_TYPE_GENERIC: u32 = 1;
-const ERROR_NOT_FOUND: i32 = 1168;
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-   fn CredEnumerateW(
-      filter: *const u16,
-      flags: u32,
-      count: *mut u32,
-      credentials: *mut *mut *mut Credential,
-   ) -> i32;
-   fn CredReadW(target: *const u16, kind: u32, flags: u32, credential: *mut *mut Credential)
-   -> i32;
-   fn CredWriteW(credential: *const Credential, flags: u32) -> i32;
-   fn CredFree(buffer: *mut c_void);
-}
-
-fn carry_login() -> misstep::Result<()> {
-   const OLD: &str = ":token.com.discord.libdiscord.storage";
-   const NEW: &str = ".integrated";
-
-   let mut count = 0;
-   let mut list = ptr::null_mut();
-   if unsafe { CredEnumerateW(ptr::null(), 0, &raw mut count, &raw mut list) } == 0 {
-      let err = io::Error::last_os_error();
-      if err.raw_os_error() == Some(ERROR_NOT_FOUND) {
-         return Ok(());
-      }
-      misstep::bail!("Velacord couldn't read Discord's saved login: {err}");
-   }
-   let credentials = unsafe { slice::from_raw_parts(list, count as usize) };
-   let result = credentials.iter().try_for_each(|&entry| {
-      let credential = unsafe { *entry };
-      if credential.kind != CRED_TYPE_GENERIC || credential.target_name.is_null() {
-         return Ok(());
-      }
-      let target = unsafe {
-         let mut len = 0;
-         while *credential.target_name.add(len) != 0 {
-            len += 1;
-         }
-         slice::from_raw_parts(credential.target_name, len)
-      };
-      if !String::from_utf16_lossy(target).ends_with(OLD) {
-         return Ok(());
-      }
-      let mut renamed: Vec<u16> = target.iter().copied().chain(NEW.encode_utf16()).collect();
-      renamed.push(0);
-      let mut existing = ptr::null_mut();
-      if unsafe { CredReadW(renamed.as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut existing) } != 0 {
-         unsafe { CredFree(existing.cast()) };
-         return Ok(());
-      }
-      let copy = Credential {
-         target_name: renamed.as_mut_ptr(),
-         ..credential
-      };
-      if unsafe { CredWriteW(&raw const copy, 0) } == 0 {
-         return Err(io::Error::last_os_error());
-      }
-      Ok(())
-   });
-   unsafe { CredFree(list.cast()) };
-   result.map_err(|err| {
-      misstep::report!(
-         "Velacord installed the Discord update but couldn't carry over your login, so Discord may \
-          ask you to sign in again: {err}"
-      )
-   })
 }
 
 fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {

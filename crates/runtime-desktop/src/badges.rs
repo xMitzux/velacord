@@ -15,6 +15,8 @@ use phoenix_sigs::locate;
 use crate::gpui;
 
 const MARKER: &str = "/badge-icons/phx_u_";
+const PICTURE_PLACES: [&str; 2] = ["discordapp.com/avatars/", "discordapp.com/banners/"];
+const PICTURE_MARK: &[u8] = b"vela";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,7 +61,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    log::info!("desktop badges: hooked libdiscord_media::fetch @ {func:#x}");
 }
 
-fn decode_hex_url(hex: &str) -> Option<String> {
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
    if hex.is_empty() || !hex.len().is_multiple_of(2) {
       return None;
    }
@@ -69,8 +71,32 @@ fn decode_hex_url(hex: &str) -> Option<String> {
       let lo = (pair[1] as char).to_digit(16)?;
       bytes.push(u8::try_from((hi << 4) | lo).ok()?);
    }
-   let url = String::from_utf8(bytes).ok()?;
+   Some(bytes)
+}
+
+fn decode_hex_url(hex: &str) -> Option<String> {
+   let url = String::from_utf8(decode_hex(hex)?).ok()?;
    url.starts_with("https://").then_some(url)
+}
+
+fn chosen_picture_url(url: &str) -> Option<String> {
+   let (_, path) = PICTURE_PLACES
+      .iter()
+      .find_map(|place| url.split_once(place))?;
+   let (_, file) = path.split_once('/')?;
+   let hash = file.split(['.', '?', '#', '/']).next()?;
+   let hash = hash.strip_prefix("a_").unwrap_or(hash);
+   if hash.len() != 32 {
+      return None;
+   }
+   let bytes = decode_hex(hash)?;
+   let (&length, rest) = bytes.strip_prefix(PICTURE_MARK)?.split_first()?;
+   let (id, empty) = rest.split_at_checked(usize::from(length))?;
+   let fits = (5..=10).contains(&id.len())
+      && id.iter().all(u8::is_ascii_alphanumeric)
+      && empty.iter().all(|&byte| byte == 0);
+   let id = str::from_utf8(id).ok().filter(|_| fits)?;
+   Some(format!("https://i.imgur.com/{id}.gif"))
 }
 
 fn unwrap_badge_url(url: &str) -> Option<String> {
@@ -99,7 +125,7 @@ unsafe fn media_fetch_detour(
       panic::catch_unwind(AssertUnwindSafe(|| {
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
-         let decoded = unwrap_badge_url(url)?;
+         let decoded = unwrap_badge_url(url).or_else(|| chosen_picture_url(url))?;
          Some(gpui::intern_str(&decoded))
       }))
       .ok()
@@ -143,6 +169,40 @@ mod tests {
       });
       let wrapped = format!("https://cdn.discordapp.com/badge-icons/phx_u_{hex}.png?size=64");
       assert_eq!(unwrap_badge_url(&wrapped).as_deref(), Some(real));
+   }
+
+   fn picture_hash(id: &str) -> String {
+      let mut bytes = PICTURE_MARK.to_vec();
+      bytes.push(u8::try_from(id.len()).unwrap());
+      bytes.extend(id.bytes());
+      bytes.resize(16, 0);
+      bytes.iter().fold(String::new(), |mut hex, byte| {
+         let _ = write!(hex, "{byte:02x}");
+         hex
+      })
+   }
+
+   #[test]
+   fn a_chosen_picture_comes_from_imgur() {
+      let hash = picture_hash("bYGGXnq");
+      for url in [
+         format!("https://cdn.discordapp.com/avatars/123/{hash}.webp?size=80"),
+         format!("https://cdn.discordapp.com/avatars/123/a_{hash}.gif?size=80"),
+         format!("https://cdn.discordapp.com/banners/123/{hash}.png"),
+      ] {
+         assert_eq!(chosen_picture_url(&url).as_deref(), Some("https://i.imgur.com/bYGGXnq.gif"));
+      }
+   }
+
+   #[test]
+   fn real_avatars_and_odd_names_stay_with_discord() {
+      let odd = picture_hash("../../evil");
+      for hash in ["5f4dcc3b5aa765d61d8327deb882cf99", odd.as_str(), "76656c61", "phx_u_00"] {
+         let url = format!("https://cdn.discordapp.com/avatars/123/{hash}.png?size=80");
+         assert_eq!(chosen_picture_url(&url), None);
+      }
+      let elsewhere = format!("https://cdn.discordapp.com/icons/123/{}.png", picture_hash("bYGGXnq"));
+      assert_eq!(chosen_picture_url(&elsewhere), None);
    }
 
    #[test]

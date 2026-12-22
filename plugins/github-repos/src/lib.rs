@@ -17,7 +17,10 @@ use velacord::plugin::{
       Level,
       write,
    },
-   types::Place,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Align,
       Badge,
@@ -357,16 +360,20 @@ fn open_link(url: Option<String>, what: &str) {
 struct GithubRepos;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.22.0400",
    grants: [discord_read, http],
-   description: "Adds a GitHub tab to profiles that shows the public repositories of a linked GitHub account",
-   warning: "Sends the GitHub name or ID linked on someone's profile to api.github.com when you open the GitHub tab there",
-   version: "1.1.2",
+   description: "Shows the public repositories of a linked GitHub account. On a computer, right-click a message and pick GitHub. On a phone, open the GitHub tab on a profile",
+   warning: "Sends the GitHub name or ID linked on someone's profile to api.github.com when you open GitHub for that person",
+   version: "1.1.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for GithubRepos {
    async fn init() -> Result<(), String> {
       let tab = add_profile_tab(TAB, "GitHub", 0).map_err(|err| err.name().to_owned())?;
+      if let Err(err) = tab.set_icon(&Icon::Mana("AngleBrackets".to_owned())) {
+         write(Level::Info, &format!("github-repos: no icon for the GitHub row: {}", err.name()));
+      }
       PROFILE_TAB.set(Some(tab));
       Ok(())
    }

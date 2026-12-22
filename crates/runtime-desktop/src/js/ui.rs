@@ -897,6 +897,10 @@ fn build_menu_context<'js>(
       MenuTarget::Channel => ("channel", "channelId"),
       MenuTarget::Guild => ("guild", "guildId"),
       MenuTarget::Role => ("role", "roleId"),
+      MenuTarget::StreamQuality => ("streamQuality", "placeId"),
+      MenuTarget::WatchedStream => ("watchedStream", "placeId"),
+      MenuTarget::Camera => ("camera", "placeId"),
+      MenuTarget::Folder => ("folder", "placeId"),
       MenuTarget::Message => ("message", "messageId"),
    };
    arg.set("target", kind)?;

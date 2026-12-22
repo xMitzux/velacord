@@ -285,6 +285,36 @@ impl appearance::Host for Guest {
       }))
    }
 
+   fn set_folders(
+      &mut self,
+      rules: appearance::FolderRules,
+   ) -> Result<Resource<Look>, appearance::LookError> {
+      use appearance::FolderIcon;
+      self.look(&crate::Look::Folders(crate::FolderRules {
+         second_bar:            rules.second_bar,
+         animate:               rules.animate,
+         keep_icons:            rules.keep_icons,
+         icon:                  match rules.icon {
+            FolderIcon::Never => crate::FolderIcon::Never,
+            FolderIcon::Always => crate::FolderIcon::Always,
+            FolderIcon::SeveralOpen => crate::FolderIcon::SeveralOpen,
+         },
+         close_on_other_server: rules.close_on_other_server,
+         close_on_home:         rules.close_on_home,
+         close_after_pick:      rules.close_after_pick,
+         one_at_a_time:         rules.one_at_a_time,
+         open_with_server:      rules.open_with_server,
+      }))
+   }
+
+   fn set_camera_picture(&mut self, file: String) -> Result<Resource<Look>, appearance::LookError> {
+      if !super::files::valid_name(&file) {
+         return Err(appearance::LookError::Failed("that is no picture name".to_owned()));
+      }
+      let file = super::files::dir_for(&self.plugin.storage).join(file);
+      self.look(&crate::Look::CameraPicture(file))
+   }
+
    fn set_layout(&mut self, list: Vec<appearance::Piece>) -> Result<Resource<Look>, appearance::LookError> {
       let dir = super::files::dir_for(&self.plugin.storage);
       let list = pieces(&dir, list)?;

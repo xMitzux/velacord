@@ -223,6 +223,68 @@ pub fn lock_badges(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    Ok(patches)
 }
 
+const ICON_PATH: &[u8] = b"\x06icons/\xC0\0";
+const CLOSURE_CALL: usize = 5;
+const MOST_CALLS: usize = 8;
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ServerIcons {
+   pub rail:     usize,
+   pub header:   usize,
+   pub from_str: usize,
+}
+
+pub fn server_icons(ix: &Index<'_>) -> Found<ServerIcons> {
+   let address = ix.literal(ICON_PATH).one("server icon address")?;
+   let builders = address
+      .callers()
+      .iter()
+      .filter_map(|func| {
+         let calls = func.calls();
+         let at = calls.iter().position(|&callee| callee == address.start)?;
+         let from_str = *calls.get(at + 1)?;
+         let once = calls.iter().filter(|&&callee| callee == from_str).count() == 1;
+         (once && (at + 3..=MOST_CALLS).contains(&calls.len())).then_some((*func, calls, from_str))
+      })
+      .collect::<Vec<_>>();
+   let width = ix.image.pointer_width;
+   let mut found = Vec::new();
+   for (rail, calls, from_str) in &builders {
+      let tables = ix
+         .image
+         .pointers_to(rail.start)
+         .into_iter()
+         .filter_map(|slot| slot.checked_sub(CLOSURE_CALL * width))
+         .collect::<Vec<_>>();
+      for (header, ..) in builders.iter().filter(|(_, same, _)| same == calls) {
+         let Ok(prepare) = header.callers().one("sticker pack header") else {
+            continue;
+         };
+         let picks = tables.iter().any(|&table| {
+            ix.loaders(table..table + 1)
+               .iter()
+               .any(|func| func.start == prepare.start)
+         });
+         if picks {
+            found.push(ServerIcons {
+               rail:     rail.start,
+               header:   header.start,
+               from_str: *from_str,
+            });
+         }
+      }
+   }
+   match found[..] {
+      [only] => Ok(only),
+      _ => {
+         Err(format!(
+            "of {} server icon addresses, {found:x?} belong to the sticker picker",
+            builders.len()
+         ))
+      },
+   }
+}
+
 const STICKER_GRID: &[u8] = b"sticker-guild-upsell";
 
 fn pack_lock(ix: &Index<'_>, icons: &BTreeSet<u64>) -> Found<CodePatch> {

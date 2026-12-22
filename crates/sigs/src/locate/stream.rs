@@ -52,7 +52,7 @@ pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
    })
 }
 
-fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
+pub(super) fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
    let steps = func.steps();
    imms.iter().all(|&imm| {
       steps

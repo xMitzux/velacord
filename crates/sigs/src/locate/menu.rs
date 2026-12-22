@@ -1525,7 +1525,7 @@ fn item_menu(ix: &Index<'_>, build: usize) -> Found<TargetMenu> {
 }
 
 #[cfg(desktop_locators)]
-fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
+pub(super) fn item_new(ix: &Index<'_>, steps: &[Step], id: &[u8]) -> Found<usize> {
    let (Some(ptr), Some(len)) = (ix.isa.slot_arg(0), ix.isa.slot_arg(1)) else {
       return Err("ISA has no argument registers".to_owned());
    };
@@ -1595,7 +1595,7 @@ fn id_arg(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
 }
 
 #[cfg(desktop_locators)]
-fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
+pub(super) fn item_select(ix: &Index<'_>, build: &Func<'_>) -> Found<(usize, u64)> {
    let out = ix.isa.slot().ok_or("ISA has no return slot")?;
    let mut found = Vec::new();
    for caller in build.callers().iter() {

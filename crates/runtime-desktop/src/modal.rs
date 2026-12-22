@@ -752,10 +752,10 @@ impl ModalState {
             let (pos, vel, _) = tr.sample(now);
             self.transition = Some(Transition::open_from(pos, vel, now));
          } else {
-            self.instance_id = self.instance_id.wrapping_add(1).max(1);
             self.transition = Some(Transition::open(now));
          }
       }
+      self.instance_id = self.instance_id.wrapping_add(1).max(1);
       self.closing = None;
       self.active = Some(modal);
    }
@@ -2603,6 +2603,7 @@ unsafe extern "C" fn overlay_render_detour(
    } else {
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
       unsafe { crate::mana_theme::flush_pending(app) };
+      unsafe { crate::stream::renew(app) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       unsafe { crate::redraw::observe_app(app) };
       app
@@ -4773,7 +4774,11 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          s.solid_background([0.0, 0.0, 0.0, 0.68 * alpha]);
       }
    });
-   let mut card = gpui::raw_div()?;
+   let mut card = div_with_id(
+      msym,
+      gpui::raw_div()?,
+      &format!("velacord-window-{instance_id}"),
+   );
    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
       Ok(scaled) => {
          gpui::style_div(&mut card, |s| s.set(s.at.display, DISPLAY_FLEX));
@@ -4803,6 +4808,30 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn every_new_window_starts_fresh() {
+      let page = |id| {
+         super::ActiveModal::Page {
+            id,
+            spec: super::PageModalSpec {
+               title:    String::new(),
+               sections: Vec::new(),
+            },
+         }
+      };
+      let now = std::time::Instant::now();
+      let mut state = super::ModalState::empty();
+      state.open(page(1), now);
+      let first = state.render_frame(now).unwrap().instance_id;
+      assert_eq!(state.render_frame(now).unwrap().instance_id, first);
+      state.open(page(2), now);
+      let second = state.render_frame(now).unwrap().instance_id;
+      assert_ne!(first, second);
+      state.close(now);
+      state.open(page(3), now);
+      assert_ne!(second, state.render_frame(now).unwrap().instance_id);
+   }
+
    #[test]
    fn coalesce_folds_whitespace_and_same_colors() {
       let tokens = [

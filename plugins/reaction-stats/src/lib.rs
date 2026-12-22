@@ -74,6 +74,7 @@ const HOOK_SAVE: u32 = 2;
 const COMMAND: u32 = 3;
 const SECTION: u32 = 4;
 const HOOK_MINE: u32 = 5;
+const HOOK_MANY: u32 = 6;
 const PAGE_ROOT: u32 = 10;
 const COPY_TEXT: u32 = 11;
 const RESET: u32 = 12;
@@ -348,6 +349,29 @@ async fn on_reaction(json: &Value) {
    refresh_page();
 }
 
+async fn on_reactions(json: &Value) {
+   let Some(me) = current_user() else {
+      return;
+   };
+   let Some(message) = id_of(json.get("message_id")) else {
+      return;
+   };
+   if author_of(json, id_of(json.get("channel_id")), message).await != Some(me) {
+      return;
+   }
+   for reaction in json.get("reactions").map(|list| list.items()).unwrap_or_default() {
+      let Some(emoji) = reaction.get("emoji").and_then(|emoji| emoji_of(&emoji)) else {
+         continue;
+      };
+      for reactor in reaction.get("users").map(|list| list.items()).unwrap_or_default() {
+         if let Some(reactor) = reactor.unsigned().filter(|reactor| *reactor != me) {
+            count_reaction(me, reactor, emoji.clone(), None).await;
+         }
+      }
+   }
+   refresh_page();
+}
+
 fn on_my_message(json: &Value) {
    let Some(me) = current_user() else {
       return;
@@ -543,7 +567,7 @@ struct ReactionStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts who reacts to your messages and with which emoji, with a stats page, a /reactionstats command and a line on their profile",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
    warning: "Saves who reacted to your messages and with which emoji on this PC",
    enabled: false,
@@ -559,6 +583,7 @@ impl Plugin for ReactionStats {
       let mut hooks = Vec::new();
       for (tag, event) in [
          (HOOK_REACTION, "MESSAGE_REACTION_ADD"),
+         (HOOK_MANY, "MESSAGE_REACTION_ADD_MANY"),
          (HOOK_MINE, "MESSAGE_CREATE"),
       ] {
          match subscribe(tag, event, all) {
@@ -593,10 +618,10 @@ impl Plugin for ReactionStats {
 
    async fn gateway_event(tag: u32, payload: &Payload) {
       let json = payload.json();
-      if tag == HOOK_MINE {
-         on_my_message(&json);
-      } else {
-         on_reaction(&json).await;
+      match tag {
+         HOOK_MINE => on_my_message(&json),
+         HOOK_MANY => on_reactions(&json).await,
+         _ => on_reaction(&json).await,
       }
    }
 

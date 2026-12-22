@@ -24,6 +24,7 @@ mod call_check;
 mod builtins;
 mod cache;
 mod call_buttons;
+mod camera;
 mod call_idle;
 mod channel_gate;
 mod channels;
@@ -55,6 +56,8 @@ mod emoji_style;
 mod favorite_media;
 mod fetch;
 mod folder_icons;
+#[cfg(all(windows, x86_desktop))]
+mod folders;
 mod forward;
 mod frames;
 mod gateway_send;
@@ -133,8 +136,10 @@ mod sound_volume;
 mod spotify;
 mod staff;
 mod sticker;
+mod sticker_icons;
 mod system;
 mod stream;
+mod upscale;
 mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
@@ -514,6 +519,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("folders", || folders::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
@@ -543,11 +550,15 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
+   feature("sticker_icons", || sticker_icons::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
+   feature("stream_shape", || stream::install_shape(&image, &ix));
+   feature("stream_upscale", || upscale::install(&image, &ix));
+   feature("camera", || camera::install(&image, &ix));
    #[cfg(windows)]
    feature("go_live", || go_live::install(&ix));
    #[cfg(any(windows, target_os = "linux"))]
@@ -1100,7 +1111,20 @@ impl Platform for Desktop {
             Hold::QuickReactions(count)
          },
          Tweak::SoundVolume(percent) if percent <= 100 => Hold::SoundVolume(percent),
-         Tweak::QuickReactions(_) | Tweak::SoundVolume(_) => return Err(UiRefusal::Failed),
+         Tweak::StreamHeight(height) if (144..=2160).contains(&height) => {
+            Hold::StreamHeight(height)
+         },
+         Tweak::StreamRate(rate) if (5..=144).contains(&rate) => Hold::StreamRate(rate),
+         Tweak::StreamKilobits(kilobits) if (500..=50_000).contains(&kilobits) => {
+            Hold::StreamKilobits(kilobits)
+         },
+         Tweak::SharperStreams => Hold::SharperStreams(upscale::Upscaler::AnyCard),
+         Tweak::SharperStreamsNvidia if cfg!(windows) => Hold::SharperStreams(upscale::Upscaler::Nvidia),
+         Tweak::QuickReactions(_)
+         | Tweak::SoundVolume(_)
+         | Tweak::StreamHeight(_)
+         | Tweak::StreamRate(_)
+         | Tweak::StreamKilobits(_) => return Err(UiRefusal::Failed),
          Tweak::NoHaptics
          | Tweak::WheelLineHeight
          | Tweak::NativeTitlebar
@@ -1112,7 +1136,8 @@ impl Platform for Desktop {
          | Tweak::ReplyPingFor(_)
          | Tweak::ReplyPingRole(_)
          | Tweak::QuickDeleteButton
-         | Tweak::VoiceUnblock => {
+         | Tweak::VoiceUnblock
+         | Tweak::SharperStreamsNvidia => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,
@@ -1398,6 +1423,17 @@ impl Platform for Desktop {
             looks::set_server_bar(owner, bar)
                .then_some(())
                .ok_or(LookError::NotOnThisPlatform)
+         },
+         Look::Folders(rules) => {
+            looks::set_folders(owner, *rules)
+               .then_some(())
+               .ok_or(LookError::NotOnThisPlatform)
+         },
+         Look::CameraPicture(file) => {
+            if !camera::ready() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            looks::set_camera(owner, file).map_err(LookError::Failed)
          },
          Look::Layout(pieces) => {
             looks::set_layout(owner, pieces)

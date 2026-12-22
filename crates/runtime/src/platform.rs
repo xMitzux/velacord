@@ -174,12 +174,20 @@ pub enum Tweak {
    VoiceUnblock,
    QuickReactions(u8),
    SoundVolume(u8),
+   SharperStreams,
+   SharperStreamsNvidia,
+   StreamHeight(u16),
+   StreamRate(u16),
+   StreamKilobits(u32),
    ReplyPingFor(u64),
    ReplyPingRole(u64),
 }
 
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+const STREAM_HEIGHT: &str = "stream-height-";
+const STREAM_RATE: &str = "stream-rate-";
+const STREAM_KILOBITS: &str = "stream-kilobits-";
 const REPLY_PING_FOR: &str = "reply-ping-for-";
 const REPLY_PING_ROLE: &str = "reply-ping-role-";
 
@@ -214,9 +222,20 @@ impl FromStr for Tweak {
          "reply-ping-except" => Self::ReplyPingExcept,
          "quick-delete-button" => Self::QuickDeleteButton,
          "voice-unblock" => Self::VoiceUnblock,
+         "sharper-streams" => Self::SharperStreams,
+         "sharper-streams-nvidia" => Self::SharperStreamsNvidia,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            if let Some(height) = name.strip_prefix(STREAM_HEIGHT) {
+               return height.parse().map(Self::StreamHeight).map_err(drop);
+            }
+            if let Some(rate) = name.strip_prefix(STREAM_RATE) {
+               return rate.parse().map(Self::StreamRate).map_err(drop);
+            }
+            if let Some(kilobits) = name.strip_prefix(STREAM_KILOBITS) {
+               return kilobits.parse().map(Self::StreamKilobits).map_err(drop);
             }
             if let Some(user) = name.strip_prefix(REPLY_PING_FOR) {
                return user.parse().map(Self::ReplyPingFor).map_err(drop);
@@ -331,6 +350,7 @@ pub struct WasmTab {
    pub id:       u64,
    pub plugin:   String,
    pub title:    String,
+   pub icon:     Option<IconSpec>,
    pub priority: i32,
 }
 
@@ -559,6 +579,10 @@ pub enum MenuTarget {
    Channel,
    Guild,
    Role,
+   StreamQuality,
+   WatchedStream,
+   Camera,
+   Folder,
 }
 
 #[derive(Clone, Debug)]
@@ -725,6 +749,28 @@ impl Default for ServerBar {
    }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FolderIcon {
+   Never,
+   #[default]
+   Always,
+   SeveralOpen,
+}
+
+#[expect(clippy::struct_excessive_bools, reason = "every rule is its own switch")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderRules {
+   pub second_bar:            bool,
+   pub animate:               bool,
+   pub keep_icons:            bool,
+   pub icon:                  FolderIcon,
+   pub close_on_other_server: bool,
+   pub close_on_home:         bool,
+   pub close_after_pick:      bool,
+   pub one_at_a_time:         bool,
+   pub open_with_server:      bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenPart {
    Servers,
@@ -801,6 +847,8 @@ pub enum Look {
    Layout(Vec<ScreenPiece>),
    Arrangement(Arrangement),
    ServerBar(ServerBar),
+   Folders(FolderRules),
+   CameraPicture(PathBuf),
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },

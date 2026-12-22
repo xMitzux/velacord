@@ -72,6 +72,7 @@ const HOOK_VOICE_SENT: u32 = 9;
 const HOOK_CHANNEL_NAME: u32 = 10;
 const HOOK_AUDIENCE: u32 = 11;
 const HOOK_SERVERS: u32 = 12;
+const HOOK_START: u32 = 13;
 const PAGE_ROOT: u32 = 30;
 
 const RED: u32 = 0xED_4245;
@@ -232,6 +233,23 @@ fn voice_from(json: &Value) -> Option<VoiceNow> {
       stream:  flag("self_stream"),
       video:   flag("self_video"),
    })
+}
+
+fn me() -> Option<u64> {
+   FOOTPRINT
+      .with_borrow(|footprint| footprint.me)
+      .or_else(velacord::plugin::host::current_user)
+}
+
+fn own_voice(json: &Value, me: u64) -> Option<Value> {
+   let mine = |place: &Value| {
+      place
+         .get("voice_states")?
+         .items()
+         .into_iter()
+         .find(|state| state.get("user_id").and_then(|user| user.unsigned()) == Some(me))
+   };
+   mine(json).or_else(|| json.get("guilds")?.items().iter().find_map(mine))
 }
 
 fn learn_voice(json: &Value, sent: bool) {
@@ -673,7 +691,7 @@ struct LeakAudit;
 #[velacord_sdk::plugin(
    grants: [gateway, gateway_send, discord_read],
    description: "Shows exactly what your Discord client is broadcasting about you right now: status, platform (desktop/mobile/web), activities, custom status, voice and streaming state, plus who can see it. A live mirror of your own footprint so you know how visible you are. It only reads. It sends nothing to anyone.",
-   version: "1.1.3",
+   version: "1.1.4",
    author: "Velacord",
 )]
 impl Plugin for LeakAudit {
@@ -688,6 +706,7 @@ impl Plugin for LeakAudit {
       for (hook, event) in [
          (HOOK_READY, GatewayEvent::Ready.name()),
          (HOOK_SESSIONS, "SESSIONS_REPLACE"),
+         (HOOK_START, GatewayEvent::ReadySupplemental.name()),
          (HOOK_VOICE, GatewayEvent::VoiceStateUpdate.name()),
          (HOOK_RELATION_ADD, GatewayEvent::RelationshipAdd.name()),
          (HOOK_RELATION_REMOVE, GatewayEvent::RelationshipRemove.name()),
@@ -769,10 +788,13 @@ impl Plugin for LeakAudit {
                redraw();
             }
          },
+         HOOK_START => {
+            if let Some(voice) = me().and_then(|me| own_voice(&json, me)) {
+               learn_voice(&voice, false);
+            }
+         },
          HOOK_VOICE => {
-            let me = FOOTPRINT
-               .with_borrow(|footprint| footprint.me)
-               .or_else(velacord::plugin::host::current_user);
+            let me = me();
             if me.is_some() && json.get("user_id").and_then(|user| user.unsigned()) == me {
                learn_voice(&json, false);
             }

@@ -205,6 +205,21 @@ impl Guest {
       self.register_action(tag, from_wit(target), action)
    }
 
+   pub(crate) fn add_place_row(
+      &mut self,
+      tag: u32,
+      place: ui::MenuPlace,
+      action: ui::MenuAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      let target = match place {
+         ui::MenuPlace::StreamQuality => MenuTarget::StreamQuality,
+         ui::MenuPlace::WatchedStream => MenuTarget::WatchedStream,
+         ui::MenuPlace::Camera => MenuTarget::Camera,
+         ui::MenuPlace::Folder => MenuTarget::Folder,
+      };
+      self.register_action(tag, target, action)
+   }
+
    pub(crate) fn add_role_row(
       &mut self,
       tag: u32,
@@ -552,7 +567,12 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
    match target {
       MenuTarget::User => Some(ui::MenuTarget::User),
       MenuTarget::Channel => Some(ui::MenuTarget::Channel),
-      MenuTarget::Guild | MenuTarget::Role => Some(ui::MenuTarget::Guild),
+      MenuTarget::Guild
+      | MenuTarget::Role
+      | MenuTarget::StreamQuality
+      | MenuTarget::WatchedStream
+      | MenuTarget::Camera
+      | MenuTarget::Folder => Some(ui::MenuTarget::Guild),
       MenuTarget::Message => None,
    }
 }

@@ -74,6 +74,24 @@ interface appearance {
       search: bool,
    }
 
+   enum folder-icon {
+      never,
+      always,
+      several-open,
+   }
+
+   record folder-rules {
+      second-bar: bool,
+      animate: bool,
+      keep-icons: bool,
+      icon: folder-icon,
+      close-on-other-server: bool,
+      close-on-home: bool,
+      close-after-pick: bool,
+      one-at-a-time: bool,
+      open-with-server: bool,
+   }
+
    enum part {
       servers,
       channels,
@@ -134,6 +152,8 @@ interface appearance {
    set-fonts: func(main: string, mono: string) -> result<look, look-error>;
    arrange: func(arrangement: arrangement) -> result<look, look-error>;
    set-server-bar: func(bar: server-bar) -> result<look, look-error>;
+   set-folders: func(rules: folder-rules) -> result<look, look-error>;
+   set-camera-picture: func(file: string) -> result<look, look-error>;
    set-layout: func(pieces: list<piece>) -> result<look, look-error>;
    edit-layout: async func(pieces: list<piece>) -> result<option<list<piece>>, look-error>;
    export-design: async func(name: string, design: string, pictures: list<string>) -> result<bool, look-error>;
