@@ -69,7 +69,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Copycat Alert | Saves the names of the people it finds on this PC, up to 200 |
 | Custom Commands | Saves the commands you create on this PC |
 | Custom Idle | Others do not see that you are away. Discord also treats you as active, so it may not send push messages to your phone while you are away |
-| Custom Rpc | Everyone who can see your activity sees the text, pictures and buttons you enter |
+| Custom Rpc | Everyone who can see your activity sees the text, pictures and buttons you enter. Saves the start time on this PC, so the time goes on after a restart |
 | Discord Time | Saves which servers and DMs you spend time in on this PC |
 | DM Categories | Saves your categories, with the IDs of the DMs in them, on this PC |
 | DM Stats | Saves names, message counts, reply times and call times for up to 200 people on this PC. Message text is not saved |
@@ -81,15 +81,16 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Fake Activity | Shows others an activity you are not really doing |
 | Fake Deafen | While it is on, others in your voice channel see you as deafened, but you still hear them, and they hear you unless you mute yourself |
 | Fake Live | While it is on, others see you streaming, but they only see your text. The hotkey works in all apps, also in games, and is active right after you install the plugin |
-| Fake Presence | Changes the real status setting of your account while it is on. Switch it off before you disable the plugin, or the status stays |
+| Fake Presence | Changes the real status setting of your account while it is on, and takes your custom status away for that time if it should be hidden. Switch it off before you disable the plugin, or it stays that way |
 | Fake Typing | While it is on, your account keeps sending typing signals to the chats you picked |
 | Fake Nitro | Nitro features are only unlocked in the app, so Discord can still limit them on its side. Emojis and stickers go out as links or image files and sounds as files, sent as messages from your account. For a file, the plugin downloads it from Discord and uploads it to the chat again. Profile extras you save are added to your real bio as invisible characters. Custom avatars and banners load from Imgur, which sees your IP address, so they stay off until you turn them on. Your theme, your camera background, the extras you have seen with the IDs of those people, and the IDs of people whose extras you hid are saved on this PC |
 | Fix Embeds | Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it |
 | Focus Servers | While focus is on, saves the IDs of your servers on this PC so they can come back |
+| Follow User | While you follow someone, it joins voice channels for you, with your microphone on if you aren't muted. It only takes you out of a call if you were in it with that person or alone. It ends when you press Stop following, switch accounts or close Discord. Saves nothing |
 | Friend Anniversaries | Saves the IDs of friends you were already reminded about on this PC |
 | Friend Request Filter | Declines matching friend requests by itself. The last 100 are listed on this PC with name and reason |
 | Game Activity Toggle | Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden |
-| Game Idler | Shows everyone a game you are not playing for as long as the plugin is on |
+| Game Idler | Shows everyone a game you are not playing for as long as the plugin is on. Saves the start time on this PC, so the time goes on after a restart |
 | Game Stats | Saves which games you and your friends play and for how long on this PC, for 30 days |
 | Get Past Voice Blocks | Sends two tiny empty packets to the Discord voice server of each call you join, right before Discord's own. Nothing is saved and nothing goes anywhere else |
 | GIF History | Saves links to the last 120 GIFs you send on this PC |
@@ -133,7 +134,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Reading Marks | Saves up to 300 marks on this PC, each with the sender's name and the first 140 characters of the message |
 | Relationship Notifier | Saves your friends, servers and groups on this PC to notice when one is gone, even after a restart |
 | Reply Edit Watch | Saves the text and sender of up to 300 messages you replied to, for 3 days, on this PC, so it can notice edits |
-| Rpc Rotation | Changes the activity on your profile by itself, using the lines you write |
+| Rpc Rotation | Changes the activity on your profile by itself, using the lines you write. Saves the start time on this PC, so the time goes on after a restart |
 | Rpc Stats | Others can see your message count on your profile. Only the count is saved on this PC |
 | Security Sounds | Saves the kinds of devices your account signed in on, like Windows or Android, on this PC. Nothing is sent anywhere |
 | Server Activity | Saves how many messages people write in your servers on this PC, not the text |

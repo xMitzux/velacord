@@ -33,4 +33,5 @@ interface presence {
 
    show-activity: async func(application: snowflake, activity: activity) -> result<_, presence-error>;
    clear-activity: async func();
+   keep-first: func(on: bool);
 }

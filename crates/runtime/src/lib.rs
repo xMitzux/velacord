@@ -141,6 +141,7 @@ pub use platform::{
    ThemeInfo,
    Tweak,
    UiRefusal,
+   VoiceRefusal,
    WasmAction,
    WasmCommand,
    WasmCompletions,

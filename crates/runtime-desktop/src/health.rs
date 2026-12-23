@@ -158,7 +158,7 @@ mod tests {
 pub fn friendly_name(name: &str) -> String {
    match name {
       "completions" => "command suggestions".to_owned(),
-      "client_commands" => "plugin slash commands".to_owned(),
+      "client_commands" => "some plugin actions".to_owned(),
       "builtin_commands" => "built-in slash commands".to_owned(),
       "message" => "extra message actions".to_owned(),
       "avatar_viewer" => "saving avatars".to_owned(),
@@ -168,6 +168,7 @@ pub fn friendly_name(name: &str) -> String {
       "composer_buttons" => "buttons next to the message box".to_owned(),
       "server_list" => "server list buttons".to_owned(),
       "gif_picker" => "GIF picker extras".to_owned(),
+      "own_buttons" => "buttons on your own activity".to_owned(),
       other => other.replace('_', " "),
    }
 }

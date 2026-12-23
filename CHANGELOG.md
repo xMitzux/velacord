@@ -6,6 +6,10 @@ All notable changes to Velacord. Versions are named after their build date.
 
 ### Works with the new Discord
 - **Discord 2.0.102170** is supported. On Windows, the first start on it takes about 2 seconds instead of 16.
+- **"3 extras not available in this Discord version":** nothing was broken there. The Velacord page also counted small things that never worked on this Discord, like the favorite star on videos. The line now only shows up when something that normally works is off.
+
+### New plugin
+- **Follow User:** right-click someone and click "Follow into voice". When they enter a voice channel you're allowed to join, you join it too, until you click "Stop following". You can follow one person at a time, and a box above your name shows who it is. It only takes you out of a call if you were in it with that person or alone. Windows only, off until you turn it on.
 
 ### Smoother with plugins
 - **Only what you see gets redrawn:** when a plugin changed something small, like the name color or the status icon of one person, Velacord often redrew the whole Discord window, even if that person was nowhere on your screen. Now it redraws only the part that is visible, and only if it looks different.
@@ -26,6 +30,15 @@ All notable changes to Velacord. Versions are named after their build date.
 - With "Keep the small server icons" off, all servers of a folder flashed up for a moment when you closed it. Fixed.
 - With "Slide the second bar" off, the second bar stayed empty for a moment before it disappeared. Fixed.
 - Turning the second bar back on could leave a gap in the server list. Fixed.
+
+### Your own activity
+- **It stays on after a restart:** Custom RPC and Game Idler tried only once, before Discord was ready. After a restart nothing showed up until you turned the plugin off and on. Now every activity a plugin shows comes back by itself, also after you switch accounts.
+- **It stays in front of your games:** Discord shows the game you started last first, so your own activity seemed to be gone while you played. Custom RPC and RPC Rotation now bring it back to the front within a few seconds. The game stays listed behind it. Turn off "Show it before your games" if you want the game first.
+- **The time goes on:** with Custom RPC, RPC Rotation and Game Idler, the time no longer starts at zero after a restart if Discord is back within 15 minutes. Turning the plugin off and on starts it again.
+- **You see your own buttons:** Discord hides the buttons of your activity from you, only others saw them. With Custom RPC you now see them too, on your card and in your profile, and you can click them to check the links. Windows only for now.
+
+### Voice Spy
+- "Show voice history" in the voice panel looks like a button now.
 
 ### Theme Studio
 - **Discord button without the blue square:** under "Server bar" you can now turn off the background of the Discord button, the plus button and the compass button, each one on its own. Only the icon stays.

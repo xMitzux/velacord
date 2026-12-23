@@ -778,6 +778,16 @@ fn ready_sessions(ready: &str) -> Option<Json> {
       .filter(Json::is_array)
 }
 
+#[must_use]
+pub fn own_sessions() -> Option<Json> {
+   let event = crate::gateway::event(SESSIONS_EVENT)?;
+   let doc = lock(&KEPT)
+      .iter()
+      .find(|kept| kept.event == event)
+      .map(|kept| Arc::clone(&kept.doc))?;
+   Some(lock(&doc).parsed.clone())
+}
+
 fn store_ready(json: &str) {
    if let Some(event) = crate::gateway::event(SESSIONS_EVENT)
       && let Some(sessions) = ready_sessions(json)

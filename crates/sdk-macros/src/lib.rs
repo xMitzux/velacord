@@ -31,6 +31,7 @@ enum Grant {
    Audio,
    Navigation,
    Presence,
+   Voice,
 }
 
 impl Grant {
@@ -47,11 +48,12 @@ impl Grant {
          "audio" => Ok(Self::Audio),
          "navigation" => Ok(Self::Navigation),
          "presence" => Ok(Self::Presence),
+         "voice" => Ok(Self::Voice),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send, audio, navigation, presence",
+                native, gateway_send, audio, navigation, presence, voice",
             ))
          },
       }
@@ -70,6 +72,7 @@ impl Grant {
          Self::Audio => "with-audio",
          Self::Navigation => "with-navigation",
          Self::Presence => "with-presence",
+         Self::Voice => "with-voice",
       }
    }
 }
@@ -226,6 +229,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let audio = has(|grant| matches!(grant, Grant::Audio));
    let navigation = has(|grant| matches!(grant, Grant::Navigation));
    let presence = has(|grant| matches!(grant, Grant::Presence));
+   let voice = has(|grant| matches!(grant, Grant::Voice));
 
    let handlers = quote!(exports::velacord::plugin);
    let imports = quote!(velacord::plugin);
@@ -1045,6 +1049,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    }
    if presence {
       errors.push(quote!(#imports::presence::PresenceError));
+   }
+   if voice {
+      errors.push(quote!(#imports::voice::VoiceError));
    }
    errors.push(quote!(#imports::lists::ListError));
    if messages {

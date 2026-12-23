@@ -100,17 +100,33 @@ impl Pipe {
       true
    }
 
-   pub fn waiting(&self) -> bool {
+   fn peek(&self) -> isize {
       let mut byte = 0_u8;
-      let seen = unsafe {
+      unsafe {
          libc::recv(
             self.0.as_raw_fd(),
             (&raw mut byte).cast(),
             1,
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
          )
-      };
-      seen > 0
+      }
+   }
+
+   pub fn waiting(&self) -> bool {
+      self.peek() > 0
+   }
+
+   pub fn alive(&self) -> bool {
+      match self.peek() {
+         0 => false,
+         seen if seen > 0 => true,
+         _ => {
+            matches!(
+               io::Error::last_os_error().kind(),
+               io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+         },
+      }
    }
 }
 

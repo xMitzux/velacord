@@ -19,8 +19,10 @@ use velacord::plugin::{
       clear_activity,
       show_activity,
    },
+   storage,
    ui::toast,
 };
+use velacord_sdk::since;
 
 const SETTLE_MS: u32 = 1500;
 
@@ -28,6 +30,7 @@ const SETTLE_MS: u32 = 1500;
 enum Hook {
    Start,
    Changed,
+   KeepTime,
 }
 
 #[derive(Clone, velacord_sdk::Settings)]
@@ -105,6 +108,15 @@ async fn apply(asked: bool) {
    }
 }
 
+async fn keep_time() {
+   loop {
+      if let Err(err) = storage::set(since::KEY, &since::note(STARTED.get(), now())) {
+         write(Level::Warn, &format!("game-idler: the time was not kept: {}", err.name()));
+      }
+      sleep(since::BEAT_MS).await;
+   }
+}
+
 struct GameIdler;
 
 #[velacord_sdk::plugin(
@@ -113,21 +125,23 @@ struct GameIdler;
    grants: [discord_read, presence],
    description: "Shows any game Discord knows as being played, without starting it",
    warning: "Shows everyone a game you are not playing for as long as the plugin is on",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
 )]
 impl Plugin for GameIdler {
    async fn init() -> Result<(), String> {
-      STARTED.set(now());
+      STARTED.set(since::resume(storage::get(since::KEY).as_deref(), now()));
       defer(Hook::Start.into(), 0);
+      defer(Hook::KeepTime.into(), 0);
       Ok(())
    }
 
    async fn deferred(tag: Hook, id: u64) {
       match tag {
          Hook::Start => apply(false).await,
+         Hook::KeepTime => keep_time().await,
          Hook::Changed => {
             sleep(SETTLE_MS).await;
             if ROUND.get() == id {
@@ -136,6 +150,10 @@ impl Plugin for GameIdler {
             }
          },
       }
+   }
+
+   async fn stopping() {
+      storage::delete(since::KEY);
    }
 
    async fn setting_changed(_key: OptionsKey, _options: Options) {

@@ -18,6 +18,7 @@ mod picker;
 mod place;
 #[cfg(x86_desktop)] mod image_zoom;
 #[cfg(x86_desktop)] mod volume_boost;
+#[cfg(all(windows, x86_desktop))] mod own_buttons;
 #[cfg(x86_desktop)] mod reaction_faces;
 #[cfg(windows)]
 mod call_check;
@@ -155,6 +156,8 @@ mod version_info;
 mod views;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod voice_join;
+#[cfg(all(windows, x86_desktop))]
+mod voice_request;
 #[cfg(windows)]
 mod voice_unblock;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
@@ -505,6 +508,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("image_zoom", || image_zoom::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("volume_boost", || volume_boost::install(&image, &ix, home));
+   #[cfg(all(windows, x86_desktop))]
+   feature("own_buttons", || own_buttons::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
@@ -553,6 +558,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sticker_icons", || sticker_icons::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("voice_request", || voice_request::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
@@ -1650,6 +1657,11 @@ impl Platform for Desktop {
          })
    }
 
+   #[cfg(all(windows, x86_desktop))]
+   fn join_voice(&self, channel: u64) -> Result<(), phoenix_runtime::VoiceRefusal> {
+      voice_request::join(channel)
+   }
+
    fn show_activity(
       &self,
       plugin: &str,
@@ -1661,6 +1673,10 @@ impl Platform for Desktop {
 
    fn clear_activity(&self, plugin: &str) {
       rich_presence::clear(plugin);
+   }
+
+   fn keep_activity_first(&self, plugin: &str, on: bool) {
+      rich_presence::keep_first(plugin, on);
    }
 
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {

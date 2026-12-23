@@ -23,7 +23,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native, audio, navigation, presence"
+       discord-write, http, messages, hooks, native, audio, navigation, presence, voice"
    )]
    Unknown(String),
 }
@@ -42,6 +42,7 @@ pub enum Permission {
    Audio,
    Navigation,
    Presence,
+   Voice,
 }
 
 impl Permission {
@@ -60,6 +61,7 @@ impl Permission {
          Self::Audio => "Sound and speech",
          Self::Navigation => "Navigation",
          Self::Presence => "Rich presence",
+         Self::Voice => "Voice channels",
       }
    }
 
@@ -78,6 +80,7 @@ impl Permission {
          Self::Audio => "plays sounds and reads text aloud",
          Self::Navigation => "opens channels and messages",
          Self::Presence => "shows an activity on your profile",
+         Self::Voice => "joins voice channels as you",
       }
    }
 }
@@ -97,6 +100,7 @@ impl fmt::Display for Permission {
          Self::Audio => "audio",
          Self::Navigation => "navigation",
          Self::Presence => "presence",
+         Self::Voice => "voice",
       })
    }
 }
@@ -118,6 +122,7 @@ impl FromStr for Permission {
          "audio" => Ok(Self::Audio),
          "navigation" => Ok(Self::Navigation),
          "presence" => Ok(Self::Presence),
+         "voice" => Ok(Self::Voice),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }

@@ -72,6 +72,10 @@ world with-presence {
    import presence;
 }
 
+world with-voice {
+   import voice;
+}
+
 world plugin {
    include base;
    include with-rewrite;
@@ -83,6 +87,7 @@ world plugin {
    include with-audio;
    include with-navigation;
    include with-presence;
+   include with-voice;
    export settings-handler;
    export ui-handler;
    export menu-handler;

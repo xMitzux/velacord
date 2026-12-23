@@ -103,6 +103,8 @@ const FRAME_PX: f32 = 16.0;
 const COMPACT_FRAME_PX: f32 = 10.0;
 const CARD_SIDE_PX: f32 = 14.0;
 const BUTTON_RADIUS_PX: f32 = 999.0;
+const WORD_PADDING_PX: f32 = 10.0;
+const WORD_ALPHA: f32 = 0.1;
 const HOVER_ALPHA: f32 = 0.22;
 const TEXT_PX: f32 = 38.0;
 const TITLE_LINE_PX: f32 = 20.0;
@@ -654,6 +656,7 @@ fn progress_bar(
 
 fn button_cell(button: &Button, color: [f32; 4], accent: [f32; 4]) -> Option<RawDiv> {
    let main = matches!(button.label.as_str(), "Play" | "Pause");
+   let written = button.icon.is_none();
    let color = if main { [0.0, 0.0, 1.0, 1.0] } else { color };
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
@@ -663,6 +666,10 @@ fn button_cell(button: &Button, color: [f32; 4], accent: [f32; 4]) -> Option<Raw
       s.lengths(&s.at.corner_radii, gpui_px(BUTTON_RADIUS_PX));
       if main {
          s.solid_background(accent);
+      } else if written {
+         s.length(s.at.padding[1], gpui_px(WORD_PADDING_PX));
+         s.length(s.at.padding[3], gpui_px(WORD_PADDING_PX));
+         s.solid_background([color[0], color[1], color[2], WORD_ALPHA]);
       }
    });
    let hover = if main {

@@ -87,6 +87,8 @@ pub mod menu;
 #[cfg(desktop_locators)]
 pub mod mention_color;
 #[cfg(desktop_locators)]
+pub mod own_buttons;
+#[cfg(desktop_locators)]
 pub mod pending;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
@@ -141,6 +143,8 @@ pub mod video;
 pub mod views;
 #[cfg(desktop_locators)]
 pub mod voice_join;
+#[cfg(desktop_locators)]
+pub mod voice_request;
 #[cfg(desktop_locators)]
 pub mod voice_volume;
 #[cfg(desktop_locators)]
@@ -1939,6 +1943,33 @@ pub const LOCATORS: &[Locator] = &[
          http::http_transport(ix)
             .and_then(|http| http::plugin_requests(ix, &http))
             .map(|found| format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "own activity buttons",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { .. })
+            && ix.image.format == phoenix_hook::image::Format::Pe
+         {
+            own_buttons::own_buttons(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice join request",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("Windows only".to_owned());
+         }
+         let found = voice_request::voice_request(ix)?;
+         hookable(ix, found.session)?;
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

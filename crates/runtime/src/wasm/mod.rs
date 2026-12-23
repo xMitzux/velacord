@@ -21,6 +21,7 @@ pub mod regex;
 pub mod session;
 pub mod system;
 pub mod tabs;
+pub mod voice;
 
 use std::{
    collections::{
@@ -144,7 +145,7 @@ impl Manifest {
    }
 }
 
-const GRANTED: [(&str, Option<Permission>); 29] = [
+const GRANTED: [(&str, Option<Permission>); 30] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -169,6 +170,7 @@ const GRANTED: [(&str, Option<Permission>); 29] = [
    ("audio", Some(Permission::Audio)),
    ("navigation", Some(Permission::Navigation)),
    ("presence", Some(Permission::Presence)),
+   ("voice", Some(Permission::Voice)),
    ("lists", None),
    ("system", None),
    ("composer", Some(Permission::Messages)),

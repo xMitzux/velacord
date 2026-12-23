@@ -336,6 +336,19 @@ pub fn app_on_this_thread() -> Option<*mut c_void> {
    }
 }
 
+#[cfg(all(windows, x86_desktop))]
+pub unsafe fn entity_is_live(app: *mut c_void, id: u64) -> bool {
+   let Some(layout) = LAYOUT.get() else {
+      return false;
+   };
+   let [g0, g1, g2, g3, i0, i1, i2, i3] = id.to_le_bytes();
+   let id = EntityId {
+      generation: u32::from_le_bytes([g0, g1, g2, g3]),
+      idx:        u32::from_le_bytes([i0, i1, i2, i3]),
+   };
+   unsafe { is_live(app, &layout.app.entities, id) }
+}
+
 pub fn register(target: Target, entity: EntityId) {
    if APP.get().is_some() {
       queue().register(target, entity);
@@ -604,6 +617,19 @@ fn drain() {
             wake.retry();
          },
          Borrow::Gone => {},
+      }
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   if crate::voice_request::waiting() {
+      match AppGuard::acquire(layout, app) {
+         Borrow::Ready(app) => {
+            app.update(|app| unsafe { crate::voice_request::run(app) });
+         },
+         Borrow::Busy => {
+            wake.retry();
+         },
+         Borrow::Gone => crate::voice_request::give_up(),
       }
    }
 

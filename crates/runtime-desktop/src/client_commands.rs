@@ -73,9 +73,12 @@ pub enum Error {
    Reply,
 }
 
+const NO_DISPATCHER: &str = "no JSON command dispatcher";
+
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    match crate::located::COMMANDS.get(ix) {
       Ok(found) => install_runner(image, found),
+      Err(err) if err.contains(NO_DISPATCHER) => log::info!("commands: {err}"),
       Err(err) => log::warn!("commands: {err}, plugins fall back to the UI"),
    }
    match crate::located::get("commands::client_new", || commands::client_new(ix)) {

@@ -679,6 +679,7 @@ pub fn make_room(bar: Option<f32>) -> f32 {
    if slide.moving() || before != room {
       server_list::invalidate();
       crate::arrange::redraw_row();
+      crate::user_panel::redraw();
    }
    room
 }

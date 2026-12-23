@@ -131,6 +131,13 @@ pub enum PresenceRefusal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceRefusal {
+   NotOnThisPlatform,
+   NotReady,
+   Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamRefusal {
    Unavailable,
    NoWindow,
@@ -1396,6 +1403,10 @@ pub trait Platform: Sync {
       Err(NavigationRefusal::NotOnThisPlatform)
    }
 
+   fn join_voice(&self, _channel: u64) -> Result<(), VoiceRefusal> {
+      Err(VoiceRefusal::NotOnThisPlatform)
+   }
+
    fn show_activity(
       &self,
       _plugin: &str,
@@ -1406,6 +1417,8 @@ pub trait Platform: Sync {
    }
 
    fn clear_activity(&self, _plugin: &str) {}
+
+   fn keep_activity_first(&self, _plugin: &str, _on: bool) {}
 
    fn plugin_stopped(&self, _plugin: &str) {}
 }

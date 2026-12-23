@@ -1,0 +1,15 @@
+package velacord:plugin@0.1.0;
+
+interface voice {
+   use types.{snowflake};
+
+   enum voice-error {
+      not-on-this-platform,
+      not-ready,
+      too-fast,
+      refused,
+      failed,
+   }
+
+   join: async func(channel: snowflake) -> result<_, voice-error>;
+}

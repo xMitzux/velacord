@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "custom-rpc"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -837,6 +837,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "follow-user"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "font-changer"
 version = "0.3.0"
 dependencies = [
@@ -929,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "game-idler"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2193,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-rotation"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2942,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2951,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "proc-macro2",
  "quote",

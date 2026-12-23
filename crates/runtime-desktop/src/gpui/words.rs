@@ -102,6 +102,7 @@ pub(crate) const fn permission(permission: Permission) -> &'static str {
       Permission::Audio => "Plays sounds and reads text aloud",
       Permission::Navigation => "Opens channels and messages for you",
       Permission::Presence => "Shows an activity on your profile",
+      Permission::Voice => "Joins voice channels for you",
    }
 }
 
@@ -109,7 +110,7 @@ pub(crate) const fn permission(permission: Permission) -> &'static str {
 pub(crate) const fn permission_is_risky(permission: Permission) -> bool {
    matches!(
       permission,
-      Permission::DiscordWrite | Permission::Hooks | Permission::Native
+      Permission::DiscordWrite | Permission::Hooks | Permission::Native | Permission::Voice
    )
 }
 

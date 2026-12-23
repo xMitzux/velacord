@@ -156,4 +156,8 @@ impl Pipe {
    pub fn waiting(&self) -> bool {
       self.available().is_some_and(|waiting| waiting > 0)
    }
+
+   pub fn alive(&self) -> bool {
+      self.available().is_some()
+   }
 }

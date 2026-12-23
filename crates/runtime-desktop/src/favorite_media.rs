@@ -224,7 +224,7 @@ fn install_click(image: &Image<'static>, found: &FavoriteMedia) {
 
 fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
    let Some(video) = &found.video else {
-      log::warn!("favorite video: not located on this build, videos get no star");
+      log::info!("favorite media: videos get no star on this build");
       return;
    };
    let Some(orig) = (unsafe {
@@ -253,7 +253,7 @@ fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
 
 fn install_poster(image: &Image<'static>, found: &FavoriteMedia) {
    let Some(poster) = &found.poster else {
-      log::warn!("favorite poster: not located on this build, posters get no star");
+      log::info!("favorite media: video previews get no star on this build");
       return;
    };
    if let Some(orig) = unsafe {

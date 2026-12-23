@@ -1016,9 +1016,6 @@ impl Image<'static> {
       const CALL: u8 = 0xE8;
       const CALL_LEN: usize = 5;
       const NOP: u8 = 0x90;
-      const STEP: usize = 0x1_0000;
-      const REACH: usize = 0x7000_0000;
-
       let refuse = |message: &str| {
          crate::Error::Attach {
             backend: "call",
@@ -1037,38 +1034,92 @@ impl Image<'static> {
          _ => return Err(refuse("not a call rel32 or through a slot")),
       };
       let next = site + CALL_LEN;
-      let rel_to =
-         |to: usize| i32::try_from(i64::try_from(to).ok()? - i64::try_from(next).ok()?).ok();
 
       let mut code = prefix.to_vec();
       code.extend(absolute_jump(detour));
-      let low = self
-         .segments
-         .iter()
-         .map(|segment| segment.addr)
-         .min()
-         .unwrap_or(site)
-         & !(STEP - 1);
-      let island = (1..REACH / STEP)
-         .filter_map(|k| low.checked_sub(k * STEP))
-         .take_while(|&at| rel_to(at).is_some())
-         .find_map(|at| {
-            let got = alloc_exec(at, code.len())?;
-            if rel_to(got).is_some() {
-               return Some(got);
-            }
-            free_exec(got, code.len());
-            None
-         })
+      let island = self
+         .island(next, code.len())
          .ok_or_else(|| refuse("no memory within reach of the call"))?;
       unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
-      let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
+      let rel = relative(next, island).ok_or_else(|| refuse("the island is out of reach"))?;
       let mut patch = vec![CALL];
       patch.extend(rel.to_le_bytes());
       patch.resize(len, NOP);
       unsafe { self.write_code(site, &patch) }?;
       Ok(target)
    }
+
+   #[cfg(x86_desktop)]
+   fn island(&self, next: usize, len: usize) -> Option<usize> {
+      const STEP: usize = 0x1_0000;
+      const REACH: usize = 0x7000_0000;
+
+      let low = self
+         .segments
+         .iter()
+         .map(|segment| segment.addr)
+         .min()
+         .unwrap_or(next)
+         & !(STEP - 1);
+      (1..REACH / STEP)
+         .filter_map(|k| low.checked_sub(k * STEP))
+         .take_while(|&at| relative(next, at).is_some())
+         .find_map(|at| {
+            let got = alloc_exec(at, len)?;
+            if relative(next, got).is_some() {
+               return Some(got);
+            }
+            free_exec(got, len);
+            None
+         })
+   }
+
+   #[cfg(x86_desktop)]
+   pub unsafe fn hook_branch(
+      &self,
+      site: usize,
+      len: usize,
+      code: &[u8],
+      exits: &[(usize, usize)],
+   ) -> Result<(), crate::Error> {
+      const JUMP: u8 = 0xE9;
+      const JUMP_LEN: usize = 5;
+      const NOP: u8 = 0x90;
+
+      let refuse = |message: &str| {
+         crate::Error::Attach {
+            backend: "branch",
+            target:  site,
+            message: message.to_owned(),
+         }
+      };
+      if len < JUMP_LEN {
+         return Err(refuse("too few bytes for a jump"));
+      }
+      let next = site + JUMP_LEN;
+      let island = self
+         .island(next, code.len())
+         .ok_or_else(|| refuse("no memory within reach of the branch"))?;
+      let mut code = code.to_vec();
+      for &(at, to) in exits {
+         let rel = relative(island + at + 4, to).ok_or_else(|| refuse("an exit is out of reach"))?;
+         code
+            .get_mut(at..at + 4)
+            .ok_or_else(|| refuse("an exit lies outside the code"))?
+            .copy_from_slice(&rel.to_le_bytes());
+      }
+      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
+      let rel = relative(next, island).ok_or_else(|| refuse("the island is out of reach"))?;
+      let mut patch = vec![JUMP];
+      patch.extend(rel.to_le_bytes());
+      patch.resize(len, NOP);
+      unsafe { self.write_code(site, &patch) }
+   }
+}
+
+#[cfg(x86_desktop)]
+fn relative(next: usize, to: usize) -> Option<i32> {
+   i32::try_from(i64::try_from(to).ok()? - i64::try_from(next).ok()?).ok()
 }
 
 #[cfg(any(x86_desktop, arm64_desktop))]

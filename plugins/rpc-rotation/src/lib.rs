@@ -15,12 +15,16 @@ use velacord::plugin::{
       ActivityKind,
       PresenceError,
       clear_activity,
+      keep_first,
       show_activity,
    },
+   storage,
    ui::toast,
 };
+use velacord_sdk::since;
 
 const ROTATE: u32 = 1;
+const KEEP_TIME: u32 = 2;
 const SETTLE_MS: u32 = 1500;
 const MINUTE_MS: u64 = 60_000;
 
@@ -71,8 +75,20 @@ struct Options {
       default = ""
    )]
    large_image: String,
-   #[setting(key = "elapsed", title = "Show time elapsed", default = false)]
+   #[setting(
+      key = "elapsed",
+      title = "Show time elapsed",
+      description = "Keeps counting after a restart if Discord is back within 15 minutes",
+      default = false
+   )]
    elapsed:     bool,
+   #[setting(
+      key = "front",
+      title = "Show it before your games",
+      description = "Discord puts the game you started last in front. This brings your activity back to the front within a few seconds",
+      default = true
+   )]
+   front:       bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +221,7 @@ async fn rotate(round: u64, asked: bool) {
    let mut step = 0_u64;
    let mut last = usize::MAX;
    let mut first = true;
+   keep_first(options.front);
    while ROUND.get() == round {
       let mut index = pick(list.len(), step, options.shuffle);
       if list.len() > 1 && index == last {
@@ -253,6 +270,15 @@ fn restart(asked: bool) {
    defer(ROTATE, round * 2 + u64::from(asked));
 }
 
+async fn keep_time() {
+   loop {
+      if let Err(err) = storage::set(since::KEY, &since::note(STARTED.get(), now())) {
+         write(Level::Warn, &format!("rpc-rotation: the time was not kept: {}", err.name()));
+      }
+      sleep(since::BEAT_MS).await;
+   }
+}
+
 struct RpcRotation;
 
 #[velacord_sdk::plugin(
@@ -260,23 +286,33 @@ struct RpcRotation;
    grants: [presence],
    description: "Rotates your own activity through a list of lines you write, changing every few minutes",
    warning: "Changes the activity on your profile by itself, using the lines you write",
-   version: "1.0.1",
+   min_velacord: "2026.12.23.1200",
+   version: "1.0.2",
    author: "Velacord",
    platform: "desktop",
    enabled: false,
 )]
 impl Plugin for RpcRotation {
    async fn init() -> Result<(), String> {
-      STARTED.set(now());
+      STARTED.set(since::resume(storage::get(since::KEY).as_deref(), now()));
       restart(false);
+      defer(KEEP_TIME, 0);
       Ok(())
    }
 
    async fn deferred(tag: u32, id: u64) {
+      if tag == KEEP_TIME {
+         keep_time().await;
+         return;
+      }
       if tag != ROTATE {
          return;
       }
       rotate(id / 2, id % 2 == 1).await;
+   }
+
+   async fn stopping() {
+      storage::delete(since::KEY);
    }
 
    async fn setting_changed(_key: OptionsKey, _options: Options) {

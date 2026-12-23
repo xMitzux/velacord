@@ -454,7 +454,7 @@ fn install_composer(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) 
       },
    };
    let Some(user) = found.user else {
-      log::warn!("mention colors: composer: this Discord build has no separate user mention");
+      log::info!("mention colors: a mention keeps its normal color while it is typed");
       return;
    };
    let Some(pair) = (unsafe {

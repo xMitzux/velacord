@@ -113,6 +113,7 @@ members  = [
   "fix-file-extensions",
   "fix-images-quality",
   "focus-servers",
+  "follow-user",
   "font-changer",
   "forward-guard",
   "forward-origin",

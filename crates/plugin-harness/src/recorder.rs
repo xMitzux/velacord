@@ -41,6 +41,7 @@ use phoenix_runtime::{
    ThemeInfo,
    Tweak,
    UiRefusal,
+   VoiceRefusal,
    WasmAction,
    WasmCommand,
    WasmCompletions,
@@ -755,6 +756,13 @@ impl Platform for Recorder {
          return Err(UiRefusal::NotOnThisPlatform);
       }
       self.set("voice joins".to_owned(), on);
+      Ok(())
+   }
+
+   fn join_voice(&self, channel: u64) -> Result<(), VoiceRefusal> {
+      if !self.asked("join_voice", format!("join_voice {channel}")) {
+         return Err(VoiceRefusal::NotOnThisPlatform);
+      }
       Ok(())
    }
 

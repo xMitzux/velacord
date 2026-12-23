@@ -484,7 +484,15 @@ pub fn activity_json(activity: Activity) -> Json {
    Json::Object(out)
 }
 
-impl presence::Host for Guest {}
+impl presence::Host for Guest {
+   fn keep_first(&mut self, on: bool) {
+      if allowed(&self.plugin, Permission::Presence)
+         && let Some(platform) = crate::platform()
+      {
+         platform.keep_activity_first(&self.plugin.name, on);
+      }
+   }
+}
 
 impl<T: Send> presence::HostWithStore<T> for HasSelf<Guest> {
    async fn show_activity(
