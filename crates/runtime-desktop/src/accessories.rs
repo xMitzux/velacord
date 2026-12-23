@@ -206,6 +206,7 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
 
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
+   Old(Vec<RenderedAccessory>),
    Pending(Vec<RenderedAccessory>),
    Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
@@ -214,9 +215,23 @@ enum CacheEntry {
 impl CacheEntry {
    fn shown(&self) -> &[RenderedAccessory] {
       match self {
-         Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+         Self::Old(items) | Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
       }
    }
+   fn into_shown(self) -> Vec<RenderedAccessory> {
+      match self {
+         Self::Old(items) | Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+      }
+   }
+}
+
+fn ask_old_again(map: &mut BoundedCache<CacheEntry>, message_id: u64) -> bool {
+   let Some(CacheEntry::Old(shown)) = map.get(message_id) else {
+      return false;
+   };
+   let shown = shown.clone();
+   map.insert(message_id, CacheEntry::Pending(shown));
+   true
 }
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
@@ -290,12 +305,14 @@ fn wasm_active() -> bool {
 }
 
 pub fn redecorate(message_id: Option<u64>) {
-   let (Some(id), true) = (message_id, active()) else {
+   let active = active();
+   let (Some(id), true) = (message_id, active) else {
       if let Ok(mut map) = CACHE.write() {
          match message_id {
             Some(id) => {
                let _ = map.remove(id);
             },
+            None if active => map.change(|entry| CacheEntry::Old(entry.into_shown())),
             None => map.clear(),
          }
       }
@@ -311,8 +328,6 @@ pub fn redecorate(message_id: Option<u64>) {
    });
    if queued {
       let _ = ensure_worker().send(id);
-   } else {
-      redraw();
    }
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
@@ -391,7 +406,7 @@ pub fn add_resolved(
          Some(CacheEntry::Ready(items)) => (items.clone(), false),
          Some(CacheEntry::Partial(items)) => (items.clone(), true),
          Some(CacheEntry::Pending(_)) => (sync, wasm_after),
-         None => return false,
+         Some(CacheEntry::Old(_)) | None => return false,
       };
       items.push(item);
       map.replace_at(message_id, revision, settled(items, partial))
@@ -433,7 +448,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                      let partial = match map.get(mid)? {
                         CacheEntry::Pending(_) => false,
                         CacheEntry::Partial(_) => true,
-                        CacheEntry::Ready(_) => return None,
+                        CacheEntry::Old(_) | CacheEntry::Ready(_) => return None,
                      };
                      Some((map.revision(mid)?, partial))
                   }) else {
@@ -478,7 +493,14 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
          .collect::<Vec<_>>();
       (!items.is_empty()).then_some(items)
    };
-   if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
+   let (known, old) = CACHE.read().map_or((false, false), |map| {
+      let entry = map.get(message_id);
+      (entry.is_some(), matches!(entry, Some(CacheEntry::Old(_))))
+   });
+   if old && CACHE.write().is_ok_and(|mut map| ask_old_again(&mut map, message_id)) {
+      let _ = ensure_worker().send(message_id);
+   }
+   if known {
       return cached();
    }
    let revision = CACHE.write().ok().and_then(|mut map| {
@@ -523,12 +545,9 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
-   match CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)) {
-      Some(CacheEntry::Ready(items) | CacheEntry::Partial(items)) => {
-         items.iter().filter(|item| item.header).cloned().collect()
-      },
-      _ => Vec::new(),
-   }
+   CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)).map_or_default(|entry| {
+      entry.shown().iter().filter(|item| item.header).cloned().collect()
+   })
 }
 
 pub fn cached_tint(message_id: u64) -> Option<u32> {
@@ -682,6 +701,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    let _ = ORIG_RENDER_ROW.set(orig);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::watch(crate::redraw::Target::Messages);
    log::info!(
       "desktop accessories: hooked MessageRow render @ {render_row:#x} (msg_id +{:#x})",
       row.id

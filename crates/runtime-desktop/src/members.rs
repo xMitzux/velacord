@@ -1,8 +1,11 @@
 use std::{
+   collections::HashSet,
    ffi::c_void,
    sync::{
       LazyLock,
+      Mutex,
       OnceLock,
+      PoisonError,
       RwLock,
       atomic::{
          AtomicBool,
@@ -11,6 +14,7 @@ use std::{
       },
       mpsc,
    },
+   time::Instant,
 };
 
 use phoenix_hook::image::Image;
@@ -46,6 +50,7 @@ use crate::{
    },
    cache::{
       BoundedCache,
+      Drawn,
       batch,
    },
    gpui,
@@ -140,6 +145,8 @@ pub struct Decorations {
    stale:  LazyLock<RwLock<BoundedCache<Vec<RenderedAccessory>>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
    slow:   AtomicBool,
+   drawn:  LazyLock<Mutex<Drawn>>,
+   redraw: AtomicBool,
 }
 
 static MEMBER_VIEW: AtomicBool = AtomicBool::new(false);
@@ -147,6 +154,12 @@ static MEMBER_VIEW: AtomicBool = AtomicBool::new(false);
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
+
+fn in_order(items: impl Iterator<Item = RenderedAccessory>) -> Vec<RenderedAccessory> {
+   let mut items = items.collect::<Vec<_>>();
+   items.sort_by_key(|item| item.priority);
+   items
+}
 
 impl Decorations {
    const fn new(place: Place) -> Self {
@@ -157,6 +170,8 @@ impl Decorations {
          stale: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
          slow: AtomicBool::new(false),
+         drawn: LazyLock::new(Mutex::default),
+         redraw: AtomicBool::new(false),
       }
    }
 
@@ -173,12 +188,17 @@ impl Decorations {
    }
 
    pub fn redecorate(&'static self, id: Option<u64>) {
+      let active = self.active();
+      if active && id.is_some_and(|id| self.cache.read().is_ok_and(|map| !map.contains_key(id))) {
+         return;
+      }
+      let one_waits = active && id.is_some();
       #[cfg(x86_desktop)]
-      if self.place == Place::Members {
+      if self.place == Place::Members && !one_waits {
          rows_cache::mark(id);
       }
-      let active = self.active();
       let mut queued = Vec::new();
+      let on_screen = (active && id.is_none()).then(|| self.on_screen());
       if let Ok(mut map) = self.cache.write() {
          let users = match id {
             Some(id) => vec![id],
@@ -191,6 +211,9 @@ impl Decorations {
             {
                stale.insert(user, items.clone());
             }
+            if on_screen.as_ref().is_some_and(|shown| !shown.contains(&user)) {
+               continue;
+            }
             if active {
                map.insert(user, CacheEntry::Pending);
                queued.push(user);
@@ -198,11 +221,13 @@ impl Decorations {
                let _ = map.remove(user);
             }
          }
+         if let Some(shown) = &on_screen {
+            map.keep(shown);
+         }
       }
-      #[cfg(x86_desktop)]
-      if self.place == Place::Members && queued.len() > 1 {
-         let shown = rows_cache::shown();
-         queued.sort_by_key(|uid| !shown.contains(uid));
+      let answers_first = on_screen.is_some() && !queued.is_empty();
+      if answers_first {
+         self.redraw.store(true, Ordering::Release);
       }
       if !queued.is_empty() {
          let worker = self.ensure_worker();
@@ -210,7 +235,19 @@ impl Decorations {
             let _ = worker.send(user);
          }
       }
-      self.place.redraw();
+      if !one_waits && !answers_first {
+         self.place.redraw();
+      }
+   }
+
+   fn on_screen(&self) -> HashSet<u64> {
+      #[allow(unused_mut)]
+      let mut shown = self.drawn.lock().unwrap_or_else(PoisonError::into_inner).lately(Instant::now());
+      #[cfg(x86_desktop)]
+      if self.place == Place::Members {
+         shown.extend(rows_cache::shown());
+      }
+      shown
    }
 
    pub fn set_active_count(&'static self, count: usize) {
@@ -218,6 +255,10 @@ impl Decorations {
       if count > 0 {
          self.ensure_worker();
       }
+   }
+
+   fn is_ready(&self, user_id: u64) -> bool {
+      self.cache.read().is_ok_and(|map| matches!(map.get(user_id), Some(CacheEntry::Ready(_))))
    }
 
    fn stale_items(&self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
@@ -273,21 +314,21 @@ impl Decorations {
             .spawn(move || {
                let mut tries = std::collections::HashMap::<u64, u8>::new();
                while let Ok(id) = rx.recv() {
-                  let mut any_drawn = false;
                   let mut retry = Vec::new();
                   let mut uids = batch(id, &rx);
+                  let mut any_drawn = self.redraw.swap(false, Ordering::AcqRel);
                   #[cfg(x86_desktop)]
                   if self.place == Place::Members && uids.len() > 1 {
                      let shown = rows_cache::shown();
                      uids.sort_by_key(|uid| !shown.contains(uid));
                   }
-                  let mut last_redraw = std::time::Instant::now();
+                  let mut last_redraw = Instant::now();
                   let mut longest = 0u8;
                   for uid in uids {
                      if any_drawn && last_redraw.elapsed() >= REDRAW_EVERY {
                         self.place.redraw();
                         any_drawn = false;
-                        last_redraw = std::time::Instant::now();
+                        last_redraw = Instant::now();
                      }
                      if !self.active() {
                         break;
@@ -346,20 +387,23 @@ impl Decorations {
                         }
                      }
                      tries.remove(&uid);
-                     let drawn = !items.is_empty();
-                     let published = self.cache.write().is_ok_and(|mut map| {
-                        let mut items = match map.get(uid) {
-                           Some(CacheEntry::Partial(js)) => {
-                              js.iter().cloned().chain(items).collect()
-                           },
-                           _ => items,
+                     let stale = self.stale_items(uid).unwrap_or_default();
+                     let changed = self.cache.write().is_ok_and(|mut map| {
+                        let partial = match map.get(uid) {
+                           Some(CacheEntry::Partial(js)) => js.clone(),
+                           _ => Vec::new(),
                         };
-                        items.sort_by_key(|a| a.priority);
-                        map.replace_at(uid, revision, CacheEntry::Ready(items))
-                           .is_some()
+                        let shown = if partial.is_empty() { stale } else { partial.clone() };
+                        let items = in_order(partial.into_iter().chain(items));
+                        let changed = items != shown;
+                        map.replace_at(uid, revision, CacheEntry::Ready(items)).is_some() && changed
                      });
-                     let cleared = self.stale.write().is_ok_and(|mut stale| stale.remove(uid).is_some());
-                     if cleared || (published && drawn) {
+                     if self.is_ready(uid)
+                        && let Ok(mut stale) = self.stale.write()
+                     {
+                        stale.remove(uid);
+                     }
+                     if changed {
                         any_drawn = true;
                         #[cfg(x86_desktop)]
                         if self.place == Place::Members {
@@ -387,6 +431,7 @@ impl Decorations {
    }
 
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
+      self.drawn.lock().unwrap_or_else(PoisonError::into_inner).note(user_id, Instant::now());
       if let Ok(map) = self.cache.read()
          && let Some(entry) = map.get(user_id)
       {
@@ -538,6 +583,7 @@ fn install_member_capture(
       Ok(hook) => {
          let _ = slot.set(hook);
          MEMBER_VIEW.store(true, Ordering::Relaxed);
+         redraw::watch(Target::Members);
       },
       Err(err) => log::warn!("desktop members: member view capture failed: {err}"),
    }
@@ -594,6 +640,7 @@ fn install_dm(
    #[cfg(x86_desktop)]
    if let Some(window) = window {
       let _ = DM_WINDOW.set(window);
+      redraw::watch(Target::Dms);
    }
    #[cfg(not(x86_desktop))]
    let _ = window;

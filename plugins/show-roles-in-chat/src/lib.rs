@@ -16,7 +16,6 @@ use velacord::plugin::{
    host::{
       current_user,
       defer,
-      sleep,
    },
    json::Value,
    log::{
@@ -33,6 +32,7 @@ use velacord::plugin::{
       Rendered,
       current_place,
       decorate,
+      place_moved,
    },
 };
 use velacord_sdk::{
@@ -229,11 +229,12 @@ fn pick(facts: &Facts, settings: &Cached) -> Option<Piece> {
 struct ShowRolesInChat;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    grants: [gateway],
    settings: Options,
    tags: Hook,
    description: "Shows each person's highest role next to their name in server chats",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
@@ -323,7 +324,7 @@ impl Plugin for ShowRolesInChat {
                if moved {
                   invalidate(None);
                }
-               sleep(WATCH_MS).await;
+               place_moved(WATCH_MS).await;
             }
          },
          _ => {},

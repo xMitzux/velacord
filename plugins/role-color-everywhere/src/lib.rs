@@ -33,6 +33,7 @@ use velacord::plugin::{
       Rendered,
       current_place,
       decorate,
+      place_moved,
    },
 };
 use velacord_sdk::{
@@ -337,11 +338,12 @@ fn listed_members(json: &Value) -> Vec<Value> {
 struct RoleColorEverywhere;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    grants: [gateway],
    settings: Options,
    tags: Hook,
    description: "Shows role colors for people in voice channels, on mentions in chat and on role headers in the member list (Windows and Linux)",
-   version: "1.0.5",
+   version: "1.0.6",
    author: "Velacord",
    enabled: false,
 )]
@@ -471,7 +473,7 @@ impl Plugin for RoleColorEverywhere {
                if moved {
                   invalidate(None);
                }
-               sleep(WATCH_MS).await;
+               place_moved(WATCH_MS).await;
             }
          },
          _ => {},

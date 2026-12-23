@@ -135,7 +135,6 @@ pub mod buttons {
    };
 
    use crate::{
-      accessories,
       gpui,
       gpui::{
          BtnSize,
@@ -166,6 +165,7 @@ pub mod buttons {
       imports,
    };
 
+   #[derive(PartialEq, Eq)]
    pub struct Button {
       pub id:    u64,
       pub label: String,
@@ -197,13 +197,14 @@ pub mod buttons {
    pub fn set(place: Place, button: Button) {
       let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
       match buttons.iter_mut().find(|known| known.id == button.id) {
+         Some(known) if *known == button => return,
          Some(known) => *known = button,
          None => buttons.push(button),
       }
       drop(buttons);
       match place {
          Place::Composer => invalidate_composers(),
-         Place::Account => accessories::invalidate_discord_windows(),
+         Place::Account => crate::user_panel::redraw(),
       }
    }
 
@@ -223,8 +224,9 @@ pub mod buttons {
          buttons.len() != before
       });
       if account_changed {
-         accessories::invalidate_discord_windows();
-      } else if composer_changed {
+         crate::user_panel::redraw();
+      }
+      if composer_changed {
          invalidate_composers();
       }
    }
@@ -233,7 +235,7 @@ pub mod buttons {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       crate::redraw::invalidate_composers_or_fallback();
       #[cfg(not(any(x86_desktop, target_os = "macos")))]
-      accessories::invalidate_discord_windows();
+      crate::accessories::invalidate_discord_windows();
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {

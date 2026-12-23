@@ -672,6 +672,8 @@ fn hook_unselect(
       return false;
    };
    let _ = ORIG_SIDEBAR.set(orig);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::watch(crate::redraw::Target::Settings);
    true
 }
 
@@ -946,6 +948,7 @@ fn open() {
    PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
+   crate::accessories::invalidate_discord_windows();
 }
 
 pub fn refresh() {

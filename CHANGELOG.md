@@ -2,6 +2,40 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 35
+
+### Works with the new Discord
+- **Discord 2.0.102170** is supported. On Windows, the first start on it takes about 2 seconds instead of 16.
+
+### Smoother with plugins
+- **Only what you see gets redrawn:** when a plugin changed something small, like the name color or the status icon of one person, Velacord often redrew the whole Discord window, even if that person was nowhere on your screen. Now it redraws only the part that is visible, and only if it looks different.
+- Plugin buttons that didn't change no longer cause a redraw.
+- **Before and now**, measured on one Windows PC with 53 plugins on:
+  - Opening another server: 1.2 seconds of CPU time in Update 34, 0.27 now. Discord without Velacord needs 0.18.
+  - The first 5 seconds after the start: Velacord asked for 702 redraws of the whole window, now it's 6.
+  - Clicking a folder with Better Folders: 6 to 9 short stutters per click, now none.
+  - Scrolling and typing are the same as before.
+
+### Opening another server
+- **Roles, tags and role colors are there right away:** Show Roles In Chat, Role Color Everywhere, Mention Avatars, More User Tags and Stranger Info checked only every half second which server is open. The role next to a name showed up late and pushed the line around. Now they know at once.
+- The same goes for the marks from New Member Marks and Quiet Channels, which took up to two seconds, and the button of Auto Delete Sent.
+- Velacord asks plugins again only about the people on your screen, not about everyone you have seen since you started Discord.
+
+### Better Folders
+- **Folders open and close smoothly:** before, every click on a folder redrew the whole window five or six times in a row, and that stuttered. Folders now fold open and shut inside the second bar.
+- With "Keep the small server icons" off, all servers of a folder flashed up for a moment when you closed it. Fixed.
+- With "Slide the second bar" off, the second bar stayed empty for a moment before it disappeared. Fixed.
+- Turning the second bar back on could leave a gap in the server list. Fixed.
+
+### Theme Studio
+- **Discord button without the blue square:** under "Server bar" you can now turn off the background of the Discord button, the plus button and the compass button, each one on its own. Only the icon stays.
+- **No more dark bands in a call:** with "Calls" set to see-through, black stripes stayed at the top and bottom of the call. They now follow the color and the "Solid" slider of "Calls".
+- With the search field in the server bar turned on, "Find or start a conversation" showed up twice next to your direct messages. The one in the server bar now only shows where Discord's own is missing, and your servers use the free space.
+- **Server bar at the top or bottom:** open folders stuck to each other, and the folder icon took up more room than a server. Now everything has the same distance, with a small gap between two open folders.
+- The soundboard stays solid in a small window too and keeps its round corners.
+- The tile of an activity in a call keeps its own black.
+- If you colored only the chat or only the server list, a gray rest stayed next to the message box and at the bottom of the server list. Fixed.
+
 ## Beta, Update 34
 
 ### New plugin

@@ -16,7 +16,6 @@ use velacord::plugin::{
    host::{
       defer,
       now,
-      sleep,
    },
    lists::{
       Mark,
@@ -34,7 +33,10 @@ use velacord::plugin::{
       Cell,
       sql,
    },
-   ui::current_place,
+   ui::{
+      current_place,
+      place_moved,
+   },
 };
 use velacord_sdk::Event;
 
@@ -224,12 +226,13 @@ fn woke_up(payload: &Payload) {
 struct QuietChannels;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    platform: "desktop",
    grants: [gateway],
    settings: Options,
    tags: Hook,
    description: "Shows how long it has been quiet next to channels in the open server where nobody wrote for a while",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -272,7 +275,7 @@ impl Plugin for QuietChannels {
       }
       while ROUND.get() == id {
          look().await;
-         sleep(LOOK_EVERY_MS).await;
+         place_moved(LOOK_EVERY_MS).await;
       }
    }
 

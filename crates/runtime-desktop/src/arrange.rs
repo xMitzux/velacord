@@ -96,7 +96,10 @@ const TILE_PX: f32 = 72.0;
 const AROUND_FOLDER: f32 = 8.0;
 const ALIGN_CENTER: u8 = 4;
 const FOLDER_PX: f32 = 48.0;
+const ICON_NAME: usize = 0xc0;
+const ICON_TILE: usize = 0x150;
 const ICON_SHAPE: usize = 0x1a4;
+const BUTTON_ICONS: [&[u8]; 3] = [b"icons/Clyde.svg", b"icons/CirclePlus.svg", b"icons/Compass.svg"];
 const SQUARE: u8 = 0;
 const CIRCLE: u8 = 1;
 const RAIL_SHAPE: [u8; 4] = [16, 20, 4, 0];
@@ -710,15 +713,21 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
       }
    }
    if folder && flat() {
-      for style in seen
+      let icon = (ICON_PX * icons()).round();
+      let mut icon_done = false;
+      for (part, style) in seen
          .iter()
          .filter(|seen| matches!(seen.part, Part::Folder | Part::List))
-         .filter_map(|seen| Style::over(seen.style))
+         .filter_map(|seen| Some((seen.part, Style::over(seen.style)?)))
       {
          let [wide, tall] = style.at.size.map(|side| px_of(style.read_length(side)));
-         if style.read(style.at.flex_direction) == COLUMN {
+         let column = style.read(style.at.flex_direction) == COLUMN;
+         if part == Part::Folder && !icon_done && !column && tall.is_none() && wide.is_some() {
+            style.length(style.at.max_size[0], gpui_px(icon + spacing()));
+            icon_done = true;
+         }
+         if column {
             style.set(style.at.flex_direction, IN_ROW);
-            let icon = (ICON_PX * icons()).round();
             if wide.is_some() {
                style.lengths(&style.at.gap, gpui_px(0.0));
                style.length(style.at.min_size[1], gpui_px(icon + AROUND_FOLDER));
@@ -777,8 +786,34 @@ type BuildFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 
 static ICON_BUILD: OnceLock<(BuildFn, usize)> = OnceLock::new();
 
+fn is_button(name: [u8; 24]) -> Option<usize> {
+   let [length, name @ ..] = &name;
+   let name = name.get(..usize::from(*length))?;
+   BUTTON_ICONS.iter().position(|known| *known == name)
+}
+
+fn clear_tile(tile: &mut [f32; 9]) {
+   let [some, colors @ ..] = tile;
+   if some.to_bits() == 1 && colors.iter().all(|part| (0.0..=1.0).contains(part)) {
+      colors[3] = 0.0;
+      colors[7] = 0.0;
+   }
+}
+
 unsafe extern "C" fn icon_detour(out: *mut u8, icon: *mut u8) -> *mut u8 {
-   let (build, _) = *ICON_BUILD.wait();
+   let (build, size) = *ICON_BUILD.wait();
+   let bare = crate::mana_theme::bare_buttons();
+   if bare.contains(&true) && size >= ICON_SHAPE + size_of::<[u8; 9]>() {
+      unsafe {
+         let shape = icon.add(ICON_SHAPE).cast::<[u8; 9]>().read();
+         if shape[4..8] == RAIL_SHAPE && is_button(icon.add(ICON_NAME).cast::<[u8; 24]>().read()).is_some_and(|at| bare[at]) {
+            let at = icon.add(ICON_TILE).cast::<[f32; 9]>();
+            let mut tile = at.read_unaligned();
+            clear_tile(&mut tile);
+            at.write_unaligned(tile);
+         }
+      }
+   }
    let round = ROUND.load(Ordering::Acquire);
    if scaled() || round {
       let shape = unsafe { icon.add(ICON_SHAPE).cast::<[u8; 9]>().read() };
@@ -2089,4 +2124,39 @@ unsafe fn slots(node: *mut u8, found: &BodyLayout) -> Option<(*mut u8, usize)> {
       (unsafe { inner.add(found.children) }, room)
    };
    (!start.is_null() && count <= MOST_CHILDREN).then_some((start, count))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn named(name: &str) -> [u8; 24] {
+      let mut held = [0; 24];
+      held[0] = name.len() as u8;
+      held[1..=name.len()].copy_from_slice(name.as_bytes());
+      held
+   }
+
+   #[test]
+   fn only_the_three_buttons_are_known() {
+      assert_eq!(is_button(named("icons/Clyde.svg")), Some(0));
+      assert_eq!(is_button(named("icons/CirclePlus.svg")), Some(1));
+      assert_eq!(is_button(named("icons/Compass.svg")), Some(2));
+      assert_eq!(is_button(named("icons/Folder.svg")), None);
+      assert_eq!(is_button([0; 24]), None);
+      assert_eq!(is_button([0xFF; 24]), None);
+   }
+
+   #[test]
+   fn both_colors_of_a_tile_become_clear() {
+      let some = f32::from_bits(1);
+      let mut tile = [some, 0.6, 0.1, 0.6, 0.2, 0.6, 0.9, 0.6, 1.0];
+      clear_tile(&mut tile);
+      assert_eq!(tile[1..], [0.6, 0.1, 0.6, 0.0, 0.6, 0.9, 0.6, 0.0]);
+      for odd in [[0.0; 9], [some, 0.6, 0.1, 0.6, 7.0, 0.6, 0.9, 0.6, 1.0]] {
+         let mut same = odd;
+         clear_tile(&mut same);
+         assert_eq!(same, odd);
+      }
+   }
 }

@@ -237,6 +237,25 @@ impl Place {
    }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+   Discord,
+   Plus,
+   Compass,
+}
+
+impl Button {
+   pub const ALL: [Self; 3] = [Self::Discord, Self::Plus, Self::Compass];
+
+   const fn token(self) -> &'static str {
+      match self {
+         Self::Discord => "velacord-discord-button",
+         Self::Plus => "velacord-plus-button",
+         Self::Compass => "velacord-compass-button",
+      }
+   }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Servers {
    pub place:    Place,
@@ -245,6 +264,7 @@ pub struct Servers {
    pub round:    bool,
    pub centered: bool,
    pub search:   bool,
+   bare:         [bool; Button::ALL.len()],
 }
 
 impl Servers {
@@ -255,6 +275,7 @@ impl Servers {
       round:    false,
       centered: false,
       search:   false,
+      bare:     [false; Button::ALL.len()],
    };
    const WIDE: Self = Self {
       place:    Place::Bottom,
@@ -263,6 +284,7 @@ impl Servers {
       round:    true,
       centered: false,
       search:   true,
+      bare:     [false; Button::ALL.len()],
    };
 
    pub fn set_icons(&mut self, icons: f32) {
@@ -277,6 +299,14 @@ impl Servers {
       }
    }
 
+   pub const fn is_bare(&self, button: Button) -> bool {
+      self.bare[button as usize]
+   }
+
+   pub const fn set_bare(&mut self, button: Button, bare: bool) {
+      self.bare[button as usize] = bare;
+   }
+
    fn code(self) -> String {
       let same = Self {
          place: self.place,
@@ -285,13 +315,21 @@ impl Servers {
       if self == same {
          return String::new();
       }
+      let bare = Button::ALL
+         .into_iter()
+         .filter(|button| self.is_bare(*button))
+         .fold(0, |bare, button| bare | 1_u8 << button as u8);
       format!(
          ".{:.0}.{:.0}.{}{}{}",
          self.icons,
          self.spacing,
          u8::from(self.round),
          u8::from(self.centered),
-         if self.search { "1" } else { "" }
+         match (self.search, bare) {
+            (false, 0) => String::new(),
+            (true, 0) => "1".to_owned(),
+            (search, bare) => format!("{}{bare}", u8::from(search)),
+         }
       )
    }
 
@@ -307,9 +345,17 @@ impl Servers {
       let icons = number(ICONS_LEAST, ICONS_MOST)?;
       let spacing = number(0.0, SPACING_MOST)?;
       let switches = parts.next()?;
-      let (switches, search) = match switches.strip_suffix('1').filter(|rest| rest.len() == 2) {
-         Some(rest) => (rest, true),
-         None => (switches, false),
+      let (switches, more) = switches.split_at_checked(2)?;
+      let (search, bare) = match more {
+         "" => (false, 0),
+         "1" => (true, 0),
+         more => {
+            let bare = more.strip_prefix(['0', '1'])?.parse::<u8>().ok()?;
+            if more.len() != 2 || !(1..1 << Button::ALL.len()).contains(&bare) {
+               return None;
+            }
+            (more.starts_with('1'), bare)
+         },
       };
       let (round, centered) = match switches {
          "00" => (false, false),
@@ -325,6 +371,7 @@ impl Servers {
          round,
          centered,
          search,
+         bare: Button::ALL.map(|button| bare & 1 << button as u8 != 0),
       })
    }
 }
@@ -932,7 +979,7 @@ impl Design {
 
    pub fn css(&self) -> Option<String> {
       let usual = (self.round - ROUND_USUAL).abs() < 0.5;
-      if usual && !self.own.contains(&true) {
+      if usual && !self.own.contains(&true) && !self.servers.bare.contains(&true) {
          return None;
       }
       let text = self.color(Area::Text);
@@ -994,6 +1041,9 @@ impl Design {
       });
       if !self.is_own(Area::Frame) {
          css.push_str(&format!(" --{OVER_GRADIENT}: #000000;"));
+      }
+      for button in Button::ALL.into_iter().filter(|button| self.servers.is_bare(*button)) {
+         css.push_str(&format!(" --{}: #00000000;", button.token()));
       }
       let mut add = |area: Area, name: &str, color: String| {
          if self.is_own(area) {
@@ -1259,6 +1309,7 @@ mod tests {
          round:    true,
          centered: true,
          search:   true,
+         bare:     [true, false, true],
       };
       design.members_left = true;
       design.panel_on_top = true;
@@ -1271,6 +1322,33 @@ mod tests {
       assert_eq!(Design::from_code(&design.code_with_background()), Some(design.clone()));
       let shared = Design::from_code(&design.code());
       assert_eq!(shared.and_then(|shared| shared.background), None);
+   }
+
+   #[test]
+   fn every_button_has_its_own_background() {
+      assert_eq!(Design::stock().css(), None);
+      for choice in 1..8_u8 {
+         for search in [false, true] {
+            let mut design = Design::stock();
+            design.servers.search = search;
+            for button in Button::ALL {
+               design.servers.set_bare(button, choice & 1 << button as u8 != 0);
+            }
+            let css = design.css().unwrap_or_default();
+            for button in Button::ALL {
+               assert_eq!(css.contains(&format!("--{}: #00000000;", button.token())), design.servers.is_bare(button), "{css}");
+            }
+            assert_eq!(Design::from_code(&design.code()), Some(design));
+         }
+      }
+   }
+
+   #[test]
+   fn codes_from_before_the_buttons_still_work() {
+      let before = |switches: &str| Servers::from_code(Place::Left, &format!(".100.10.{switches}"));
+      assert_eq!(before("00"), Some(Servers::USUAL));
+      assert_eq!(before("001"), Some(Servers { search: true, ..Servers::USUAL }));
+      assert_eq!(before("0"), None);
    }
 
    fn moved() -> Design {
@@ -1382,7 +1460,7 @@ mod tests {
 
    type Change = (&'static str, fn(&mut Design));
 
-   const CHANGES: [Change; 22] = [
+   const CHANGES: [Change; 25] = [
       ("color", |design| design.set_color(Area::Chat, 0x10_2030)),
       ("accent", |design| design.set_color(Area::Accent, 0xE1_1D2E)),
       ("solid", |design| design.set_solid(Area::Channels, 40.0)),
@@ -1396,6 +1474,9 @@ mod tests {
       ("bar shape", |design| design.servers.round = true),
       ("bar middle", |design| design.servers.centered = true),
       ("bar search", |design| design.servers.search = true),
+      ("bar discord", |design| design.servers.set_bare(Button::Discord, true)),
+      ("bar plus", |design| design.servers.set_bare(Button::Plus, true)),
+      ("bar compass", |design| design.servers.set_bare(Button::Compass, true)),
       ("channels right", |design| design.channels_right = true),
       ("members left", |design| design.members_left = true),
       ("panel on top", |design| design.panel_on_top = true),
@@ -1445,7 +1526,7 @@ mod tests {
          assert!(!design.changes_nothing(), "{name}");
          assert!(!design.own.contains(&true), "{name}");
          assert!(Area::ALL.into_iter().all(|area| design.paint(area) == 0), "{name}");
-         assert_eq!(design.css().is_some(), *name == "round", "{name}");
+         assert_eq!(design.css().is_some(), ["round", "bar discord", "bar plus", "bar compass"].contains(name), "{name}");
       }
       let mut design = Design::stock();
       design.set_color(Area::Accent, 0xE1_1D2E);
@@ -1586,7 +1667,10 @@ mod tests {
          good.replace("-0000-", "-0000.10.20.00-"),
          good.replace("-0000-", "-0000.100.20-"),
          good.replace("-0000-", "-0000.100.20.02-"),
-         good.replace("-0000-", "-0000.100.20.0011-"),
+         good.replace("-0000-", "-0000.100.20.0021-"),
+         good.replace("-0000-", "-0000.100.20.0008-"),
+         good.replace("-0000-", "-0000.100.20.0000-"),
+         good.replace("-0000-", "-0000.100.20.000+1-"),
          good.replace("-0000-", "-0000.100.20.1-"),
          good.replace("-0000-", "-0000.100.20.00.1-"),
          format!("{good}|"),

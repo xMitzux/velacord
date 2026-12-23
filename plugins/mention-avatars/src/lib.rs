@@ -35,6 +35,7 @@ use velacord::plugin::{
       Rendered,
       current_place,
       decorate,
+      place_moved,
    },
 };
 use velacord_sdk::{
@@ -205,11 +206,12 @@ fn picture(url: String) -> Rendered {
 struct MentionAvatars;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    grants: [gateway],
    settings: Options,
    tags: Hook,
    description: "Shows user avatars and role icons inside mentions",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -320,7 +322,7 @@ impl Plugin for MentionAvatars {
                if moved {
                   invalidate(None);
                }
-               sleep(WATCH_MS).await;
+               place_moved(WATCH_MS).await;
             }
          },
          _ => {},

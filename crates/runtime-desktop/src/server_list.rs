@@ -31,6 +31,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Edge,
+   ScreenPart,
    lists::{
       self,
       SideList,
@@ -69,6 +70,7 @@ use crate::{
    modal,
 };
 
+#[derive(PartialEq, Eq)]
 pub struct Button {
    pub id:    u64,
    pub label: String,
@@ -117,6 +119,7 @@ const ICON_PX: f32 = 40.0;
 const DISPLAY_FLEX: u8 = 1;
 const LEAST_FOLDER: f32 = 48.0;
 const ENTRY_PAD: f32 = 8.0;
+const BESIDE_FOLDER: f32 = 4.0;
 const MARK_PX: f32 = 4.0;
 const MARK_BOTTOM: f32 = 6.0;
 const MARK_SHARES: [f32; 4] = [0.0, 0.2, 0.5, 0.8];
@@ -166,6 +169,7 @@ thread_local! {
    static LENGTH: Cell<f32> = const { Cell::new(0.0) };
    static LATE: Cell<bool> = const { Cell::new(false) };
    static FOLLOW: Cell<bool> = const { Cell::new(false) };
+   static AT_HOME: Cell<bool> = const { Cell::new(false) };
    static UNREAD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
    static CELLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
@@ -311,6 +315,9 @@ pub fn ready() -> bool {
 pub fn set(button: Button) {
    let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
+      if *known == button {
+         return;
+      }
       *known = button;
    } else {
       buttons.push(button);
@@ -342,7 +349,13 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
    #[cfg(all(windows, x86_desktop))]
-   unsafe { crate::folders::follow(rail, cx) };
+   unsafe {
+      crate::redraw::remember_list_window(window);
+      if !cx.is_null() {
+         crate::redraw::observe_app(cx.cast::<*mut c_void>().read());
+      }
+      crate::folders::follow(rail, cx);
+   }
    let heights = HEIGHTS.wait();
    if !rail.is_null() && REMEASURE.swap(false, Ordering::AcqRel) {
       unsafe {
@@ -530,7 +543,11 @@ fn list_length(cells: Cells) -> f32 {
 }
 
 fn searching(wide: f32) -> bool {
-   crate::arrange::server_bar().search && wide >= LEAST_FOR_SEARCH
+   crate::arrange::server_bar().search && wide >= LEAST_FOR_SEARCH && !discord_searches()
+}
+
+fn discord_searches() -> bool {
+   AT_HOME.get() && crate::layout::piece(ScreenPart::Channels).is_none_or(|channels| !channels.hidden)
 }
 
 fn lend(index: usize) -> usize {
@@ -605,6 +622,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
    let scrolling = fresh && step < margin && MOVED.get().is_some_and(|at| at.elapsed() < STILL_MOVING);
    let near = span(handle(&ROW), axis).map_or([f32::MIN, f32::MAX], |[start, end]| [start - margin, end + margin]);
    let mut skipped = false;
+   let mut at_home = false;
    let mut marks = MARKS.take();
    if !scrolling {
       marks.clear();
@@ -668,6 +686,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
          cell = push_div(cell, mark);
       }
       if mark == MARK_CHOSEN && index == HOME {
+         at_home = true;
          CHOSEN_ID.set(0);
       } else if mark == MARK_CHOSEN {
          chose(id);
@@ -727,7 +746,8 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
    }
    UNREAD.set(unread);
    MARKS.set(marks);
-   if skipped {
+   let moved = AT_HOME.replace(at_home) != at_home;
+   if skipped || (moved && cells.flat() && crate::arrange::server_bar().search) {
       invalidate();
    }
    if cells.flat()
@@ -900,7 +920,8 @@ fn cell_mark(cells: Cells, index: usize, entry: crate::arrange::Entry, state: u8
    let mut mark = mark_face(cells, long)?;
    style_div(&mut mark, |s| {
       if cells.flat() {
-         s.length(s.at.inset[3], gpui_px(((cells.cell - long) / 2.0).round()));
+         let before = if entry.folder { BESIDE_FOLDER } else { 0.0 };
+         s.length(s.at.inset[3], gpui_px(before + ((cells.cell - long) / 2.0).round()));
          s.length(s.at.inset[2], gpui_px(MARK_BOTTOM));
          return;
       }
@@ -986,6 +1007,9 @@ fn flat_cell(
          gpui_px(cells.cell),
       );
       s.length(s.at.size[1], gpui_px(cells.bar));
+      if entry.folder {
+         s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(BESIDE_FOLDER));
+      }
    });
    Some(push_div(cell, holder))
 }
@@ -1106,6 +1130,8 @@ fn entry(
    let draw = || unsafe { original(out, rail, shown, a3, a4, a5, a6, a7) };
    #[cfg(all(windows, x86_desktop))]
    let returned = crate::folders::draw_row(rail, shown, draw);
+   #[cfg(all(windows, x86_desktop))]
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folders::hold_low(rail, shown, returned)));
    #[cfg(not(all(windows, x86_desktop)))]
    let returned = draw();
    if index == HOME && !returned.is_null() {

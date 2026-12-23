@@ -248,7 +248,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    if channel != 0 {
-      crate::place::COMPOSER.draw(channel as u64);
+      crate::place::write_in(channel as u64);
    }
    let window = ptr::with_exposed_provenance::<*const usize>(window);
    let active = unsafe {

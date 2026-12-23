@@ -16,7 +16,7 @@ use velacord::plugin::{
    types::{Icon, Place},
    ui::{
       Action, Button, ButtonStyle, Choice, Component, MenuAction, MenuTarget, Mounted, Node,
-      add_menu_action, current_place, mount, notify, toast,
+      add_menu_action, current_place, mount, notify, place_moved, toast,
    },
 };
 use velacord_sdk::{Event, Slot};
@@ -420,11 +420,12 @@ async fn list_channels() {
 struct AutoDeleteSent;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    tags: Hook,
    grants: [gateway, discord_write],
    description: "Auto-deletes your messages X seconds after sending. Toggle it per channel via the chat bar button or the right-click menu. Nothing runs by default; you pick each channel/DM yourself. A skip keyword (default !keep) keeps individual messages from being deleted.",
    warning: "Permanently deletes messages you send in the chats where you turn it on. Deleted messages can't be brought back",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    enabled: false,
 )]
@@ -463,7 +464,7 @@ impl Plugin for AutoDeleteSent {
             while WATCH_ROUND.get() == id && BUTTON.with_borrow(Option::is_some) {
                learn_label(current_place().channel).await;
                refresh_button(false);
-               sleep(WATCH_EVERY_MS).await;
+               place_moved(WATCH_EVERY_MS).await;
             }
          },
          _ => {},

@@ -5,6 +5,10 @@ use std::{
       VecDeque,
    },
    sync::mpsc,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 pub struct BoundedCache<V> {
@@ -76,6 +80,45 @@ impl<V> BoundedCache<V> {
       self.entries.clear();
       self.order.clear();
    }
+
+   pub fn change(&mut self, change: impl Fn(V) -> V) {
+      self.entries = std::mem::take(&mut self.entries)
+         .into_iter()
+         .map(|(key, (_, value))| {
+            self.next = self.next.wrapping_add(1);
+            (key, (self.next, change(value)))
+         })
+         .collect();
+   }
+
+   pub fn keep(&mut self, wanted: &HashSet<u64>) {
+      self.entries.retain(|key, _| wanted.contains(key));
+      self.order.retain(|key| wanted.contains(key));
+   }
+}
+
+#[derive(Default)]
+pub struct Drawn(HashMap<u64, Instant>);
+
+impl Drawn {
+   const LATELY: Duration = Duration::from_millis(400);
+   const MOST: usize = 8192;
+
+   pub fn note(&mut self, id: u64, now: Instant) {
+      if self.0.len() >= Self::MOST {
+         self.0.retain(|_, at| now.saturating_duration_since(*at) <= Self::LATELY);
+      }
+      self.0.insert(id, now);
+   }
+
+   pub fn lately(&self, now: Instant) -> HashSet<u64> {
+      self
+         .0
+         .iter()
+         .filter(|&(_, at)| now.saturating_duration_since(*at) <= Self::LATELY)
+         .map(|(id, _)| *id)
+         .collect()
+   }
 }
 
 pub fn batch(first: u64, rx: &mpsc::Receiver<u64>) -> Vec<u64> {
@@ -94,6 +137,41 @@ pub fn batch(first: u64, rx: &mpsc::Receiver<u64>) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn only_what_was_drawn_a_moment_ago_counts() {
+      let mut drawn = Drawn::default();
+      let start = Instant::now();
+      drawn.note(1, start);
+      drawn.note(2, start + Duration::from_millis(500));
+      assert_eq!(drawn.lately(start + Duration::from_millis(600)), HashSet::from([2]));
+      drawn.note(1, start + Duration::from_millis(600));
+      assert_eq!(drawn.lately(start + Duration::from_millis(600)), HashSet::from([1, 2]));
+   }
+
+   #[test]
+   fn changing_every_entry_makes_running_answers_too_late() {
+      let mut cache = BoundedCache::new(3);
+      cache.insert(1, 10);
+      let revision = cache.revision(1).expect("known");
+      cache.change(|value| value + 1);
+      assert_eq!(cache.get(1), Some(&11));
+      assert_eq!(cache.replace_at(1, revision, 0), None);
+   }
+
+   #[test]
+   fn keeping_a_few_entries_forgets_the_others_and_their_order() {
+      let mut cache = BoundedCache::new(3);
+      for id in 1..=3 {
+         cache.insert(id, id);
+      }
+      cache.keep(&HashSet::from([2]));
+      cache.insert(4, 4);
+      cache.insert(5, 5);
+      assert_eq!([1, 2, 3, 4, 5].map(|id| cache.get(id).copied()), [None, Some(2), None, Some(4), Some(5)]);
+      cache.insert(6, 6);
+      assert_eq!(cache.get(2), None);
+   }
 
    #[test]
    fn evicts_only_oldest_and_replacements_do_not_grow() {

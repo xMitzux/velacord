@@ -309,6 +309,7 @@ interface ui {
    choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
 
    current-place: func() -> place;
+   place-moved: async func(ms: u32);
    insert-composer: func(text: string) -> result<_, ui-error>;
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
    add-double-tap: func(tag: u32) -> result<mounted, ui-error>;

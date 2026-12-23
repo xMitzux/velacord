@@ -9,6 +9,7 @@ use design::{
    Area,
    BLUR_MOST,
    Background,
+   Button,
    Design,
    EDGES_MOST,
    WIDTH_LEAST,
@@ -143,6 +144,9 @@ const PART_RESET: u32 = 58;
 const PICTURE_OF: u32 = 59;
 const EXPORT: u32 = 60;
 const IMPORT: u32 = 61;
+const DISCORD_BUTTON: u32 = 62;
+const PLUS_BUTTON: u32 = 63;
+const COMPASS_BUTTON: u32 = 64;
 const FONT: u32 = 26;
 const CHOOSE_PICTURE: u32 = 27;
 const REMOVE_PICTURE: u32 = 28;
@@ -175,6 +179,8 @@ const SHOWN: &str = "shown";
 const HIDDEN: &str = "hidden";
 const WITH_SEARCH: &str = "search";
 const WITHOUT_SEARCH: &str = "no-search";
+const WITH_BACKGROUND: &str = "background";
+const WITHOUT_BACKGROUND: &str = "no-background";
 const USUAL: &str = "usual";
 const FREE: &str = "free";
 const DOCK: &str = "dock:";
@@ -753,6 +759,14 @@ fn moved_to(design: &Design, part: Part) -> Option<&'static str> {
    }
 }
 
+const fn button_of(tag: u32) -> Button {
+   match tag {
+      PLUS_BUTTON => Button::Plus,
+      COMPASS_BUTTON => Button::Compass,
+      _ => Button::Discord,
+   }
+}
+
 fn side_for(design: &Design, tag: u32) -> Select {
    let sides = [(LEFT, "Left"), (RIGHT, "Right")];
    let servers = design.servers;
@@ -779,6 +793,12 @@ fn side_for(design: &Design, tag: u32) -> Select {
          (
             vec![(WITHOUT_SEARCH, "Off"), (WITH_SEARCH, "On")],
             if servers.search { WITH_SEARCH } else { WITHOUT_SEARCH },
+         )
+      },
+      DISCORD_BUTTON | PLUS_BUTTON | COMPASS_BUTTON => {
+         (
+            vec![(WITHOUT_BACKGROUND, "Off"), (WITH_BACKGROUND, "On")],
+            if servers.is_bare(button_of(tag)) { WITHOUT_BACKGROUND } else { WITH_BACKGROUND },
          )
       },
       CHANNELS_SIDE => {
@@ -1098,6 +1118,9 @@ fn build(state: &State) -> Option<Studio> {
    builder.side(state, &servers, "Place", SERVERS_SIDE)?;
    builder.slider(state, &servers, "Size of the icons, 100 is Discord's own", ICONS)?;
    builder.side(state, &servers, "Shape of the icons", SHAPE)?;
+   builder.side(state, &servers, "Background of the Discord button", DISCORD_BUTTON)?;
+   builder.side(state, &servers, "Background of the plus button", PLUS_BUTTON)?;
+   builder.side(state, &servers, "Background of the compass button", COMPASS_BUTTON)?;
    builder.slider(state, &servers, "Space between icons", SPACING)?;
    builder.side(state, &servers, "Where the icons sit", ALIGN)?;
    builder.side(state, &servers, "Search field, only at the top or bottom", SEARCH)?;
@@ -1366,6 +1389,9 @@ fn move_area(design: &mut Design, tag: u32, place: &str) {
       SHAPE => design.servers.round = place == ROUND_ICONS,
       ALIGN => design.servers.centered = place == MIDDLE,
       SEARCH => design.servers.search = place == WITH_SEARCH,
+      DISCORD_BUTTON | PLUS_BUTTON | COMPASS_BUTTON => {
+         design.servers.set_bare(button_of(tag), place == WITHOUT_BACKGROUND);
+      },
       CHANNELS_SIDE => design.channels_right = place == RIGHT,
       MEMBERS_SIDE => design.members_left = place == LEFT,
       _ => design.panel_on_top = place == TOP,
@@ -1652,11 +1678,11 @@ struct ThemeStudio;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
-   min_velacord: "2026.12.22.0400",
+   min_velacord: "2026.12.23.1200",
    grants: [],
    description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
    warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.2.3",
+   version: "0.3.0",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {
@@ -1720,7 +1746,11 @@ impl Plugin for ThemeStudio {
             | ACROSS | DOWN | PART_SIZE | PART_LENGTH | PART_ACROSS | PART_DOWN | PART_WIDE | PART_TALL | PART_ROUND,
             Event::Input(value),
          ) => slide(tag, &value).await,
-         (SERVERS_SIDE | SHAPE | ALIGN | SEARCH | CHANNELS_SIDE | MEMBERS_SIDE | PANEL_SIDE, Event::Input(place)) => {
+         (
+            SERVERS_SIDE | SHAPE | DISCORD_BUTTON | PLUS_BUTTON | COMPASS_BUTTON | ALIGN | SEARCH | CHANNELS_SIDE
+            | MEMBERS_SIDE | PANEL_SIDE,
+            Event::Input(place),
+         ) => {
             if STATE.with_borrow(|state| side_for(&state.design, tag).selected.as_ref() != Some(&place)) {
                change(|state| move_area(&mut state.design, tag, &place)).await;
             }

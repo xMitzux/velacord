@@ -1,7 +1,10 @@
 use std::{
    collections::HashSet,
    ffi::c_void,
-   mem,
+   mem::{
+      self,
+      Discriminant,
+   },
    ptr,
    sync::{
       Mutex,
@@ -9,6 +12,7 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -54,21 +58,61 @@ pub enum Target {
    Overlays,
 }
 
+impl Target {
+   const fn only_repaints(self) -> bool {
+      match self {
+         Self::Composer { .. }
+         | Self::Messages
+         | Self::Members
+         | Self::MemberGroups
+         | Self::Dms
+         | Self::Channels
+         | Self::Voice
+         | Self::ServerTooltip(_)
+         | Self::Settings => true,
+         #[cfg(x86_desktop)]
+         Self::DmList => true,
+         #[cfg(all(windows, x86_desktop))]
+         Self::WindowRow => false,
+         Self::Panel | Self::ServerRail | Self::View(_) | Self::Overlays => false,
+      }
+   }
+}
+
 #[derive(Default)]
 struct Queue {
    registrations: Vec<(Target, EntityId)>,
    pending:       HashSet<EntityId>,
    wake_pending:  bool,
+   watched:       HashSet<Discriminant<Target>>,
+   lost:          HashSet<Discriminant<Target>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Enqueue {
    Unavailable,
+   NotShown,
    Coalesced,
    Post,
 }
 
 impl Queue {
+   fn watch(&mut self, target: Target) {
+      self.watched.insert(mem::discriminant(&target));
+   }
+
+   fn lose(&mut self, target: Target) {
+      self.lost.insert(mem::discriminant(&target));
+   }
+
+   fn would_know(&self, target: Target) -> bool {
+      let kind = mem::discriminant(&target);
+      target.only_repaints() && self.watched.contains(&kind) && !self.lost.contains(&kind)
+   }
+
    fn register(&mut self, key: Target, entity: EntityId) {
+      self.watch(key);
+      self.lost.remove(&mem::discriminant(&key));
       if let Some((current, _)) = self.registrations.iter_mut().find(|(target, id)| {
          *id == entity
             && (*target == key
@@ -86,17 +130,26 @@ impl Queue {
       let oldest = most.and_then(|_| self.registrations.iter().position(same));
       let full = most.is_some_and(|most| self.registrations.iter().filter(|&held| same(held)).count() >= most);
       if full || self.registrations.len() == MAX_REGISTRATIONS {
-         self.registrations.remove(oldest.unwrap_or(0));
+         let (gone, _) = self.registrations.remove(oldest.unwrap_or(0));
+         if !full {
+            self.lose(gone);
+         }
       }
       self.registrations.push((key, entity));
    }
 
    fn enqueue(&mut self, targets: &[Target]) -> Enqueue {
-      self.enqueue_matching(|target| targets.contains(&target))
+      match self.enqueue_matching(|target| targets.contains(&target)) {
+         Enqueue::NotShown if !targets.iter().all(|&target| self.would_know(target)) => Enqueue::Unavailable,
+         enqueued => enqueued,
+      }
    }
 
    fn invalidate_composers(&mut self) -> Enqueue {
-      self.enqueue_matching(|target| matches!(target, Target::Composer { .. }))
+      match self.enqueue_matching(|target| matches!(target, Target::Composer { .. })) {
+         Enqueue::NotShown if !self.would_know(Target::Composer { client: 0, channel: 0 }) => Enqueue::Unavailable,
+         enqueued => enqueued,
+      }
    }
 
    fn enqueue_matching(&mut self, mut matches: impl FnMut(Target) -> bool) -> Enqueue {
@@ -105,9 +158,10 @@ impl Queue {
          .iter()
          .filter_map(|&(target, id)| matches(target).then_some(id))
          .collect::<HashSet<_>>();
-      if entities.is_empty()
-         || self.pending.len() + entities.difference(&self.pending).count() > MAX_PENDING
-      {
+      if entities.is_empty() {
+         return Enqueue::NotShown;
+      }
+      if self.pending.len() + entities.difference(&self.pending).count() > MAX_PENDING {
          return Enqueue::Unavailable;
       }
       self.pending.extend(entities);
@@ -153,6 +207,7 @@ static LAYOUT: OnceLock<Layout> = OnceLock::new();
 static QUEUE: OnceLock<Mutex<Queue>> = OnceLock::new();
 static APP: OnceLock<App> = OnceLock::new();
 static WAKE: OnceLock<transport::Wake> = OnceLock::new();
+static REACHED: AtomicBool = AtomicBool::new(false);
 
 pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    #[cfg(not(target_os = "linux"))]
@@ -287,6 +342,10 @@ pub fn register(target: Target, entity: EntityId) {
    }
 }
 
+pub fn watch(target: Target) {
+   queue().watch(target);
+}
+
 pub fn invalidate(targets: &[Target]) -> bool {
    invalidate_with(|queue| queue.enqueue(targets))
 }
@@ -296,7 +355,7 @@ fn invalidate_with(enqueue: impl FnOnce(&mut Queue) -> Enqueue) -> bool {
    let mut queue = queue();
    match enqueue(&mut queue) {
       Enqueue::Unavailable => false,
-      Enqueue::Coalesced => true,
+      Enqueue::NotShown | Enqueue::Coalesced => true,
       Enqueue::Post => post(wake, &mut queue),
    }
 }
@@ -347,10 +406,9 @@ pub unsafe fn capture_known(target: Target, args: &[usize]) {
 
 pub fn capture_listed(target: Target) {
    let window = LIST_WINDOW.load(Ordering::Relaxed);
-   if window != 0
-      && let Some(entity) = checked_view(window)
-   {
-      register(target, entity);
+   match (window != 0).then(|| checked_view(window)).flatten() {
+      Some(entity) => register(target, entity),
+      None => queue().lose(target),
    }
 }
 
@@ -375,8 +433,9 @@ fn checked_view(window: usize) -> Option<EntityId> {
 }
 
 pub unsafe fn capture(target: Target, window: *mut c_void) {
-   if let Some(entity) = unsafe { read_current_view(window) } {
-      register(target, entity);
+   match unsafe { read_current_view(window) } {
+      Some(entity) => register(target, entity),
+      None => queue().lose(target),
    }
 }
 
@@ -562,11 +621,12 @@ fn drain() {
          let batch = mem::take(&mut queue().pending);
          let (dead, notified) = app.notify(batch);
          drop(app);
+         let works = REACHED.fetch_or(notified, Ordering::Relaxed) || notified;
          let mut queue = queue();
          queue.prune(&dead);
          let post_failed = queue.complete() && !post(wake, &mut queue);
          drop(queue);
-         post_failed || !notified
+         post_failed || !works
       },
       Borrow::Busy => {
          if wake.retry() {
@@ -978,7 +1038,7 @@ mod tests {
    #[test]
    fn coalesces_through_drain_and_fans_out_to_popouts() {
       let mut queue = Queue::default();
-      assert!(matches!(queue.enqueue(&[KEY]), Enqueue::Unavailable));
+      assert_eq!(queue.enqueue(&[KEY]), Enqueue::Unavailable);
       queue.register(KEY, entity(1));
       queue.register(KEY, entity(2));
       queue.register(OTHER, entity(3));
@@ -993,6 +1053,44 @@ mod tests {
       assert_eq!(mem::take(&mut queue.pending), HashSet::from([entity(3)]));
       assert!(!queue.complete());
       assert!(matches!(queue.enqueue(&[KEY]), Enqueue::Post));
+   }
+
+   #[test]
+   fn a_view_that_is_not_shown_needs_no_redraw() {
+      let mut queue = Queue::default();
+      assert_eq!(queue.enqueue(&[Target::Messages]), Enqueue::Unavailable);
+      queue.watch(Target::Messages);
+      assert_eq!(queue.enqueue(&[Target::Messages]), Enqueue::NotShown);
+      assert_eq!(queue.enqueue(&[Target::Messages, Target::Voice]), Enqueue::Unavailable);
+      queue.register(Target::Voice, entity(1));
+      assert_eq!(queue.enqueue(&[Target::Messages, Target::Voice]), Enqueue::Post);
+      queue.prune(&HashSet::from([entity(1)]));
+      assert_eq!(queue.enqueue(&[Target::Messages, Target::Voice]), Enqueue::NotShown);
+      assert!(queue.pending.is_empty());
+   }
+
+   #[test]
+   fn a_view_drawn_without_a_known_entity_still_redraws_everything() {
+      let mut queue = Queue::default();
+      queue.register(Target::Channels, entity(1));
+      queue.prune(&HashSet::from([entity(1)]));
+      queue.lose(Target::Channels);
+      assert_eq!(queue.enqueue(&[Target::Channels]), Enqueue::Unavailable);
+      queue.register(Target::Channels, entity(2));
+      assert_eq!(queue.enqueue(&[Target::Channels]), Enqueue::Post);
+      queue.register(Target::Overlays, entity(3));
+      queue.prune(&HashSet::from([entity(3)]));
+      assert_eq!(queue.enqueue(&[Target::Overlays]), Enqueue::Unavailable);
+   }
+
+   #[test]
+   fn a_view_pushed_out_by_others_still_redraws_everything() {
+      let mut queue = Queue::default();
+      queue.register(Target::Messages, entity(0));
+      for guild in 1..=MAX_REGISTRATIONS {
+         queue.register(Target::ServerTooltip(guild as u64), entity(guild as u32));
+      }
+      assert_eq!(queue.enqueue(&[Target::Messages]), Enqueue::Unavailable);
    }
 
    #[test]
@@ -1054,7 +1152,7 @@ mod tests {
    }
 
    #[test]
-   fn sidebar_union_uses_one_mounted_target_and_falls_back_after_pruning() {
+   fn sidebar_union_uses_one_mounted_target_and_rests_after_pruning() {
       let mut queue = Queue::default();
       let id = entity(1);
       let targets = &[Target::Members, Target::Dms];
@@ -1074,6 +1172,8 @@ mod tests {
       assert_eq!(dead, HashSet::from([id]));
       queue.prune(&dead);
       assert!(!queue.complete());
-      assert!(matches!(queue.enqueue(targets), Enqueue::Unavailable));
+      assert_eq!(queue.enqueue(targets), Enqueue::NotShown);
+      queue.lose(Target::Dms);
+      assert_eq!(queue.enqueue(targets), Enqueue::Unavailable);
    }
 }

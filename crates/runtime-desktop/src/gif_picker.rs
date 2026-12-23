@@ -127,6 +127,7 @@ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
       .iter_mut()
       .find(|known| known.button.id == button.id)
    {
+      Some(known) if known.button == button && known.menu == menu => return,
       Some(known) => {
          known.button = button;
          known.menu = menu;

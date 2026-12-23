@@ -307,7 +307,9 @@ pub fn redecorate(message: Option<u64>) {
       let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
       match message {
          Some(message) => {
-            cache.remove(&message);
+            if cache.remove(&message).is_none() {
+               return;
+            }
          },
          None => cache.clear(),
       }

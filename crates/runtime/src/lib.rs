@@ -753,6 +753,10 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
    wasm::tabs::opened(tab, user);
 }
 
+pub fn wasm_place_moved() {
+   wasm::moves::moved();
+}
+
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }

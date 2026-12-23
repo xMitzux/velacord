@@ -1,11 +1,14 @@
-use std::sync::{
-   Arc,
-   Mutex,
-   Weak,
-   atomic::{
-      AtomicU64,
-      Ordering,
+use std::{
+   sync::{
+      Arc,
+      Mutex,
+      Weak,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
    },
+   time::Duration,
 };
 
 use futures::channel::oneshot;
@@ -315,6 +318,10 @@ impl Guest {
 }
 
 impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
+   async fn place_moved(_accessor: &Accessor<T, Self>, ms: u32) {
+      super::moves::next(Duration::from_millis(ms.min(3_600_000).into())).await;
+   }
+
    async fn choose(
       accessor: &Accessor<T, Self>,
       title: Option<String>,

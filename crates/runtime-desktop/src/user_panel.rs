@@ -447,7 +447,7 @@ fn stamp(panel: &Panel) {
    }
 }
 
-fn redraw() {
+pub fn redraw() {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Panel]);
    #[cfg(not(any(x86_desktop, target_os = "macos")))]

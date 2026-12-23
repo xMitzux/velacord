@@ -13,6 +13,7 @@ pub mod json;
 pub mod media;
 pub mod lists;
 mod limits;
+pub mod moves;
 pub use limits::MEMORY_CAP;
 pub mod pages;
 pub mod picks;

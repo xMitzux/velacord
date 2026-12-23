@@ -80,8 +80,18 @@ const COLUMN: u8 = 1;
 const OVERFLOW_VISIBLE: u8 = 0;
 const OVERFLOW_HIDDEN: u8 = 2;
 const TILE_GAP: f32 = 8.0;
+const OPEN_EXTRA: f32 = 9.0;
+const HELD_LOW_FOR: Duration = Duration::from_millis(600);
+const ROWS_SETTLE: Duration = Duration::from_millis(600);
 const SLIDE_TIME: Duration = Duration::from_millis(200);
-const SETTLE_TIME: Duration = Duration::from_millis(500);
+const FIRST_STEP: Duration = Duration::from_millis(16);
+const MOST_STEP: Duration = Duration::from_millis(34);
+const SET_WORDS: usize = SET_ITEMS as usize / size_of::<usize>() + 1;
+const BUCKETS: usize = 16;
+const GROUP: usize = 16;
+const FREE_AT: usize = 7;
+const FREE: u8 = 0xFF;
+const MARKS: u8 = 0x80;
 
 static PLACES: OnceLock<RailFolders> = OnceLock::new();
 static SHOWN: OnceLock<ShownFn> = OnceLock::new();
@@ -89,15 +99,17 @@ static ROWS: OnceLock<(RowsFn, isize)> = OnceLock::new();
 static RULES: Mutex<Option<FolderRules>> = Mutex::new(None);
 static FRESH: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
-static UNSETTLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
    static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
    static HOME_PRESSED: Cell<bool> = const { Cell::new(false) };
    static ASKED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
    static FITS: Cell<bool> = const { Cell::new(false) };
-   static OPEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-   static CHANGED: Cell<Option<Instant>> = const { Cell::new(None) };
+   static SHELVES: RefCell<Vec<Shelf>> = const { RefCell::new(Vec::new()) };
+   static MARK: Cell<u8> = const { Cell::new(0) };
+   static ROW_LOOK: Cell<Option<bool>> = const { Cell::new(None) };
+   static ROWS_MOVE_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+   static LEFT: RefCell<Vec<LeftRow>> = const { RefCell::new(Vec::new()) };
    static SLIDE: Cell<Slide> = const { Cell::new(Slide::CLOSED) };
    static ROOM: Cell<f32> = const { Cell::new(0.0) };
 }
@@ -118,47 +130,162 @@ struct Seen {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Slide {
-   from:    f32,
-   to:      f32,
-   started: Option<Instant>,
+   from:   f32,
+   to:     f32,
+   passed: f32,
+   seen:   Option<Instant>,
 }
 
 impl Slide {
-   const CLOSED: Self = Self {
-      from:    0.0,
-      to:      0.0,
-      started: None,
-   };
+   const CLOSED: Self = Self::resting(0.0);
+   const OPEN: Self = Self::resting(1.0);
 
-   fn passed(self, now: Instant) -> f32 {
-      self.started.map_or(1.0, |started| {
-         (now.saturating_duration_since(started).as_secs_f32() / SLIDE_TIME.as_secs_f32()).min(1.0)
-      })
+   const fn resting(at: f32) -> Self {
+      Self {
+         from:   at,
+         to:     at,
+         passed: 1.0,
+         seen:   None,
+      }
    }
 
-   fn share(self, now: Instant) -> f32 {
-      let left = 1.0 - self.passed(now);
+   fn moving(self) -> bool {
+      self.passed < 1.0
+   }
+
+   fn share(self) -> f32 {
+      let left = 1.0 - self.passed;
       (self.to - self.from).mul_add(1.0 - left.powi(3), self.from)
+   }
+
+   fn step(self, now: Instant) -> Self {
+      let Some(seen) = self.seen.filter(|_| self.moving()) else {
+         return Self { seen: None, ..self };
+      };
+      let gone = now.saturating_duration_since(seen).min(MOST_STEP);
+      Self {
+         passed: (self.passed + part(gone)).min(1.0),
+         seen: Some(now),
+         ..self
+      }
    }
 
    fn toward(self, open: bool, now: Instant, animate: bool) -> Self {
       let to = if open { 1.0 } else { 0.0 };
       if !animate {
-         return Self {
-            from: to,
-            to,
-            started: None,
-         };
+         return Self::resting(to);
       }
       if self.to == to {
          return self;
       }
       Self {
-         from: self.share(now),
+         from:   self.share(),
          to,
-         started: Some(now),
+         passed: part(FIRST_STEP),
+         seen:   Some(now),
       }
    }
+}
+
+fn part(time: Duration) -> f32 {
+   time.as_secs_f32() / SLIDE_TIME.as_secs_f32()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shelf {
+   folder: u64,
+   open:   bool,
+   alone:  bool,
+   fresh:  bool,
+   head:   Slide,
+   body:   Slide,
+}
+
+impl Shelf {
+   const fn with_bar(folder: u64) -> Self {
+      Self {
+         folder,
+         open: true,
+         alone: false,
+         fresh: false,
+         head: Slide::OPEN,
+         body: Slide::OPEN,
+      }
+   }
+
+   const fn alone(folder: u64) -> Self {
+      Self {
+         folder,
+         open: true,
+         alone: true,
+         fresh: true,
+         head: Slide::CLOSED,
+         body: Slide::CLOSED,
+      }
+   }
+
+   fn moving(&self) -> bool {
+      self.fresh || self.head.moving() || self.body.moving()
+   }
+
+   fn step(&mut self, now: Instant) {
+      self.head = self.head.step(now);
+      self.body = self.body.step(now);
+   }
+
+   fn aim(&mut self, icon: bool, now: Instant, animate: bool) {
+      self.body = self.body.toward(self.open, now, animate);
+      self.head = self.head.toward(icon && (self.open || !self.alone), now, animate);
+   }
+
+   fn faded(&self) -> f32 {
+      if self.alone { self.body.share() } else { 1.0 }
+   }
+}
+
+fn arrange_shelves(
+   shelves: &mut Vec<Shelf>,
+   rows: &[(u64, bool)],
+   icon: FolderIcon,
+   shown: bool,
+   now: Instant,
+   animate: bool,
+) -> bool {
+   let count = rows.iter().filter(|(_, open)| *open).count();
+   let icon = shows_icon(icon, count);
+   let bar_there = shown && !shelves.is_empty();
+   let mut changed = false;
+   for shelf in &mut *shelves {
+      shelf.step(now);
+      let open = rows.contains(&(shelf.folder, true));
+      if shelf.open != open {
+         changed = true;
+         shelf.open = open;
+         shelf.alone = count > 0;
+      } else if !open && count > 0 {
+         shelf.alone = true;
+      }
+      shelf.aim(icon || (count == 0 && shelf.head.share() > 0.0), now, animate);
+   }
+   for &(folder, open) in rows {
+      if !open || shelves.iter().any(|shelf| shelf.folder == folder) {
+         continue;
+      }
+      changed = true;
+      let mut shelf = if animate && bar_there { Shelf::alone(folder) } else { Shelf::with_bar(folder) };
+      if !shelf.alone {
+         shelf.head = if icon { Slide::OPEN } else { Slide::CLOSED };
+      }
+      shelf.aim(icon, now, animate);
+      shelves.push(shelf);
+   }
+   let before = shelves.len();
+   shelves.retain(|shelf| {
+      let known = rows.iter().any(|&(folder, _)| folder == shelf.folder);
+      known && (shelf.open || (!shelf.alone && shown) || (animate && shelf.moving()))
+   });
+   shelves.sort_by_key(|shelf| rows.iter().position(|&(folder, _)| folder == shelf.folder));
+   changed || before != shelves.len()
 }
 
 struct PutBack {
@@ -180,9 +307,99 @@ impl Drop for PutBack {
    }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LeftRow {
+   folder: u64,
+   open:   bool,
+   closed: Option<Instant>,
+   extra:  Slide,
+}
+
+fn follow_left(left: &mut Vec<LeftRow>, rows: &[(u64, bool)], now: Instant, animate: bool) {
+   left.retain(|held| rows.iter().any(|&(folder, _)| folder == held.folder));
+   for &(folder, open) in rows {
+      let Some(held) = left.iter_mut().find(|held| held.folder == folder) else {
+         left.push(LeftRow {
+            folder,
+            open,
+            closed: None,
+            extra: if open { Slide::OPEN } else { Slide::CLOSED },
+         });
+         continue;
+      };
+      if held.open != open {
+         held.open = open;
+         held.closed = (!open).then_some(now);
+      }
+      held.extra = if open { Slide::OPEN } else { held.extra.step(now).toward(false, now, animate) };
+   }
+}
+
+fn low_height(left: &[LeftRow], folder: u64, now: Instant) -> Option<f32> {
+   let held = left.iter().find(|held| held.folder == folder)?;
+   let since = now.saturating_duration_since(held.closed?);
+   (since < HELD_LOW_FOR).then(|| OPEN_EXTRA.mul_add(held.extra.share(), HEAD_PX))
+}
+
+#[repr(C, align(16))]
+struct OneFolder {
+   ids:   [u64; BUCKETS],
+   marks: [u8; BUCKETS + GROUP],
+}
+
+impl OneFolder {
+   fn holding(folder: u64, mark: u8) -> Self {
+      let mut marks = [mark; BUCKETS + GROUP];
+      marks[FREE_AT] = FREE;
+      marks[FREE_AT + BUCKETS] = FREE;
+      Self {
+         ids: [folder; BUCKETS],
+         marks,
+      }
+   }
+
+   fn header(&self) -> [usize; SET_WORDS] {
+      [self.marks.as_ptr().expose_provenance(), BUCKETS - 1, 0, BUCKETS - 1]
+   }
+}
+
+struct HeldOpen {
+   at:   *mut [usize; SET_WORDS],
+   held: [usize; SET_WORDS],
+   one:  Box<OneFolder>,
+}
+
+impl HeldOpen {
+   unsafe fn new(set: *mut u8, folder: u64, is_open: impl Fn(*const u8, *const u64) -> bool) -> Option<Self> {
+      let at = set.cast::<[usize; SET_WORDS]>();
+      let mut kept = Self {
+         at,
+         held: unsafe { at.read_unaligned() },
+         one: Box::new(OneFolder::holding(folder, 0)),
+      };
+      for mark in std::iter::once(MARK.get()).chain(0..MARKS) {
+         *kept.one = OneFolder::holding(folder, mark);
+         unsafe { at.write_unaligned(kept.one.header()) };
+         if is_open(set, &raw const folder) {
+            MARK.set(mark);
+            return Some(kept);
+         }
+      }
+      None
+   }
+}
+
+impl Drop for HeldOpen {
+   fn drop(&mut self) {
+      unsafe { self.at.write_unaligned(self.held) };
+   }
+}
+
 struct Row {
-   index: usize,
-   node:  *mut u8,
+   index:  usize,
+   node:   *mut u8,
+   folder: u64,
+   open:   bool,
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -223,7 +440,6 @@ pub fn set(rules: Option<FolderRules>) -> bool {
       FRESH.store(true, Ordering::Release);
    }
    FAILED.store(false, Ordering::Release);
-   UNSETTLED.store(true, Ordering::Release);
    server_list::refilter();
    crate::accessories::invalidate_discord_windows();
    true
@@ -384,11 +600,12 @@ unsafe fn apply(at: &RailFolders, rail: *mut u8, cx: *mut c_void, moves: &[(u64,
 
 pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
    let home = HOME_PRESSED.take();
+   settle_rows(Instant::now());
    if FRESH.swap(false, Ordering::AcqRel) {
       SEEN.set(None);
    }
    let (Some(at), Some(rules)) = (PLACES.get(), rules()) else {
-      OPEN.with_borrow_mut(Vec::clear);
+      SHELVES.with_borrow_mut(Vec::clear);
       return;
    };
    if rail.is_null() || cx.is_null() {
@@ -404,26 +621,35 @@ pub unsafe fn follow(rail: *mut u8, cx: *mut c_void) {
       Err(_) => log::warn!("folders: reading the server folders failed, nothing was opened or closed"),
    }
    if !rules.second_bar {
-      OPEN.with_borrow_mut(Vec::clear);
+      SHELVES.with_borrow_mut(Vec::clear);
       return;
    }
-   let open = panic::catch_unwind(AssertUnwindSafe(|| {
-      let rows = unsafe { open_rows(at, rail) };
-      rows.iter().map(|row| row.index).collect::<Vec<_>>()
+   let rows = panic::catch_unwind(AssertUnwindSafe(|| {
+      let rows = unsafe { folder_rows(at, rail) };
+      rows.iter().map(|row| (row.folder, row.open)).collect::<Vec<_>>()
    }));
-   settle(open.unwrap_or_default(), Instant::now());
-}
-
-fn settle(open: Vec<usize>, now: Instant) {
-   let changed = OPEN.with_borrow(|before| *before != open) | UNSETTLED.swap(false, Ordering::AcqRel);
+   let rows = rows.unwrap_or_default();
+   let now = Instant::now();
+   LEFT.with_borrow_mut(|left| follow_left(left, &rows, now, rules.animate));
+   let shown = ROOM.get() > 0.0;
+   let changed = SHELVES.with_borrow_mut(|shelves| {
+      arrange_shelves(shelves, &rows, rules.icon, shown, now, rules.animate)
+   });
    if changed {
-      OPEN.set(open);
-      CHANGED.set(Some(now));
+      server_list::remeasure();
       crate::arrange::redraw_row();
    }
-   if CHANGED.get().is_some_and(|at| now.saturating_duration_since(at) < SETTLE_TIME) {
-      server_list::remeasure();
-      crate::accessories::invalidate_discord_windows();
+}
+
+fn settle_rows(now: Instant) {
+   let look = in_charge().map(|rules| rules.keep_icons);
+   if ROW_LOOK.replace(look) != look {
+      ROWS_MOVE_UNTIL.set(Some(now + ROWS_SETTLE));
+   }
+   if ROWS_MOVE_UNTIL.get().is_some_and(|until| now < until) {
+      server_list::refilter();
+   } else {
+      ROWS_MOVE_UNTIL.set(None);
    }
 }
 
@@ -442,15 +668,15 @@ pub fn make_room(bar: Option<f32>) -> f32 {
       crate::accessories::invalidate_discord_windows();
    }
    let now = Instant::now();
-   let rules = in_charge();
-   let slide = match rules {
-      Some(rules) => SLIDE.get().toward(OPEN.with_borrow(|open| !open.is_empty()), now, rules.animate),
+   let open = || SHELVES.with_borrow(|shelves| shelves.iter().any(|shelf| shelf.open));
+   let slide = match in_charge() {
+      Some(rules) => SLIDE.get().step(now).toward(open(), now, rules.animate),
       None => Slide::CLOSED,
    };
    SLIDE.set(slide);
-   let room = (bar.unwrap_or(0.0) * slide.share(now)).round();
+   let room = (bar.unwrap_or(0.0) * slide.share()).round();
    let before = ROOM.replace(room);
-   if slide.passed(now) < 1.0 || before != room {
+   if slide.moving() || before != room {
       server_list::invalidate();
       crate::arrange::redraw_row();
    }
@@ -585,30 +811,33 @@ unsafe fn skip_hidden(asked: *mut *mut u8, rail: *mut u8, at: isize) {
    }
 }
 
-unsafe fn open_row(at: &RailFolders, rail: *const u8, index: usize) -> Option<Row> {
+unsafe fn folder_row(at: &RailFolders, rail: *const u8, index: usize) -> Option<Row> {
    unsafe {
       let node = row_node(at, rail, index)?;
       if read::<usize>(node, 0) == SINGLE {
          return None;
       }
-      let id = read::<u64>(node, at.folder_id);
+      let folder = read::<u64>(node, at.folder_id);
       let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
-      if !is_open(rail.offset(at.expanded), &raw const id) {
-         return None;
-      }
+      let open = is_open(rail.offset(at.expanded), &raw const folder);
       let guilds = guilds_of(at, node)?;
       let drawn = !guilds.is_empty() && guilds.iter().all(|&guild| sound(guild)) && !hides_row(rail, index);
-      drawn.then_some(Row { index, node })
+      drawn.then_some(Row {
+         index,
+         node,
+         folder,
+         open,
+      })
    }
 }
 
-unsafe fn open_rows(at: &RailFolders, rail: *const u8) -> Vec<Row> {
+unsafe fn folder_rows(at: &RailFolders, rail: *const u8) -> Vec<Row> {
    let count = server_list::ENTRIES
       .get()
       .and_then(|entries| unsafe { list(rail, entries.entries, entries.len, MOST_POSITIONS) })
       .map_or(0, |(_, count)| count);
    (0..count)
-      .filter_map(|index| unsafe { open_row(at, rail, index) })
+      .filter_map(|index| unsafe { folder_row(at, rail, index) })
       .collect()
 }
 
@@ -620,6 +849,37 @@ pub fn draw_row<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
    })
 }
 
+pub fn hold_low(rail: *mut u8, index: usize, built: *mut RawAnyElement) {
+   if rail.is_null() || built.is_null() || in_charge().is_none_or(|rules| rules.keep_icons) {
+      return;
+   }
+   let now = Instant::now();
+   if !LEFT.with_borrow(|left| left.iter().any(|held| low_height(left, held.folder, now).is_some())) {
+      return;
+   }
+   let Some(row) = PLACES.get().and_then(|at| unsafe { folder_row(at, rail, index) }) else {
+      return;
+   };
+   let Some(tall) = LEFT.with_borrow(|left| low_height(left, row.folder, now)) else {
+      return;
+   };
+   let Some(mut low) = raw_div() else {
+      return;
+   };
+   style_div(&mut low, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.max_size[1], gpui_px(tall));
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+   });
+   let mut inner = unsafe { ptr::read(built) };
+   if push_any(&mut low, &mut inner) {
+      write_any(low, built);
+   } else {
+      unsafe { ptr::write(built, inner) };
+   }
+}
+
 unsafe fn without_servers(rail: *mut u8, index: usize) -> Option<PutBack> {
    let rules = in_charge()?;
    let at = PLACES.get()?;
@@ -627,7 +887,7 @@ unsafe fn without_servers(rail: *mut u8, index: usize) -> Option<PutBack> {
       return None;
    }
    unsafe {
-      let row = open_row(at, rail, index)?;
+      let row = folder_row(at, rail, index).filter(|row| row.open)?;
       let field = if rules.keep_icons {
          rail.offset(at.expanded + SET_ITEMS)
       } else {
@@ -639,13 +899,13 @@ unsafe fn without_servers(rail: *mut u8, index: usize) -> Option<PutBack> {
 
 pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) {
    let room = ROOM.get();
-   let (Some(at), Some(rules)) = (PLACES.get(), in_charge()) else {
+   let Some(at) = PLACES.get().filter(|_| in_charge().is_some()) else {
       return;
    };
    if room <= 0.0 || out.is_null() || rail.is_null() {
       return;
    }
-   let built = panic::catch_unwind(AssertUnwindSafe(|| unsafe { second_bar(at, &rules, rail, window, cx, room) }));
+   let built = panic::catch_unwind(AssertUnwindSafe(|| unsafe { second_bar(at, rail, window, cx, room) }));
    let joined = built.ok().flatten().is_some_and(|bar| unsafe { join(out, bar) });
    if !joined && !FAILED.swap(true, Ordering::AcqRel) {
       log::warn!("folders: the second server bar could not be drawn and stays off");
@@ -676,7 +936,6 @@ unsafe fn join(out: *mut u8, bar: RawDiv) -> bool {
 
 unsafe fn second_bar(
    at: &RailFolders,
-   rules: &FolderRules,
    rail: *mut u8,
    window: *mut c_void,
    cx: *mut c_void,
@@ -693,15 +952,19 @@ unsafe fn second_bar(
       s.set(s.at.align_items, ALIGN_START);
    });
    modal::block_mouse(&mut shelf);
-   let rows = unsafe { open_rows(at, rail) };
-   let with_icon = shows_icon(rules.icon, rows.len());
-   for row in &rows {
-      let cell = if with_icon {
-         unsafe { whole_folder(rail, row, bar, window, cx) }
-      } else {
-         unsafe { only_servers(rail, row, bar, window, cx) }
+   let rows = unsafe { folder_rows(at, rail) };
+   let shelves = SHELVES.with_borrow(Clone::clone);
+   let mut moving = false;
+   for held in &shelves {
+      let Some(row) = rows.iter().find(|row| row.folder == held.folder) else {
+         continue;
       };
-      shelf = push_div(shelf, cell?);
+      moving |= held.moving();
+      shelf = push_div(shelf, unsafe { folder_cell(at, rail, row, held, bar, [window, cx]) }?);
+   }
+   SHELVES.with_borrow_mut(|shelves| shelves.iter_mut().for_each(|shelf| shelf.fresh = false));
+   if moving {
+      server_list::invalidate();
    }
    let mut foot = raw_div()?;
    style_div(&mut foot, |s| {
@@ -739,39 +1002,53 @@ fn cell(gap: f32, bar: f32) -> Option<RawDiv> {
    Some(cell)
 }
 
-unsafe fn whole_folder(
+unsafe fn folder_cell(
+   at: &RailFolders,
    rail: *mut u8,
    row: &Row,
+   shelf: &Shelf,
    bar: f32,
-   window: *mut c_void,
-   cx: *mut c_void,
+   [window, cx]: [*mut c_void; 2],
 ) -> Option<RawDiv> {
-   let mut cell = cell(0.0, bar)?;
-   let mut built = unsafe { server_list::native_row(rail, row.index, window, cx) }?;
-   push_any(&mut cell, &mut built).then_some(cell)
-}
-
-unsafe fn only_servers(
-   rail: *mut u8,
-   row: &Row,
-   bar: f32,
-   window: *mut c_void,
-   cx: *mut c_void,
-) -> Option<RawDiv> {
-   let mut whole = unsafe { whole_folder(rail, row, bar, window, cx) }?;
-   style_div(&mut whole, |s| s.length(s.at.margin[0], gpui_px(-HEAD_PX)));
+   let mut whole = cell(0.0, bar)?;
+   let mut built = unsafe {
+      let set = rail.offset(at.expanded);
+      let is_open = std::mem::transmute::<usize, OpenFn>(at.open);
+      let _closed = shelf.fresh.then(|| PutBack::emptied(set.offset(SET_ITEMS).cast::<usize>()));
+      let _open = (!shelf.alone && !row.open)
+         .then(|| HeldOpen::new(set, row.folder, |set, folder| is_open(set, folder)))
+         .flatten();
+      server_list::native_row(rail, row.index, window, cx)
+   }?;
+   if !push_any(&mut whole, &mut built) {
+      return None;
+   }
+   let head = shelf.head.share();
+   if head >= 1.0 {
+      return Some(whole);
+   }
+   style_div(&mut whole, |s| s.length(s.at.margin[0], gpui_px(HEAD_PX * (head - 1.0))));
    let mut cell = cell(0.0, bar)?;
    style_div(&mut cell, |s| {
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
-      s.length(s.at.margin[0], gpui_px(TILE_GAP));
+      s.length(s.at.margin[0], gpui_px(TILE_GAP * (1.0 - head) * shelf.faded()));
    });
    Some(push_div(cell, whole))
 }
 
 unsafe extern "C" fn shown_detour(window: *mut c_void, cx: *mut c_void, folder: *const u64) -> f32 {
    let usual = unsafe { SHOWN.wait()(window, cx, folder) };
-   if in_charge().is_some() { 1.0 } else { usual }
+   if in_charge().is_none() {
+      return usual;
+   }
+   let known = |id: u64| {
+      SHELVES
+         .try_with(|shelves| shelves.try_borrow().ok()?.iter().find(|shelf| shelf.folder == id).map(Shelf::faded))
+         .ok()
+         .flatten()
+   };
+   if folder.is_null() { usual } else { known(unsafe { folder.read_unaligned() }).unwrap_or(1.0) }
 }
 
 pub fn wrap_home(built: *mut RawAnyElement) {
@@ -943,30 +1220,200 @@ mod tests {
       assert!(decide(&rules, &folders(&[1, 2]), &seen(None, &[1, 2]), None, false).is_empty());
    }
 
+   fn run(slide: Slide, from: Instant, ms: std::ops::RangeInclusive<u64>) -> Slide {
+      ms.fold(slide, |slide, ms| slide.step(from + Duration::from_millis(ms)))
+   }
+
    #[test]
    fn the_bar_slides_open_and_closed() {
       let start = Instant::now();
-      let after = |ms: u64| start + Duration::from_millis(ms);
       let opening = Slide::CLOSED.toward(true, start, true);
-      assert_eq!(opening.share(start), 0.0);
-      assert!(opening.share(after(50)) > 0.0 && opening.share(after(50)) < opening.share(after(100)));
-      assert!(opening.passed(after(199)) < 1.0);
-      assert_eq!(opening.share(after(200)), 1.0);
-      assert_eq!(opening.share(after(5000)), 1.0);
-      assert_eq!(opening.toward(true, after(80), true), opening);
-      let half = opening.share(after(60));
-      let turned = opening.toward(false, after(60), true);
-      assert_eq!(turned.share(after(60)), half);
-      assert_eq!(turned.share(after(260)), 0.0);
+      assert!(opening.share() > 0.0 && opening.share() < 0.3);
+      let early = run(opening, start, 1..=50);
+      let later = run(early, start, 51..=100);
+      assert!(opening.share() < early.share() && early.share() < later.share());
+      assert!(run(opening, start, 1..=180).moving());
+      let done = run(opening, start, 1..=190);
+      assert_eq!((done.share(), done.moving()), (1.0, false));
+      assert_eq!(early.toward(true, start, true), early);
+      let turned = early.toward(false, start + Duration::from_millis(50), true);
+      assert!(turned.share() < early.share() && turned.share() > 0.6 * early.share());
+      assert_eq!(run(turned, start, 51..=240).share(), 0.0);
+   }
+
+   #[test]
+   fn a_slow_frame_does_not_skip_the_slide() {
+      let start = Instant::now();
+      let after = Slide::CLOSED.toward(true, start, true).step(start + Duration::from_millis(900));
+      assert!(after.moving() && after.share() < 0.6);
    }
 
    #[test]
    fn without_animation_the_bar_jumps() {
       let now = Instant::now();
       let open = Slide::CLOSED.toward(true, now, false);
-      assert_eq!((open.share(now), open.passed(now)), (1.0, 1.0));
+      assert_eq!((open.share(), open.moving()), (1.0, false));
       let closed = open.toward(false, now, false);
-      assert_eq!((closed.share(now), closed.passed(now)), (0.0, 1.0));
+      assert_eq!((closed.share(), closed.moving()), (0.0, false));
+   }
+
+   struct Bar {
+      shelves: Vec<Shelf>,
+      now:     Instant,
+      icon:    FolderIcon,
+      animate: bool,
+   }
+
+   impl Bar {
+      fn new(icon: FolderIcon, animate: bool) -> Self {
+         Self {
+            shelves: Vec::new(),
+            now: Instant::now(),
+            icon,
+            animate,
+         }
+      }
+
+      fn draw(&mut self, open: &[u64], shown: bool, frames: usize) -> bool {
+         let rows = [1, 2, 3].map(|id| (id, open.contains(&id)));
+         let mut changed = false;
+         for _ in 0..frames {
+            self.now += Duration::from_millis(8);
+            changed |= arrange_shelves(&mut self.shelves, &rows, self.icon, shown, self.now, self.animate);
+            self.shelves.iter_mut().for_each(|shelf| shelf.fresh = false);
+         }
+         changed
+      }
+
+      fn ids(&self) -> Vec<u64> {
+         self.shelves.iter().map(|shelf| shelf.folder).collect()
+      }
+   }
+
+   #[test]
+   fn the_first_folder_comes_and_goes_with_the_bar() {
+      let mut bar = Bar::new(FolderIcon::Always, true);
+      assert!(bar.draw(&[2], false, 1));
+      assert_eq!(bar.shelves, [Shelf::with_bar(2)]);
+      assert!(!bar.draw(&[2], true, 40));
+      assert!(bar.draw(&[], true, 1));
+      assert_eq!((bar.ids(), bar.shelves[0].faded(), bar.shelves[0].head.share()), (vec![2], 1.0, 1.0));
+      bar.draw(&[], true, 60);
+      assert_eq!(bar.ids(), [2]);
+      assert!(bar.draw(&[], false, 1));
+      assert!(bar.shelves.is_empty());
+   }
+
+   #[test]
+   fn another_folder_grows_and_shrinks_inside_the_bar() {
+      let mut bar = Bar::new(FolderIcon::Always, true);
+      bar.draw(&[2], false, 1);
+      assert!(bar.draw(&[1, 2], true, 1));
+      assert_eq!(bar.ids(), [1, 2]);
+      assert!(bar.shelves[0].alone && bar.shelves[0].head.share() < 1.0);
+      bar.draw(&[1, 2], true, 10);
+      let half = bar.shelves[0].faded();
+      assert!(half > 0.0 && half < 1.0);
+      bar.draw(&[1, 2], true, 40);
+      assert_eq!((bar.shelves[0].faded(), bar.shelves[0].moving()), (1.0, false));
+      bar.draw(&[2], true, 10);
+      assert_eq!(bar.ids(), [1, 2]);
+      assert!(bar.shelves[0].faded() < 1.0 && bar.shelves[1].faded() == 1.0);
+      assert!(bar.draw(&[2], true, 40));
+      assert_eq!(bar.ids(), [2]);
+   }
+
+   #[test]
+   fn a_closed_folder_stays_low_until_discord_is_done() {
+      let start = Instant::now();
+      let mut left = Vec::new();
+      follow_left(&mut left, &[(1, true), (2, false)], start, true);
+      assert_eq!((low_height(&left, 1, start), low_height(&left, 2, start)), (None, None));
+      let mut now = start;
+      let mut last = f32::MAX;
+      for _ in 0..50 {
+         now += Duration::from_millis(8);
+         follow_left(&mut left, &[(1, false), (2, false)], now, true);
+         let tall = low_height(&left, 1, now).unwrap();
+         assert!(tall <= last && tall >= HEAD_PX && tall <= HEAD_PX + OPEN_EXTRA);
+         last = tall;
+      }
+      assert_eq!((last, low_height(&left, 2, now)), (HEAD_PX, None));
+      assert_eq!(low_height(&left, 1, now + HELD_LOW_FOR), None);
+      follow_left(&mut left, &[(1, true)], now, true);
+      assert_eq!((left.len(), low_height(&left, 1, now)), (1, None));
+   }
+
+   #[test]
+   fn swapping_folders_moves_both() {
+      let mut bar = Bar::new(FolderIcon::Always, true);
+      bar.draw(&[1], false, 1);
+      bar.draw(&[3], true, 8);
+      assert_eq!(bar.ids(), [1, 3]);
+      assert!(bar.shelves.iter().all(|shelf| shelf.alone && shelf.moving()));
+      bar.draw(&[3], true, 40);
+      assert_eq!(bar.ids(), [3]);
+   }
+
+   #[test]
+   fn without_animation_folders_come_and_go_at_once() {
+      let mut bar = Bar::new(FolderIcon::Always, false);
+      bar.draw(&[1, 2], false, 1);
+      assert_eq!(bar.shelves, [Shelf::with_bar(1), Shelf::with_bar(2)]);
+      bar.draw(&[2], true, 1);
+      assert_eq!(bar.ids(), [2]);
+      bar.draw(&[], true, 1);
+      assert_eq!((bar.ids(), bar.shelves[0].head.share()), (vec![2], 1.0));
+      bar.draw(&[], false, 1);
+      assert!(bar.shelves.is_empty());
+   }
+
+   #[test]
+   fn the_icon_slides_in_with_a_second_folder() {
+      let mut bar = Bar::new(FolderIcon::SeveralOpen, true);
+      bar.draw(&[1], false, 1);
+      assert_eq!(bar.shelves[0].head.share(), 0.0);
+      bar.draw(&[1, 2], true, 8);
+      assert!(bar.shelves[0].head.moving() && bar.shelves[1].head.moving());
+      bar.draw(&[1, 2], true, 40);
+      assert!(bar.shelves.iter().all(|shelf| shelf.head.share() == 1.0));
+      let mut never = Bar::new(FolderIcon::Never, true);
+      never.draw(&[1], false, 1);
+      never.draw(&[1, 2], true, 40);
+      assert!(never.shelves.iter().all(|shelf| shelf.head.share() == 0.0));
+   }
+
+   fn finds(set: *const u8, folder: *const u64, mark: u8, start: usize) -> bool {
+      let [marks, mask, _, count] = unsafe { set.cast::<[usize; SET_WORDS]>().read() };
+      let (marks, folder) = (ptr::with_exposed_provenance::<u8>(marks), unsafe { folder.read() });
+      if count == 0 {
+         return false;
+      }
+      let group = (0..GROUP).map(|at| unsafe { marks.add((start & mask) + at).read() }).collect::<Vec<_>>();
+      assert!(group.contains(&FREE));
+      group.iter().enumerate().any(|(at, &held)| {
+         let slot = ((start & mask) + at) & mask;
+         held == mark && unsafe { marks.cast::<u64>().sub(slot + 1).read() } == folder
+      })
+   }
+
+   #[test]
+   fn a_folder_held_open_is_found_from_every_place() {
+      for start in 0..64 {
+         let mut set = [1_usize, 2, 3, 4];
+         let at = (&raw mut set).cast::<u8>();
+         let mark = u8::try_from(start).unwrap() * 2 + 1;
+         let held = unsafe { HeldOpen::new(at, 77, |set, id| finds(set, id, mark, start)) };
+         assert!(held.is_some());
+         let other = 5_u64;
+         assert!(!finds(at, &raw const other, mark, start));
+         drop(held);
+         assert_eq!(set, [1, 2, 3, 4]);
+      }
+      let mut set = [1_usize, 2, 3, 4];
+      let at = (&raw mut set).cast::<u8>();
+      assert!(unsafe { HeldOpen::new(at, 77, |_, _| false) }.is_none());
+      assert_eq!(set, [1, 2, 3, 4]);
    }
 
    #[test]

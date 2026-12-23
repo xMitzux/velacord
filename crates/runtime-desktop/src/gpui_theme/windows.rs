@@ -57,8 +57,16 @@ fn fade(quad: &mut [u8], start: usize, pages: &[Option<[f32; 4]>], own: [f32; 4]
       let color = read4(quad, at);
       if one_of(pages, [color[0], color[1], color[2], 1.0]) {
          save(start + at, color);
-         write4(quad, at, [own[0], own[1], own[2], color[3]]);
+         write4(quad, at, [own[0], own[1], own[2], color[3] * own[3]]);
       }
+   }
+}
+
+fn follow_call(quad: &mut [u8], start: usize, call: [f32; 4], save: &mut impl FnMut(usize, [f32; 4])) {
+   for at in FADE {
+      let color = read4(quad, at);
+      save(start + at, color);
+      write4(quad, at, [call[0], call[1], call[2], color[3] * call[3]]);
    }
 }
 
@@ -105,16 +113,36 @@ fn recolor(
    let panel_pages = solid(backgrounds.pages);
    let [_, _, panel_gray] = panel_pages;
    let mut popup: Option<([f32; 4], [f32; 4])> = None;
+   let mut middle = [0.0; 4];
    let mut covered: Option<[f32; 4]> = None;
+   let mut stage: Option<[f32; 4]> = None;
+   let own = [surfaces.servers, surfaces.channels, surfaces.chat, surfaces.members]
+      .map(|color| (color >> 24 > 0).then(|| argb_to_hsla(color)));
+   let mut painted: Vec<([f32; 4], [f32; 4])> = Vec::new();
+   let shaded = quads
+      .chunks_exact(QUAD_SIZE)
+      .rposition(|quad| quad[KIND..KIND + 4] == FADING.to_ne_bytes() && read4(quad, BOUNDS)[2] >= size[0] * STAGE[0] && is_shade(quad));
    for (index, quad) in quads.chunks_exact_mut(QUAD_SIZE).enumerate() {
       if quad[KIND..KIND + 4] != [0; 4] {
-         if in_window && surfaces.panel == 0 && quad[KIND..KIND + 4] == FADING.to_ne_bytes() {
+         if quad[KIND..KIND + 4] != FADING.to_ne_bytes() {
+            continue;
+         }
+         if surfaces.call != 0 && stage.is_some_and(|stage| spans(stage, read4(quad, BOUNDS))) && is_shade(quad) {
+            follow_call(quad, index * QUAD_SIZE, call, save);
+         } else if in_window && surfaces.panel == 0 {
             fade(quad, index * QUAD_SIZE, &pages, windows, save);
+         } else if !in_window
+            && let Some((_, color)) = painted.iter().rfind(|(area, _)| holds(*area, read4(quad, BOUNDS)))
+         {
+            fade(quad, index * QUAD_SIZE, &panel_pages, *color, save);
          }
          continue;
       }
       let color = read4(quad, COLOR);
       let bounds = read4(quad, BOUNDS);
+      if !in_window && one_of(&own, color) {
+         painted.push((bounds, color));
+      }
       let inside = card.is_some_and(|card| holds(card, bounds));
       if let Some((outer, _)) = popup
          && over_popup(outer, bounds, shadows)
@@ -123,8 +151,19 @@ fn recolor(
          covered = Some(outer);
       }
       let under_cover = covered.is_some_and(|outer| holds(outer, bounds));
+      let inset = stage.is_some_and(|stage| is_inset(stage, bounds));
+      let tile = inset && shaded.is_some_and(|last| index < last);
+      let on_stage = !inset && is_stage(bounds, color, size);
+      if on_stage {
+         stage.get_or_insert(bounds);
+      }
       let [hue, saturation, lightness, alpha] = if inside && (surfaces.menus != 0 && same(color, menus) || one_of(&cards, color)) {
          profile
+      } else if let Some(board) = board
+         && popup.is_some_and(|(outer, fill)| same(color, fill) && holds(outer, bounds) && holds(bounds, outer))
+         && apart(middle, read4(quad, MASK))
+      {
+         board
       } else if let Some(board) = board
          && popup.is_some_and(|(outer, fill)| holds(outer, bounds) && (same(color, fill) || is_black(color) || one_of(&panel_pages, color)))
       {
@@ -134,14 +173,16 @@ fn recolor(
          && is_neutral(color)
       {
          [color[0], color[1], color[2], color[3] * (board[3] + POPUP_BUTTON).min(1.0)]
-      } else if surfaces.call != 0 && is_stage(bounds, color, size) {
+      } else if surfaces.call != 0 && on_stage {
          call
       } else if let Some(board) = board
          && !under_cover
-         && !is_stage(bounds, color, size)
+         && !on_stage
+         && !tile
          && is_popup(bounds, read4(quad, MASK), color, panel_gray)
       {
          popup = Some((bounds, color));
+         middle = read4(quad, MASK);
          board
       } else if in_window && surfaces.windows != 0 && is_faint(color, faint) {
          let [hue, saturation, lightness, _] = windows;
@@ -289,6 +330,21 @@ fn is_stage([_, _, w, h]: [f32; 4], [_, saturation, lightness, alpha]: [f32; 4],
    saturation == 0.0 && lightness == 0.0 && alpha >= 1.0 && w >= wide * STAGE[0] && h >= tall * STAGE[1]
 }
 
+fn is_inset([left, top, wide, tall]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {
+   x > left + 1.0 && y > top + 1.0 && x + w < left + wide - 1.0 && y + h < top + tall - 1.0
+}
+
+fn spans(stage: [f32; 4], bounds: [f32; 4]) -> bool {
+   holds(stage, bounds) && bounds[2] >= stage[2] - 1.0
+}
+
+fn is_shade(quad: &[u8]) -> bool {
+   FADE.into_iter().all(|at| {
+      let [_, saturation, lightness, _] = read4(quad, at);
+      saturation == 0.0 && lightness == 0.0
+   })
+}
+
 fn is_black([_, saturation, lightness, alpha]: [f32; 4]) -> bool {
    saturation == 0.0 && lightness == 0.0 && alpha >= 1.0
 }
@@ -308,6 +364,10 @@ fn over_popup(outer: [f32; 4], bounds: [f32; 4], shadows: &[[f32; 4]]) -> bool {
       return !within;
    }
    within && shadows.iter().any(|shadow| casts(*shadow, bounds))
+}
+
+fn apart([left, top, wide, tall]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {
+   x + w <= left + 1.0 || left + wide <= x + 1.0 || y + h <= top + 1.0 || top + tall <= y + 1.0
 }
 
 fn casts([left, top, wide, tall]: [f32; 4], [x, y, w, h]: [f32; 4]) -> bool {
@@ -597,6 +657,110 @@ mod tests {
       assert!(colors.iter().zip(expected).all(|(color, expected)| same(*color, expected)), "{colors:?}");
    }
 
+   fn shade(bounds: [f32; 4], from: [f32; 4], to: [f32; 4]) -> [u8; QUAD_SIZE] {
+      let mut quad = quad(bounds, [0.0; 4]);
+      quad[KIND..KIND + 4].copy_from_slice(&FADING.to_ne_bytes());
+      write4(&mut quad, FADE[0], from);
+      write4(&mut quad, FADE[1], to);
+      quad
+   }
+
+   #[test]
+   fn fading_edges_of_an_area_follow_its_color() {
+      let page = argb_to_hsla(USUAL.pages[1]);
+      let clear = [page[0], page[1], page[2], 0.0];
+      let stops = |chat: u32| {
+         let own = argb_to_hsla(chat);
+         let mut quads = [
+            shade([447.0, 865.0, 354.0, 16.0], clear, page),
+            quad([447.0, 82.0, 370.0, 849.0], own),
+            shade([650.0, 45.0, 8.0, 24.0], clear, page),
+            shade([447.0, 865.0, 354.0, 16.0], clear, page),
+         ]
+         .concat();
+         recolor(&mut quads, &Surfaces { chat, ..NOTHING }, USUAL, &[], &mut |_, _| {});
+         [0, 2, 3].map(|index| FADE.map(|at| read4(&quads[index * QUAD_SIZE..], at)))
+      };
+      for chat in [0xFF20_60A0, 0x8020_60A0] {
+         let [hue, saturation, lightness, alpha] = argb_to_hsla(chat);
+         let own = [[hue, saturation, lightness, 0.0], [hue, saturation, lightness, alpha]];
+         assert_eq!(stops(chat), [[clear, page], [clear, page], own]);
+      }
+   }
+
+   #[test]
+   fn the_dark_edges_of_a_call_follow_its_color() {
+      let black = |alpha: f32| [0.0, 0.0, 0.0, alpha];
+      let purple = [0.82, 0.3, 0.1, 1.0];
+      let all = [
+         shade([447.0, 33.0, 635.0, 30.0], black(1.0), black(0.738)),
+         quad([0.0, 0.0, 1082.0, 931.0], [0.6, 0.1, 0.1, 1.0]),
+         quad([447.0, 33.0, 635.0, 898.0], black(1.0)),
+         shade([447.0, 33.0, 635.0, 30.0], black(1.0), black(0.738)),
+         shade([447.0, 901.0, 635.0, 30.0], black(0.738), black(1.0)),
+         shade([455.0, 97.0, 619.0, 24.0], purple, purple),
+         shade([447.0, 223.0, 635.0, 24.0], purple, purple),
+         shade([826.0, 449.0, 248.0, 40.0], black(0.0), black(0.2)),
+         shade([0.0, 764.0, 72.0, 16.0], black(0.0), black(1.0)),
+      ]
+      .concat();
+      let stops = |call: u32| {
+         let mut quads = all.clone();
+         let mut saved = Vec::new();
+         let look = Surfaces { call, ..NOTHING };
+         recolor(&mut quads, &look, Backgrounds::default(), &[], &mut |at, color| saved.push((at, color)));
+         let found = [0, 3, 4, 5, 6, 7, 8].map(|index| FADE.map(|at| read4(&quads[index * QUAD_SIZE..], at)));
+         for (at, color) in saved {
+            write4(&mut quads, at, color);
+         }
+         assert_eq!(quads, all);
+         found
+      };
+      let rest = [[purple; 2], [purple; 2], [black(0.0), black(0.2)], [black(0.0), black(1.0)]];
+      let clear = stops(0x0010_2030);
+      assert_eq!(clear[0], [black(1.0), black(0.738)]);
+      assert!(clear[1..3].iter().flatten().all(|stop| stop[3] == 0.0), "{clear:?}");
+      assert_eq!(clear[3..], rest);
+      let [hue, saturation, lightness, half] = own_paint(0x8010_2030);
+      let own = |alpha: f32| [hue, saturation, lightness, alpha * half];
+      let seen = stops(0x8010_2030);
+      assert_eq!(seen[1..3], [[own(1.0), own(0.738)], [own(0.738), own(1.0)]]);
+      assert_eq!(seen[3..], rest);
+      assert_eq!(stops(0)[1..3], [[black(1.0), black(0.738)], [black(0.738), black(1.0)]]);
+   }
+
+   #[test]
+   fn tiles_stay_black_and_the_soundboard_stays_solid_at_any_window_width() {
+      let black = [0.0, 0.0, 0.0, 1.0];
+      let gray = argb_to_hsla(0xFF18_181A);
+      let colors = |wide: f32, tile: [f32; 4], popup: [f32; 4], call: u32, board: u32| {
+         let mut quads = [
+            quad([0.0, 0.0, wide, 931.0], gray),
+            quad([447.0, 33.0, wide - 447.0, 898.0], black),
+            quad(tile, black),
+            shade([447.0, 33.0, wide - 447.0, 30.0], black, black),
+            shade([447.0, 802.0, wide - 447.0, 12.0], [0.0; 4], black),
+            quad(popup, black),
+            quad(popup, black),
+         ]
+         .concat();
+         let look = Surfaces { call, ..NOTHING };
+         recolor(&mut quads, &look, Backgrounds { board, ..Backgrounds::default() }, &[], &mut |_, _| {});
+         [1, 2, 5, 6].map(|index| read4(&quads[index * QUAD_SIZE..], COLOR))
+      };
+      let narrow = |call, board| colors(1082.0, [455.0, 485.0, 619.0, 380.0], [543.0, 334.0, 531.0, 520.0], call, board);
+      let broad = |call, board| colors(1884.0, [1169.0, 261.0, 707.0, 417.0], [1000.0, 334.0, 531.0, 520.0], call, board);
+      let solid = own_paint(0xFF10_2030);
+      let clear = [solid[0], solid[1], solid[2], 0.0];
+      let own = own_paint(0x8030_2010);
+      let own_clear = [own[0], own[1], own[2], 0.0];
+      for seen in [&narrow as &dyn Fn(u32, u32) -> [[f32; 4]; 4], &broad] {
+         assert_eq!(seen(0x0010_2030, 0), [own_paint(0x0010_2030), black, solid, clear]);
+         assert_eq!(seen(0, 0x8030_2010), [black, black, own, own_clear]);
+         assert_eq!(seen(0, 0), [black; 4]);
+      }
+   }
+
    #[test]
    fn a_call_color_with_no_alpha_is_fully_see_through() {
       assert_eq!(own_paint(0x0002_0202)[3], 0.0);
@@ -625,6 +789,36 @@ mod tests {
       let board = own_paint(0xFF10_2030);
       let clear = [board[0], board[1], board[2], 0.0];
       assert_eq!(colors, [gray, call, board, clear, clear, black, gray]);
+   }
+
+   #[test]
+   fn the_soundboard_keeps_its_round_corners() {
+      let black = [0.0, 0.0, 0.0, 1.0];
+      let bounds = [543.0, 334.0, 531.0, 520.0];
+      let piece = |mask: [f32; 4]| {
+         let mut quad = quad(bounds, black);
+         write4(&mut quad, MASK, mask);
+         quad
+      };
+      let pieces = [
+         [546.3, 337.3, 524.3, 513.3],
+         [543.0, 334.0, 531.0, 3.3],
+         [543.0, 850.7, 531.0, 3.3],
+         [543.0, 337.3, 3.3, 513.3],
+         [1070.7, 337.3, 3.3, 513.3],
+      ];
+      let mut quads = [quad([447.0, 33.0, 635.0, 898.0], black)]
+         .into_iter()
+         .chain(pieces.map(piece))
+         .chain([piece(pieces[0])])
+         .collect::<Vec<_>>()
+         .concat();
+      let look = Surfaces { call: 0x4010_2030, ..NOTHING };
+      recolor(&mut quads, &look, Backgrounds::default(), &[], &mut |_, _| {});
+      let colors = quads.chunks_exact(QUAD_SIZE).map(|quad| read4(quad, COLOR)).collect::<Vec<_>>();
+      let board = own_paint(0xFF10_2030);
+      assert_eq!(colors[1..6], [board; 5]);
+      assert_eq!(colors[6], [board[0], board[1], board[2], 0.0]);
    }
 
    #[test]

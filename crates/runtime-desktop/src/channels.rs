@@ -140,7 +140,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = ORIG_LABEL.set(unsafe { std::mem::transmute::<usize, LabelFn>(target) });
    let frame = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
    match unsafe { image.hook_call(row.site, &frame, label_detour as *const () as usize) } {
-      Ok(_) => log::info!("desktop channels: hooked the channel name @ {:#x}", row.site),
+      Ok(_) => {
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         redraw::watch(Target::Channels);
+         log::info!("desktop channels: hooked the channel name @ {:#x}", row.site);
+      },
       Err(err) => log::warn!("desktop channels: channel name hook failed: {err}"),
    }
    match row.start {
@@ -201,7 +205,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    if channel_id < MIN_SNOWFLAKE {
       return;
    }
-   crate::place::CHANNEL_LIST.draw(channel_id);
+   crate::place::list_channel(channel_id);
    if !(CHANNELS.active() || lists::marking(SideList::Channels)) || item.is_null() {
       return;
    }

@@ -69,7 +69,7 @@ pub struct ButtonSpec {
    pub menu:     Vec<MenuEntry>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
    pub label: String,
    pub on:    bool,

@@ -137,6 +137,9 @@ pub fn set(id: u64, icon: u16, label: String, priority: i32) {
    let mut buttons = BUTTONS.write().unwrap_or_else(PoisonError::into_inner);
    match buttons.iter_mut().find(|button| button.id == id) {
       Some(button) => {
+         if button.icon == icon && button.label == label && button.priority == priority {
+            return;
+         }
          button.icon = icon;
          button.label = label;
          button.priority = priority;

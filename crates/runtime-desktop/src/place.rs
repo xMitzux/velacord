@@ -1,6 +1,14 @@
-use std::sync::atomic::{
-   AtomicU64,
-   Ordering,
+use std::{
+   cell::RefCell,
+   collections::HashSet,
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 pub struct Seen {
@@ -13,6 +21,46 @@ static STEP: AtomicU64 = AtomicU64::new(0);
 pub static COMPOSER: Seen = Seen::new();
 pub static CHANNEL_LIST: Seen = Seen::new();
 
+thread_local! {
+   static LISTED: RefCell<Listed> = RefCell::default();
+}
+
+#[derive(Default)]
+struct Listed {
+   channels: HashSet<u64>,
+   grew:     Option<Instant>,
+}
+
+impl Listed {
+   const TOGETHER: Duration = Duration::from_millis(100);
+
+   fn is_new(&mut self, channel: u64, now: Instant) -> bool {
+      if self.channels.contains(&channel) {
+         return false;
+      }
+      if self.grew.is_none_or(|grew| now.saturating_duration_since(grew) > Self::TOGETHER) {
+         self.channels.clear();
+      }
+      self.grew = Some(now);
+      self.channels.insert(channel)
+   }
+}
+
+pub fn list_channel(channel: u64) {
+   CHANNEL_LIST.draw(channel);
+   if LISTED.with_borrow_mut(|listed| listed.is_new(channel, Instant::now())) {
+      phoenix_runtime::wasm_place_moved();
+   }
+}
+
+pub fn write_in(channel: u64) {
+   let before = COMPOSER.last().map(|(channel, _)| channel);
+   COMPOSER.draw(channel);
+   if before != Some(channel) {
+      phoenix_runtime::wasm_place_moved();
+   }
+}
+
 impl Seen {
    const fn new() -> Self {
       Self {
@@ -21,7 +69,7 @@ impl Seen {
       }
    }
 
-   pub fn draw(&self, channel: u64) {
+   fn draw(&self, channel: u64) {
       self.channel.store(channel, Ordering::Relaxed);
       self.at.store(STEP.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
       #[cfg(all(windows, x86_desktop))]
@@ -69,6 +117,19 @@ pub fn shown(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn another_servers_channels_are_new_every_time() {
+      let mut listed = Listed::default();
+      let start = Instant::now();
+      let later = |ms| start + Duration::from_millis(ms);
+      assert!(listed.is_new(10, later(0)));
+      assert!(listed.is_new(11, later(1)));
+      assert!(!listed.is_new(10, later(500)));
+      assert!(listed.is_new(20, later(1000)));
+      assert!(listed.is_new(10, later(2000)));
+      assert!(!listed.is_new(10, later(2001)));
+   }
 
    fn guild_of(channel: u64) -> Option<String> {
       match channel {

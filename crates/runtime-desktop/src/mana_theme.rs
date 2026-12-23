@@ -108,6 +108,7 @@ pub fn card_colors() -> [u32; 2] {
    std::array::from_fn(|at| CARDS[at].load(Ordering::Relaxed))
 }
 
+const FAINTEST: u32 = 0x0100_0000;
 const SOUNDBOARD: &str = "velacord-soundboard";
 
 static BOARD: AtomicU32 = AtomicU32::new(0);
@@ -116,9 +117,23 @@ pub fn soundboard_color() -> u32 {
    BOARD.load(Ordering::Relaxed)
 }
 
-fn remember_soundboard(spec: Option<&CachedSpec>, base_mode: ThemeMode) -> bool {
-   let color = spec.and_then(|spec| spec.argb(base_mode, SOUNDBOARD)).unwrap_or(0);
-   BOARD.swap(color, Ordering::Relaxed) != color
+const BUTTONS: [&str; 3] = ["velacord-discord-button", "velacord-plus-button", "velacord-compass-button"];
+
+static BARE: [AtomicBool; BUTTONS.len()] = [const { AtomicBool::new(false) }; BUTTONS.len()];
+
+pub fn bare_buttons() -> [bool; BUTTONS.len()] {
+   std::array::from_fn(|at| BARE[at].load(Ordering::Relaxed))
+}
+
+fn remember_extras(spec: Option<&CachedSpec>, base_mode: ThemeMode) -> bool {
+   let color = |name: &str| spec.and_then(|spec| spec.argb(base_mode, name));
+   let board = color(SOUNDBOARD).unwrap_or(0);
+   let mut changed = BOARD.swap(board, Ordering::Relaxed) != board;
+   for (name, held) in BUTTONS.into_iter().zip(&BARE) {
+      let bare = color(name).is_some_and(|color| color < FAINTEST);
+      changed |= held.swap(bare, Ordering::Relaxed) != bare;
+   }
+   changed
 }
 
 fn forget_backgrounds() {
@@ -1258,7 +1273,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       let gradient = kept_gradient(hooks, state.active_spec.as_ref(), base_mode, base.orig_gradient_tag);
-      let board_changed = remember_soundboard(state.active_spec.as_ref(), base_mode);
+      let extras_changed = remember_extras(state.active_spec.as_ref(), base_mode);
       let radius_bits = sync_radius_scale(radius);
       let radius_changed = radius_bits != state.flushed_radius_bits;
       if hits == 0 && !state.patched_installed && !radius_changed {
@@ -1267,7 +1282,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.active_colors = Some(colors);
          state.active_mode = base_mode;
          drop(state);
-         if board_changed {
+         if extras_changed {
             crate::modal::force_redraw();
          }
          return;
@@ -1489,7 +1504,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
       let gradient = kept_gradient(hooks, state.active_spec.as_ref(), base_mode, orig_grad);
-      remember_soundboard(state.active_spec.as_ref(), base_mode);
+      remember_extras(state.active_spec.as_ref(), base_mode);
       let patched = if hits > 0 {
          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors, gradient))
       } else if own_ptr {

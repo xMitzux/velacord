@@ -39,6 +39,7 @@ use velacord::plugin::{
       Rendered,
       current_place,
       decorate,
+      place_moved,
       toast,
    },
 };
@@ -286,7 +287,7 @@ async fn watch() {
       if moved {
          invalidate(None);
       }
-      sleep(WATCH_MS).await;
+      place_moved(WATCH_MS).await;
    }
 }
 
@@ -361,12 +362,13 @@ async fn fetch_pending() {
 struct StrangerInfo;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    tags: Hook,
    settings: Options,
    grants: [gateway, discord_read],
    description: "In direct messages with someone who is not your friend, shows how old their account is and what you have in common",
    warning: "Asks Discord for the profile of people who are not your friends, to count servers and friends you share. Nothing is saved",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

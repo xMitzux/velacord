@@ -10,6 +10,10 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
       mpsc,
    },
    time::{
@@ -47,7 +51,10 @@ use phoenix_sigs::locate::mention_color::{
    mention_color,
 };
 
-use crate::cache::batch;
+use crate::cache::{
+   Drawn,
+   batch,
+};
 
 type ColorFn = unsafe extern "C" fn(*mut u8, *const u8, *const u8, *const u8, *const u8) -> *mut u8;
 type SpanAtFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
@@ -88,6 +95,7 @@ enum Entry {
 struct Looks {
    entries: HashMap<u64, Entry>,
    round:   u64,
+   drawn:   Drawn,
 }
 
 impl Looks {
@@ -142,6 +150,24 @@ impl Looks {
          self.entries.insert(user, Entry::Old(look));
       }
    }
+
+   fn ask_again(&mut self, user: u64) -> bool {
+      if !self.entries.contains_key(&user) {
+         return false;
+      }
+      self.outdate(user);
+      self.ask(user).1
+   }
+
+   fn ask_shown_again(&mut self, now: Instant) -> Vec<u64> {
+      let shown = self.drawn.lately(now);
+      let known = self.entries.keys().copied().collect::<Vec<_>>();
+      let (asked, waiting): (Vec<_>, Vec<_>) = known.into_iter().partition(|user| shown.contains(user));
+      for user in waiting {
+         self.outdate(user);
+      }
+      asked.into_iter().filter(|&user| self.ask_again(user)).collect()
+   }
 }
 
 static ORIGINAL: OnceLock<ColorFn> = OnceLock::new();
@@ -154,13 +180,16 @@ static USER_MENTION: OnceLock<UserMentionFn> = OnceLock::new();
 static CACHE: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 static SETTLED: Condvar = Condvar::new();
+static REDRAW: AtomicBool = AtomicBool::new(false);
 const HEADER_WAIT: Duration = Duration::from_millis(25);
+const HEADER_REST: Duration = Duration::from_millis(250);
 const RETRY_BUSY: Duration = Duration::from_millis(100);
 const MOST_RETRIES: u8 = 100;
 
 thread_local! {
    static LAST: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
    static COMPOSER_USER: Cell<u64> = const { Cell::new(0) };
+   static HEADER_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -352,6 +381,8 @@ fn install_groups(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    let _ = GROUP.set(original);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::watch(crate::redraw::Target::MemberGroups);
    let _ = GROUP_LAYOUT.set(found);
    log::info!("mention colors: member groups hooked @ {:#x}", found.header);
 }
@@ -462,6 +493,31 @@ fn active() -> bool {
 }
 
 pub fn redecorate(user: Option<u64>) {
+   if let Some(user) = user
+      && active()
+      && let Some(worker) = worker()
+   {
+      let asked = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask_again(user);
+      if asked {
+         let _ = worker.send(user);
+      }
+      return;
+   }
+   if user.is_none()
+      && active()
+      && let Some(worker) = worker()
+   {
+      let asked = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask_shown_again(Instant::now());
+      if !asked.is_empty() {
+         #[cfg(x86_desktop)]
+         crate::members::rows_cache::mark_groups();
+         REDRAW.store(true, Ordering::Release);
+         for user in asked {
+            let _ = worker.send(user);
+         }
+         return;
+      }
+   }
    {
       let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
       match user {
@@ -526,7 +582,8 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
          }
       }
       SETTLED.notify_all();
-      if !changed.is_empty() {
+      let wanted = REDRAW.swap(false, Ordering::AcqRel);
+      if wanted || !changed.is_empty() {
          redraw_groups(changed);
          redraw();
       }
@@ -595,21 +652,31 @@ fn avatar_of(user: u64) -> Option<std::sync::Arc<str>> {
 }
 
 fn look_of(user: u64) -> Option<Look> {
-   let (shown, ask) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).ask(user);
+   let (shown, ask) = {
+      let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+      cache.drawn.note(user, Instant::now());
+      cache.ask(user)
+   };
    if ask && let Some(tx) = worker() {
       let _ = tx.send(user);
    }
    shown
 }
 
+fn header_deadline(last: Option<Instant>, now: Instant) -> Instant {
+   last.filter(|&last| now < last + HEADER_REST).unwrap_or(now + HEADER_WAIT)
+}
+
 fn color_now(id: u64) -> Option<u32> {
    if let Some(color) = color_of(id) {
       return Some(color);
    }
-   let deadline = Instant::now() + HEADER_WAIT;
+   let deadline = header_deadline(HEADER_UNTIL.get(), Instant::now());
+   HEADER_UNTIL.set(Some(deadline));
    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
    loop {
       match cache.entries.get(&id) {
+         Some(Entry::Pending { shown: Some(look), .. }) => return look.tint,
          Some(Entry::Pending { .. }) => {},
          Some(Entry::Ready(look)) => return look.tint,
          Some(Entry::Old(_)) | None => return None,
@@ -962,6 +1029,34 @@ mod tests {
    }
 
    #[test]
+   fn another_server_asks_again_only_for_people_on_screen() {
+      let mut looks = Looks::default();
+      let start = Instant::now();
+      for user in [1, 2] {
+         assert!(looks.ask(user).1);
+         let round = looks.round_of(user).expect("asked");
+         assert!(looks.answer(user, round, red()));
+      }
+      looks.drawn.note(1, start);
+      looks.drawn.note(2, start + Duration::from_secs(5));
+      assert_eq!(looks.ask_shown_again(start + Duration::from_secs(5)), [2]);
+      assert_eq!(looks.ask(2), (Some(red()), false));
+      let round = looks.round_of(2).expect("asked again");
+      assert!(!looks.answer(2, round, red()));
+      assert_eq!(looks.ask(1), (Some(red()), true));
+   }
+
+   #[test]
+   fn all_group_titles_of_one_picture_share_one_wait() {
+      let start = Instant::now();
+      let first = header_deadline(None, start);
+      assert_eq!(first, start + HEADER_WAIT);
+      assert_eq!(header_deadline(Some(first), start + Duration::from_millis(40)), first);
+      let later = start + Duration::from_secs(1);
+      assert_eq!(header_deadline(Some(first), later), later + HEADER_WAIT);
+   }
+
+   #[test]
    fn a_taken_color_asks_for_a_redraw() {
       let mut looks = Looks::default();
       assert_eq!(looks.ask(7), (None, true));
@@ -971,6 +1066,20 @@ mod tests {
       assert_eq!(looks.ask(7), (Some(red()), true));
       assert!(looks.answer(7, 2, Look::default()));
       assert_eq!(looks.ask(7), (Some(Look::default()), false));
+   }
+
+   #[test]
+   fn only_people_who_were_shown_are_asked_about_again() {
+      let mut looks = Looks::default();
+      assert!(!looks.ask_again(7));
+      looks.ask(7);
+      assert!(looks.ask_again(7));
+      let round = looks.round_of(7).unwrap();
+      assert!(looks.answer(7, round, red()));
+      assert!(looks.ask_again(7));
+      assert_eq!(looks.ask(7), (Some(red()), false));
+      let round = looks.round_of(7).unwrap();
+      assert!(!looks.answer(7, round, red()));
    }
 
    #[test]

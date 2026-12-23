@@ -79,6 +79,8 @@ fn install_channel(image: &Image<'static>, channel: Option<(usize, [usize; 2])>)
       return;
    };
    let _ = CHANNEL_ROW.set(original);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::watch(crate::redraw::Target::Voice);
    log::info!("voice name colors: channel rows @ {row:#x}, slots {:#x} {:#x}", slots[0], slots[1]);
 }
 

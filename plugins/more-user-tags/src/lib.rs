@@ -24,7 +24,6 @@ use velacord::plugin::{
    host::{
       defer,
       now,
-      sleep,
    },
    json::Value,
    log::{
@@ -41,6 +40,7 @@ use velacord::plugin::{
       Rendered,
       current_place,
       decorate,
+      place_moved,
    },
 };
 use velacord_sdk::{
@@ -492,11 +492,12 @@ async fn drain() {
 struct MoreUserTags;
 
 #[velacord_sdk::plugin(
+   min_velacord: "2026.12.23.1200",
    grants: [gateway, discord_read],
    settings: Options,
    tags: Hook,
    description: "Shows Discord Staff, owner, admin, mod and webhook tags next to names in chat",
-   version: "1.3.3",
+   version: "1.3.4",
    author: "Velacord",
 )]
 impl Plugin for MoreUserTags {
@@ -573,7 +574,7 @@ impl Plugin for MoreUserTags {
                if STATE.with_borrow(|state| !state.pending.is_empty() && stale(state)) {
                   drain().await;
                }
-               sleep(WATCH_MS).await;
+               place_moved(WATCH_MS).await;
             }
          },
          _ => {},
