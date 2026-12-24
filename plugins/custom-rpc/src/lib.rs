@@ -90,8 +90,8 @@ struct Options {
    elapsed:      bool,
    #[setting(
       key = "front",
-      title = "Show it before your games",
-      description = "Discord puts the game you started last in front. This brings your activity back to the front within a few seconds",
+      title = "Show it next to your games",
+      description = "Discord shows only one \"Playing\" at a time. While a game runs, yours says \"Competing in\", so people can see both",
       default = true
    )]
    front:        bool,
@@ -199,8 +199,8 @@ struct CustomRpc;
    grants: [presence],
    description: "Shows an activity of your own on your profile, with text, pictures and buttons",
    warning: "Everyone who can see your activity sees the text, pictures and buttons you enter",
-   min_velacord: "2026.12.23.1200",
-   version: "1.0.2",
+   min_velacord: "2026.12.24.0030",
+   version: "1.0.3",
    author: "Velacord",
    platform: "desktop",
    enabled: false,

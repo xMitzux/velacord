@@ -29,8 +29,9 @@ const SLOTS: u32 = 10;
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 const SOON: Duration = Duration::from_secs(2);
 const CHECK: Duration = Duration::from_secs(5);
-const REFRESH_TIME: Duration = Duration::from_secs(60);
-const REFRESHES: usize = 4;
+const GAME_GONE: Duration = Duration::from_secs(20);
+const PLAYING: u64 = 0;
+const COMPETING: u64 = 5;
 const FRAME_MAX: usize = 64 << 10;
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -124,7 +125,8 @@ struct Shown {
    connected: bool,
    keeping:   bool,
    first:     BTreeSet<String>,
-   refreshed: Vec<Instant>,
+   game_seen: Option<Instant>,
+   beside:    bool,
 }
 
 static SHOWN: Mutex<Shown> = Mutex::new(Shown {
@@ -134,7 +136,8 @@ static SHOWN: Mutex<Shown> = Mutex::new(Shown {
    connected: false,
    keeping:   false,
    first:     BTreeSet::new(),
-   refreshed: Vec::new(),
+   game_seen: None,
+   beside:    false,
 });
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -192,39 +195,49 @@ fn id_of(activity: &Json) -> Option<u64> {
    id.as_u64().or_else(|| id.as_str()?.parse().ok())
 }
 
-fn behind_a_game(sessions: &Json, application: u64, own: &[u64]) -> bool {
-   const GAME: u64 = 0;
-
-   sessions.as_array().is_some_and(|sessions| {
-      sessions.iter().any(|session| {
-         let Some(all) = session["activities"].as_array() else {
-            return false;
-         };
-         let Some(mine) = all.iter().find(|one| id_of(one) == Some(application)) else {
-            return false;
-         };
-         all.iter().any(|other| {
-            other["type"].as_u64() == Some(GAME)
-               && !id_of(other).is_some_and(|id| own.contains(&id))
-               && other["session_id"] == mine["session_id"]
-               && other["created_at"].as_u64() >= mine["created_at"].as_u64()
-         })
-      })
-   })
+fn kind_of(activity: &Json) -> u64 {
+   activity["type"].as_u64().unwrap_or(PLAYING)
 }
 
-fn refreshed(mut activity: Json) -> Json {
-   if let Some(start) = activity["timestamps"]["start"].as_u64() {
-      activity["timestamps"]["start"] = Json::from(start ^ 1);
-   } else {
-      let instance = activity["instance"].as_bool().unwrap_or(false);
-      activity["instance"] = Json::Bool(!instance);
+fn game_beside(sessions: &Json, own: &[u64]) -> Option<bool> {
+   let is_own = |one: &Json| id_of(one).is_some_and(|id| own.contains(&id));
+   let mut found = None;
+   for session in sessions.as_array()? {
+      let Some(all) = session["activities"].as_array() else {
+         continue;
+      };
+      for mine in all.iter().filter(|one| is_own(one)) {
+         let game = all.iter().any(|other| {
+            kind_of(other) == PLAYING && !is_own(other) && other["session_id"] == mine["session_id"]
+         });
+         found = Some(found.unwrap_or(false) || game);
+      }
+   }
+   found
+}
+
+fn next_to_a_game(mut activity: Json) -> Json {
+   if kind_of(&activity) == PLAYING {
+      activity["type"] = Json::from(COMPETING);
    }
    activity
 }
 
 impl Shown {
    fn send(
+      &mut self,
+      plugin: &str,
+      application: u64,
+      activity: &Json,
+   ) -> Result<(), PresenceRefusal> {
+      if self.beside && self.first.contains(plugin) {
+         self.send_as_is(plugin, application, &next_to_a_game(activity.clone()))
+      } else {
+         self.send_as_is(plugin, application, activity)
+      }
+   }
+
+   fn send_as_is(
       &mut self,
       plugin: &str,
       application: u64,
@@ -298,55 +311,60 @@ impl Shown {
       all
    }
 
-   fn move_to_front(&mut self, sessions: &Json) {
-      self.refreshed.retain(|at| at.elapsed() < REFRESH_TIME);
-      if self.refreshed.len() >= REFRESHES {
-         return;
-      }
+   fn notice_game(&mut self, sessions: &Json) -> bool {
       let own = self
          .wanted
          .values()
          .map(|wanted| wanted.application)
          .collect::<Vec<_>>();
-      let Some(plugin) = self
-         .first
-         .iter()
-         .find(|plugin| {
-            self
-               .wanted
-               .get(*plugin)
-               .is_some_and(|wanted| behind_a_game(sessions, wanted.application, &own))
-         })
-         .cloned()
-      else {
-         return;
+      let Some(game) = game_beside(sessions, &own) else {
+         return false;
       };
-      let Some(Wanted {
-         application,
-         activity,
-      }) = self.wanted.remove(&plugin)
-      else {
-         return;
-      };
-      let level = if self.refreshed.is_empty() {
-         log::Level::Info
-      } else {
-         log::Level::Debug
-      };
-      self.refreshed.push(Instant::now());
-      let activity = refreshed(activity);
-      match self.send(&plugin, application, &activity) {
-         Ok(()) => {
-            log::log!(level, "rich presence: the activity of {plugin} is in front of the game again");
-         },
-         Err(refusal) => {
-            log::warn!("rich presence: the activity of {plugin} stays behind the game: {refusal:?}");
-         },
+      if game {
+         self.game_seen = Some(Instant::now());
       }
-      self.wanted.insert(plugin, Wanted {
-         application,
-         activity,
-      });
+      let beside = self.game_seen.is_some_and(|at| at.elapsed() < GAME_GONE);
+      let changed = beside != self.beside;
+      self.beside = beside;
+      changed
+   }
+
+   fn follow_game(&mut self, sessions: &Json) {
+      if !self.notice_game(sessions) {
+         return;
+      }
+      for plugin in self.first.clone() {
+         let Some(Wanted {
+            application,
+            activity,
+         }) = self.wanted.remove(&plugin)
+         else {
+            continue;
+         };
+         if kind_of(&activity) == PLAYING {
+            match self.send(&plugin, application, &activity) {
+               Ok(()) if self.beside => {
+                  log::info!("rich presence: the activity of {plugin} is shown next to the game");
+               },
+               Ok(()) => log::info!("rich presence: the activity of {plugin} is alone again"),
+               Err(refusal) => {
+                  log::warn!("rich presence: the activity of {plugin} did not follow the game: {refusal:?}");
+               },
+            }
+         }
+         self.wanted.insert(plugin, Wanted {
+            application,
+            activity,
+         });
+      }
+   }
+
+   fn stop_following(&mut self, plugin: &str) {
+      self.first.remove(plugin);
+      if self.first.is_empty() {
+         self.game_seen = None;
+         self.beside = false;
+      }
    }
 
    fn has_buttons(&self) -> bool {
@@ -387,7 +405,7 @@ fn keep_shown() {
       if !shown.first.is_empty()
          && let Some(sessions) = phoenix_runtime::wasm::imports::own_sessions()
       {
-         shown.move_to_front(&sessions);
+         shown.follow_game(&sessions);
       }
       shown.tell_buttons();
    }
@@ -419,14 +437,14 @@ pub fn keep_first(plugin: &str, on: bool) {
    if on {
       shown.first.insert(plugin.to_owned());
    } else {
-      shown.first.remove(plugin);
+      shown.stop_following(plugin);
    }
 }
 
 pub fn clear(plugin: &str) {
    let mut shown = shown();
    shown.wanted.remove(plugin);
-   shown.first.remove(plugin);
+   shown.stop_following(plugin);
    shown.tell_buttons();
    let link = shown.links.remove(plugin);
    drop(shown);
@@ -479,7 +497,8 @@ mod tests {
          connected: false,
          keeping:   false,
          first:     BTreeSet::new(),
-         refreshed: Vec::new(),
+         game_seen: None,
+         beside:    false,
       };
       assert!(shown.missing().is_empty());
       shown.wanted.insert("one".to_owned(), Wanted {
@@ -503,27 +522,60 @@ mod tests {
    }
 
    #[test]
-   fn only_a_newer_game_on_this_computer_is_in_front() {
-      let mine = json!({ "type": 0, "application_id": "7", "session_id": "a", "created_at": 100 });
-      let game = |created: u64, session: &str| {
-         json!({ "type": 0, "application_id": "9", "session_id": session, "created_at": created })
-      };
-      assert!(behind_a_game(&session(&json!([mine, game(100, "a")])), 7, &[7]));
-      assert!(behind_a_game(&session(&json!([game(200, "a"), mine])), 7, &[7]));
-      assert!(!behind_a_game(&session(&json!([game(50, "a"), mine])), 7, &[7]));
-      assert!(!behind_a_game(&session(&json!([game(200, "b"), mine])), 7, &[7]));
-      assert!(!behind_a_game(&session(&json!([game(200, "a"), mine])), 7, &[7, 9]));
-      assert!(!behind_a_game(&session(&json!([game(200, "a")])), 7, &[7]));
-      let song = json!({ "type": 2, "session_id": "a", "created_at": 200 });
-      assert!(!behind_a_game(&session(&json!([song, mine])), 7, &[7]));
+   fn only_a_game_on_this_computer_counts() {
+      let mine = json!({ "type": 0, "application_id": "7", "session_id": "a" });
+      let game = |session: &str| json!({ "type": 0, "application_id": "9", "session_id": session });
+      let song = json!({ "type": 2, "session_id": "a" });
+      let beside = |activities: &Json, own: &[u64]| game_beside(&session(activities), own);
+      assert_eq!(beside(&json!([mine, game("a")]), &[7]), Some(true));
+      assert_eq!(beside(&json!([game("a"), mine]), &[7]), Some(true));
+      assert_eq!(beside(&json!([game("b"), mine]), &[7]), Some(false));
+      assert_eq!(beside(&json!([game("a"), mine]), &[7, 9]), Some(false));
+      assert_eq!(beside(&json!([song, mine]), &[7]), Some(false));
+      assert_eq!(beside(&json!([game("a")]), &[7]), None);
    }
 
    #[test]
-   fn a_refresh_changes_nothing_anyone_can_see() {
-      let timed = refreshed(json!({ "details": "x", "timestamps": { "start": 1_798_065_893_478_u64 } }));
-      assert_eq!(timed["timestamps"]["start"], 1_798_065_893_479_u64);
-      assert_eq!(refreshed(timed)["timestamps"]["start"], 1_798_065_893_478_u64);
-      let plain = refreshed(json!({ "details": "x", "instance": false }));
-      assert_eq!(plain, json!({ "details": "x", "instance": true }));
+   fn only_a_playing_activity_changes_next_to_a_game() {
+      let kind = |kind: u64| next_to_a_game(json!({ "type": kind, "details": "x" }));
+      assert_eq!(kind(0), json!({ "type": 5, "details": "x" }));
+      assert_eq!(kind(2), json!({ "type": 2, "details": "x" }));
+      assert_eq!(kind(3), json!({ "type": 3, "details": "x" }));
+   }
+
+   #[test]
+   fn a_game_that_changes_its_text_causes_one_change() {
+      let mut shown = Shown {
+         wanted:    BTreeMap::new(),
+         links:     BTreeMap::new(),
+         account:   None,
+         connected: false,
+         keeping:   false,
+         first:     BTreeSet::from(["one".to_owned()]),
+         game_seen: None,
+         beside:    false,
+      };
+      shown.wanted.insert("one".to_owned(), Wanted {
+         application: 7,
+         activity:    json!({ "type": 0 }),
+      });
+      let mine = json!({ "type": 5, "application_id": "7", "session_id": "a" });
+      let game = |created: u64| {
+         json!({ "type": 0, "application_id": "9", "session_id": "a", "created_at": created })
+      };
+      assert!(!shown.notice_game(&session(&json!([mine]))));
+      assert!(shown.notice_game(&session(&json!([mine, game(1)]))));
+      for created in 2..20 {
+         assert!(!shown.notice_game(&session(&json!([game(created), mine]))));
+      }
+      assert!(!shown.notice_game(&session(&json!([mine]))));
+      assert!(!shown.notice_game(&session(&json!([]))));
+      assert!(shown.beside);
+      shown.game_seen = Instant::now().checked_sub(GAME_GONE);
+      assert!(shown.notice_game(&session(&json!([mine]))));
+      assert!(!shown.beside);
+      shown.beside = true;
+      shown.stop_following("one");
+      assert!(!shown.beside);
    }
 }

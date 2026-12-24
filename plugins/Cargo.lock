@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.18.0"
+version = "1.18.1"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.18.0"
+version = "1.18.1"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -2,6 +2,12 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 36
+
+### Your own activity
+- **Your game and your activity show up together:** since Update 35, Custom RPC and RPC Rotation kept pushing your activity in front of your game. Discord shows only one activity that says "Playing", so your profile jumped back and forth between the two. Now your activity says "Competing in" while a game runs, and both stay: yours in front, the game right behind it, and one below the other in your full profile. About 20 seconds after you close the game it says "Playing" again.
+- The setting is now called "Show it next to your games". With it off, Discord shows only one of the two, the one that changed last. The types "Listening to", "Watching" and "Competing in" always show up together with a game, they stay as they are.
+
 ## Beta, Update 35
 
 ### Works with the new Discord
