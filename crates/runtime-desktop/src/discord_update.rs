@@ -104,6 +104,7 @@ impl Distro {
       }
    }
 
+   #[cfg(target_os = "linux")]
    #[must_use]
    pub fn replacing(pin: discord_pins::Pin) -> Self {
       Self {
@@ -328,7 +329,7 @@ fn pinned() -> Result<State, String> {
          .unwrap_or_else(|| "Custom Discord build".to_owned());
       return Ok(State::Ready(label));
    }
-   let Some(pinned_distro) = discord_pins::fetch()?.pin.filter(|_| cfg!(not(windows))) else {
+   let Some(pinned_distro) = discord_pins::fetch()?.pin.filter(|_| replaceable()) else {
       return Ok(State::Current);
    };
    let pinned = parts(&pinned_distro.version).ok_or("discord.json has no valid Discord version")?;
@@ -365,6 +366,27 @@ fn channel_pinned() -> State {
       return State::Ready(format!("Discord {}", pinned_distro.version));
    }
    State::Available(Distro::pinned(pinned_distro, None))
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn replaceable() -> bool {
+   std::env::current_exe()
+      .ok()
+      .and_then(|exe| exe.parent().map(writable))
+      .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn writable(dir: &Path) -> bool {
+   let probe = dir.join(format!("velacord-{}.probe", std::process::id()));
+   let made = File::create_new(&probe).is_ok();
+   made && fs::remove_file(&probe).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+const fn replaceable() -> bool {
+   true
 }
 
 #[must_use]
@@ -1099,6 +1121,17 @@ mod tests {
       assert!(parse_custom_manifest("canary ../2.0.1", &known).is_err());
       assert!(parse_custom_manifest("beta 2.0.1", &known).is_err());
       assert!(parse_custom_manifest("", &known).is_err());
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn only_a_folder_that_takes_files_gets_replaced() {
+      let dir = std::env::temp_dir().join(format!("velacord-writable-{}", std::process::id()));
+      assert!(!writable(&dir));
+      fs::create_dir_all(&dir).unwrap();
+      assert!(writable(&dir));
+      assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+      fs::remove_dir_all(&dir).unwrap();
    }
 
    #[test]

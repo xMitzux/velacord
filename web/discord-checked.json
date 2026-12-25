@@ -1,9 +1,9 @@
 {
-  "locators": "d23d85d496b6c419528ee073448dffb6927d7d7d",
+  "locators": "39651d5c54af8eaf93dac5666f781c64e27d05f1",
   "builds": {
     "windows-x86_64": "2.0.102170",
     "macos-x86_64": "2.0.102170",
     "macos-aarch64": "2.0.102170",
-    "linux-x86_64": "2.0.102170"
+    "linux-x86_64": "2.0.102204"
   }
 }

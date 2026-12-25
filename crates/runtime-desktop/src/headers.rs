@@ -858,6 +858,40 @@ pub fn append_to_node(
    })
 }
 
+fn nodes() -> Option<&'static Nodes> {
+   #[cfg(arm64_desktop)]
+   return arm64::nodes();
+   #[cfg(not(arm64_desktop))]
+   SYMBOLS.get().map(|symbols| &symbols.nodes)
+}
+
+pub fn can_append() -> bool {
+   nodes().is_some()
+}
+
+pub fn append_pieces(
+   mut node: *mut c_void,
+   pieces: &[crate::gpui::Piece],
+   icon_size: f32,
+   [key, part]: [u64; 2],
+) -> *mut c_void {
+   const PER_PART: usize = 100;
+   let Some(nodes) = nodes() else {
+      return node;
+   };
+   let mut slot = usize::try_from(part).unwrap_or(0) * PER_PART;
+   for piece in pieces {
+      node = append_icons(nodes, node, icon_size, &piece.icons, key, slot);
+      slot += piece.icons.len();
+      if let Some(fns) = &nodes.text
+         && !piece.text.is_empty()
+      {
+         node = append_text(node, nodes.child_node, fns, &piece.text, piece.color);
+      }
+   }
+   node
+}
+
 const DOT: &str = " \u{b7} ";
 
 fn append_drawn(
@@ -1137,6 +1171,10 @@ pub mod arm64 {
          LAST_NAME_NODE.set(ret as usize);
       }
       ret
+   }
+
+   pub fn nodes() -> Option<&'static Nodes> {
+      SYMBOLS.get().map(|symbols| &symbols.nodes)
    }
 
    pub fn append_to_node(

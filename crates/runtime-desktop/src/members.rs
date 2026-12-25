@@ -244,8 +244,10 @@ impl Decorations {
       #[allow(unused_mut)]
       let mut shown = self.drawn.lock().unwrap_or_else(PoisonError::into_inner).lately(Instant::now());
       #[cfg(x86_desktop)]
-      if self.place == Place::Members {
-         shown.extend(rows_cache::shown());
+      match self.place {
+         Place::Members => shown.extend(rows_cache::shown(rows_cache::List::Members)),
+         Place::Channels => shown.extend(rows_cache::shown(rows_cache::List::Channels)),
+         _ => {},
       }
       shown
    }
@@ -319,7 +321,7 @@ impl Decorations {
                   let mut any_drawn = self.redraw.swap(false, Ordering::AcqRel);
                   #[cfg(x86_desktop)]
                   if self.place == Place::Members && uids.len() > 1 {
-                     let shown = rows_cache::shown();
+                     let shown = rows_cache::shown(rows_cache::List::Members);
                      uids.sort_by_key(|uid| !shown.contains(uid));
                   }
                   let mut last_redraw = Instant::now();
@@ -862,7 +864,7 @@ unsafe extern "C" fn builder_detour(
       return std::ptr::null_mut();
    };
    BUILT_FOR.set(user_id);
-   rows_cache::adopt_current(user_id);
+   rows_cache::adopt_current(user_id, rows_cache::List::Members);
    unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
 }
 
@@ -1370,12 +1372,18 @@ pub mod rows_cache {
    const MOST_SEARCHES: u32 = 4000;
    const MOST_HOLDERS: usize = 8;
 
+   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+   pub enum List {
+      Members,
+      Channels,
+   }
+
    type RowFn = unsafe extern "C" fn(usize, *const usize, usize, usize) -> usize;
    static ORIG_ROW: OnceLock<RowFn> = OnceLock::new();
 
    thread_local! {
       static CURRENT: Cell<usize> = const { Cell::new(0) };
-      static HOLDERS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+      static HOLDERS: std::cell::RefCell<Vec<(usize, List)>> = const { std::cell::RefCell::new(Vec::new()) };
    }
 
    #[derive(Default)]
@@ -1383,13 +1391,14 @@ pub mod rows_cache {
       all:    bool,
       groups: bool,
       users:  HashSet<u64>,
+      lines:  bool,
    }
 
    static TABLE: AtomicUsize = AtomicUsize::new(0);
    static SEARCHES: AtomicU32 = AtomicU32::new(0);
    static DIRTY: Mutex<Option<Dirty>> = Mutex::new(None);
-   static SHOWN: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
-   const MOST_SHOWN: usize = 256;
+   static SHOWN: Mutex<std::collections::VecDeque<(u64, List)>> = Mutex::new(std::collections::VecDeque::new());
+   const MOST_SHOWN: usize = 512;
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       let found = crate::located::get("rows::list_row", || phoenix_sigs::locate::rows::list_row(ix));
@@ -1416,8 +1425,9 @@ pub mod rows_cache {
       out
    }
 
-   pub fn shown() -> HashSet<u64> {
-      SHOWN.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect()
+   pub fn shown(wanted: List) -> HashSet<u64> {
+      let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+      shown.iter().filter(|&&(_, list)| list == wanted).map(|&(id, _)| id).collect()
    }
 
    pub fn words(bytes: &[u8]) -> Vec<usize> {
@@ -1455,7 +1465,8 @@ pub mod rows_cache {
    fn find_table(state: usize) -> Option<usize> {
       let from = state.checked_add(STATE_SEARCHED.start)?;
       let bytes = phoenix_hook::x86::read_memory(from, STATE_SEARCHED.len())?;
-      let shown = shown();
+      let mut shown = shown(List::Members);
+      shown.extend(self::shown(List::Channels));
       table_candidates(&words(&bytes)).into_iter().find_map(|(at, ctrl, slots)| {
          let tags = phoenix_hook::x86::read_memory(ctrl, slots).filter(|tags| tags.len() == slots)?;
          let size = slots * ENTRY;
@@ -1484,13 +1495,13 @@ pub mod rows_cache {
       }
    }
 
-   pub fn adopt_current(user: u64) {
+   pub fn adopt_current(id: u64, list: List) {
       let state = CURRENT.with(Cell::get);
       let table = (state != 0).then(|| table(state)).flatten();
       {
          let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-         if !shown.contains(&user) {
-            shown.push_back(user);
+         if !shown.contains(&(id, list)) {
+            shown.push_back((id, list));
             if shown.len() > MOST_SHOWN {
                shown.pop_front();
             }
@@ -1501,16 +1512,19 @@ pub mod rows_cache {
       }
       HOLDERS.with(|holders| {
          let mut holders = holders.borrow_mut();
-         if holders.contains(&state) {
+         if holders.contains(&(state, list)) {
             return;
          }
          unsafe {
             let weak = (state as *mut usize).add(1);
             weak.write(weak.read() + 1);
          }
-         holders.push(state);
-         if holders.len() > MOST_HOLDERS {
-            let old = holders.remove(0);
+         holders.push((state, list));
+         let same = |&(_, held): &(usize, List)| held == list;
+         if holders.iter().filter(|&held| same(held)).count() > MOST_HOLDERS
+            && let Some(oldest) = holders.iter().position(same)
+         {
+            let (old, _) = holders.remove(oldest);
             unsafe {
                let weak = (old as *mut usize).add(1);
                let left = weak.read().saturating_sub(1);
@@ -1549,6 +1563,14 @@ pub mod rows_cache {
       }
    }
 
+   pub fn mark_channels() {
+      DIRTY
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get_or_insert_with(Dirty::default)
+         .lines = true;
+   }
+
    pub fn mark_groups() {
       DIRTY
          .lock()
@@ -1566,10 +1588,14 @@ pub mod rows_cache {
          0 => return rows,
          table => table,
       };
-      let members = if dirty.groups { shown() } else { HashSet::new() };
+      let members = if dirty.groups { shown(List::Members) } else { HashSet::new() };
+      let others = dirty.all || dirty.groups || !dirty.users.is_empty();
       let mut busy = false;
       HOLDERS.with(|holders| {
-         for &state in holders.borrow().iter() {
+         for &(state, list) in holders.borrow().iter() {
+            if !(if list == List::Channels { dirty.lines } else { others }) {
+               continue;
+            }
             unsafe {
                let base = state as *const u8;
                if (state as *const usize).read() == 0 {
@@ -1593,7 +1619,7 @@ pub mod rows_cache {
                   }
                   let entry = ctrl.sub((slot + 1) * ENTRY);
                   let key = entry.cast::<u64>().read();
-                  if dirty.all || dirty.users.contains(&key) || (dirty.groups && !members.contains(&key)) {
+                  if list == List::Channels || dirty.all || dirty.users.contains(&key) || (dirty.groups && !members.contains(&key)) {
                      entry.add(ENTRY_WIDTH).cast::<f32>().write(f32::NAN);
                      rows.push((entry.add(88).cast::<u32>().read(), entry.add(92).cast::<u32>().read()));
                   }
@@ -1607,6 +1633,7 @@ pub mod rows_cache {
          merged.all |= dirty.all;
          merged.groups |= dirty.groups;
          merged.users.extend(dirty.users);
+         merged.lines |= dirty.lines;
          drop(slot);
          crate::redraw::retry_soon();
       }

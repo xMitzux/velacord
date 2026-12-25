@@ -1,6 +1,9 @@
 use std::{
    cell::RefCell,
-   collections::HashMap,
+   collections::{
+      BTreeSet,
+      HashMap,
+   },
 };
 
 use exports::velacord::plugin::{
@@ -37,6 +40,11 @@ use velacord::plugin::{
       Kind as JsonKind,
       Value,
    },
+   lists::{
+      Rules,
+      SideList,
+      rules_for,
+   },
    log::{
       Level,
       write,
@@ -45,18 +53,40 @@ use velacord::plugin::{
       enqueue,
       intercept,
    },
+   settings::{
+      Value as Setting,
+      set,
+   },
    storage,
    stores::{
       Cell,
       sql,
    },
-   ui::toast,
+   types::Icon,
+   ui::{
+      Action,
+      Choice,
+      Decorator,
+      Glyph,
+      GlyphArt,
+      MenuAction,
+      MenuTarget,
+      Piece,
+      Rendered,
+      add_menu_action,
+      decorate,
+      toast,
+   },
 };
-use velacord_sdk::Event;
+use velacord_sdk::{
+   Decoration,
+   Event,
+};
 
 const RELOAD_PAUSE_MS: u32 = 1_500;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const ADMINISTRATOR: u64 = 1 << 3;
+const CONNECT: u64 = 1 << 20;
 const MEMBER_OVERWRITE: u64 = 1;
 const OBFUSCATED: u64 = 1 << 17;
 const LOCK: &str = "🔒 ";
@@ -67,7 +97,21 @@ const NO_ACCESS: &str = "No access";
 const LOCKED_TOPIC: &str = "Locked. Discord hides the name and messages of this channel from you.";
 const LISTED: usize = 20;
 const UPDATE_PAUSE_MS: u32 = 300;
+const LOOK_PAUSE_MS: u32 = 100;
+const SETTLE_PAUSES_MS: [u32; 2] = [3_000, 9_000];
+const JUST_STOPPED: &str = "stopped";
+const MOST_FADED: usize = 20_000;
+const EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="cut"><rect width="24" height="24" fill="#fff"/><path d="M5 2.5 22 19.5" stroke="#000" stroke-width="3" stroke-linecap="round"/></mask></defs><g mask="url(#cut)"><path fill="#000" fill-rule="evenodd" d="M12 5c4.8 0 8.6 2.9 10.3 6.2a1.7 1.7 0 0 1 0 1.6C20.6 16.1 16.8 19 12 19s-8.6-2.9-10.3-6.2a1.7 1.7 0 0 1 0-1.6C3.4 7.9 7.2 5 12 5Zm0 2.8a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4Zm0 1.9a2.3 2.3 0 1 1 0 4.6 2.3 2.3 0 0 1 0-4.6Z"/></g><path d="M3.5 3.5 20.5 20.5" stroke="#000" stroke-width="2" stroke-linecap="round"/></svg>"##;
 const SHOWN_TYPES: [u64; 7] = [0, 2, 4, 5, 13, 15, 16];
+const VOICE_TYPES: [u64; 2] = [2, 13];
+const CATEGORY: u64 = 4;
+const SHOW_AGAIN: &str = "showAgain";
+const SWITCHES: [(&str, &str, fn(&Options) -> bool); 4] = [
+   ("showHidden", "Show hidden channels", |options| options.show_hidden),
+   ("markLocked", "Lock in front of the name", |options| options.mark_locked),
+   ("grayOut", "Show in gray", |options| options.gray_out),
+   ("crossedEye", "Crossed-out eye", |options| options.crossed_eye),
+];
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
@@ -81,10 +125,31 @@ struct Options {
    #[setting(
       key = "markLocked",
       title = "Mark hidden channels with a lock",
-      description = "Puts a lock in front of the names of channels you can not open",
+      description = "Puts a lock in front of the names of channels you can't open",
       default = true
    )]
    mark_locked: bool,
+   #[setting(
+      key = "grayOut",
+      title = "Show hidden channels in gray",
+      description = "Fades them, like channels you muted",
+      default = false
+   )]
+   gray_out: bool,
+   #[setting(
+      key = "crossedEye",
+      title = "Mark hidden channels with a crossed-out eye",
+      description = "Puts the eye at the right end of the row, in place of the invite button",
+      default = false
+   )]
+   crossed_eye: bool,
+   #[setting(
+      key = "showAgain",
+      title = "Show the channels you hid",
+      description = "Right-click a hidden channel and click \"Hide this channel\" to hide only that one. This button brings them all back"
+   )]
+   #[expect(dead_code, reason = "a button holds no value")]
+   show_again: (),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
@@ -99,6 +164,14 @@ enum Hook {
    Reload,
    Access,
    Open,
+   Settle,
+   Look,
+   Eye,
+   Hide,
+   Menu,
+   TurnOn,
+   TurnOff,
+   Back,
 }
 
 #[derive(Default, Clone)]
@@ -116,10 +189,196 @@ struct State {
    guilds: HashMap<u64, GuildInfo>,
    lost:   HashMap<u64, Vec<u64>>,
    leaving: bool,
+   shown:  HashMap<u64, u64>,
+   stale:  bool,
+   rows:   Option<Rules>,
+   eye:    Option<Decorator>,
+   closed: BTreeSet<u64>,
+   menus:  Vec<Action>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn note_shown(channel: u64, guild: u64, shown: bool) {
+   let ask = STATE.with_borrow_mut(|state| {
+      let before = if shown { state.shown.insert(channel, guild) } else { state.shown.remove(&channel) };
+      before.is_some() != shown && !std::mem::replace(&mut state.stale, true)
+   });
+   if ask {
+      defer(Hook::Look.into(), 0);
+   }
+}
+
+fn closed_key(me: u64) -> String {
+   format!("closed:{me}")
+}
+
+fn load_closed() {
+   let closed = current_user()
+      .and_then(|me| storage::get(&closed_key(me)))
+      .and_then(|text| Value::parse(&text))
+      .map(|list| list.items().iter().filter_map(Value::unsigned).collect())
+      .unwrap_or_default();
+   STATE.with_borrow_mut(|state| state.closed = closed);
+}
+
+fn save_closed(me: u64, closed: BTreeSet<u64>) -> bool {
+   let ids = closed.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(",");
+   if let Err(err) = storage::set(&closed_key(me), &format!("[{ids}]")) {
+      write(Level::Warn, &format!("show-hidden-channels: could not save the channels you hid: {}", err.name()));
+      toast("Could not save that change, please try again");
+      return false;
+   }
+   STATE.with_borrow_mut(|state| state.closed = closed);
+   true
+}
+
+fn kind_of(channel: &Value) -> u64 {
+   channel.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0)
+}
+
+fn choice(label: String, icon: &str) -> Choice {
+   Choice {
+      label,
+      icon: Some(Icon::Mana(icon.to_owned())),
+      danger: false,
+   }
+}
+
+fn add_menus() {
+   let rows = [
+      (Hook::Hide, MenuTarget::Channel, choice("Hide this channel".to_owned(), "EyeSlash"), Vec::new()),
+      (Hook::Menu, MenuTarget::Channel, choice("Hidden channels".to_owned(), "Eye"), menu_rows(None)),
+      (Hook::TurnOn, MenuTarget::Guild, choice("Show hidden channels".to_owned(), "Eye"), Vec::new()),
+      (Hook::TurnOff, MenuTarget::Guild, choice("Stop showing hidden channels".to_owned(), "EyeSlash"), Vec::new()),
+      (Hook::Back, MenuTarget::Guild, choice("Show the channels you hid".to_owned(), "Eye"), Vec::new()),
+   ];
+   let menus = rows
+      .into_iter()
+      .filter_map(|(hook, target, row, children)| {
+         let action = MenuAction {
+            row,
+            priority: 0,
+            conditional: true,
+            children,
+         };
+         add_menu_action(hook.into(), target, &action)
+            .inspect_err(|err| write(Level::Info, &format!("show-hidden-channels: no menu row: {}", err.name())))
+            .ok()
+      })
+      .collect();
+   STATE.with_borrow_mut(|state| state.menus = menus);
+}
+
+fn menu_rows(guild: Option<u64>) -> Vec<Choice> {
+   let options = Options::load();
+   let mut rows = SWITCHES
+      .iter()
+      .map(|(_, label, on)| {
+         let mark = if on(&options) { "velacord:check-on" } else { "velacord:check-off" };
+         choice((*label).to_owned(), mark)
+      })
+      .collect::<Vec<_>>();
+   match guild.map_or(0, |guild| closed_in(guild).len()) {
+      0 => {},
+      1 => rows.push(choice("Show the channel you hid".to_owned(), "Eye")),
+      count => rows.push(choice(format!("Show the {count} channels you hid"), "Eye")),
+   }
+   rows
+}
+
+fn closed_in(guild: u64) -> Vec<u64> {
+   let Some(me) = current_user() else {
+      return Vec::new();
+   };
+   let closed = STATE.with_borrow(|state| state.closed.clone());
+   closed
+      .into_iter()
+      .filter(|&id| original_of(me, id).and_then(|original| id_of(original.get("guild_id"))) == Some(guild))
+      .collect()
+}
+
+fn guild_of(target: MenuTarget, id: u64) -> Option<u64> {
+   match target {
+      MenuTarget::Guild => Some(id),
+      MenuTarget::Channel => STATE.with_borrow(|state| state.shown.get(&id).copied()),
+      MenuTarget::User => None,
+   }
+}
+
+fn turn(key: &str, on: bool) {
+   if !set(key, &Setting::Switch(on)) {
+      toast("Could not save that change, please try again");
+   }
+}
+
+async fn hide_one(me: u64, id: u64) {
+   let mut closed = STATE.with_borrow(|state| state.closed.clone());
+   closed.insert(id);
+   if save_closed(me, closed) {
+      open_cached(&Options::load(), guild_of(MenuTarget::Channel, id)).await;
+      toast("Channel hidden. Right-click the server to bring it back");
+   }
+}
+
+async fn bring_back(me: u64, guild: Option<u64>) {
+   let mut closed = STATE.with_borrow(|state| state.closed.clone());
+   let before = closed.len();
+   match guild {
+      Some(guild) => {
+         let here = closed_in(guild);
+         closed.retain(|id| !here.contains(id));
+      },
+      None => closed.clear(),
+   }
+   if closed.len() == before {
+      toast("You didn't hide any channels");
+      return;
+   }
+   if !save_closed(me, closed) {
+      return;
+   }
+   let options = Options::load();
+   if options.show_hidden {
+      open_cached(&options, guild).await;
+   }
+   toast("The channels you hid are back");
+}
+
+fn forget_shown() {
+   STATE.with_borrow_mut(|state| state.shown.clear());
+   refresh_look(&Options::load());
+}
+
+fn refresh_look(options: &Options) {
+   let (gray, eye) = (options.show_hidden && options.gray_out, options.show_hidden && options.crossed_eye);
+   STATE.with_borrow_mut(|state| {
+      state.stale = false;
+      if (gray || eye) && state.rows.is_none() {
+         match rules_for(SideList::Channels) {
+            Ok(rows) => state.rows = Some(rows),
+            Err(err) => write(Level::Warn, &format!("show-hidden-channels: rows stay as they are: {}", err.name())),
+         }
+      }
+      if let Some(rows) = &state.rows {
+         let picked = |on: bool| state.shown.keys().copied().filter(|_| on).take(MOST_FADED).collect::<Vec<_>>();
+         if let Err(err) = rows.fade(&picked(gray)).and_then(|()| rows.hide_buttons(&picked(eye))) {
+            write(Level::Warn, &format!("show-hidden-channels: rows stay as they are: {}", err.name()));
+         }
+      }
+      if !eye {
+         state.eye = None;
+      } else if let Some(decorator) = &state.eye {
+         decorator.invalidate(None);
+      } else {
+         match decorate(Hook::Eye.into(), Decoration::ChannelEnd.name(), 0) {
+            Ok(decorator) => state.eye = Some(decorator),
+            Err(err) => write(Level::Warn, &format!("show-hidden-channels: no eye: {}", err.name())),
+         }
+      }
+   });
 }
 
 fn id_of(value: Option<Value>) -> Option<u64> {
@@ -229,7 +488,8 @@ fn sees(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value
    Some(permissions & VIEW_CHANNEL != 0)
 }
 
-fn opened_overwrites(overwrites: &[Value], me: u64) -> String {
+fn opened_overwrites(overwrites: &[Value], me: u64, kind: u64) -> String {
+   let refused = if VOICE_TYPES.contains(&kind) { CONNECT } else { 0 };
    let mut parts = Vec::with_capacity(overwrites.len() + 1);
    let mut found = false;
    for overwrite in overwrites {
@@ -240,12 +500,12 @@ fn opened_overwrites(overwrites: &[Value], me: u64) -> String {
          continue;
       }
       found = true;
-      let allow = id_of(overwrite.get("allow")).unwrap_or(0) | VIEW_CHANNEL;
-      let deny = id_of(overwrite.get("deny")).unwrap_or(0) & !VIEW_CHANNEL;
+      let allow = (id_of(overwrite.get("allow")).unwrap_or(0) & !refused) | VIEW_CHANNEL;
+      let deny = (id_of(overwrite.get("deny")).unwrap_or(0) & !VIEW_CHANNEL) | refused;
       parts.push(format!("{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{allow}\",\"deny\":\"{deny}\"}}"));
    }
    if !found {
-      parts.push(format!("{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{VIEW_CHANNEL}\",\"deny\":\"0\"}}"));
+      parts.push(format!("{{\"id\":\"{me}\",\"type\":1,\"allow\":\"{VIEW_CHANNEL}\",\"deny\":\"{refused}\"}}"));
    }
    format!("[{}]", parts.join(","))
 }
@@ -341,7 +601,7 @@ fn without_opening(overwrites: Vec<Value>, me: u64) -> Vec<Value> {
          id_of(overwrite.get("id")) != Some(me)
             || overwrite.get("type").and_then(|kind| kind.unsigned()) != Some(MEMBER_OVERWRITE)
             || id_of(overwrite.get("allow")) != Some(VIEW_CHANNEL)
-            || id_of(overwrite.get("deny")).unwrap_or(0) != 0
+            || id_of(overwrite.get("deny")).unwrap_or(0) & !CONNECT != 0
       })
       .collect()
 }
@@ -380,6 +640,15 @@ fn opened_for(channel: &Value, me: u64) -> bool {
    })
 }
 
+fn may_connect(channel: &Value, me: u64) -> bool {
+   VOICE_TYPES.contains(&kind_of(channel))
+      && !list(channel.get("permission_overwrites")).iter().any(|overwrite| {
+         id_of(overwrite.get("id")) == Some(me)
+            && overwrite.get("type").and_then(|kind| kind.unsigned()) == Some(MEMBER_OVERWRITE)
+            && id_of(overwrite.get("deny")).unwrap_or(0) & CONNECT != 0
+      })
+}
+
 fn shown_name(original: &str, options: &Options) -> String {
    let plain = original.strip_prefix(LOCK).unwrap_or(original);
    let plain = if plain == HIDDEN_NAME { NO_ACCESS } else { plain };
@@ -415,13 +684,20 @@ fn unveil(channel: &Value) -> bool {
 }
 
 fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) -> bool {
-   let kind = channel.get("type").and_then(|kind| kind.unsigned()).unwrap_or(0);
+   let kind = kind_of(channel);
    if !SHOWN_TYPES.contains(&kind) {
       return false;
    }
    let Some(id) = id_of(channel.get("id")) else {
       return false;
    };
+   if STATE.with_borrow(|state| state.closed.contains(&id)) {
+      let original = original_of(me, id).filter(|_| is_touched(channel, me));
+      if let Some(original) = &original {
+         give_back(channel, original);
+      }
+      return original.is_some();
+   }
    if let Some(original) = original_of(me, id)
       && is_touched(channel, me)
    {
@@ -429,14 +705,17 @@ fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) -> bool
       if can_view(guild, me, &before) == Some(true) {
          give_back(channel, &original);
          storage::delete(&original_key(me, id));
+         note_shown(id, guild, false);
          return true;
       }
-      if !opened_for(channel, me) {
-         channel.set("permission_overwrites", &opened_overwrites(&before, me));
+      let reopened = !opened_for(channel, me) || may_connect(channel, me);
+      if reopened {
+         channel.set("permission_overwrites", &opened_overwrites(&before, me, kind));
       }
+      note_shown(id, guild, true);
       let name = original.get("name").and_then(|name| name.text()).unwrap_or_default();
       let renamed = rename(channel, &name, options);
-      return unveil(channel) || renamed;
+      return unveil(channel) || renamed || reopened;
    }
    if is_veiled(channel) {
       return false;
@@ -446,12 +725,14 @@ fn open_channel(channel: &Value, guild: u64, me: u64, options: &Options) -> bool
       Some(false) => {},
       Some(true) => {
          storage::delete(&original_key(me, id));
+         note_shown(id, guild, false);
          return false;
       },
       None => return false,
    }
    remember_original(me, id, guild, &channel.to_text());
-   channel.set("permission_overwrites", &opened_overwrites(&overwrites, me));
+   note_shown(id, guild, true);
+   channel.set("permission_overwrites", &opened_overwrites(&overwrites, me, kind));
    let name = channel.get("name").and_then(|name| name.text()).unwrap_or_default();
    rename(channel, &name, options);
    unveil(channel);
@@ -802,10 +1083,10 @@ struct ShowHiddenChannels;
    tags: Hook,
    settings: Options,
    grants: [rewrite, discord_write],
-   min_velacord: "2026.12.16.2030",
-   description: "Shows the channels a server hides from you, marked with a lock. Open one to see which roles and members can always get in",
-   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.1.3",
+   min_velacord: "2026.12.25.1905",
+   description: "Shows the channels a server hides from you, marked with a lock, a crossed-out eye or in gray. Open one to see which roles and members can always get in",
+   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
+   version: "1.2.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -846,11 +1127,17 @@ impl Plugin for ShowHiddenChannels {
          state.guards = guards;
       });
       drop_shared_originals();
+      load_closed();
+      add_menus();
       seed_from_cache().await;
       let options = Options::load();
       if options.show_hidden {
          let opened = open_cached(&options, None).await;
          write(Level::Info, &format!("show-hidden-channels: opened {opened} hidden channels"));
+      }
+      if storage::get(JUST_STOPPED).is_some() {
+         storage::delete(JUST_STOPPED);
+         defer(Hook::Settle.into(), 0);
       }
       Ok(())
    }
@@ -860,11 +1147,28 @@ impl Plugin for ShowHiddenChannels {
          add_members(id).await;
          return;
       }
+      if tag == Hook::Look {
+         sleep(LOOK_PAUSE_MS).await;
+         if !STATE.with_borrow(|state| state.leaving) {
+            refresh_look(&Options::load());
+         }
+         return;
+      }
       if tag == Hook::Open {
          sleep(RELOAD_PAUSE_MS).await;
          let options = Options::load();
          if options.show_hidden && !STATE.with_borrow(|state| state.leaving) {
             open_cached(&options, (id != 0).then_some(id)).await;
+         }
+         return;
+      }
+      if tag == Hook::Settle {
+         for pause in SETTLE_PAUSES_MS {
+            sleep(pause).await;
+            let options = Options::load();
+            if options.show_hidden && !STATE.with_borrow(|state| state.leaving) {
+               open_cached(&options, None).await;
+            }
          }
          return;
       }
@@ -902,6 +1206,23 @@ impl Plugin for ShowHiddenChannels {
          }
       }
       RequestVerdict::Drop
+   }
+
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
+      (tag == Hook::Eye && STATE.with_borrow(|state| state.shown.contains_key(&id))).then(|| {
+         Rendered {
+            pieces: vec![Piece {
+               text:  String::new(),
+               color: None,
+               icons: vec![Glyph {
+                  art:   GlyphArt::Svg(EYE.to_owned()),
+                  color: None,
+                  uri:   None,
+               }],
+            }],
+            tint:   None,
+         }
+      })
    }
 
    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
@@ -960,11 +1281,25 @@ impl Plugin for ShowHiddenChannels {
                STATE.with_borrow_mut(|state| state.guilds.entry(guild).or_default().mine.insert(me, roles));
             }
          },
-         Hook::Channel | Hook::Messages | Hook::Reload | Hook::Access | Hook::Open => {},
+         Hook::Channel
+         | Hook::Messages
+         | Hook::Reload
+         | Hook::Access
+         | Hook::Open
+         | Hook::Settle
+         | Hook::Look
+         | Hook::Eye
+         | Hook::Hide
+         | Hook::Menu
+         | Hook::TurnOn
+         | Hook::TurnOff
+         | Hook::Back => {},
       }
    }
 
    async fn account_switched(_user: u64) {
+      forget_shown();
+      load_closed();
       seed_from_cache().await;
       let options = Options::load();
       if options.show_hidden {
@@ -974,8 +1309,59 @@ impl Plugin for ShowHiddenChannels {
       }
    }
 
+   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+      let Some(guild) = guild_of(target, id) else {
+         return false;
+      };
+      match tag {
+         Hook::Hide => {
+            current_user()
+               .and_then(|me| original_of(me, id))
+               .is_some_and(|original| kind_of(&original) != CATEGORY)
+         },
+         Hook::Menu => true,
+         Hook::TurnOn => !Options::load().show_hidden,
+         Hook::TurnOff => STATE.with_borrow(|state| state.shown.values().any(|&other| other == guild)),
+         Hook::Back => Options::load().show_hidden && !closed_in(guild).is_empty(),
+         _ => false,
+      }
+   }
+
+   fn menu_children(tag: Hook, target: MenuTarget, id: u64) -> Vec<Choice> {
+      if tag == Hook::Menu { menu_rows(guild_of(target, id)) } else { Vec::new() }
+   }
+
+   async fn menu_action(tag: Hook, child: Option<u32>, target: MenuTarget, id: u64) {
+      let Some(me) = current_user() else {
+         return;
+      };
+      match tag {
+         Hook::Hide => hide_one(me, id).await,
+         Hook::Back => bring_back(me, Some(id)).await,
+         Hook::TurnOn => turn("showHidden", true),
+         Hook::TurnOff => turn("showHidden", false),
+         Hook::Menu => {
+            match child.and_then(|child| usize::try_from(child).ok()).map(|at| SWITCHES.get(at)) {
+               Some(Some((key, _, on))) => turn(key, !on(&Options::load())),
+               Some(None) => bring_back(me, guild_of(target, id)).await,
+               None => {},
+            }
+         },
+         _ => {},
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      if let Some(me) = current_user().filter(|_| key == SHOW_AGAIN) {
+         bring_back(me, None).await;
+      }
+   }
+
    async fn stopping() {
       STATE.with_borrow_mut(|state| state.leaving = true);
+      if storage::set(JUST_STOPPED, "1").is_err() {
+         write(Level::Warn, "show-hidden-channels: could not note the stop");
+      }
       let restored = restore_all(false).await;
       write(Level::Info, &format!("show-hidden-channels: hid {restored} channels again before stopping"));
    }
@@ -992,6 +1378,7 @@ impl Plugin for ShowHiddenChannels {
             }
          },
          OptionsKey::ShowHidden => {
+            forget_shown();
             let restored = restore_all(true).await;
             if restored == 0 {
                toast("Hidden channels are hidden again");
@@ -1005,6 +1392,8 @@ impl Plugin for ShowHiddenChannels {
             open_cached(&options, None).await;
          },
          OptionsKey::MarkLocked => {},
+         OptionsKey::GrayOut | OptionsKey::CrossedEye => refresh_look(&options),
+         OptionsKey::ShowAgain => {},
       }
    }
 }

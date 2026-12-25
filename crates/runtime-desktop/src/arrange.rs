@@ -2076,6 +2076,13 @@ unsafe fn styled<T>(node: *mut u8, found: &BodyLayout, change: impl FnOnce(&Styl
    Some(change(&Style::over(unsafe { held.add(found.shared) })?))
 }
 
+pub unsafe fn own_style(node: *mut u8, found: &BodyLayout, change: impl FnOnce(&Style)) {
+   let held = unsafe { node.add(found.shared + found.style).cast::<*const usize>().read() };
+   if !held.is_null() && unsafe { held.read() } == 1 {
+      unsafe { styled(node, found, change) };
+   }
+}
+
 unsafe fn bar_style(root: *mut u8, found: &BodyLayout) -> Option<Style> {
    let (start, count) = unsafe { slots(root, found) }?;
    if count < 2 {
@@ -2097,6 +2104,13 @@ unsafe fn bar_style(root: *mut u8, found: &BodyLayout) -> Option<Style> {
 }
 
 unsafe fn children(node: *mut u8, found: &BodyLayout) -> Vec<*mut u8> {
+   unsafe { child_nodes(node, found) }
+      .into_iter()
+      .map(|(_, child)| unsafe { child.read() })
+      .collect()
+}
+
+pub unsafe fn child_nodes(node: *mut u8, found: &BodyLayout) -> Vec<(usize, *mut *mut u8)> {
    let Some((start, count)) = (unsafe { slots(node, found) }) else {
       return Vec::new();
    };
@@ -2104,13 +2118,27 @@ unsafe fn children(node: *mut u8, found: &BodyLayout) -> Vec<*mut u8> {
       .filter_map(|at| {
          let child = unsafe { start.add(at * CHILD) };
          let kind = unsafe { child.cast::<u32>().read() };
-         let node = unsafe { child.add(8).cast::<*mut u8>().read() };
-         (kind == ELEMENT && !node.is_null()).then_some(node)
+         let place = unsafe { child.add(8) }.cast::<*mut u8>();
+         (kind == ELEMENT && unsafe { !place.read().is_null() }).then_some((at, place))
       })
       .collect()
 }
 
-unsafe fn slots(node: *mut u8, found: &BodyLayout) -> Option<(*mut u8, usize)> {
+pub unsafe fn is_only_owner(node: *mut u8) -> bool {
+   unsafe { node.cast::<[usize; 2]>().read() == [1, 1] }
+}
+
+pub unsafe fn bring_forward(node: *mut u8, found: &BodyLayout, to: usize, from: usize) {
+   let Some((start, count)) = (unsafe { slots(node, found) }) else {
+      return;
+   };
+   if to < from && from < count {
+      let held = unsafe { std::slice::from_raw_parts_mut(start.cast::<[u64; CHILD / 8]>(), count) };
+      held[to..].rotate_right(count - from);
+   }
+}
+
+pub unsafe fn slots(node: *mut u8, found: &BodyLayout) -> Option<(*mut u8, usize)> {
    let inner = unsafe { node.add(found.shared) };
    let room = unsafe { inner.add(found.room).cast::<usize>().read() };
    let (start, count) = if room > 1 {

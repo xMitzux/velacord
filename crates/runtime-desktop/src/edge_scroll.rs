@@ -197,6 +197,19 @@ pub fn listen_moves(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) ->
    true
 }
 
+pub unsafe fn hitbox_bounds(hitbox: *const u8) -> Option<[f32; 4]> {
+   let edges = EDGES.get()?;
+   if hitbox.is_null() {
+      return None;
+   }
+   Some(unsafe {
+      hitbox
+         .add(edges.moves.hitbox_bounds)
+         .cast::<[f32; 4]>()
+         .read_unaligned()
+   })
+}
+
 pub unsafe fn moved(event: *const u8) -> Option<([f32; 2], bool)> {
    let edges = EDGES.get()?;
    if event.is_null() {

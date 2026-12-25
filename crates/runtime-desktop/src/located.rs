@@ -458,6 +458,8 @@ pub static SIDE_PANEL: Locator<SidePanel> = Locator::new("side_panel::side_panel
 pub static PAGE: Locator<usize> = Locator::new("side_panel::page", |ix| {
    side_panel::page(ix, GPUI.get(ix)?.div_new)
 });
+pub static TEXT_END: Locator<locate::text_end::TextEnd> =
+   Locator::new("text_end::text_end", |ix| locate::text_end::text_end(ix));
 pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
    Locator::new("channel::channel_sidebar", |ix| {
       channel::channel_sidebar(ix)
@@ -607,6 +609,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &RAIL_ITEM,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
+      &TEXT_END,
       &BODY_LAYOUT,
       &SIDE_PANEL,
       &PAGE,

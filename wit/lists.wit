@@ -37,6 +37,8 @@ interface lists {
       hide: func(ids: list<snowflake>) -> result<_, list-error>;
       pin: func(ids: list<snowflake>) -> result<_, list-error>;
       mark: func(marks: list<marked>) -> result<_, list-error>;
+      fade: func(ids: list<snowflake>) -> result<_, list-error>;
+      hide-buttons: func(ids: list<snowflake>) -> result<_, list-error>;
       clear: func();
    }
 

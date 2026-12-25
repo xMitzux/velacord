@@ -60,7 +60,8 @@
     "server list rows",
     "stream shape",
     "stream upscaler",
-    "camera picture"
+    "camera picture",
+    "text end"
   ],
   "linux-x86_64": [
     "go live",

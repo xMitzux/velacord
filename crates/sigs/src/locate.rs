@@ -18,6 +18,8 @@ pub mod camera;
 #[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
+pub mod channel_line;
+#[cfg(desktop_locators)]
 pub mod chat;
 #[cfg(desktop_locators)]
 pub mod clickable;
@@ -155,6 +157,8 @@ pub mod voice_slot;
 pub mod voice_name;
 #[cfg(desktop_locators)]
 pub mod reaction_pill;
+#[cfg(desktop_locators)]
+pub mod text_end;
 #[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
@@ -2339,6 +2343,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "text end",
+      families: DESKTOP,
+      run:      |ix| text_end::text_end(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "body layout",
       families: DESKTOP,
       run:      |ix| {
@@ -2397,6 +2407,44 @@ pub const LOCATORS: &[Locator] = &[
                || "no window".to_owned(),
                |args| format!("window +{:#x}, app +{:#x}", args.window, args.app)
             )
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel line",
+      families: DESKTOP,
+      run:      |ix| {
+         let line = channel_line::channel_line(ix)?;
+         Ok(format!(
+            "{}, name {}, channel +{:#x}, type +{:#x}, muted +{:#x}, buttons +{:#x} +{:#x}",
+            hookable(ix, line.func)?,
+            hookable(ix, line.name)?,
+            line.channel,
+            line.kind,
+            line.muted,
+            line.buttons[0],
+            line.buttons[1],
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel buttons",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("unsupported desktop target".to_owned());
+         }
+         let buttons = channel_line::channel_buttons(ix)?;
+         Ok(format!(
+            "{}, shown +{:#x}, channel +{:#x}, filled +{:#x}, badge +{:#x} ({} bytes)",
+            hookable(ix, buttons.func)?,
+            buttons.shown,
+            buttons.channel,
+            buttons.filled,
+            buttons.badge,
+            buttons.size,
          ))
       },
    },

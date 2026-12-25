@@ -1,3 +1,5 @@
+mod server;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -58,12 +60,13 @@ use velacord::plugin::{
    },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+#[derive(Clone, Copy, velacord_sdk::Tag)]
 enum Hook {
    Page,
    Copy,
    Section,
    Channel,
+   Server,
 }
 
 const EVERYONE: &str = "@everyone";
@@ -639,7 +642,7 @@ const SUMMARY_LIMIT: usize = 256;
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
-   static MENU: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<velacord::plugin::ui::Action>> = const { RefCell::new(Vec::new()) };
    static SECTION: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUMMARY: RefCell<HashMap<(u64, u64), (String, u64)>> = RefCell::new(HashMap::new());
    static PENDING: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
@@ -1052,13 +1055,26 @@ async fn show_channel(channel_id: u64) {
    }
 }
 
+async fn show_server(guild: u64) {
+   let Err(reason) = server::show(guild).await else {
+      return;
+   };
+   if reason.starts_with(|first: char| first.is_ascii_uppercase()) && reason.ends_with('.') {
+      toast(&reason);
+      return;
+   }
+   write(Level::Warn, &format!("permissions-viewer: server window: {reason}"));
+   toast("Couldn't read the roles of this server. Try again in a moment.");
+}
+
 struct PermissionsViewer;
 
 #[velacord_sdk::plugin(
-   grants: [gateway],
-   tags: Hook,
-   description: "Shows someone's roles and permissions on a server and in a channel, and what a channel allows or denies for each role and member",
-   version: "1.2.0",
+   grants: [gateway, discord_read],
+   description: "Shows someone's roles and permissions, what a channel allows or denies, and every role of a server with its permissions and members",
+   warning: "Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else",
+   min_velacord: "2026.12.25.1900",
+   version: "1.3.0",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {
@@ -1075,20 +1091,28 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
-      match add_menu_action(u32::from(Hook::Channel), MenuTarget::Channel, &MenuAction {
-         row:         Choice {
-            label:  "View Permissions".to_owned(),
-            icon:   Some(Icon::Mana("PaperLock".to_owned())),
-            danger: false,
-         },
-         priority:    0,
-         conditional: false,
-         children:    vec![],
-      }) {
-         Ok(menu) => MENU.set(Some(menu)),
-         Err(err) => {
-            write(Level::Info, &format!("permissions-viewer: no channel menu row: {}", err.name()));
-         },
+      for (hook, target, place) in [
+         (Hook::Channel, MenuTarget::Channel, "channel"),
+         (Hook::Server, MenuTarget::Guild, "server"),
+      ] {
+         match add_menu_action(u32::from(hook), target, &MenuAction {
+            row:         Choice {
+               label:  "View Permissions".to_owned(),
+               icon:   Some(Icon::Mana("PaperLock".to_owned())),
+               danger: false,
+            },
+            priority:    0,
+            conditional: false,
+            children:    vec![],
+         }) {
+            Ok(menu) => MENU.with_borrow_mut(|menus| menus.push(menu)),
+            Err(err) => {
+               write(
+                  Level::Info,
+                  &format!("permissions-viewer: no {place} menu row: {}", err.name()),
+               );
+            },
+         }
       }
       let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
          .map_err(|err| err.name())?;
@@ -1096,8 +1120,12 @@ impl Plugin for PermissionsViewer {
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if tag == Hook::Copy && matches!(event, Event::Press) {
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      if server::owns(tag) {
+         server::event(tag, event).await;
+         return;
+      }
+      if tag == u32::from(Hook::Copy) && matches!(event, Event::Press) {
          PAGE.with_borrow(|page| {
             if let Some(page) = page.as_ref() {
                copy(&page.copy);
@@ -1107,7 +1135,7 @@ impl Plugin for PermissionsViewer {
       }
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
       let Some(channel_id) = current_place().channel else {
          toast("Couldn't read this message. Try again in a moment.");
          return;
@@ -1196,11 +1224,15 @@ impl Plugin for PermissionsViewer {
       }
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      show_channel(id).await;
+   async fn menu_action(tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
+      if tag == u32::from(Hook::Server) {
+         show_server(id).await;
+      } else {
+         show_channel(id).await;
+      }
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn render(_tag: u32, id: u64) -> Option<Rendered> {
       let key = (current_place().channel?, id);
       let summary = SUMMARY.with_borrow(|summary| summary.get(&key).cloned());
       let stale = summary
@@ -1223,7 +1255,7 @@ impl Plugin for PermissionsViewer {
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
+   async fn deferred(_tag: u32, id: u64) {
       let Some(channel_id) = current_place().channel else {
          return;
       };

@@ -38,8 +38,11 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Align,
    ButtonStyle,
+   ChoiceSpec,
    DialogSize,
    IconSpec,
+   Lead,
+   ListItem,
    PageEvent,
    PageKind,
    PageNode,
@@ -1143,6 +1146,7 @@ enum ModalAction {
    PageButton(Arc<dyn Fn() + Send + Sync>),
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    Select(Vec<OnPress>),
+   ListItem(ListPress),
    SaveCode(String),
    CopyCode,
    TogglePreview,
@@ -1175,13 +1179,15 @@ static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(card_press as *const c_void);
 static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_press as *const c_void);
 
 static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(modal_press as *const c_void);
+static LIST_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(list_press as *const c_void);
+static ROW_MENU_AWAY_VTBL: RcFnVtbl = RcFnVtbl::zst(row_menu_away as *const c_void);
 
 pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
 
 unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
    let _ = std::panic::catch_unwind(|| {
-      if !crate::layout_edit::escape() {
+      if !close_row_menu() && !crate::layout_edit::escape() {
          close_active();
       }
    });
@@ -1264,6 +1270,9 @@ unsafe fn scrim_press(
    let _ = std::panic::catch_unwind(|| {
       if phase == PHASE_CAPTURE {
          PRESS_IN_CARD.store(false, Ordering::Relaxed);
+         if let Some(bounds) = unsafe { crate::edge_scroll::hitbox_bounds(hitbox.cast()) } {
+            *SCRIM_BOUNDS.lock().unwrap_or_else(PoisonError::into_inner) = bounds;
+         }
          return;
       }
       let Some(sym) = DISMISS_SYM.get() else {
@@ -1314,6 +1323,124 @@ unsafe fn modal_press(
       if let Some(ModalAction::PageButton(cb)) = lookup_modal_action((data as u64).wrapping_sub(1))
       {
          page_work(move || cb());
+      }
+   });
+}
+
+#[derive(Clone)]
+struct ListPress {
+   key:      u32,
+   on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
+   pressed:  bool,
+   menu:     Vec<ChoiceSpec>,
+}
+
+struct RowMenu {
+   instance: u64,
+   at:       [f32; 2],
+   row:      ListPress,
+}
+
+static ROW_MENU: Mutex<Option<RowMenu>> = Mutex::new(None);
+static SCRIM_BOUNDS: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+
+fn row_menu() -> MutexGuard<'static, Option<RowMenu>> {
+   ROW_MENU.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn close_row_menu() -> bool {
+   let open = row_menu().take().is_some();
+   if open {
+      refresh_overlays();
+   }
+   open
+}
+
+#[cfg(x86_desktop)]
+unsafe fn secondary_press_at(event: *const c_void, hitbox: *const c_void) -> Option<[f32; 2]> {
+   const POSITION_BEFORE_BUTTON: [usize; 2] = [16, 8];
+   if unsafe { mouse_button(event) }? != MouseButton::Right {
+      return None;
+   }
+   let [left, top, width, height] = unsafe { crate::edge_scroll::hitbox_bounds(hitbox.cast()) }?;
+   let button = DISMISS_SYM.get()?.button;
+   let point = POSITION_BEFORE_BUTTON
+      .into_iter()
+      .filter_map(|back| button.checked_sub(back))
+      .map(|at| unsafe { event.cast::<u8>().add(at).cast::<[f32; 2]>().read_unaligned() })
+      .find(|[x, y]| (left..=left + width).contains(x) && (top..=top + height).contains(y));
+   Some(point.unwrap_or([left + 24.0, top + height]))
+}
+
+#[cfg(not(x86_desktop))]
+const unsafe fn secondary_press_at(
+   _event: *const c_void,
+   _hitbox: *const c_void,
+) -> Option<[f32; 2]> {
+   None
+}
+
+#[cfg(x86_desktop)]
+unsafe fn primary_press(event: *const c_void) -> bool {
+   matches!(unsafe { mouse_button(event) }, Some(MouseButton::Left))
+}
+
+#[cfg(not(x86_desktop))]
+const unsafe fn primary_press(_event: *const c_void) -> bool {
+   true
+}
+
+unsafe fn list_press(
+   data: *const u8,
+   event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != PHASE_BUBBLE || !hovered(hitbox, window) {
+         return;
+      }
+      let instance = {
+         let state = active_modal();
+         if state.active.is_none() {
+            return;
+         }
+         state.instance_id
+      };
+      let Some(ModalAction::ListItem(row)) = lookup_modal_action((data as u64).wrapping_sub(1))
+      else {
+         return;
+      };
+      if let Some([x, y]) = unsafe { secondary_press_at(event, hitbox) } {
+         if !row.menu.is_empty() {
+            let [left, top, ..] = *SCRIM_BOUNDS.lock().unwrap_or_else(PoisonError::into_inner);
+            *row_menu() = Some(RowMenu {
+               instance,
+               at: [x - left, y - top],
+               row,
+            });
+            refresh_overlays();
+         }
+      } else if row.pressed && unsafe { primary_press(event) } {
+         page_work(move || (row.on_event)(PageEvent::Pressed(row.key)));
+      }
+   });
+}
+
+unsafe fn row_menu_away(
+   _data: *const u8,
+   _event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == PHASE_BUBBLE && hovered(hitbox, window) {
+         close_row_menu();
+         unsafe { stop_propagation(app) };
       }
    });
 }
@@ -1561,7 +1688,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
    match action {
       ModalAction::Close => close_active(),
       ModalAction::PageButton(cb) => page_work(move || cb()),
-      ModalAction::Switch(_) | ModalAction::Select(_) => {},
+      ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::ListItem(_) => {},
       ModalAction::CopyCode => {
          if let Some(code) = read_field(app, FieldSlot::Code) {
             match phoenix_ui_desktop::copy(&code) {
@@ -2808,6 +2935,7 @@ unsafe extern "C" fn settings_layer_detour(
 
 const WHITE_SPACE_NOWRAP: u8 = 1;
 const FLEX_NOWRAP: u8 = 0;
+const OVERFLOW_HIDDEN: u8 = 2;
 const FLEX_WRAP: u8 = 1;
 const OVERFLOW_SCROLL: u8 = 3;
 const SLIDER_BUBBLE_ROOM: f32 = 6.0;
@@ -3834,6 +3962,8 @@ impl Tree<'_> {
             hint,
             accent,
          } => stat_div(label, value, hint.as_deref(), *accent),
+         PageKind::Split { side, height } => self.split(node, *side, *height),
+         PageKind::ListItem(item) => self.list_item(node, item),
          PageKind::Slider {
             min,
             max,
@@ -3849,6 +3979,90 @@ impl Tree<'_> {
          },
          _ => None,
       }
+   }
+
+   fn split(&self, node: &PageNode, side: u32, height: Option<u32>) -> Option<RawDiv> {
+      let px = |len: u32| gpui_px(f32::from(u16::try_from(len).unwrap_or(u16::MAX)));
+      let mut row = gpui::h_row(14.0, false)?;
+      gpui::style_div(&mut row, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.set(s.at.align_items, ALIGN_STRETCH);
+         if let Some(height) = height {
+            s.length(s.at.size[1], px(height));
+         }
+      });
+      for (at, child) in node.children.iter().enumerate() {
+         let Some(mut part) = self.build(child) else {
+            continue;
+         };
+         if at == 0 {
+            gpui::style_div(&mut part, |s| {
+               s.length(s.at.size[0], px(side));
+               s.float(s.at.flex_shrink, 0.0);
+            });
+            row = gpui::push_div(row, part);
+            continue;
+         }
+         let pal = crate::mana_theme::velacord_palette();
+         let mut line = gpui::raw_div()?;
+         gpui::style_div(&mut line, |s| {
+            s.length(s.at.size[0], gpui_px(1.0));
+            s.float(s.at.flex_shrink, 0.0);
+            s.solid_background(crate::mana_theme::color_to_hsla(pal.border, Some(0.5)));
+         });
+         row = gpui::push_div(row, line);
+         gpui::style_div(&mut part, |s| {
+            s.length(s.at.size[0], W_FULL);
+            s.length(s.at.min_size[0], gpui_px(0.0));
+            s.float(s.at.flex_shrink, 1.0);
+         });
+         row = gpui::push_div(row, part);
+      }
+      Some(row)
+   }
+
+   fn list_item(&self, node: &PageNode, item: &ListItem) -> Option<RawDiv> {
+      let pal = crate::mana_theme::velacord_palette();
+      let picture = matches!(item.lead, Some(Lead::Picture(_)));
+      let reacts = item.pressable || !item.menu.is_empty();
+      let mut row = gpui::h_row(if picture { 10.0 } else { 9.0 }, false)?;
+      gpui::style_div(&mut row, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.float(s.at.flex_shrink, 0.0);
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.pad_xy(if reacts { 8.0 } else { 4.0 }, if picture { 4.0 } else { 5.0 });
+         s.lengths(&s.at.corner_radii, gpui_px(6.0));
+         if item.active {
+            s.solid_background(crate::mana_theme::color_to_hsla(pal.text, Some(0.1)));
+         }
+      });
+      if let Some(lead) = item.lead.as_ref().and_then(list_lead) {
+         row = gpui::push_div(row, lead);
+      }
+      let shade = match item.color {
+         Some(rgb) => 0xFF00_0000 | rgb,
+         None if item.active || !item.pressable => col_text(),
+         None => col_muted(),
+      };
+      row = gpui::push_div(row, one_line(&item.label, shade, 14.0)?);
+      if reacts {
+         let action = register_modal_action(ModalAction::ListItem(ListPress {
+            key:      node.key,
+            on_event: Arc::clone(self.on_event),
+            pressed:  item.pressable,
+            menu:     item.menu.clone(),
+         }));
+         if !item.active {
+            gpui::hover_background(
+               &mut row,
+               &self.id(node),
+               crate::mana_theme::color_to_hsla(pal.text, Some(0.05)),
+            );
+         }
+         gpui::pointing(&mut row);
+         listen_mouse_down(&mut row, (action + 1) as *mut u8, &LIST_PRESS_VTBL);
+      }
+      Some(row)
    }
 
    fn slider(&self, node: &PageNode, set: [f32; 4], marks: &[SliderMark]) -> Option<RawDiv> {
@@ -4180,6 +4394,136 @@ fn clock_text(text: &str) -> bool {
       && bytes.iter().enumerate().all(|(at, byte)| {
          if at % 3 == 2 { *byte == b':' } else { byte.is_ascii_digit() }
       })
+}
+
+fn one_line(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+   let mut line = plain_text_div(text, Some(argb), font_px)?;
+   gpui::style_div(&mut line, |s| {
+      s.length(s.at.min_size[0], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
+      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+   });
+   Some(line)
+}
+
+fn list_lead(lead: &Lead) -> Option<RawDiv> {
+   const DOT: f32 = 10.0;
+   const PICTURE: f32 = 24.0;
+   const GLYPH: f32 = 16.0;
+   let mut frame = gpui::raw_div()?;
+   let round = |div: &mut RawDiv, size: f32, fill: Option<[f32; 4]>| {
+      gpui::style_div(div, |s| {
+         s.lengths(&s.at.size, gpui_px(size));
+         s.lengths(&s.at.corner_radii, gpui_px(size / 2.0));
+         s.float(s.at.flex_shrink, 0.0);
+         if let Some(fill) = fill {
+            s.solid_background(fill);
+         }
+      });
+   };
+   match lead {
+      Lead::Dot(rgb) => round(&mut frame, DOT, Some(argb_to_hsla(0xFF00_0000 | rgb))),
+      Lead::Picture(url) => {
+         round(&mut frame, PICTURE, Some([0.0, 0.0, 1.0, 0.06]));
+         if let Some(mut image) = gpui::image_any(url, PICTURE, PICTURE, PICTURE / 2.0) {
+            gpui::push_any(&mut frame, &mut image);
+         }
+      },
+      Lead::Glyph(icon, color) => {
+         let shade = color.map_or_else(col_muted, |rgb| 0xFF00_0000 | rgb);
+         let path = crate::icons::path(icon)?;
+         let mut svg = gpui::svg_any(path, gpui_px(GLYPH), argb_to_hsla(shade))?;
+         round(&mut frame, GLYPH, None);
+         gpui::push_any(&mut frame, &mut svg);
+      },
+   }
+   Some(frame)
+}
+
+const ROW_MENU_WIDTH: f32 = 208.0;
+const ROW_MENU_ROW: f32 = 34.0;
+const ROW_MENU_PAD: f32 = 6.0;
+const ROW_MENU_EDGE: f32 = 8.0;
+
+fn menu_place(at: [f32; 2], rows: usize, room: [f32; 2]) -> [f32; 2] {
+   let rows = f32::from(u16::try_from(rows).unwrap_or(u16::MAX));
+   let size = [
+      ROW_MENU_WIDTH,
+      rows.mul_add(ROW_MENU_ROW, ROW_MENU_PAD * 2.0),
+   ];
+   std::array::from_fn(|axis| {
+      let last = room[axis] - size[axis] - ROW_MENU_EDGE;
+      at[axis].min(last).max(ROW_MENU_EDGE)
+   })
+}
+
+fn row_menu_layer(instance: u64) -> Option<RawDiv> {
+   let mut open = row_menu();
+   if open.as_ref().is_some_and(|menu| menu.instance != instance) {
+      *open = None;
+   }
+   let menu = open.as_ref()?;
+   let [.., wide, tall] = *SCRIM_BOUNDS.lock().unwrap_or_else(PoisonError::into_inner);
+   let [left, top] = menu_place(menu.at, menu.row.menu.len(), [wide, tall]);
+   let pal = crate::mana_theme::velacord_palette();
+   let mut away = gpui::raw_div()?;
+   gpui::style_div(&mut away, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.lengths(&s.at.size, W_FULL);
+   });
+   block_mouse(&mut away);
+   on_mouse_down(&mut away, &ROW_MENU_AWAY_VTBL);
+   let mut card = gpui::v_stack(0.0)?;
+   gpui::style_div(&mut card, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], gpui_px(top));
+      s.length(s.at.inset[3], gpui_px(left));
+      s.length(s.at.size[0], gpui_px(ROW_MENU_WIDTH));
+      s.lengths(&s.at.padding, gpui_px(ROW_MENU_PAD));
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, Some(0.6)));
+      s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_surface, Some(1.0)));
+   });
+   for (index, choice) in menu.row.menu.iter().enumerate() {
+      let shade = if choice.danger { col_error() } else { col_text() };
+      let mut line = gpui::h_row(8.0, true)?;
+      gpui::style_div(&mut line, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.size[1], gpui_px(ROW_MENU_ROW));
+         s.pad_xy(8.0, 0.0);
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      });
+      line = gpui::push_div(line, one_line(&choice.label, shade, 14.0)?);
+      if let Some(icon) = &choice.icon
+         && let Some(glyph) = list_lead(&Lead::Glyph(
+            icon.clone(),
+            choice.danger.then(|| col_error() & 0x00FF_FFFF),
+         ))
+      {
+         line = gpui::push_div(line, glyph);
+      }
+      gpui::hover_background(
+         &mut line,
+         &format!("velacord-row-menu-{instance}-{index}"),
+         crate::mana_theme::color_to_hsla(pal.text, Some(0.08)),
+      );
+      let (key, on_event) = (menu.row.key, Arc::clone(&menu.row.on_event));
+      let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+         close_row_menu();
+         on_event(PageEvent::Typed(key, index.to_string()));
+      })));
+      gpui::pointing(&mut line);
+      listen_mouse_down(&mut line, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+      card = gpui::push_div(card, line);
+   }
+   drop(open);
+   block_mouse(&mut card);
+   swallow_presses(&mut card);
+   Some(gpui::push_div(away, card))
 }
 
 const fn align_items(align: Align) -> u8 {
@@ -4802,8 +5146,11 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
    }
-
-   Some(gpui::push_div(scrim, card))
+   scrim = gpui::push_div(scrim, card);
+   if interactive && let Some(menu) = row_menu_layer(instance_id) {
+      scrim = gpui::push_div(scrim, menu);
+   }
+   Some(scrim)
 }
 
 #[cfg(test)]
@@ -4902,6 +5249,16 @@ mod tests {
    fn a_window_stays_as_it_is_without_the_deferred_element() {
       let child = super::RawAnyElement([7; phoenix_sigs::layout::ANY_ELEMENT]);
       assert_eq!(super::raised(child).0, [7; phoenix_sigs::layout::ANY_ELEMENT]);
+   }
+
+   #[test]
+   fn a_row_menu_stays_inside_the_window() {
+      use super::{ROW_MENU_EDGE, ROW_MENU_ROW, ROW_MENU_WIDTH, menu_place};
+      let room = [960.0, 560.0];
+      assert_eq!(menu_place([300.0, 200.0], 3, room), [300.0, 200.0]);
+      let [left, top] = menu_place([950.0, 555.0], 3, room);
+      assert!(left + ROW_MENU_WIDTH < room[0] && top + 3.0 * ROW_MENU_ROW < room[1]);
+      assert_eq!(menu_place([10.0, 10.0], 3, [0.0, 0.0]), [ROW_MENU_EDGE; 2]);
    }
 
    #[test]

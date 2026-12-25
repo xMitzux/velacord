@@ -25,6 +25,7 @@ use crate::remote::{
 
 const MAX_ENTRIES: usize = 256;
 const MAX_BODY: usize = 128 << 10;
+const MAX_TOTAL: usize = 4 << 20;
 
 static LOG: Mutex<VecDeque<Exchange>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -119,6 +120,27 @@ fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
    LOG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Exchange {
+   fn held(&self) -> usize {
+      let answer = self.response.as_ref().map(|answer| &answer.body);
+      [Some(&self.request), answer]
+         .into_iter()
+         .flatten()
+         .filter_map(|body| body.text.as_ref())
+         .map(String::len)
+         .sum()
+   }
+}
+
+fn trim(log: &mut VecDeque<Exchange>) {
+   let mut total = log.iter().map(Exchange::held).sum::<usize>();
+   while total > MAX_TOTAL && log.len() > 1 {
+      if let Some(oldest) = log.pop_front() {
+         total -= oldest.held();
+      }
+   }
+}
+
 pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
    if !remote::enabled() {
       return None;
@@ -145,6 +167,7 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
       log.pop_front();
    }
    log.push_back(entry);
+   trim(&mut log);
    drop(log);
    Some(id)
 }
@@ -165,6 +188,7 @@ pub fn finish(id: u64, status: i32, body: &[u8], took: Duration) {
          body: Body::of(&entry.path, body),
       });
    }
+   trim(&mut log);
 }
 
 pub fn response_headers(id: u64, received: &[(String, String)]) {
@@ -262,6 +286,31 @@ mod tests {
       for reply in [listed, detail] {
          assert!(!reply.contains(TOKEN));
       }
+   }
+
+   #[test]
+   fn drops_the_oldest_requests_above_the_total() {
+      let body = vec![b'a'; MAX_BODY];
+      let exchange = |id, body: &[u8]| {
+         Exchange {
+            id,
+            method: "GET".to_owned(),
+            path: "/x".to_owned(),
+            time: 0,
+            request: Body::of("/x", body),
+            request_headers: Vec::new(),
+            response: None,
+            response_headers: None,
+            plugin: false,
+         }
+      };
+      let mut log = (0..40).map(|id| exchange(id, &body)).collect::<VecDeque<_>>();
+      trim(&mut log);
+      assert_eq!(log.len(), MAX_TOTAL / MAX_BODY);
+      assert_eq!(log.back().unwrap().id, 39);
+      let mut few = (0..200).map(|id| exchange(id, b"{}")).collect::<VecDeque<_>>();
+      trim(&mut few);
+      assert_eq!(few.len(), 200);
    }
 
    #[test]

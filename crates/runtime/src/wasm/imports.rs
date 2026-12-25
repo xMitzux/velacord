@@ -120,6 +120,7 @@ use crate::{
          Entity,
          Lease,
       },
+      packed::Packed,
       pages::{
          self,
          Made,
@@ -605,7 +606,7 @@ struct Hook {
 static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 pub const KEPT_EVENT: &str = "READY_SUPPLEMENTAL";
-static PRESENCES: Mutex<BTreeMap<String, Json>> = Mutex::new(BTreeMap::new());
+static PRESENCES: Mutex<BTreeMap<String, Box<str>>> = Mutex::new(BTreeMap::new());
 static VOICES: Mutex<Voices> = Mutex::new(BTreeMap::new());
 const LIST_EVENT: &str = "GUILD_MEMBER_LIST_UPDATE";
 const PRESENCE_EVENT: &str = "PRESENCE_UPDATE";
@@ -617,13 +618,15 @@ const VOICES_KEPT: usize = 4000;
 const LISTS_KEPT: usize = 48;
 const LISTS_BYTES: usize = 24 * 1024 * 1024;
 
-type Voices = BTreeMap<(Option<String>, String), Json>;
+type Voices = BTreeMap<(Option<String>, String), Box<str>>;
 
 struct Kept {
+   id:    u64,
    event: EventId,
    list:  Option<String>,
+   guild: Option<u64>,
    bytes: usize,
-   doc:   Arc<Mutex<Doc>>,
+   text:  Packed,
 }
 
 #[must_use]
@@ -663,22 +666,23 @@ fn remember_presence(presence: &Json) {
       if let Some(fields) = presence.as_object_mut() {
          fields.insert("user_id".to_owned(), Json::String(user.clone()));
       }
-      presences.insert(user, presence);
+      presences.insert(user, presence.to_string().into());
    }
 }
 
-fn with_presences(ready: &Json, presences: &BTreeMap<String, Json>) -> Option<Json> {
+fn add_presences(ready: &mut Json, presences: &BTreeMap<String, Box<str>>) {
    if presences.is_empty() {
-      return None;
+      return;
    }
-   let mut ready = ready.clone();
-   let friends = ready
-      .get_mut("merged_presences")?
-      .get_mut("friends")?
-      .as_array_mut()?;
+   let Some(friends) = ready
+      .get_mut("merged_presences")
+      .and_then(|merged| merged.get_mut("friends"))
+      .and_then(Json::as_array_mut)
+   else {
+      return;
+   };
    friends.retain(|friend| user_key(friend).is_none_or(|user| !presences.contains_key(&user)));
-   friends.extend(presences.values().cloned());
-   Some(ready)
+   friends.extend(presences.values().filter_map(|text| serde_json::from_str(text).ok()));
 }
 
 fn id_text(json: &Json, key: &str) -> Option<String> {
@@ -695,24 +699,27 @@ fn remember_voice(voices: &mut Voices, state: &Json) {
    };
    let key = (id_text(state, "guild_id"), user);
    if voices.len() < VOICES_KEPT || voices.contains_key(&key) {
-      voices.insert(key, state.clone());
+      voices.insert(key, state.to_string().into());
    }
 }
 
-fn with_voices(ready: &Json, voices: &Voices) -> Option<Json> {
+fn add_voices(ready: &mut Json, voices: &Voices) {
    if voices.is_empty() {
-      return None;
+      return;
    }
    let mut newest = BTreeMap::<Option<String>, Vec<Json>>::new();
-   for ((guild, _), state) in voices {
+   for ((guild, _), text) in voices {
       let states = newest.entry(guild.clone()).or_default();
-      if id_text(state, "channel_id").is_some() {
-         states.push(state.clone());
+      if let Ok(state) = serde_json::from_str::<Json>(text)
+         && id_text(&state, "channel_id").is_some()
+      {
+         states.push(state);
       }
    }
-   let mut ready = ready.clone();
    let calls = newest.remove(&None).unwrap_or_default();
-   let guilds = ready.get_mut("guilds")?.as_array_mut()?;
+   let Some(guilds) = ready.get_mut("guilds").and_then(Json::as_array_mut) else {
+      return;
+   };
    for guild in guilds.iter_mut() {
       let id = id_text(guild, "id");
       let Some(fresh) = newest.remove(&id) else {
@@ -734,37 +741,54 @@ fn with_voices(ready: &Json, voices: &Voices) -> Option<Json> {
    guilds.extend(newest.into_iter().filter(|(_, states)| !states.is_empty()).map(|(id, states)| {
       serde_json::json!({ "id": id, "voice_states": states })
    }));
-   if !calls.is_empty() {
-      ready
-         .as_object_mut()?
-         .insert("voice_states".to_owned(), Json::Array(calls));
+   if !calls.is_empty()
+      && let Some(fields) = ready.as_object_mut()
+   {
+      fields.insert("voice_states".to_owned(), Json::Array(calls));
    }
-   Some(ready)
 }
 
-fn brought_up_to_date(ready: &Json) -> Option<Json> {
-   let with_friends = with_presences(ready, &lock(&PRESENCES));
-   with_voices(with_friends.as_ref().unwrap_or(ready), &lock(&VOICES)).or(with_friends)
+fn bring_up_to_date(ready: &mut Json) {
+   add_presences(ready, &lock(&PRESENCES));
+   add_voices(ready, &lock(&VOICES));
 }
 
-fn synced_list(json: &Json) -> Option<String> {
-   let ranges = json
-      .get("ops")?
-      .as_array()?
+#[derive(Debug, PartialEq, Eq)]
+struct Synced {
+   list:  String,
+   guild: Option<u64>,
+}
+
+fn synced_list(json: &str) -> Option<Synced> {
+   #[derive(serde::Deserialize)]
+   struct Update {
+      #[serde(default)]
+      guild_id: Json,
+      #[serde(default)]
+      id:       Json,
+      ops:      Vec<Op>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Op {
+      #[serde(default)]
+      op:    Json,
+      #[serde(default)]
+      range: Json,
+   }
+   let update = serde_json::from_str::<Update>(json).ok()?;
+   let ranges = update
+      .ops
       .iter()
-      .filter(|op| op.get("op").and_then(Json::as_str) == Some("SYNC"))
-      .map(|op| op.get("range").map(Json::to_string).unwrap_or_default())
+      .filter(|op| op.op.as_str() == Some("SYNC"))
+      .map(|op| op.range.to_string())
       .collect::<Vec<String>>();
    if ranges.is_empty() {
       return None;
    }
-   let field = |name: &str| json.get(name).map(Json::to_string).unwrap_or_default();
-   Some(format!(
-      "{}/{}/{}",
-      field("guild_id"),
-      field("id"),
-      ranges.join(",")
-   ))
+   Some(Synced {
+      list:  format!("{}/{}/{}", update.guild_id, update.id, ranges.join(",")),
+      guild: snowflake(Some(&update.guild_id)),
+   })
 }
 
 fn ready_sessions(ready: &str) -> Option<Json> {
@@ -781,76 +805,141 @@ fn ready_sessions(ready: &str) -> Option<Json> {
 #[must_use]
 pub fn own_sessions() -> Option<Json> {
    let event = crate::gateway::event(SESSIONS_EVENT)?;
-   let doc = lock(&KEPT)
+   let text = lock(&KEPT)
       .iter()
       .find(|kept| kept.event == event)
-      .map(|kept| Arc::clone(&kept.doc))?;
-   Some(lock(&doc).parsed.clone())
+      .map(|kept| kept.text.clone())?;
+   text.parse()
 }
 
 fn store_ready(json: &str) {
    if let Some(event) = crate::gateway::event(SESSIONS_EVENT)
       && let Some(sessions) = ready_sessions(json)
    {
-      store_newest(event, 0, &Doc::shared(sessions));
+      store_newest(event, &sessions.to_string());
    }
 }
 
-fn store_newest(event: EventId, bytes: usize, doc: &Arc<Mutex<Doc>>) {
-   let mut kept = lock(&KEPT);
-   kept.retain(|kept| kept.event != event);
-   kept.push(Kept {
-      event,
-      list: None,
-      bytes,
-      doc: Arc::clone(doc),
-   });
+fn store_newest(event: EventId, json: &str) {
+   let kept = Kept::new(event, None, json);
+   let id = kept.id;
+   {
+      let mut every = lock(&KEPT);
+      every.retain(|kept| kept.event != event);
+      every.push(kept);
+   }
+   pack_later(id);
 }
 
-fn store(event: EventId, name: &str, bytes: usize, doc: &Arc<Mutex<Doc>>) -> bool {
-   if name == SESSIONS_EVENT {
-      store_newest(event, bytes, doc);
-      return false;
-   }
-   if name == PRESENCE_EVENT {
-      remember_presence(&lock(doc).parsed);
-      return false;
-   }
-   if name == VOICE_EVENT {
-      remember_voice(&mut lock(&VOICES), &lock(doc).parsed);
-      return false;
-   }
-   if name == KEPT_EVENT {
-      lock(&PRESENCES).clear();
-      lock(&VOICES).clear();
-      store_newest(event, bytes, doc);
-      return true;
-   }
-   let Some(list) = synced_list(&lock(doc).parsed) else {
-      return false;
-   };
-   let mut kept = lock(&KEPT);
-   kept.retain(|kept| kept.list.as_ref() != Some(&list));
-   kept.push(Kept {
-      event,
-      list: Some(list),
-      bytes,
-      doc: Arc::clone(doc),
-   });
-   loop {
-      let lists = kept.iter().filter(|kept| kept.list.is_some());
-      let (count, total) = lists.fold((0, 0), |(count, total), kept| {
-         (count + 1, total + kept.bytes)
-      });
-      if count <= LISTS_KEPT && total <= LISTS_BYTES {
-         break;
+fn store_list(event: EventId, synced: Synced, json: &str) {
+   let kept = Kept::new(event, Some(synced), json);
+   let id = kept.id;
+   {
+      let mut every = lock(&KEPT);
+      every.retain(|old| old.list != kept.list);
+      every.push(kept);
+      loop {
+         let lists = every.iter().filter(|kept| kept.list.is_some());
+         let (count, total) = lists.fold((0, 0), |(count, total), kept| {
+            (count + 1, total + kept.bytes)
+         });
+         if count <= LISTS_KEPT && total <= LISTS_BYTES {
+            break;
+         }
+         let Some(oldest) = every.iter().position(|kept| kept.list.is_some()) else {
+            break;
+         };
+         every.remove(oldest);
       }
-      let Some(oldest) = kept.iter().position(|kept| kept.list.is_some()) else {
-         break;
-      };
-      kept.remove(oldest);
    }
-   true
+   pack_later(id);
+}
+
+impl Kept {
+   fn new(event: EventId, synced: Option<Synced>, json: &str) -> Self {
+      let (list, guild) = synced.map_or((None, None), |synced| (Some(synced.list), synced.guild));
+      Self {
+         id: next_id(),
+         event,
+         list,
+         guild,
+         bytes: json.len(),
+         text: Packed::plain(json),
+      }
+   }
+
+   fn may_match(&self, filter: &gateway::Filter) -> bool {
+      self.list.is_none() || list_fits(filter, self.guild)
+   }
+}
+
+fn list_fits(filter: &gateway::Filter, guild: Option<u64>) -> bool {
+   filter.guild.is_none_or(|wanted| guild == Some(wanted))
+}
+
+fn pack_later(id: u64) {
+   let Some(text) = lock(&KEPT)
+      .iter()
+      .find(|kept| kept.id == id && kept.text.worth_packing())
+      .map(|kept| kept.text.clone())
+   else {
+      return;
+   };
+   detach(move || {
+      let Some(small) = text.pack() else {
+         return;
+      };
+      if let Some(kept) = lock(&KEPT).iter_mut().find(|kept| kept.id == id) {
+         kept.text = small;
+      }
+   });
+}
+
+fn store(event: EventId, name: &str, json: &str, parsed: impl FnOnce() -> Option<Json>) -> bool {
+   match name {
+      SESSIONS_EVENT => {
+         store_newest(event, json);
+         false
+      },
+      PRESENCE_EVENT => {
+         if let Some(presence) = parsed() {
+            remember_presence(&presence);
+         }
+         false
+      },
+      VOICE_EVENT => {
+         if let Some(state) = parsed() {
+            remember_voice(&mut lock(&VOICES), &state);
+         }
+         false
+      },
+      KEPT_EVENT => {
+         lock(&PRESENCES).clear();
+         lock(&VOICES).clear();
+         store_newest(event, json);
+         true
+      },
+      _ => {
+         let Some(synced) = synced_list(json) else {
+            return false;
+         };
+         store_list(event, synced, json);
+         true
+      },
+   }
+}
+
+fn read_kept(event: EventId, filter: &gateway::Filter, known: &[u64]) -> Vec<(u64, Json)> {
+   let texts = lock(&KEPT)
+      .iter()
+      .filter(|kept| kept.event == event && kept.may_match(filter) && !known.contains(&kept.id))
+      .map(|kept| (kept.id, kept.text.clone()))
+      .collect::<Vec<_>>();
+   texts
+      .into_iter()
+      .filter_map(|(id, text)| Some((id, text.parse()?)))
+      .filter(|(_, json)| matches(filter, json))
+      .collect()
 }
 
 pub struct Subscription {
@@ -878,19 +967,10 @@ impl Guest {
    ) -> Result<Resource<Subscription>, gateway::GatewayError> {
       let event = crate::gateway::event(name).ok_or(gateway::GatewayError::NotInThisBuild)?;
       let id = next_id();
-      let kept = if rewrite {
+      let mut kept = if rewrite {
          Vec::new()
       } else {
-         lock(&KEPT)
-            .iter()
-            .filter(|kept| kept.event == event && matches(&filter, &lock(&kept.doc).parsed))
-            .map(|kept| {
-               let fresh = (name == KEPT_EVENT)
-                  .then(|| brought_up_to_date(&lock(&kept.doc).parsed))
-                  .flatten();
-               fresh.map_or_else(|| Arc::clone(&kept.doc), Doc::shared)
-            })
-            .collect::<Vec<_>>()
+         read_kept(event, &filter, &[])
       };
       lock(&HOOKS).push(Hook {
          id,
@@ -900,12 +980,24 @@ impl Guest {
          filter,
          rewrite,
       });
+      if !rewrite {
+         let known = kept.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+         let newer = read_kept(event, &filter, &known);
+         let held = lock(&KEPT).iter().map(|kept| kept.id).collect::<Vec<_>>();
+         kept.retain(|(id, _)| held.contains(id));
+         kept.extend(newer);
+      }
+      if name == KEPT_EVENT {
+         for (_, ready) in &mut kept {
+            bring_up_to_date(ready);
+         }
+      }
       crate::gateway::install(event, Owner::Wasm);
       if !kept.is_empty() {
          log::info!("gateway: replayed {} {name} to a late plugin", kept.len());
       }
-      for doc in &kept {
-         deliver(name, doc, vec![(self.session.clone(), tag)]);
+      for (_, json) in kept {
+         deliver(name, &Doc::shared(json), vec![(self.session.clone(), tag)]);
       }
       self
          .table
@@ -1292,7 +1384,12 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
    if name == READY_EVENT {
       store_ready(json);
    }
-   if !keep && !hooked(event, false) {
+   let hooked = hooked(event, false);
+   if !keep && !hooked {
+      return;
+   }
+   if !hooked {
+      hold(event, name, json);
       return;
    }
    let current = if let Some(Parsed(current)) = parsed {
@@ -1303,7 +1400,7 @@ pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
       };
       Doc::shared(parsed)
    };
-   if keep && store(event, name, json.len(), &current) {
+   if keep && store(event, name, json, || Some(lock(&current).parsed.clone())) {
       log::info!("gateway: kept {name} ({} bytes) for late plugins", json.len());
    }
    let hooks = hooks_for(event, false, &lock(&current).parsed);
@@ -1315,13 +1412,13 @@ pub fn keep(event: EventId, name: &str, json: &str) {
       store_ready(json);
       return;
    }
-   if !keeps(name, json) {
-      return;
+   if keeps(name, json) {
+      hold(event, name, json);
    }
-   let Ok(parsed) = serde_json::from_str::<Json>(json) else {
-      return;
-   };
-   if store(event, name, json.len(), &Doc::shared(parsed)) {
+}
+
+fn hold(event: EventId, name: &str, json: &str) {
+   if store(event, name, json, || serde_json::from_str(json).ok()) {
       log::info!("gateway: kept {name} ({} bytes), no plugin uses it right now", json.len());
    }
 }
@@ -2439,10 +2536,32 @@ impl Guest {
          ui::Component::Button(button) => button.icon.as_ref().and_then(icon_uri),
          _ => None,
       };
-      match uri {
-         Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
-         _ => Ok(()),
-      }
+      self.pictures_allowed(uri)
+   }
+
+   fn pictures_allowed<'a>(
+      &self,
+      pictures: impl IntoIterator<Item = &'a str>,
+   ) -> Result<(), ui::UiError> {
+      let allowed = pictures
+         .into_iter()
+         .all(|uri| self.plugin.permissions.image(uri));
+      if allowed { Ok(()) } else { Err(ui::UiError::Refused) }
+   }
+
+   fn list_item_allowed(&self, item: &ui::ListItem) -> Result<(), ui::UiError> {
+      let lead = item.lead.as_ref().and_then(|lead| {
+         match lead {
+            ui::Lead::Dot(_) => None,
+            ui::Lead::Picture(url) => Some(url.as_str()),
+            ui::Lead::Glyph(glyph) => icon_uri(&glyph.icon),
+         }
+      });
+      let menu = item
+         .menu
+         .iter()
+         .filter_map(|row| row.icon.as_ref().and_then(icon_uri));
+      self.pictures_allowed(lead.into_iter().chain(menu))
    }
 }
 
@@ -2855,6 +2974,28 @@ impl ui::HostNode for Guest {
 
    fn update_stat(&mut self, node: Resource<Node>, stat: ui::Stat) -> Result<(), ui::UiError> {
       self.update_made(&node, Made::Stat(stat))
+   }
+
+   fn create_split(&mut self, tag: u32, split: ui::Split) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Split, Made::Split(split))
+   }
+
+   fn create_list_item(
+      &mut self,
+      tag: u32,
+      item: ui::ListItem,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.list_item_allowed(&item)?;
+      self.create_control(tag, PageControl::ListItem, Made::ListItem(item))
+   }
+
+   fn update_list_item(
+      &mut self,
+      node: Resource<Node>,
+      item: ui::ListItem,
+   ) -> Result<(), ui::UiError> {
+      self.list_item_allowed(&item)?;
+      self.update_made(&node, Made::ListItem(item))
    }
 
    fn create_progress(
@@ -3389,15 +3530,17 @@ mod tests {
       Permissions,
       Voices,
       Vouched,
+      add_presences,
+      add_voices,
       button_ids,
+      gateway,
       keeps,
+      list_fits,
       ready_sessions,
       remember,
       remember_voice,
       synced_list,
       user_key,
-      with_presences,
-      with_voices,
       written,
    };
 
@@ -3558,13 +3701,15 @@ mod tests {
          r#"{"merged_presences":{"guilds":[],"friends":[{"user_id":"1","status":"online"},{"user_id":"2","status":"dnd"}]}}"#,
       );
       let mut presences = BTreeMap::new();
-      assert_eq!(with_presences(&ready, &presences), None);
+      let mut fresh = ready.clone();
+      add_presences(&mut fresh, &presences);
+      assert_eq!(fresh, ready);
       for (user, status) in [("1", "offline"), ("3", "idle")] {
          let presence = parse(&format!(r#"{{"user_id":"{user}","status":"{status}"}}"#));
          assert_eq!(user_key(&presence).as_deref(), Some(user));
-         presences.insert(user.to_owned(), presence);
+         presences.insert(user.to_owned(), presence.to_string().into());
       }
-      let fresh = with_presences(&ready, &presences).unwrap();
+      add_presences(&mut fresh, &presences);
       let states = fresh["merged_presences"]["friends"]
          .as_array()
          .unwrap()
@@ -3581,7 +3726,9 @@ mod tests {
          r#"{"guilds":[{"id":"10","voice_states":[{"user_id":"1","channel_id":"100"},{"user_id":"2","channel_id":"100"}]},{"id":"20"}]}"#,
       );
       let mut voices = Voices::new();
-      assert_eq!(with_voices(&ready, &voices), None);
+      let mut fresh = ready.clone();
+      add_voices(&mut fresh, &voices);
+      assert_eq!(fresh, ready);
       for state in [
          r#"{"guild_id":"10","user_id":"1","channel_id":null}"#,
          r#"{"guild_id":"20","user_id":"1","channel_id":"200"}"#,
@@ -3592,7 +3739,7 @@ mod tests {
       ] {
          remember_voice(&mut voices, &parse(state));
       }
-      let fresh = with_voices(&ready, &voices).unwrap();
+      add_voices(&mut fresh, &voices);
       let users = |states: &Json| {
          states
             .as_array()
@@ -3628,12 +3775,24 @@ mod tests {
       assert!(keeps("READY_SUPPLEMENTAL", "{}"));
       assert!(!keeps("PRESENCE_UPDATE", sync));
       assert!(keeps("PRESENCE_UPDATE", r#"{"user":{"id":"1"},"status":"idle"}"#));
-      let parse = |text: &str| serde_json::from_str::<Json>(text).unwrap();
-      assert_eq!(synced_list(&parse(update)), None);
-      let first = synced_list(&parse(sync)).unwrap();
+      assert_eq!(synced_list(update), None);
+      let first = synced_list(sync).unwrap();
+      assert_eq!(first.list, r#""1"/"everyone"/[0,99]"#);
+      assert_eq!(first.guild, Some(1));
       let later = r#"{"guild_id":"1","id":"everyone","ops":[{"op":"SYNC","range":[100,199],"items":[]}]}"#;
-      assert_ne!(Some(first.clone()), synced_list(&parse(later)));
-      assert_eq!(Some(first), synced_list(&parse(sync)));
+      assert_ne!(Some(&first), synced_list(later).as_ref());
+      assert_eq!(Some(first), synced_list(sync));
+   }
+
+   #[test]
+   fn a_kept_list_is_only_read_for_its_own_server() {
+      let sync = r#"{"guild_id":"1","id":"everyone","ops":[{"op":"SYNC","range":[0,99],"items":[]}]}"#;
+      let guild = synced_list(sync).unwrap().guild;
+      let filter = |guild| gateway::Filter { channel: None, guild, author: None };
+      assert!(list_fits(&filter(None), guild));
+      assert!(list_fits(&filter(Some(1)), guild));
+      assert!(!list_fits(&filter(Some(2)), guild));
+      assert!(!list_fits(&filter(Some(2)), None));
    }
 }
 

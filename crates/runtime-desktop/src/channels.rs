@@ -20,6 +20,8 @@ use phoenix_runtime::lists::{
 };
 use phoenix_sigs::locate::channel;
 
+#[cfg(x86_desktop)]
+use crate::members::rows_cache;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 use crate::redraw::{self, Target};
 use crate::{
@@ -41,6 +43,7 @@ static START_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 struct Leading {
    item:   *mut c_void,
+   faded:  bool,
    pieces: Vec<gpui::Piece>,
    window: *mut c_void,
    app:    *mut c_void,
@@ -52,6 +55,7 @@ thread_local! {
 static ARGS: OnceLock<channel::RenderArgs> = OnceLock::new();
 
 const GAP: f32 = 4.0;
+const FADED: f32 = 0.58;
 
 static RENDERS: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +63,8 @@ pub fn redraw_soon() {
    const FRAME: Duration = Duration::from_millis(34);
    static PENDING: AtomicBool = AtomicBool::new(false);
    static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+   #[cfg(x86_desktop)]
+   rows_cache::mark_channels();
    #[cfg(any(x86_desktop, target_os = "macos"))]
    if redraw::invalidate(&[Target::Channels]) {
       return;
@@ -91,7 +97,7 @@ pub fn redraw_soon() {
 }
 
 pub fn hooked() -> bool {
-   ORIG_LABEL.get().is_some() || arm64_hooked()
+   crate::channel_line::hooked() || ORIG_LABEL.get().is_some() || arm64_hooked()
 }
 
 #[cfg(arm64_desktop)]
@@ -110,6 +116,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    gpui::locate_svg(ix);
+   crate::channel_line::install(image, ix);
    let row = match crate::located::get("channel::channel_row", || channel::channel_row(ix)) {
       Ok(row) => row,
       Err(err) => {
@@ -147,6 +154,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("desktop channels: channel name hook failed: {err}"),
    }
+   #[cfg(x86_desktop)]
+   buttons::install(image, ix);
    match row.start {
       Some(start) => hook_start(image, start),
       None if matches!(phoenix_hook::x86::Abi::of(image), phoenix_hook::x86::Abi::SysV) => {
@@ -166,6 +175,137 @@ fn hook_start(image: &Image<'static>, start: channel::StartSlot) {
          log::info!("desktop channels: hooked the start slot @ {:#x}", start.site);
       },
       Err(err) => log::warn!("desktop channels: start slot hook failed: {err}"),
+   }
+}
+
+#[cfg(x86_desktop)]
+mod buttons {
+   use std::{
+      cell::Cell,
+      ffi::c_void,
+      panic::catch_unwind,
+      sync::OnceLock,
+   };
+
+   use phoenix_hook::image::Image;
+   use phoenix_runtime::lists::{
+      self,
+      SideList,
+   };
+   use phoenix_sigs::locate::channel_line::{
+      self,
+      ChannelButtons,
+   };
+
+   use crate::{
+      channels::LabelFn,
+      gpui,
+      members::MIN_SNOWFLAKE,
+   };
+
+   pub struct Ending {
+      pub channel: u64,
+      pub pieces:  Vec<gpui::Piece>,
+      pub window:  *mut c_void,
+      pub app:     *mut c_void,
+   }
+
+   static FOUND: OnceLock<ChannelButtons> = OnceLock::new();
+   static ORIG: OnceLock<LabelFn> = OnceLock::new();
+   static NOT_SHOWN: u8 = 0;
+   const LEAD: f32 = 6.0;
+
+   thread_local! {
+      static ENDING: Cell<Option<Ending>> = const { Cell::new(None) };
+   }
+
+   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("channel_line::channel_buttons", || {
+         channel_line::channel_buttons(ix)
+      })
+      .and_then(|found| {
+         if gpui::layout().is_some_and(|layout| layout.div.size == found.size) {
+            Ok(found)
+         } else {
+            Err(format!("the badge beside the channel buttons has {} bytes", found.size))
+         }
+      });
+      let found = match found {
+         Ok(found) => FOUND.get_or_init(|| found),
+         Err(err) => {
+            log::warn!("desktop channels: {err}, voice channels keep their buttons");
+            return;
+         },
+      };
+      match unsafe { image.hook_entry(found.func, detour as *const () as usize) } {
+         Ok(orig) => {
+            let _ = ORIG.set(unsafe { std::mem::transmute::<usize, LabelFn>(orig) });
+            log::info!("desktop channels: hooked the channel buttons @ {:#x}", found.func);
+         },
+         Err(err) => log::warn!("desktop channels: channel buttons hook failed: {err}"),
+      }
+   }
+
+   pub fn replaced(channel: u64) -> bool {
+      ORIG.get().is_some() && lists::plain(SideList::Channels, channel)
+   }
+
+   pub fn end_with(ending: Option<Ending>) {
+      ENDING.set(ending);
+   }
+
+   unsafe extern "C" fn detour(
+      out: *mut c_void,
+      row: *mut c_void,
+      captured: *mut c_void,
+   ) -> *mut c_void {
+      let ending = ENDING.take();
+      if let Some(found) = FOUND.get().filter(|_| !captured.is_null()) {
+         let captured = captured.cast::<u8>();
+         if let Some(channel) = unsafe { hide(captured, found) }
+            && let Some(ending) = ending.filter(|ending| ending.channel == channel)
+         {
+            let _ = catch_unwind(|| {
+               gpui::with_app(ending.app, || unsafe { fill(captured, found, &ending.pieces) });
+            });
+            if gpui::take_animation_drawn() {
+               unsafe { crate::modal::request_animation_frame(ending.window, ending.app) };
+            }
+         }
+      }
+      unsafe { ORIG.wait()(out, row, captured) }
+   }
+
+   unsafe fn fill(captured: *mut u8, found: &ChannelButtons, pieces: &[gpui::Piece]) {
+      let (filled, badge) = unsafe {
+         (captured.add(found.filled).cast::<u64>(), captured.add(found.badge))
+      };
+      if unsafe { filled.read_unaligned() } == 1 {
+         gpui::append_pieces(badge.cast(), pieces, LEAD);
+      } else if let Some(row) = gpui::pieces_row(pieces) {
+         unsafe {
+            badge.copy_from_nonoverlapping((&raw const row).cast(), found.size);
+            filled.write_unaligned(1);
+         }
+      }
+   }
+
+   unsafe fn hide(captured: *mut u8, found: &ChannelButtons) -> Option<u64> {
+      let channel = unsafe { captured.add(found.channel).cast::<*const u64>().read_unaligned() };
+      if channel.is_null() {
+         return None;
+      }
+      let channel = unsafe { channel.read_unaligned() };
+      if channel < MIN_SNOWFLAKE || !lists::plain(SideList::Channels, channel) {
+         return None;
+      }
+      unsafe {
+         captured
+            .add(found.shown)
+            .cast::<*const u8>()
+            .write_unaligned(&raw const NOT_SHOWN);
+      }
+      Some(channel)
    }
 }
 
@@ -193,6 +333,8 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
       redraw::remember_list_window(window);
    }
    LEADING.set(None);
+   #[cfg(x86_desktop)]
+   buttons::end_with(None);
    if frame.is_null() {
       return;
    }
@@ -206,7 +348,9 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
       return;
    }
    crate::place::list_channel(channel_id);
-   if !(CHANNELS.active() || lists::marking(SideList::Channels)) || item.is_null() {
+   if !(CHANNELS.active() || lists::marking(SideList::Channels) || lists::fades(SideList::Channels))
+      || item.is_null()
+   {
       return;
    }
    let Some(mut pieces) = pieces_for(channel_id) else {
@@ -215,6 +359,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    if ORIG_START.get().is_some() {
       LEADING.set(Some(Leading {
          item,
+         faded: pieces.faded,
          pieces: std::mem::take(&mut pieces.leading),
          window,
          app,
@@ -222,11 +367,80 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    } else {
       pieces.start.splice(0..0, pieces.leading.drain(..));
    }
+   if pieces.faded {
+      fade(unsafe { slot_of(item, &LABEL_SLOT) }, true);
+   }
+   #[cfg(x86_desktop)]
+   if !pieces.end.is_empty() && buttons::replaced(channel_id) {
+      buttons::end_with(Some(buttons::Ending {
+         channel: channel_id,
+         pieces: std::mem::take(&mut pieces.end),
+         window,
+         app,
+      }));
+   }
    if !pieces.start.is_empty() || !pieces.end.is_empty() {
       unsafe {
          wrap(item, &LABEL_SLOT, &pieces.start, &pieces.end, window, app);
       }
    }
+}
+
+pub fn note_drawn(id: u64) {
+   #[cfg(x86_desktop)]
+   rows_cache::adopt_current(id, rows_cache::List::Channels);
+   RENDERS.fetch_add(1, Ordering::Relaxed);
+   crate::place::list_channel(id);
+}
+
+#[derive(Default)]
+pub struct Marks {
+   pub leading: Vec<gpui::Piece>,
+   pub start:   Vec<gpui::Piece>,
+   pub end:     Vec<gpui::Piece>,
+}
+
+impl Marks {
+   pub fn moving(&self) -> bool {
+      [&self.leading, &self.start, &self.end]
+         .into_iter()
+         .flatten()
+         .flat_map(|piece| &piece.icons)
+         .any(|icon| icon.uri.is_none() && icon.frames.len() > 1)
+   }
+}
+
+pub fn marks_of(id: u64) -> Option<Marks> {
+   if !(CHANNELS.active() || lists::marking(SideList::Channels)) {
+      return None;
+   }
+   let Pieces { leading, start, end, .. } = pieces_for(id)?;
+   (!leading.is_empty() || !start.is_empty() || !end.is_empty()).then_some(Marks {
+      leading,
+      start,
+      end,
+   })
+}
+
+pub fn draw_next_frame() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if let Some((window, app)) = redraw::listed_window().zip(redraw::app_on_this_thread()) {
+      unsafe { crate::modal::request_animation_frame(window, app) };
+   }
+}
+
+unsafe fn slot_of(item: *mut c_void, slot: &AtomicUsize) -> *mut gpui::RawAnyElement {
+   #[expect(clippy::cast_ptr_alignment, reason = "the slot is a word-aligned field of the item")]
+   unsafe {
+      item
+         .cast::<u8>()
+         .add(slot.load(Ordering::Relaxed))
+         .cast::<gpui::RawAnyElement>()
+   }
+}
+
+fn fade(slot: *mut gpui::RawAnyElement, shrink: bool) {
+   let _ = std::panic::catch_unwind(|| gpui::fade(slot, FADED, shrink));
 }
 
 unsafe fn wrap(
@@ -237,13 +451,7 @@ unsafe fn wrap(
    window: *mut c_void,
    app: *mut c_void,
 ) {
-   #[expect(clippy::cast_ptr_alignment, reason = "the slot is a word-aligned field of the item")]
-   let slot = unsafe {
-      item
-         .cast::<u8>()
-         .add(slot.load(Ordering::Relaxed))
-         .cast::<gpui::RawAnyElement>()
-   };
+   let slot = unsafe { slot_of(item, slot) };
    let _ = std::panic::catch_unwind(|| {
       gpui::with_app(app, || gpui::decorate_label(slot, start, end, GAP))
    });
@@ -262,10 +470,13 @@ unsafe extern "C" fn start_detour(
    };
    let leading = LEADING.take().filter(|leading| leading.item == out);
    let item = unsafe { orig(out, item, element) };
-   if let Some(leading) = leading
-      && !leading.pieces.is_empty()
-      && !item.is_null()
-   {
+   let Some(leading) = leading.filter(|_| !item.is_null()) else {
+      return item;
+   };
+   if leading.faded {
+      fade(unsafe { slot_of(item, &START_SLOT) }, false);
+   }
+   if !leading.pieces.is_empty() {
       unsafe {
          wrap(item, &START_SLOT, &leading.pieces, &[], leading.window, leading.app);
       }
@@ -290,6 +501,7 @@ unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
 
 #[derive(Default)]
 struct Pieces {
+   faded:   bool,
    leading: Vec<gpui::Piece>,
    start:   Vec<gpui::Piece>,
    end:     Vec<gpui::Piece>,
@@ -301,7 +513,10 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
    } else {
       Vec::new()
    };
-   let mut pieces = Pieces::default();
+   let mut pieces = Pieces {
+      faded: lists::faded(SideList::Channels, channel_id),
+      ..Pieces::default()
+   };
    for item in items
       .iter()
       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
@@ -316,7 +531,10 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
    if let Some(marks) = lists::marks(SideList::Channels, channel_id) {
       pieces.end.extend(marks.iter().map(crate::accessories::mark_piece));
    }
-   let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
+   let drawn = pieces.faded
+      || !pieces.leading.is_empty()
+      || !pieces.start.is_empty()
+      || !pieces.end.is_empty();
    drawn.then_some(pieces)
 }
 

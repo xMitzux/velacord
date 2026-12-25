@@ -347,10 +347,12 @@ pub fn invalidate() {
 
 extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::ServerRail, window);
+      crate::redraw::remember_list_window(window);
+   }
    #[cfg(all(windows, x86_desktop))]
    unsafe {
-      crate::redraw::remember_list_window(window);
       if !cx.is_null() {
          crate::redraw::observe_app(cx.cast::<*mut c_void>().read());
       }

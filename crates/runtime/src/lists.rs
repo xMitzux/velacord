@@ -19,6 +19,7 @@ pub const MOST_HIDDEN: usize = 2000;
 pub const MOST_PINNED: usize = 200;
 pub const MOST_MARKS: usize = 5000;
 pub const MOST_MARK_CHARS: usize = 64;
+pub const MOST_FADED: usize = 20_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SideList {
@@ -46,6 +47,7 @@ pub struct Abilities {
    pub hide: bool,
    pub pin:  bool,
    pub mark: bool,
+   pub fade: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +99,8 @@ struct Rules {
    hidden: Vec<u64>,
    pinned: Vec<u64>,
    marks:  Vec<(u64, ListMark)>,
+   faded:  Vec<u64>,
+   plain:  Vec<u64>,
 }
 
 #[derive(Default)]
@@ -104,12 +108,16 @@ struct View {
    hidden: HashSet<u64>,
    pinned: Arc<[u64]>,
    marks:  HashMap<u64, Arc<[ListMark]>>,
+   faded:  HashSet<u64>,
+   plain:  HashSet<u64>,
 }
 
 struct Flags {
    hides:   AtomicBool,
    pins:    AtomicBool,
    marking: AtomicBool,
+   fades:   AtomicBool,
+   plains:  AtomicBool,
 }
 
 static RULES: RwLock<Vec<Rules>> = RwLock::new(Vec::new());
@@ -119,6 +127,8 @@ static FLAGS: [Flags; 4] = [const {
       hides:   AtomicBool::new(false),
       pins:    AtomicBool::new(false),
       marking: AtomicBool::new(false),
+      fades:   AtomicBool::new(false),
+      plains:  AtomicBool::new(false),
    }
 }; 4];
 
@@ -142,6 +152,8 @@ fn rebuild(list: SideList) {
    let mut marks = HashMap::<u64, Vec<ListMark>>::new();
    for rule in rules.iter().filter(|rule| rule.list == Some(list)) {
       view.hidden.extend(rule.hidden.iter().copied());
+      view.faded.extend(rule.faded.iter().copied());
+      view.plain.extend(rule.plain.iter().copied());
       for &id in &rule.pinned {
          if !pinned.contains(&id) {
             pinned.push(id);
@@ -159,6 +171,8 @@ fn rebuild(list: SideList) {
    flags.hides.store(!view.hidden.is_empty(), Ordering::Release);
    flags.pins.store(!view.pinned.is_empty(), Ordering::Release);
    flags.marking.store(!view.marks.is_empty(), Ordering::Release);
+   flags.fades.store(!view.faded.is_empty(), Ordering::Release);
+   flags.plains.store(!view.plain.is_empty(), Ordering::Release);
    *VIEWS[list.slot()].write().unwrap_or_else(PoisonError::into_inner) = view;
    if let Some(platform) = crate::platform() {
       platform.list_changed(list);
@@ -218,11 +232,31 @@ pub fn mark(owner: u64, list: SideList, marks: Vec<(u64, ListMark)>) -> Result<(
    Ok(())
 }
 
+pub fn fade(owner: u64, list: SideList, ids: &[u64]) -> Result<(), RuleError> {
+   if ids.len() > MOST_FADED {
+      return Err(RuleError::TooMany);
+   }
+   let ids = ids.to_vec();
+   edit(owner, list, |rule| rule.faded = ids);
+   Ok(())
+}
+
+pub fn hide_buttons(owner: u64, list: SideList, ids: &[u64]) -> Result<(), RuleError> {
+   if ids.len() > MOST_FADED {
+      return Err(RuleError::TooMany);
+   }
+   let ids = ids.to_vec();
+   edit(owner, list, |rule| rule.plain = ids);
+   Ok(())
+}
+
 pub fn clear(owner: u64, list: SideList) {
    edit(owner, list, |rule| {
       rule.hidden.clear();
       rule.pinned.clear();
       rule.marks.clear();
+      rule.faded.clear();
+      rule.plain.clear();
    });
 }
 
@@ -270,6 +304,27 @@ pub fn pinned(list: SideList) -> Arc<[u64]> {
 }
 
 #[must_use]
+pub fn fades(list: SideList) -> bool {
+   FLAGS[list.slot()].fades.load(Ordering::Acquire)
+}
+
+#[must_use]
+pub fn faded(list: SideList, id: u64) -> bool {
+   fades(list)
+      && VIEWS[list.slot()]
+         .read()
+         .is_ok_and(|view| view.faded.contains(&id))
+}
+
+#[must_use]
+pub fn plain(list: SideList, id: u64) -> bool {
+   FLAGS[list.slot()].plains.load(Ordering::Acquire)
+      && VIEWS[list.slot()]
+         .read()
+         .is_ok_and(|view| view.plain.contains(&id))
+}
+
+#[must_use]
 pub fn marks(list: SideList, id: u64) -> Option<Arc<[ListMark]>> {
    if !marking(list) {
       return None;
@@ -312,6 +367,32 @@ mod tests {
       drop_owner(owner);
       drop_owner(other);
       assert!(!pins(SideList::DirectMessages));
+   }
+
+   #[test]
+   fn faded_rows_come_back_with_their_owner() {
+      let (first, second) = (9_301, 9_302);
+      fade(first, SideList::Servers, &[41, 42]).unwrap();
+      fade(second, SideList::Servers, &[42]).unwrap();
+      assert!(faded(SideList::Servers, 41) && faded(SideList::Servers, 42));
+      clear(first, SideList::Servers);
+      assert!(!faded(SideList::Servers, 41) && faded(SideList::Servers, 42));
+      drop_owner(second);
+      assert!(!fades(SideList::Servers));
+      assert_eq!(fade(first, SideList::Servers, &vec![1; MOST_FADED + 1]), Err(RuleError::TooMany));
+      drop_owner(first);
+   }
+
+   #[test]
+   fn only_the_named_rows_lose_their_buttons() {
+      let owner = 9_401;
+      hide_buttons(owner, SideList::Members, &[51]).unwrap();
+      assert!(plain(SideList::Members, 51) && !plain(SideList::Members, 52));
+      assert!(!faded(SideList::Members, 51));
+      hide_buttons(owner, SideList::Members, &[]).unwrap();
+      assert!(!plain(SideList::Members, 51));
+      assert_eq!(hide_buttons(owner, SideList::Members, &vec![1; MOST_FADED + 1]), Err(RuleError::TooMany));
+      drop_owner(owner);
    }
 
    #[test]

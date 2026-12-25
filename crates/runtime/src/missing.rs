@@ -42,9 +42,9 @@ fn ask() -> Result<(), String> {
       .join(", ");
    let picked = platform
       .choose(
-         Some("Some of your plugins are missing"),
+         Some("Some of your plugins didn't load"),
          Some(&format!(
-            "These plugins are turned on, but their files are gone: {shown}.\n\nVelacord can \
+            "These plugins are turned on, but Velacord couldn't load them: {shown}.\n\nIt can \
              install them again from the plugin catalog. Your settings and saved data are still \
              there."
          )),

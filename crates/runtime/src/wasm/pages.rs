@@ -16,9 +16,12 @@ use wasmtime::component::Resource;
 use crate::{
    Align,
    ButtonStyle,
+   ChoiceSpec,
    DialogSize,
    DialogSpec,
    IconSpec,
+   Lead,
+   ListItem,
    PageEvent,
    PageKind,
    PageNode,
@@ -57,6 +60,8 @@ pub(crate) enum Made {
    Badge(ui::Badge),
    Card(ui::Card),
    Stat(ui::Stat),
+   Split(ui::Split),
+   ListItem(ui::ListItem),
 }
 
 impl Made {
@@ -195,6 +200,13 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             accent: stat.accent,
          }
       },
+      Made::Split(split) => {
+         PageKind::Split {
+            side:   split.side,
+            height: split.height,
+         }
+      },
+      Made::ListItem(item) => PageKind::ListItem(list_item(item)),
       Made::Slider(slider) => {
          PageKind::Slider {
             min:   slider.min,
@@ -230,6 +242,33 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
       key,
       kind,
       children: children.iter().map(|child| draw(child, keys)).collect(),
+   }
+}
+
+fn list_item(item: &ui::ListItem) -> ListItem {
+   ListItem {
+      label:     item.label.clone(),
+      color:     item.color,
+      lead:      item.lead.as_ref().map(|lead| {
+         match lead {
+            ui::Lead::Dot(color) => Lead::Dot(*color),
+            ui::Lead::Picture(url) => Lead::Picture(url.clone()),
+            ui::Lead::Glyph(glyph) => Lead::Glyph(glyph.icon.clone().into(), glyph.color),
+         }
+      }),
+      active:    item.active,
+      pressable: item.pressable,
+      menu:      item
+         .menu
+         .iter()
+         .map(|row| {
+            ChoiceSpec {
+               label:  row.label.clone(),
+               icon:   row.icon.clone().map(IconSpec::from),
+               danger: row.danger,
+            }
+         })
+         .collect(),
    }
 }
 

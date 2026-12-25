@@ -14,6 +14,7 @@ pub mod media;
 pub mod lists;
 mod limits;
 pub mod moves;
+mod packed;
 pub use limits::MEMORY_CAP;
 pub mod pages;
 pub mod picks;
@@ -24,6 +25,7 @@ pub mod tabs;
 pub mod voice;
 
 use std::{
+   borrow::Cow,
    collections::{
       BTreeMap,
       BTreeSet,
@@ -304,12 +306,48 @@ fn token() -> u64 {
 
 pub(crate) struct Plugin {
    shared: Arc<Shared>,
-   bytes:  Arc<[u8]>,
+   print:  Print,
    header: Header,
    state:  Mutex<Lifecycle>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Print {
+   sha: [u8; 32],
+   crc: u32,
+}
+
+impl Print {
+   fn of(bytes: &[u8]) -> Self {
+      Self {
+         sha: sha2::Sha256::digest(bytes).into(),
+         crc: crc32fast::hash(bytes),
+      }
+   }
+}
+
+struct Found {
+   print:    Print,
+   size:     usize,
+   manifest: Result<Manifest, WasmError>,
+   grants:   Result<Permissions, WasmError>,
+   file:     Option<PathBuf>,
+}
+
+impl Found {
+   fn of(name: &str, bytes: &[u8], file: Option<PathBuf>) -> Self {
+      Self {
+         print: Print::of(bytes),
+         size: bytes.len(),
+         manifest: vet(name, bytes),
+         grants: grants_of(name, bytes),
+         file,
+      }
+   }
+}
+
 pub(super) struct Checked {
+   print:       Print,
    manifest:    Manifest,
    code:        Code,
    permissions: Permissions,
@@ -402,7 +440,7 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
    }))
 }
 
-fn read_plugins(dir: &Path) -> Vec<(String, std::io::Result<Vec<u8>>)> {
+fn read_plugins(dir: &Path) -> Vec<(String, std::io::Result<Found>)> {
    let files = std::fs::read_dir(dir)
       .into_iter()
       .flatten()
@@ -414,8 +452,9 @@ fn read_plugins(dir: &Path) -> Vec<(String, std::io::Result<Vec<u8>>)> {
    let threads = thread::available_parallelism()
       .map_or(1, std::num::NonZero::get)
       .min(READERS);
-   let contents = crate::parallel::map(&files, threads, |(_, path)| {
-      std::fs::read(path).map(crate::seal::open)
+   let contents = crate::parallel::map(&files, threads, |(name, path)| {
+      std::fs::read(path)
+         .map(|bytes| Found::of(name, &crate::seal::open(bytes), Some(path.clone())))
    });
    files
       .into_iter()
@@ -436,7 +475,7 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
 impl Host {
    fn compile_missing(
       &self,
-      found: &BTreeMap<String, std::io::Result<Vec<u8>>>,
+      found: &BTreeMap<String, std::io::Result<Found>>,
       saved: &SavedChoices,
    ) {
       if cfg!(target_os = "android") {
@@ -444,14 +483,14 @@ impl Host {
       }
       let mut plugins = found
          .iter()
-         .filter_map(|(name, bytes)| {
-            let bytes = bytes.as_ref().ok()?;
-            let manifest = vet(name, bytes).ok()?;
+         .filter_map(|(name, wasm)| {
+            let wasm = wasm.as_ref().ok()?;
+            let manifest = wasm.manifest.as_ref().ok()?;
             (manifest.platform.supported() && manifest.starts(saved.toggled(name)))
-               .then_some((name, bytes))
+               .then_some((name, wasm))
          })
          .collect::<Vec<_>>();
-      plugins.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
+      plugins.sort_by_key(|(_, wasm)| std::cmp::Reverse(wasm.size));
       let threads = thread::available_parallelism()
          .map_or(1, std::num::NonZero::get)
          .min(COMPILERS)
@@ -469,14 +508,16 @@ impl Host {
       let next = AtomicUsize::new(0);
       let unwritable = AtomicBool::new(false);
       let work = || {
-         while let Some((name, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
+         while let Some((name, wasm)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
             if unwritable.load(Ordering::Relaxed) {
                continue;
             }
-            let cached = self.cache_path(bytes);
+            let cached = self.cache_path(&wasm.print);
             if !cached.exists() {
-               let built =
-                  panic::catch_unwind(AssertUnwindSafe(|| self.build(name, bytes, &cached)));
+               let built = panic::catch_unwind(AssertUnwindSafe(|| {
+                  let bytes = self.read_again(name, &wasm.print, wasm.file.clone())?;
+                  self.build(name, &bytes, &cached)
+               }));
                if matches!(built, Ok(Ok(_))) && !cached.exists() {
                   unwritable.store(true, Ordering::Relaxed);
                }
@@ -495,18 +536,52 @@ impl Host {
       });
    }
 
-   fn compile(&self, name: &str, bytes: &[u8]) -> Result<Component, WasmError> {
-      let cached = self.cache_path(bytes);
-      self
-         .cached(name, &cached)
-         .map_or_else(|| self.build(name, bytes, &cached), Ok)
+   fn compile<'a>(
+      &self,
+      name: &str,
+      print: &Print,
+      bytes: impl FnOnce() -> Result<Cow<'a, [u8]>, WasmError>,
+   ) -> Result<Component, WasmError> {
+      let cached = self.cache_path(print);
+      match self.cached(name, &cached) {
+         Some(component) => Ok(component),
+         None => self.build(name, &bytes()?, &cached),
+      }
    }
 
-   fn sweep_cache(&self, found: &BTreeMap<String, std::io::Result<Vec<u8>>>) {
+   fn file_of(&self, name: &str, print: &Print) -> Result<Cow<'static, [u8]>, WasmError> {
+      let file = crate::state().map(|state| state.plugins_dir().join(format!("{name}.wasm")));
+      self.read_again(name, print, file)
+   }
+
+   fn read_again(
+      &self,
+      name: &str,
+      print: &Print,
+      file: Option<PathBuf>,
+   ) -> Result<Cow<'static, [u8]>, WasmError> {
+      let same = |bytes: &Vec<u8>| Print::of(bytes) == *print;
+      file
+         .and_then(|file| std::fs::read(file).ok())
+         .map(crate::seal::open)
+         .filter(same)
+         .or_else(|| self.bundled(name).map(|bytes| bytes.to_vec()).filter(same))
+         .map(Cow::Owned)
+         .ok_or_else(|| {
+            WasmError::Start {
+               name:    name.to_owned(),
+               message: "its file is gone or was changed. Restart Discord, or install it again \
+                         from the plugin catalog"
+                  .to_owned(),
+            }
+         })
+   }
+
+   fn sweep_cache(&self, found: &BTreeMap<String, std::io::Result<Found>>) {
       let keep = found
          .values()
-         .filter_map(|bytes| bytes.as_ref().ok())
-         .map(|bytes| self.cache_path(bytes))
+         .filter_map(|wasm| wasm.as_ref().ok())
+         .map(|wasm| self.cache_path(&wasm.print))
          .collect::<std::collections::BTreeSet<_>>();
       let current = self.cache.clone();
       let spawned = thread::Builder::new().name("velacord-wasm-sweep".to_owned()).spawn(move || {
@@ -535,8 +610,8 @@ impl Host {
       }
    }
 
-   fn cache_path(&self, bytes: &[u8]) -> PathBuf {
-      self.cache.join(format!("{}.cwasm", crate::hex(&sha2::Sha256::digest(bytes))))
+   fn cache_path(&self, print: &Print) -> PathBuf {
+      self.cache.join(format!("{}.cwasm", crate::hex(&print.sha)))
    }
 
    fn cached(&self, name: &str, cached: &Path) -> Option<Component> {
@@ -593,43 +668,53 @@ impl Host {
 
    pub(super) fn check(&self, name: &str, bytes: &[u8]) -> Result<Checked, WasmError> {
       let manifest = vet(name, bytes)?;
-      self.checked(name, bytes, manifest)
+      self.checked(name, Print::of(bytes), manifest, || Ok(Cow::Borrowed(bytes)))
    }
 
-   fn checked(&self, name: &str, bytes: &[u8], manifest: Manifest) -> Result<Checked, WasmError> {
+   fn checked<'a>(
+      &self,
+      name: &str,
+      print: Print,
+      manifest: Manifest,
+      bytes: impl FnOnce() -> Result<Cow<'a, [u8]>, WasmError>,
+   ) -> Result<Checked, WasmError> {
       if !manifest.platform.supported() {
-         if !wasmparser::Parser::is_component(bytes) {
+         let bytes = bytes()?;
+         if !wasmparser::Parser::is_component(&bytes) {
             return Err(WasmError::Compile {
                name: name.to_owned(),
                message: "expected a WebAssembly component".to_owned(),
             });
          }
          wasmparser::Validator::new()
-            .validate_all(bytes)
+            .validate_all(&bytes)
             .map_err(|err| WasmError::Compile {
                name:    name.to_owned(),
                message: err.to_string(),
             })?;
          return Ok(Checked {
+            print,
             manifest,
             code: Code::Foreign,
-            permissions: grants_of(name, bytes)?,
+            permissions: grants_of(name, &bytes)?,
          });
       }
-      let (pre, grants) = self.link(name, bytes)?;
+      let (pre, grants) = self.link(name, &print, bytes)?;
       Ok(Checked {
+         print,
          manifest,
          code: Code::Linked(pre),
          permissions: Permissions::Declared(grants),
       })
    }
 
-   fn link(
+   fn link<'a>(
       &self,
       name: &str,
-      bytes: &[u8],
+      print: &Print,
+      bytes: impl FnOnce() -> Result<Cow<'a, [u8]>, WasmError>,
    ) -> Result<(InstancePre<Guest>, BTreeSet<Permission>), WasmError> {
-      let component = self.compile(name, bytes)?;
+      let component = self.compile(name, print, bytes)?;
       let grants = self.grants(name, &component)?;
       let pre = self.linker.instantiate_pre(&component).map_err(|err| {
          WasmError::Outdated {
@@ -652,29 +737,42 @@ impl Host {
       bytes: Vec<u8>,
       choices: Choices,
    ) -> Result<bool, WasmError> {
+      let found = Found::of(name, &bytes, None);
+      self.load_found(name, found, choices, |_| Ok(Cow::Owned(bytes)))
+   }
+
+   fn load_found<'a>(
+      &'static self,
+      name: &str,
+      found: Found,
+      choices: Choices,
+      bytes: impl FnOnce(Option<PathBuf>) -> Result<Cow<'a, [u8]>, WasmError>,
+   ) -> Result<bool, WasmError> {
       let state = crate::state().ok_or(WasmError::NotStarted)?;
-      let manifest = vet(name, &bytes)?;
+      let Found { print, manifest, grants, file, .. } = found;
+      let manifest = manifest?;
       let checked = if manifest.platform.supported() && !manifest.starts(choices.enabled) {
          Checked {
+            print,
             manifest,
             code: Code::Deferred,
-            permissions: grants_of(name, &bytes)?,
+            permissions: grants?,
          }
       } else {
-         self.checked(name, &bytes, manifest)?
+         self.checked(name, print, manifest, || bytes(file))?
       };
-      Ok(self.load_checked(name, bytes, choices, checked, state.storage_path(name)))
+      Ok(self.load_checked(name, choices, checked, state.storage_path(name)))
    }
 
    pub(super) fn load_checked(
       &'static self,
       name: &str,
-      bytes: Vec<u8>,
       choices: Choices,
       checked: Checked,
       storage: PathBuf,
    ) -> bool {
       let Checked {
+         print,
          manifest,
          code,
          permissions,
@@ -704,7 +802,7 @@ impl Host {
             answer:      Mutex::new(None),
             memory_peak: std::sync::atomic::AtomicUsize::new(0),
          }),
-         bytes: bytes.into(),
+         print,
          header,
          state: Mutex::new(if matches!(code, Code::Foreign) {
             Lifecycle::Unsupported { requested }
@@ -790,7 +888,8 @@ impl Host {
 
    fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
       let name = &plugin.shared.name;
-      let linked = self.link(name, &plugin.bytes).and_then(|(pre, grants)| {
+      let print = &plugin.print;
+      let linked = self.link(name, print, || self.file_of(name, print)).and_then(|(pre, grants)| {
          match &*plugin.shared.permissions {
             Permissions::Declared(declared) if *declared == grants => Ok(pre),
             _ => {
@@ -822,8 +921,18 @@ impl Host {
    }
 
    #[must_use]
-   pub fn code(&self, name: &str) -> Option<Arc<[u8]>> {
-      self.plugin(name).map(|plugin| Arc::clone(&plugin.bytes))
+   pub fn code_crc(&self, name: &str) -> Option<u32> {
+      self.plugin(name).map(|plugin| plugin.print.crc)
+   }
+
+   #[must_use]
+   pub fn code_sha256(&self, name: &str) -> Option<String> {
+      self.plugin(name).map(|plugin| crate::hex(&plugin.print.sha))
+   }
+
+   #[must_use]
+   pub fn runs(&self, name: &str, bytes: &[u8]) -> Option<bool> {
+      self.plugin(name).map(|plugin| plugin.print == Print::of(bytes))
    }
 
    #[must_use]
@@ -890,7 +999,10 @@ impl Host {
       );
       let mut found = bundled
          .into_iter()
-         .map(|(name, bytes)| (name, Ok(bytes)))
+         .map(|(name, bytes)| {
+            let found = Found::of(&name, &bytes, None);
+            (name, Ok(found))
+         })
          .collect::<BTreeMap<_, _>>();
       found.extend(read_plugins(dir));
       let (count, read) = (found.len(), began.elapsed());
@@ -901,15 +1013,15 @@ impl Host {
       self.sweep_cache(&found);
       let compiled = began.elapsed();
       let mut names = Vec::new();
-      for (name, bytes) in found {
-         let loaded = bytes
+      for (name, wasm) in found {
+         let loaded = wasm
             .map_err(|err| {
                WasmError::Start {
                   name:    name.clone(),
                   message: err.to_string(),
                }
             })
-            .and_then(|bytes| {
+            .and_then(|wasm| {
                let choices = saved
                   .as_mut()
                   .map(|saved| saved.take(&name))
@@ -919,7 +1031,8 @@ impl Host {
                         message: message.clone(),
                      }
                   })?;
-               self.load(&name, bytes, choices)
+               let print = wasm.print;
+               self.load_found(&name, wasm, choices, |file| self.read_again(&name, &print, file))
             });
          match loaded {
             Ok(true) => names.push(name),
@@ -1398,7 +1511,9 @@ mod platform_tests {
       assert_eq!(found.len(), 37);
       let found = found.into_iter().collect::<BTreeMap<_, _>>();
       for number in 0..37 {
-         assert_eq!(found[&format!("plugin-{number}")].as_ref().unwrap(), &[number]);
+         let found = found[&format!("plugin-{number}")].as_ref().unwrap();
+         assert_eq!(found.print, Print::of(&[number]));
+         assert_eq!(found.size, 1);
       }
       std::fs::remove_dir_all(&dir).unwrap();
       assert!(read_plugins(&dir).is_empty());
@@ -1415,9 +1530,14 @@ mod platform_tests {
       let name = "unsupported-fixture";
       let checked = host.check(name, &bytes).unwrap();
       let choices = Choices { enabled: Some(true), ..Choices::default() };
-      assert!(!host.load_checked(name, bytes, choices, checked, dir.join("storage.json")));
+      assert!(!host.load_checked(name, choices, checked, dir.join("storage.json")));
       assert!(matches!(host.set_enabled(name, true), Err(crate::ToggleError::Unsupported)));
       host.reload(name);
+      assert_eq!(host.runs(name, &bytes), Some(true));
+      assert_eq!(host.runs(name, b"other"), Some(false));
+      assert_eq!(host.code_crc(name), Some(crc32fast::hash(&bytes)));
+      assert_eq!(host.code_sha256(name), Some(crate::repos::sha256(&bytes)));
+      assert!(host.file_of(name, &Print::of(&bytes)).is_err());
       let plugin = host.plugin(name).unwrap();
       assert!(!plugin.info().state.is_on());
       assert!(!plugin.info().state.supported());

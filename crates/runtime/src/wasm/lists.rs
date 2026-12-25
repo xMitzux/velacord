@@ -118,7 +118,7 @@ impl Host for Guest {
       }
       let list = side_list(list);
       let found = abilities_of(list);
-      if !(found.hide || found.pin || found.mark) {
+      if !(found.hide || found.pin || found.mark || found.fade) {
          return Err(ListError::NotInThisBuild);
       }
       self
@@ -209,6 +209,16 @@ impl HostRules for Guest {
          })
          .collect();
       lists::mark(owner, list, marks).map_err(|err| refused(&err))
+   }
+
+   fn fade(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
+      let (owner, list) = self.rule(&rules, |can| can.fade || ids.is_empty())?;
+      lists::fade(owner, list, &ids).map_err(|err| refused(&err))
+   }
+
+   fn hide_buttons(&mut self, rules: Resource<Rules>, ids: Vec<u64>) -> Result<(), ListError> {
+      let (owner, list) = self.rule(&rules, |can| can.fade || ids.is_empty())?;
+      lists::hide_buttons(owner, list, &ids).map_err(|err| refused(&err))
    }
 
    fn clear(&mut self, rules: Resource<Rules>) {

@@ -124,6 +124,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Online Alerts | Saves the IDs of the people you pick with a right click on this PC. Nothing is sent anywhere |
 | Online Patterns | Saves on this PC at which times your friends were online, for the last 28 days |
 | Payment Detail Watch | Saves who sent you payment details and a fingerprint of each on this PC, not the details themselves |
+| Permissions Viewer | Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else |
 | Ping Inbox | Saves your last 300 mentions, replies and direct messages on this PC, with the sender and up to 200 characters of each |
 | Purchase Alert | Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC |
 | Questify | Saves your quest list and progress on this PC. It reads what Discord loads, and asks Discord for your quest list when you press Update list. It only asks by itself if you turn that on in the /quests window or in the settings. It never accepts, plays, watches, finishes or claims a quest for you. Reading what Discord loads needs the permission to write to Discord, but it writes nothing |
@@ -142,7 +143,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Session Notifier | Asks Discord for your signed-in devices every 20 minutes by default and right away when Discord reports a new session, only for the account you have open. Saves their session IDs and the device kinds, without places, on this PC |
 | Shared By | Opens the link you click in your browser |
 | Shared Songs | Opens the link you click in your browser |
-| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
+| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
 | Silence Users | Saves the IDs of the people you silence with a right click on this PC. Nothing is sent anywhere |
 | Split Large Messages | Sends a long message as several messages in a row by itself |
 | Status History | Saves your friends' custom statuses on this PC |
@@ -165,4 +166,4 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Voice Timeline | Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left |
 | Wallet Lookalike Guard | Saves the first and last characters and a fingerprint of up to 500 wallet addresses you sent, on this PC. Nothing is sent anywhere |
 
-The other 260 plugins have no web access, so they can't contact any site other than Discord.
+The other 259 plugins have no web access, so they can't contact any site other than Discord.

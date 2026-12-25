@@ -115,6 +115,31 @@ interface ui {
       accent: option<rgb>,
    }
 
+   record split {
+      side: u32,
+      height: option<u32>,
+   }
+
+   record tinted-icon {
+      icon: icon,
+      color: option<rgb>,
+   }
+
+   variant lead {
+      dot(rgb),
+      picture(string),
+      glyph(tinted-icon),
+   }
+
+   record list-item {
+      label: string,
+      color: option<rgb>,
+      lead: option<lead>,
+      active: bool,
+      pressable: bool,
+      menu: list<choice>,
+   }
+
    enum dialog-size { small, medium, large, side }
 
    record dialog {
@@ -169,6 +194,9 @@ interface ui {
       update-card: func(card: card) -> result<_, ui-error>;
       create-stat: static func(tag: u32, stat: stat) -> result<node, ui-error>;
       update-stat: func(stat: stat) -> result<_, ui-error>;
+      create-split: static func(tag: u32, split: split) -> result<node, ui-error>;
+      create-list-item: static func(tag: u32, item: list-item) -> result<node, ui-error>;
+      update-list-item: func(item: list-item) -> result<_, ui-error>;
    }
 
    type argb = u32;

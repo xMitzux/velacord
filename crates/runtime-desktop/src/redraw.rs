@@ -29,6 +29,7 @@ use phoenix_sigs::locate::gpui::{
 const MAX_REGISTRATIONS: usize = 256;
 const MAX_MEMBER_ROWS: usize = 128;
 const MAX_VOICE_NAMES: usize = 64;
+const MAX_CHANNEL_ROWS: usize = 96;
 const MAX_PENDING: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
@@ -124,6 +125,7 @@ impl Queue {
       let most = match key {
          Target::Members => Some(MAX_MEMBER_ROWS),
          Target::Voice => Some(MAX_VOICE_NAMES),
+         Target::Channels => Some(MAX_CHANNEL_ROWS),
          _ => None,
       };
       let same = |&(target, _): &(Target, EntityId)| target == key;
@@ -423,6 +425,11 @@ pub fn capture_listed(target: Target) {
       Some(entity) => register(target, entity),
       None => queue().lose(target),
    }
+}
+
+pub fn listed_window() -> Option<*mut c_void> {
+   let window = LIST_WINDOW.load(Ordering::Relaxed);
+   (window != 0 && checked_view(window).is_some()).then(|| ptr::with_exposed_provenance_mut(window))
 }
 
 fn checked_view(window: usize) -> Option<EntityId> {

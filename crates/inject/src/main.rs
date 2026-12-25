@@ -1104,7 +1104,8 @@ mod windows {
             }
          } else {
             let version = loader_version(&manifest).context("version.json has no loader")?;
-            if !switching
+            if cfg!(not(windows))
+               && !switching
                && installed.trim() != version
                && crate::channel::root(app).is_none()
                && fetches_discord(&dll)

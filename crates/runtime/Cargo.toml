@@ -9,6 +9,7 @@ version.workspace = true
 base64       = { workspace = true }
 crc32fast    = { workspace = true }
 ed25519-dalek = { workspace = true }
+flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
 flub         = { workspace = true }
 futures      = { workspace = true }
 log          = { workspace = true }

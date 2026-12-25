@@ -112,6 +112,8 @@ pub use platform::{
    MountSlot,
    NavigationRefusal,
    Notice,
+   Lead,
+   ListItem,
    PageEvent,
    PageKind,
    PageControl,
@@ -618,7 +620,7 @@ pub fn hex(bytes: &[u8]) -> String {
 #[must_use]
 pub fn code_crc(name: &str) -> Option<u32> {
    if let Some(host) = wasm_owner(name) {
-      return host.code(name).map(|code| crc32fast::hash(&code));
+      return host.code_crc(name);
    }
    source(name).map(|source| crc32fast::hash(source.as_bytes()))
 }
@@ -637,7 +639,7 @@ pub fn installed_crc(name: &str) -> Option<u32> {
 #[must_use]
 pub fn code_sha256(name: &str) -> Option<String> {
    if let Some(host) = wasm_owner(name) {
-      return host.code(name).map(|code| repos::sha256(&code));
+      return host.code_sha256(name);
    }
    source(name).map(|source| repos::sha256(source.as_bytes()))
 }
@@ -1148,7 +1150,7 @@ fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
    if let Some(mut engine) = engine() {
       engine.hand_over(name);
    }
-   host.load_checked(name, plain, choices, checked, state.storage_path(name));
+   host.load_checked(name, choices, checked, state.storage_path(name));
    plugins_changed();
    std::fs::rename(&pending, &file).map_err(io_error(&file))?;
    let js = dir.join(format!("{name}.js"));
@@ -1298,8 +1300,7 @@ fn reload_from_disk(name: &str) -> bool {
       return false;
    };
    let plain = seal::open(bytes);
-   let running = host.code(name);
-   if running.as_deref().is_none_or(|code| code == plain.as_slice()) {
+   if host.runs(name, &plain).unwrap_or(true) {
       return false;
    }
    let _guard = initial_plugins::file_lock();
@@ -1316,7 +1317,7 @@ fn reload_from_disk(name: &str) -> bool {
    if let Some(mut engine) = engine() {
       engine.hand_over(name);
    }
-   host.load_checked(name, plain, choices, checked, state.storage_path(name));
+   host.load_checked(name, choices, checked, state.storage_path(name));
    plugins_changed();
    log::info!("reload {name}: loaded the changed file from disk");
    true

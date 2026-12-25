@@ -28,6 +28,7 @@ mod call_buttons;
 mod camera;
 mod call_idle;
 mod channel_gate;
+mod channel_line;
 mod channels;
 mod client_commands;
 mod front_account;
@@ -142,6 +143,7 @@ mod system;
 mod stream;
 mod upscale;
 mod super_reactions;
+mod text_end;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
@@ -587,6 +589,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));
+   feature("text_end", || text_end::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
@@ -1274,6 +1277,7 @@ impl Platform for Desktop {
          SideList::Channels => {
             ListAbilities {
                mark: channels::hooked(),
+               fade: channels::hooked(),
                ..ListAbilities::default()
             }
          },
@@ -2111,7 +2115,10 @@ impl Platform for Desktop {
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
-         PageControl::Card | PageControl::Stat => true,
+         PageControl::Card
+         | PageControl::Stat
+         | PageControl::Split
+         | PageControl::ListItem => true,
       };
       if drawn && modal::hooked() && gpui::supports_push_any() {
          Ok(())

@@ -52,7 +52,7 @@ pub enum MountSlot {
    GifPicker,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IconSpec {
    Mana(String),
    Svg(String),
@@ -533,6 +533,28 @@ pub enum PageKind {
       hint:   Option<String>,
       accent: Option<u32>,
    },
+   Split {
+      side:   u32,
+      height: Option<u32>,
+   },
+   ListItem(ListItem),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListItem {
+   pub label:     String,
+   pub color:     Option<u32>,
+   pub lead:      Option<Lead>,
+   pub active:    bool,
+   pub pressable: bool,
+   pub menu:      Vec<ChoiceSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lead {
+   Dot(u32),
+   Picture(String),
+   Glyph(IconSpec, Option<u32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -551,6 +573,8 @@ pub enum PageControl {
    Badge,
    Card,
    Stat,
+   Split,
+   ListItem,
 }
 
 #[derive(Clone, Debug)]
@@ -561,7 +585,7 @@ pub enum PageEvent {
    Dismissed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChoiceSpec {
    pub label:  String,
    pub icon:   Option<IconSpec>,

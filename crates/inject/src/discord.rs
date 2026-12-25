@@ -154,7 +154,7 @@ fn add_to_channel(home: &Path, root: &Path, app: &Path) -> misstep::Result<PathB
    let name = version.iter().map(ToString::to_string).collect::<Vec<_>>().join(".");
    let build = root.join(format!("phoenix-{name}"));
    if newer && !build.exists() {
-      fs::rename(&staged, &build)
+      move_dir(&staged, &build)
          .with_context(|| format!("Velacord couldn't add Discord {name} next to your Discord"))?;
    } else {
       let _ = fs::remove_dir_all(&staged);
@@ -244,7 +244,7 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
       } else {
          None
       };
-      if let Err(err) = fs::rename(&from, &dest) {
+      if let Err(err) = move_file(&from, &dest) {
          if let Some(old) = &old {
             let _ = fs::rename(old, &dest);
          }
@@ -256,7 +256,7 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
    if let Err(err) = result {
       let mut stuck = Vec::new();
       for (from, dest, old) in moved.into_iter().rev() {
-         let restored = fs::rename(&dest, &from)
+         let restored = move_file(&dest, &from)
             .and_then(|()| old.map_or(Ok(()), |old| fs::rename(old, &dest)));
          if restored.is_err() {
             stuck.push(dest.display().to_string());
@@ -275,6 +275,62 @@ fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
       let _ = fs::remove_file(old);
    }
    Ok(())
+}
+
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+   match fs::rename(from, to) {
+      Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+         copy_file(from, to)?;
+         fs::remove_file(from)
+      },
+      moved => moved,
+   }
+}
+
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+   let fresh = beside(to);
+   fs::copy(from, &fresh)
+      .and_then(|_| fs::rename(&fresh, to))
+      .inspect_err(|_| {
+         let _ = fs::remove_file(&fresh);
+      })
+}
+
+fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
+   match fs::rename(from, to) {
+      Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+         copy_dir(from, to)?;
+         let _ = fs::remove_dir_all(from);
+         Ok(())
+      },
+      moved => moved,
+   }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+   let fresh = beside(to);
+   let _ = fs::remove_dir_all(&fresh);
+   let mut files = Vec::new();
+   walk(from, Path::new(""), &mut files)?;
+   files
+      .iter()
+      .try_for_each(|rel| {
+         let dest = fresh.join(rel);
+         if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+         }
+         fs::copy(from.join(rel), dest).map(drop)
+      })
+      .and_then(|()| fs::rename(&fresh, to))
+      .inspect_err(|_| {
+         let _ = fs::remove_dir_all(&fresh);
+      })
+}
+
+fn beside(path: &Path) -> PathBuf {
+   let mut name = path.as_os_str().to_owned();
+   name.push(".velacord-new");
+   PathBuf::from(name)
 }
 
 fn walk(dir: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -445,6 +501,29 @@ mod tests {
       );
       assert_eq!(fs::read_to_string(app.join("kept.txt")).unwrap(), "kept");
       assert!(!app.join("Discord.exe.velacord-old").exists());
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn copies_a_staged_build_from_another_drive() {
+      let root = std::env::temp_dir().join(format!("velacord-copy-{}", std::process::id()));
+      let (staged, build) = (root.join("staged"), root.join("phoenix-99.0.0.0"));
+      fs::create_dir_all(staged.join("modules")).unwrap();
+      fs::write(staged.join("Discord.exe"), "new").unwrap();
+      fs::write(staged.join("modules").join("a.dll"), "added").unwrap();
+      copy_dir(&staged, &build).unwrap();
+      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "new");
+      assert_eq!(
+         fs::read_to_string(build.join("modules").join("a.dll")).unwrap(),
+         "added"
+      );
+      fs::write(staged.join("Discord.exe"), "newer").unwrap();
+      copy_file(&staged.join("Discord.exe"), &build.join("Discord.exe")).unwrap();
+      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "newer");
+      assert!(copy_file(&staged.join("missing"), &build.join("Discord.exe")).is_err());
+      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "newer");
+      assert!(!beside(&build).exists());
+      assert_eq!(fs::read_dir(&build).unwrap().count(), 2);
       fs::remove_dir_all(root).unwrap();
    }
 

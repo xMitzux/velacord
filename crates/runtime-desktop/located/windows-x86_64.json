@@ -1,6 +1,6 @@
 {
    "discord": "2.0.102170",
-   "key": "cf2aa629b2d0ee86:569367480:3827031824260646346",
+   "key": "a6bbc8d767e5fcbb:569367480:3827031824260646346",
    "base": 5368709120,
    "end": 5938132348,
    "results": {
@@ -16,6 +16,8 @@
       "channel::channel_row": {"Ok":{"args":{"app":5384,"window":5320},"channel":5472,"frame":{"Reg":58},"func":5432765352,"label":280,"name":3536,"setter":5431513730,"site":5432781126,"start":{"site":5432783344,"slot":392}}},
       "channel::channel_sidebar": {"Ok":{"column":5513894548,"column_site":5513894557,"gate":{"Field":{"len":1,"patched":[2,0,0,0],"shipped":[0,0,0,0],"site":5513169106}},"publish":5513894953,"rail":5598350653,"width":5513894595,"workspace_site":5513168973}},
       "channel::channel_toolbar": {"Ok":{"append":5536884237,"button":5526536764,"button_size":1784,"flag":false,"members_id":5756745295,"on_click":1712,"toolbar_size":136}},
+      "channel_line::channel_buttons": {"Ok":{"badge":8,"channel":152,"filled":0,"func":5431907496,"shown":144,"size":136}},
+      "channel_line::channel_line": {"Ok":{"buttons":[256,257],"channel":216,"func":5431752679,"kind":252,"muted":260,"name":5483492271}},
       "chat::pane_commands": {"Ok":{"edit":5467589222,"pane_type":[81,117,26,135,98,153,122,147,76,136,253,223,89,135,89,195],"reply":5467589584}},
       "chat::reply_start": {"Ok":5470886708},
       "clickable::clickable": {"Ok":{"inner":464,"inner_size":136,"into_any":5558071760,"new":5532757330,"size":728,"tooltip":724}},
@@ -171,6 +173,7 @@
       "svg::asset_load": {"Ok":5605939988},
       "svg::emoji_sheet_url": {"Ok":5692281166},
       "svg::svg_builders": {"Ok":{"into_any":5558654352,"new":5586640912,"path":5554115664,"size":1448,"style_box":1096}},
+      "text_end::text_end": {"Ok":{"layout":8,"position":5586308016,"sites":[5551043957,5552975034,5553133140,5553133346,5553134077,5553731726,5557270489],"width":52}},
       "user_link::open_unloaded_users": {"Ok":{"len":2,"patched":[12,1,0,0],"shipped":[132,192,0,0],"site":5474731043}},
       "user_panel::user_panels": {"Ok":{"account_pair":false,"anchor":"user-panels-host","args":7,"render":5516906218,"wrap":5516927962,"wrapper":5555241200}},
       "user_panel::voice_slot_always": {"Ok":{"gate":{"len":2,"patched":[144,144,0,0],"shipped":[116,61,0,0],"site":5516923492},"slot":5516923547}},

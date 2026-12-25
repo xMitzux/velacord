@@ -66,6 +66,8 @@ Discord's own files stay as they are. Velacord adds its own shortcuts to your de
 - **Start with Windows:** if Discord starts with Windows, it starts through Velacord. If you turned on "Start Velacord on login", Discord's own entry is removed, so Discord doesn't start twice.
 - **Links:** `discord://` links, like invites you open from your browser, go through Velacord.
 
+If your Discord is too old for Velacord, you get a "Download" button. Press it and Velacord gets the newer version from Discord's own servers and puts it into Discord's folder at the next restart. It doesn't change anything in it.
+
 If you have the older Discord Phoenix app, its shortcuts open Velacord too. Uninstalling gives the entries back to Discord. Only an entry that was removed doesn't come back by itself, turn it on again in Discord's settings.
 
 **How do I uninstall it?**

@@ -2471,6 +2471,12 @@ pub fn take_animation_drawn() -> bool {
    DREW_ANIMATED.replace(false)
 }
 
+#[cfg(x86_desktop)]
+pub fn pieces_row(pieces: &[Piece]) -> Option<RawDiv> {
+   let sym = SYMBOLS.get().filter(|sym| sym.str_into_any.is_some())?;
+   Some(inline_row(&Builder::new(sym), pieces, NAME_PIECE_PX))
+}
+
 pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
@@ -2527,6 +2533,37 @@ pub fn wrap_with_rows(
    true
 }
 
+fn shrinkable(s: &Style) {
+   const OVERFLOW_HIDDEN: u8 = 2;
+   s.length(s.at.min_size[0], gpui_px(0.0));
+   s.float(s.at.flex_shrink, 1.0);
+   s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+}
+
+pub fn fade(slot: *mut RawAnyElement, alpha: f32, shrink: bool) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if slot.is_null() || sym.div_push_any.is_none() {
+      return false;
+   }
+   let b = Builder::new(sym);
+   let mut row = if shrink { b.raw_div() } else { b.h_row_gap(gpui_px(0.0), false) };
+   let mut original = unsafe { ptr::read(slot) };
+   if !b.push_any(&mut row, &mut original) {
+      unsafe { ptr::write(slot, original) };
+      return false;
+   }
+   b.style_div(&mut row, |s| {
+      s.float(s.at.opacity, alpha);
+      if shrink {
+         shrinkable(s);
+      }
+   });
+   b.write_any(row, slot);
+   true
+}
+
 pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], gap: f32) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
@@ -2546,12 +2583,7 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
       return false;
    }
    if !end.is_empty() {
-      const OVERFLOW_HIDDEN: u8 = 2;
-      b.style_div(&mut row, |s| {
-         s.length(s.at.min_size[0], gpui_px(0.0));
-         s.float(s.at.flex_shrink, 1.0);
-         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      });
+      b.style_div(&mut row, shrinkable);
       let mut tail = inline_row(&b, end, 13.0);
       b.style_div(&mut tail, |s| s.float(s.at.flex_shrink, 0.0));
       let mut spread = b.h_row_gap(gap, true);

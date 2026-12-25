@@ -47,9 +47,9 @@ pub fn check() {
    let order = compare(&installed, &supported);
    #[cfg(windows)]
    let installable = pins.pin.filter(|_| {
-      crate::discord_update::can_download()
-         && crate::discord_update::channel_install()
-         && order == Some(Ordering::Less)
+      order == Some(Ordering::Less)
+         && crate::discord_update::can_download()
+         && (crate::discord_update::channel_install() || crate::discord_update::replaceable())
    });
    #[cfg(target_os = "linux")]
    let installable = pins.pin.filter(|_| crate::discord_update::can_download());
@@ -179,7 +179,11 @@ fn dismiss(supported: &str) {
 fn install(pin: discord_pins::Pin) {
    use crate::discord_update;
    crate::discord_prompt::follow();
-   if !discord_update::download_distro(discord_update::Distro::replacing(pin)) {
+   #[cfg(windows)]
+   let distro = discord_update::Distro::pinned(pin, None);
+   #[cfg(target_os = "linux")]
+   let distro = discord_update::Distro::replacing(pin);
+   if !discord_update::download_distro(distro) {
       phoenix_ui_desktop::toast("A Discord download is already running.");
    }
 }

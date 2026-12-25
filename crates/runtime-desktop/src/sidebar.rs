@@ -42,6 +42,7 @@ static STRETCH: AtomicU32 = AtomicU32::new(OWN_WIDTH.to_bits());
 static FORCED: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static HOLDERS: Mutex<usize> = Mutex::new(0);
+static HANDLE_GONE: Mutex<bool> = Mutex::new(false);
 
 thread_local! {
    static LAYOUT: Cell<bool> = const { Cell::new(false) };
@@ -144,13 +145,8 @@ pub fn collapse(hold: bool) -> bool {
    };
    let collapsed = *holders > 0;
    let changed = COLLAPSED.swap(collapsed, Ordering::AcqRel) != collapsed;
-   if changed && let (Some(patch), Some(state)) = (FLAG.get(), phoenix_runtime::state()) {
-      let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), collapsed) };
-      if let Err(err) = written {
-         log::error!("channel sidebar: handle flag: {err}");
-      }
-   }
    drop(holders);
+   follow_handle();
    if changed {
       crate::accessories::invalidate_discord_windows();
    }
@@ -172,12 +168,37 @@ pub fn stretch(factor: f32) {
       OWN_WIDTH
    };
    if STRETCH.swap(factor.to_bits(), Ordering::AcqRel) != factor.to_bits() {
+      follow_handle();
       crate::accessories::invalidate_discord_windows();
    }
 }
 
 pub fn force(width: Option<f32>) {
    FORCED.store(width.unwrap_or(0.0).to_bits(), Ordering::Release);
+   if follow_handle() {
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
+fn hides_handle() -> bool {
+   collapsed() || stretched() || forced().is_some()
+}
+
+fn follow_handle() -> bool {
+   let (Some(patch), Some(state)) = (FLAG.get(), phoenix_runtime::state()) else {
+      return false;
+   };
+   let mut gone = HANDLE_GONE.lock().unwrap_or_else(PoisonError::into_inner);
+   let hides = hides_handle();
+   if *gone == hides {
+      return false;
+   }
+   if let Err(err) = unsafe { apply_all(&state.image, std::slice::from_ref(patch), hides) } {
+      log::error!("channel sidebar: handle flag: {err}");
+      return false;
+   }
+   *gone = hides;
+   true
 }
 
 fn forced() -> Option<f32> {
@@ -234,7 +255,7 @@ unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, 
 }
 
 unsafe extern "C" fn covered_detour(root: *const c_void, extra: *const c_void) -> bool {
-   if COLLAPSED.load(Ordering::Acquire) || stretched() || forced().is_some() {
+   if hides_handle() {
       return true;
    }
    let covered = *COVERED.wait();

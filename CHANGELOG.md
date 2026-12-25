@@ -8,6 +8,44 @@ All notable changes to Velacord. Versions are named after their build date.
 - **Your game and your activity show up together:** since Update 35, Custom RPC and RPC Rotation kept pushing your activity in front of your game. Discord shows only one activity that says "Playing", so your profile jumped back and forth between the two. Now your activity says "Competing in" while a game runs, and both stay: yours in front, the game right behind it, and one below the other in your full profile. About 20 seconds after you close the game it says "Playing" again.
 - The setting is now called "Show it next to your games". With it off, Discord shows only one of the two, the one that changed last. The types "Listening to", "Watching" and "Competing in" always show up together with a game, they stay as they are.
 
+### Discord updates
+- **Stuck on an older Discord:** on Windows, Velacord offered a new Discord version only if Discord's own updater was installed next to it. Everyone else just saw "Discord is older than Velacord supports", without a button. When starting, Velacord also held back its own updates until Discord was new enough. Now you get a "Download" button. The next restart installs the new version.
+- This also works if Discord is on another drive than Windows.
+- If Velacord isn't allowed to change the folder Discord is in, you still only get the notice.
+
+### Names in Arabic and Hebrew
+- **The time no longer covers the name:** with a name that reads from right to left, Discord put badges and the time on top of the name instead of next to it. That happens in Discord without Velacord too. Now everything stands next to each other.
+- Works on Windows, Linux and Macs with an Intel chip. On Macs with an Apple chip it stays the way Discord draws it.
+
+### Less memory
+- **Big servers take less memory:** plugins get a copy of every member list you open, and Velacord kept those copies unpacked. Now they stay packed until a plugin needs them. Measured on one Windows PC with 24 plugins, after scrolling through 8 servers: about 200 MB, before it was about 230.
+- If you barely open member lists, you won't notice a difference.
+- Plugin files are read one after another at startup instead of all at once.
+
+### Theme Studio
+- **No more line in the middle of the chat:** with your own width for the channel list and a see-through chat, a thin line showed up in the chat when you moved the mouse over it. It was Discord's handle for resizing the channel list, in the wrong place. It is now hidden as long as your layout sets the width.
+
+### Permissions Viewer
+- **See the roles of a whole server:** right-click a server's icon or name and click "View Permissions". On the left are all roles, on the right what the picked role can do. A gray check mark means the permission comes from @everyone.
+- **See who has a role:** click "Members", or right-click the role and pick "View members". Discord gives out up to 100 people per role. If someone isn't loaded on your device yet, click the row to show the name.
+- Right-click a role to copy its color or ID, or use the two buttons next to "Members". Macs with an Apple chip only have the buttons.
+- For the member list, the plugin now needs to read from your Discord account. If you already have it, Velacord asks you before it updates.
+
+### Show Hidden Channels
+- **Hidden channels can look like muted ones:** "Show hidden channels in gray" fades their name and icon. "Mark hidden channels with a crossed-out eye" puts an eye where the invite button would be. Channels you can open keep their buttons.
+- Both are off until you turn them on. Right-click a hidden channel and open "Hidden channels" to switch gray, eye and lock without going to the settings.
+- **Hide a single channel:** right-click a hidden channel and click "Hide this channel". To bring it back, right-click the server and click "Show the channels you hid".
+- "Stop showing hidden channels" is in the server's right-click menu too.
+- **Clicking a hidden voice channel no longer tries to join it.** Before, Discord kept waiting for a voice chat that never came. Now it says right away that you don't have access.
+- Turning the plugin off and on again within a few seconds no longer leaves some hidden channels out.
+- On Macs with an Apple chip, hidden voice channels still show the chat and invite buttons when you point at them.
+
+### Channel list
+- **Notes from plugins are back in the channel list:** Discord draws text channels in a new way, so plugins like Read-Only Marks and Quiet Channels no longer showed anything there.
+
+### Plugins
+- The window about plugins that didn't load now says so. Before, it always said their files were gone, even when that wasn't true.
+
 ## Beta, Update 35
 
 ### Works with the new Discord
