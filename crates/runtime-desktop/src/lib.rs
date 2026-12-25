@@ -114,6 +114,7 @@ mod observers;
 mod onboarding;
 mod os;
 mod pending_delete;
+mod profile_card;
 mod reactions;
 mod ready;
 mod recovery;
@@ -546,6 +547,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("arrange", || arrange::install(&image, &ix));
    feature("forward", || forward::install(&ix));
+   feature("profile_card", || profile_card::install(&ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
    #[cfg(x86_desktop)]
@@ -2105,6 +2107,14 @@ impl Platform for Desktop {
       let title = title.unwrap_or("Velacord").to_owned();
       let picked = modal::ask(title, body, items, Duration::from_secs(600));
       Ok(u32::try_from(picked).ok())
+   }
+
+   fn profile_cards(&self) -> Result<(), UiRefusal> {
+      if profile_card::ready() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
    }
 
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {

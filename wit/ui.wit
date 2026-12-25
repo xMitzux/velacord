@@ -140,6 +140,12 @@ interface ui {
       menu: list<choice>,
    }
 
+   record person {
+      user: snowflake,
+      guild: option<snowflake>,
+      channel: option<snowflake>,
+   }
+
    enum dialog-size { small, medium, large, side }
 
    record dialog {
@@ -176,6 +182,7 @@ interface ui {
       remove: func(child: borrow<node>);
       set-input: func(text: string);
       set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
+      set-profile: func(person: option<person>) -> result<_, ui-error>;
       create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
       update-select: func(select: select) -> result<_, ui-error>;
       create-segmented: static func(tag: u32, select: select) -> result<node, ui-error>;

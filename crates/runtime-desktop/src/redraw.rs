@@ -38,6 +38,14 @@ pub struct EntityId {
    idx:        u32,
 }
 
+impl EntityId {
+   pub const fn to_id(self) -> u64 {
+      let [g0, g1, g2, g3] = self.generation.to_le_bytes();
+      let [i0, i1, i2, i3] = self.idx.to_le_bytes();
+      u64::from_le_bytes([g0, g1, g2, g3, i0, i1, i2, i3])
+   }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
    Composer { client: usize, channel: u64 },
@@ -338,7 +346,6 @@ pub fn app_on_this_thread() -> Option<*mut c_void> {
    }
 }
 
-#[cfg(all(windows, x86_desktop))]
 pub unsafe fn entity_is_live(app: *mut c_void, id: u64) -> bool {
    let Some(layout) = LAYOUT.get() else {
       return false;
@@ -349,6 +356,63 @@ pub unsafe fn entity_is_live(app: *mut c_void, id: u64) -> bool {
       idx:        u32::from_le_bytes([i0, i1, i2, i3]),
    };
    unsafe { is_live(app, &layout.app.entities, id) }
+}
+
+#[repr(C)]
+struct Kind {
+   id:     [u64; 2],
+   unused: std::mem::MaybeUninit<u64>,
+}
+
+type KindFn = unsafe extern "C" fn(*const c_void) -> Kind;
+
+const BOXED: usize = 8;
+
+fn boxed_slots() -> Option<&'static EntitySlots> {
+   let slots = &LAYOUT.get()?.app.entities;
+   (slots.vacant < BOXED
+      && slots.generation + size_of::<u32>() <= BOXED
+      && slots.stride == BOXED + size_of::<[usize; 2]>())
+   .then_some(slots)
+}
+
+pub fn knows_entities() -> bool {
+   boxed_slots().is_some()
+}
+
+pub unsafe fn entities_of(app: *mut c_void, wanted: [u64; 2]) -> Vec<(u64, [u64; 2])> {
+   const KIND_FN: usize = 3;
+   let Some(slots) = boxed_slots().filter(|_| !app.is_null()) else {
+      return Vec::new();
+   };
+   let (first, len) = unsafe {
+      let map = app.cast::<usize>().byte_add(slots.app_entities);
+      (map.byte_add(slots.ptr).cast::<*const u8>().read(), map.byte_add(slots.len).read())
+   };
+   if first.is_null() || len > isize::MAX as usize / slots.stride {
+      return Vec::new();
+   }
+   (0..len)
+      .filter_map(|idx| unsafe {
+         let slot = first.add(idx * slots.stride);
+         if slot.add(slots.vacant).read() & slots.vacant_mask != 0 {
+            return None;
+         }
+         let [value, methods] = slot.add(BOXED).cast::<[*const c_void; 2]>().read();
+         if value.is_null() || methods.is_null() {
+            return None;
+         }
+         let ask = methods.cast::<Option<KindFn>>().add(KIND_FN).read()?;
+         let kind = ask(value).id;
+         let mut sorted = kind;
+         sorted.sort_unstable();
+         let id = EntityId {
+            generation: slot.add(slots.generation).cast::<u32>().read_unaligned(),
+            idx:        u32::try_from(idx).ok()?,
+         };
+         (sorted == wanted).then(|| (id.to_id(), kind))
+      })
+      .collect()
 }
 
 pub fn register(target: Target, entity: EntityId) {

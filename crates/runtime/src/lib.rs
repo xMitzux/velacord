@@ -121,6 +121,7 @@ pub use platform::{
    PageSpec,
    PanelButtonSpec,
    PanelSpec,
+   Person,
    PickedEmoji,
    PickedGif,
    PickedSticker,

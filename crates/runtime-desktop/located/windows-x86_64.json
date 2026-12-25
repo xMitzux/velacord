@@ -1,6 +1,6 @@
 {
    "discord": "2.0.102170",
-   "key": "a6bbc8d767e5fcbb:569367480:3827031824260646346",
+   "key": "4f8b90d31b797a2f:569367480:3827031824260646346",
    "base": 5368709120,
    "end": 5938132348,
    "results": {
@@ -126,6 +126,7 @@
       "pending::pending_delete": {"Ok":{"announced":{"event":9223372036854775822,"notify":5576654288,"remove":5578623104},"record":5578624064,"remove":null}},
       "post_bar::fill": {"Ok":{"drawn":5415637514,"empty":5482211312,"shown":5416125051}},
       "post_bar::post_bar": {"Ok":{"named":5501347794,"style":5502941576}},
+      "profile_card::profile_card": {"Ok":{"open":5475036656,"window_kind":[3981202448996327297,6715349206757377717]}},
       "profile_roles::expand_roles": {"Ok":[{"len":1,"patched":[0,0,0,0],"shipped":[1,0,0,0],"site":5519168855},{"len":1,"patched":[67,0,0,0],"shipped":[69,0,0,0],"site":5519168868},{"len":1,"patched":[64,0,0,0],"shipped":[69,0,0,0],"site":5386974262}]},
       "rail::drop_zone": {"Ok":5409126062},
       "rail::item": {"Ok":5409169035},

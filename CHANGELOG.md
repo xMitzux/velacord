@@ -2,6 +2,13 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 37
+
+### Permissions Viewer
+- **Open someone's profile from a role:** in the "View Permissions" window of a server, go to "Members" and click a person. Discord's small profile card opens next to the list, the same one you get when you click a name in the chat. Press Esc or click somewhere else to close it.
+- If someone isn't loaded on your device yet, the click also fills in their name.
+- We could only try this on Windows. If the card doesn't open on Linux or a Mac, please tell us.
+
 ## Beta, Update 36
 
 ### Your own activity

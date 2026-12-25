@@ -548,6 +548,14 @@ pub struct ListItem {
    pub active:    bool,
    pub pressable: bool,
    pub menu:      Vec<ChoiceSpec>,
+   pub profile:   Option<Person>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Person {
+   pub user:    u64,
+   pub guild:   Option<u64>,
+   pub channel: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1358,6 +1366,10 @@ pub trait Platform: Sync {
    }
 
    fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn profile_cards(&self) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

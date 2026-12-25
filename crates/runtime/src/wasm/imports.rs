@@ -50,6 +50,7 @@ use crate::{
    PageControl,
    PanelButtonSpec,
    PanelSpec,
+   Person,
    ProgressSpec,
    Setting,
    ShortcutSpec,
@@ -3042,6 +3043,30 @@ impl ui::HostNode for Guest {
          return Err(ui::UiError::WrongKind);
       }
       data.highlight = enabled;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+
+   fn set_profile(&mut self, node: Resource<Node>, person: Option<ui::Person>) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(data.made, Made::ListItem(_)) {
+         return Err(ui::UiError::WrongKind);
+      }
+      if person.is_some() {
+         crate::platform()
+            .ok_or(ui::UiError::NotOnThisPlatform)?
+            .profile_cards()
+            .map_err(refusal)?;
+      }
+      data.profile = person.map(|person| {
+         Person {
+            user:    person.user,
+            guild:   person.guild,
+            channel: person.channel,
+         }
+      });
       drop(data);
       pages::redraw(&tree);
       Ok(())

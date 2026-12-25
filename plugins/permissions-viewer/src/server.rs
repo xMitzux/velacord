@@ -1,5 +1,8 @@
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    collections::HashMap,
 };
 
@@ -31,7 +34,7 @@ use crate::{
          write,
       },
       stores::{
-         Cell,
+         Cell as Field,
          sql,
       },
       types::Icon,
@@ -55,7 +58,9 @@ use crate::{
          TextStyle,
          TintedIcon,
          copy,
+         Person as Profile,
          open_dialog,
+         open_url,
          toast,
       },
    },
@@ -73,6 +78,7 @@ const HEIGHT: u32 = 460;
 const PANE_HEIGHT: u32 = 380;
 const MOST_IDS: usize = 100;
 const SETTLE_MS: u32 = 200;
+const PROFILE_GAP_MS: u32 = 600;
 const NO_COLOR: u32 = 0x99_AAB5;
 const MUTED: u32 = 0x94_9BA4;
 
@@ -113,7 +119,7 @@ impl Person {
          color,
          lead: Some(Lead::Picture(self.avatar.clone())),
          active: false,
-         pressable: matches!(self.name, Name::Missing),
+         pressable: true,
          menu: vec![choice("Copy user ID", "Id")],
       }
    }
@@ -143,6 +149,8 @@ struct View {
 
 thread_local! {
    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+   static OPENING: Cell<bool> = const { Cell::new(false) };
+   static CARDS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub const fn owns(tag: u32) -> bool {
@@ -281,12 +289,10 @@ fn permission_list(role: &Role, everyone: u64) -> Result<Node, String> {
 
 fn count_line(holders: &Holders) -> String {
    let shown = holders.people.len();
-   if holders.offline {
-      return format!(
-         "Discord didn't answer. These are the {shown} it has already loaded on this device."
-      );
-   }
-   let mut line = match holders.total.max(shown) {
+   let line = match holders.total.max(shown) {
+      _ if holders.offline => {
+         format!("Discord didn't answer. These are the {shown} it has already loaded on this device.")
+      },
       0 => return "Nobody has this role.".to_owned(),
       1 => "1 member".to_owned(),
       total if holders.partial && total > shown => {
@@ -294,14 +300,10 @@ fn count_line(holders: &Holders) -> String {
       },
       total => format!("{total} members"),
    };
-   if holders
-      .people
-      .iter()
-      .any(|person| !matches!(person.name, Name::Known(_)))
-   {
-      line.push_str("\nClick someone who isn't loaded yet to show the name.");
+   if shown == 0 {
+      return line;
    }
-   line
+   format!("{line}\nClick someone to open their profile.")
 }
 
 fn member_list(
@@ -320,6 +322,12 @@ fn member_list(
    let mut rows = Vec::new();
    for (tag, person) in (MEMBERS..).zip(holders.map_or(&[][..], |holders| &holders.people)) {
       let row = Node::create_list_item(tag, &person.item()).map_err(failed)?;
+      let card = Profile {
+         user:    person.id,
+         guild:   Some(guild),
+         channel: None,
+      };
+      CARDS.set(row.set_profile(Some(card)).is_ok());
       block.insert(&row, None);
       rows.push(row);
    }
@@ -406,11 +414,11 @@ fn role_at(index: usize) -> Option<Role> {
    VIEW.with_borrow(|view| view.as_ref()?.roles.get(index).cloned())
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
+fn cell_text(cell: Option<&Field>) -> Option<String> {
    match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      Cell::Integer(number) => Some(number.to_string()),
+      Field::Text(text) => Some(text.clone()),
+      Field::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Field::Integer(number) => Some(number.to_string()),
       _ => None,
    }
    .filter(|text| !text.is_empty())
@@ -675,6 +683,27 @@ async fn show_name(guild: u64, role: u64, id: u64) {
    });
 }
 
+async fn open_page(person: &Person) {
+   if OPENING.replace(true) {
+      return;
+   }
+   if let Err(err) = open_url(&format!("discord://-/users/{}", person.id)) {
+      write(Level::Warn, &format!("permissions-viewer: profile: {}", err.name()));
+      toast("Couldn't open this profile. Try again in a moment.");
+   }
+   sleep(PROFILE_GAP_MS).await;
+   OPENING.set(false);
+}
+
+async fn open_person(guild: u64, role: u64, person: &Person) {
+   if !CARDS.get() {
+      open_page(person).await;
+   }
+   if matches!(person.name, Name::Missing) {
+      show_name(guild, role, person.id).await;
+   }
+}
+
 fn copy_color(role: &Role) {
    copy(&hex(role.color));
    toast("Copied role color");
@@ -714,10 +743,8 @@ pub async fn event(tag: u32, event: Event) {
          }
       },
       (MEMBERS.., Event::Press) => {
-         if let Some((guild, role, person)) = member_at(tag)
-            && matches!(person.name, Name::Missing)
-         {
-            show_name(guild, role, person.id).await;
+         if let Some((guild, role, person)) = member_at(tag) {
+            open_person(guild, role, &person).await;
          }
       },
       (ROLES..MEMBERS, Event::Press) => {

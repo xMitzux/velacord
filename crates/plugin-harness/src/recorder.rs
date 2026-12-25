@@ -839,6 +839,10 @@ impl Platform for Recorder {
       Ok(self.with(|state| state.picks.pop_front()))
    }
 
+   fn profile_cards(&self) -> Result<(), UiRefusal> {
+      Ok(())
+   }
+
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
       if !self.asked("page_control", format!("page_control {control:?}")) {
          return Err(UiRefusal::NotOnThisPlatform);

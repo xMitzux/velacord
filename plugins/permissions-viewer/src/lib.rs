@@ -1073,8 +1073,8 @@ struct PermissionsViewer;
    grants: [gateway, discord_read],
    description: "Shows someone's roles and permissions, what a channel allows or denies, and every role of a server with its permissions and members",
    warning: "Asks Discord who has a role when you open its members. It changes nothing, and nothing is saved or sent anywhere else",
-   min_velacord: "2026.12.25.1900",
-   version: "1.3.0",
+   min_velacord: "2026.12.25.2341",
+   version: "1.4.0",
    author: "Velacord",
 )]
 impl Plugin for PermissionsViewer {

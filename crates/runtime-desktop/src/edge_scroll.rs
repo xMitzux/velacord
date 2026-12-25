@@ -197,6 +197,10 @@ pub fn listen_moves(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) ->
    true
 }
 
+pub fn knows_bounds() -> bool {
+   EDGES.get().is_some()
+}
+
 pub unsafe fn hitbox_bounds(hitbox: *const u8) -> Option<[f32; 4]> {
    let edges = EDGES.get()?;
    if hitbox.is_null() {

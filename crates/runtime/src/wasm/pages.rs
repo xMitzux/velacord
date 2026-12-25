@@ -26,6 +26,7 @@ use crate::{
    PageKind,
    PageNode,
    PageSpec,
+   Person,
    SelectEntry,
    SliderMark,
    Space,
@@ -80,6 +81,7 @@ pub struct NodeData {
    pub(crate) page:      Option<u64>,
    pub(crate) typed:     Option<String>,
    pub(crate) highlight: bool,
+   pub(crate) profile:   Option<Person>,
 }
 
 impl NodeData {
@@ -96,6 +98,7 @@ impl NodeData {
          page: None,
          typed: None,
          highlight: false,
+         profile: None,
       }))
    }
 
@@ -206,7 +209,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             height: split.height,
          }
       },
-      Made::ListItem(item) => PageKind::ListItem(list_item(item)),
+      Made::ListItem(item) => PageKind::ListItem(list_item(item, data.profile)),
       Made::Slider(slider) => {
          PageKind::Slider {
             min:   slider.min,
@@ -245,7 +248,7 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
    }
 }
 
-fn list_item(item: &ui::ListItem) -> ListItem {
+fn list_item(item: &ui::ListItem, profile: Option<Person>) -> ListItem {
    ListItem {
       label:     item.label.clone(),
       color:     item.color,
@@ -269,6 +272,7 @@ fn list_item(item: &ui::ListItem) -> ListItem {
             }
          })
          .collect(),
+      profile,
    }
 }
 

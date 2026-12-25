@@ -46,6 +46,7 @@ use phoenix_runtime::{
    PageEvent,
    PageKind,
    PageNode,
+   Person,
    SelectEntry,
    SliderMark,
    TextStyle,
@@ -1333,6 +1334,7 @@ struct ListPress {
    on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
    pressed:  bool,
    menu:     Vec<ChoiceSpec>,
+   profile:  Option<Person>,
 }
 
 struct RowMenu {
@@ -1396,7 +1398,7 @@ unsafe fn list_press(
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
-   _app: *mut u8,
+   app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase != PHASE_BUBBLE || !hovered(hitbox, window) {
@@ -1423,8 +1425,15 @@ unsafe fn list_press(
             });
             refresh_overlays();
          }
-      } else if row.pressed && unsafe { primary_press(event) } {
-         page_work(move || (row.on_event)(PageEvent::Pressed(row.key)));
+      } else if unsafe { primary_press(event) } {
+         if let Some(person) = row.profile
+            && let Some(bounds) = unsafe { crate::edge_scroll::hitbox_bounds(hitbox.cast()) }
+         {
+            unsafe { crate::profile_card::open(person, bounds, window.cast_mut(), app.cast()) };
+         }
+         if row.pressed {
+            page_work(move || (row.on_event)(PageEvent::Pressed(row.key)));
+         }
       }
    });
 }
@@ -2733,6 +2742,7 @@ unsafe extern "C" fn overlay_render_detour(
       unsafe { crate::stream::renew(app) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       unsafe { crate::redraw::observe_app(app) };
+      unsafe { crate::profile_card::remember(cx) };
       app
    };
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -4024,7 +4034,7 @@ impl Tree<'_> {
    fn list_item(&self, node: &PageNode, item: &ListItem) -> Option<RawDiv> {
       let pal = crate::mana_theme::velacord_palette();
       let picture = matches!(item.lead, Some(Lead::Picture(_)));
-      let reacts = item.pressable || !item.menu.is_empty();
+      let reacts = item.pressable || item.profile.is_some() || !item.menu.is_empty();
       let mut row = gpui::h_row(if picture { 10.0 } else { 9.0 }, false)?;
       gpui::style_div(&mut row, |s| {
          s.length(s.at.size[0], W_FULL);
@@ -4051,6 +4061,7 @@ impl Tree<'_> {
             on_event: Arc::clone(self.on_event),
             pressed:  item.pressable,
             menu:     item.menu.clone(),
+            profile:  item.profile,
          }));
          if !item.active {
             gpui::hover_background(

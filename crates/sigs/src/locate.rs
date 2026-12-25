@@ -146,6 +146,8 @@ pub mod views;
 #[cfg(desktop_locators)]
 pub mod voice_join;
 #[cfg(desktop_locators)]
+pub mod profile_card;
+#[cfg(desktop_locators)]
 pub mod voice_request;
 #[cfg(desktop_locators)]
 pub mod voice_volume;
@@ -1962,6 +1964,12 @@ pub const LOCATORS: &[Locator] = &[
             Ok("Windows x86-64 only".to_owned())
          }
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "profile card",
+      families: DESKTOP,
+      run:      |ix| profile_card::profile_card(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
