@@ -70,8 +70,9 @@ struct QuickDelete;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [discord_write],
-   description: "Adds a trash button to the bar that shows when you hover your own message. One click deletes it, without a confirmation. Delete Message in the right-click menu still asks first. Where Velacord can't add the button, Quick Delete is in the message menu instead",
-   version: "1.1.0",
+   min_velacord: "2026.12.26.2000",
+   description: "Adds a trash button to the bar that shows when you hover a message you are allowed to delete. One click deletes it, without a confirmation. That includes messages from others if you can manage messages in that channel. Delete Message in the right-click menu still asks first. Where Velacord can't add the button, Quick Delete is in the menu of your own messages instead",
+   version: "1.2.0",
    author: "Velacord",
 )]
 impl Plugin for QuickDelete {

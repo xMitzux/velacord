@@ -23,21 +23,15 @@ use phoenix_sigs::locate::hover_delete::{
 };
 
 type BarFn = unsafe extern "C" fn(u64, *const *mut u8) -> *mut u8;
-type PropsFn =
-   unsafe extern "C" fn(*mut u8, *const u8, u64, u64, u64, u64, *const u8, u64) -> *mut u8;
 type AskFn = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 
-const MOST_KNOWN: usize = 4096;
-const NO_USER: u32 = 2;
 const MENU_FRESH_MS: u64 = 1000;
 const RECENT_KEPT: usize = 4;
 
 static FOUND: OnceLock<HoverDelete> = OnceLock::new();
 static BAR: OnceLock<BarFn> = OnceLock::new();
-static PROPS: OnceLock<PropsFn> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
-static OWN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static ASK: OnceLock<AskFn> = OnceLock::new();
 static SKIP_ASK: AtomicBool = AtomicBool::new(false);
 static RECENT: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -56,13 +50,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          },
       };
    let _ = FOUND.set(found);
-   let props_detour = props_detour as *const () as usize;
-   let Some(props) = (unsafe {
-      crate::hook_call::<PropsFn>(image, found.props_call, props_detour, "hover bar props")
-   }) else {
-      return;
-   };
-   let _ = PROPS.set(props);
    let bar_detour = bar_detour as *const () as usize;
    let Some(bar) =
       (unsafe { crate::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar") })
@@ -72,11 +59,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = BAR.set(bar);
    READY.store(true, Ordering::Release);
    install_ask(image, ix);
-   log::info!(
-      "hover delete: hooked props @ {:#x} and bar @ {:#x}",
-      found.props_call,
-      found.bar_call
-   );
+   log::info!("hover delete: hooked the bar @ {:#x}", found.bar_call);
 }
 
 pub fn ready() -> bool {
@@ -86,52 +69,8 @@ pub fn ready() -> bool {
 pub fn enable(on: bool) {
    ON.store(on, Ordering::Release);
    if !on {
-      OWN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+      RECENT.lock().unwrap_or_else(PoisonError::into_inner).clear();
    }
-}
-
-unsafe extern "C" fn props_detour(
-   out: *mut u8,
-   message: *const u8,
-   third: u64,
-   fourth: u64,
-   fifth: u64,
-   sixth: u64,
-   context: *const u8,
-   eighth: u64,
-) -> *mut u8 {
-   let orig = *PROPS.wait();
-   let built = unsafe { orig(out, message, third, fourth, fifth, sixth, context, eighth) };
-   let wanted = ON.load(Ordering::Acquire) && !message.is_null() && !context.is_null();
-   if let Some(found) = FOUND.get().filter(|_| wanted && !built.is_null())
-      && panic::catch_unwind(|| unsafe { remember(found, built, message, context) }).is_err()
-   {
-      log::warn!("hover delete: could not read the hovered message");
-   }
-   built
-}
-
-unsafe fn remember(found: &HoverDelete, props: *const u8, message: *const u8, context: *const u8) {
-   let signed_in = unsafe { context.add(found.signed_in).cast::<u32>().read_unaligned() };
-   if signed_in == NO_USER {
-      return;
-   }
-   let me = unsafe { context.add(found.me).cast::<u64>().read_unaligned() };
-   let author = unsafe { message.add(found.author).cast::<*const u8>().read_unaligned() };
-   if author.is_null() {
-      return;
-   }
-   let author_id = unsafe { author.add(found.author_id).cast::<u64>().read_unaligned() };
-   let id = unsafe { props.add(found.message).cast::<u64>().read_unaligned() };
-   let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
-   if author_id != me {
-      own.remove(&id);
-      return;
-   }
-   if own.len() >= MOST_KNOWN {
-      own.clear();
-   }
-   own.insert(id);
 }
 
 unsafe extern "C" fn bar_detour(kind: u64, parts: *const *mut u8) -> *mut u8 {
@@ -153,10 +92,6 @@ unsafe fn show(found: &HoverDelete, props: *mut u8) -> bool {
       return false;
    }
    if unsafe { props.add(found.delete).read() } != 0 {
-      return false;
-   }
-   let id = unsafe { props.add(found.message).cast::<u64>().read_unaligned() };
-   if !OWN.lock().unwrap_or_else(PoisonError::into_inner).contains(&id) {
       return false;
    }
    unsafe { props.add(found.delete).write(1) };
@@ -192,9 +127,6 @@ pub fn watching() -> bool {
 
 fn from_trash(message: u64) -> bool {
    if !SKIP_ASK.load(Ordering::Acquire) || !ON.load(Ordering::Acquire) {
-      return false;
-   }
-   if !OWN.lock().unwrap_or_else(PoisonError::into_inner).contains(&message) {
       return false;
    }
    let shown_at = RECENT

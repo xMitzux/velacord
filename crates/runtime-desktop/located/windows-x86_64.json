@@ -1,6 +1,6 @@
 {
    "discord": "2.0.102170",
-   "key": "f9a85e3fa1efb3c5:569367480:3827031824260646346",
+   "key": "27a24608ef96fc32:569367480:3827031824260646346",
    "base": 5368709120,
    "end": 5938132348,
    "results": {
@@ -79,7 +79,7 @@
       "hosted::segmented": {"Ok":{"into_any":5547658016,"new":5613614433,"on_change":128,"option_new":5615486116,"option_size":96,"options":0,"size":152,"value":5613614851}},
       "hosted::slider": {"Ok":{"into_any":5553354720,"marks":32,"new":5615486855,"no_bubble":236,"percent":243,"size":920,"state":{"max":16,"min":12,"step":20,"tag":0,"value":4},"state_new":5380425014}},
       "hover_delete::delete_ask": {"Ok":{"ask":5470899465}},
-      "hover_delete::hover_delete": {"Ok":{"author":464,"author_id":56,"bar_call":5502400075,"can_delete":121,"delete":52,"me":14488,"message":88,"props_call":5502429947,"signed_in":14448}},
+      "hover_delete::hover_delete": {"Ok":{"bar_call":5502400075,"can_delete":121,"delete":52,"message":88}},
       "http::http_transport": {"Ok":{"host_alloc":5479395776,"host_dealloc":5479395872,"poll_fn":5640214080,"poll_slots":[5795544552],"request":{"body":120,"empty_tag":2,"method":248,"size":360,"url":176},"response":{"Ok":{"Streamed":{"status":448}}},"send_fn":5640298752,"send_slots":[5795679352,5795815264]}},
       "http::plugin_requests": {"Ok":{"context":{"try_current":5598930997,"try_set_current":5598982329},"error_built_in":5640308336,"extras":{"flags":352,"ids":272,"label":312,"redirect":96,"route":296,"timeouts":200},"response_drop":5370730704,"transport_vtable":5795679328}},
       "image::forget_media": {"Ok":{"Inlined":{"decoded":5589684437,"drop_set":5495951472,"empty_set":5772551808,"fetched":5598021344,"fill":5589428509,"tell":5598015584}}},

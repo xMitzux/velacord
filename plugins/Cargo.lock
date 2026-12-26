@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "quick-delete"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "proc-macro2",
  "quote",

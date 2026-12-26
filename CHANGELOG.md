@@ -24,6 +24,12 @@ All notable changes to Velacord. Versions are named after their build date.
 - If you are already in a voice channel, Discord still asks whether you want to switch. Before, nothing happened when you confirmed. Now the page opens and you stay in your call.
 - The plugin asks for one more permission for this: opening channels in Discord.
 
+### Quick Delete
+Added right after the update, with 1.20.1.
+- **The trash button is on every message you are allowed to delete now,** not only on your own. If you can manage messages in a channel, point at any message there and click the trash can. It is gone right away, without a question.
+- If you can't manage messages, nothing changes for you: you only see it on your own messages.
+- "Delete Message" in the right-click menu still asks first. The trash button is Windows only, like before.
+
 ### Fixes
 - **Right-click menu of a message:** rows of plugins could be missing if you right-clicked the same message again right after it was edited or deleted.
 

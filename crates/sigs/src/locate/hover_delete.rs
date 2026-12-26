@@ -21,27 +21,15 @@ const ASK_HEAD: usize = 16;
 const OPEN_PANE: u64 = 1;
 const NEAR: usize = 6;
 const PAIR_GAP: usize = 3;
-const PERMS_HEAD: usize = 32;
-const AUTHOR_HEAD: usize = 4;
-const NO_USER: u64 = 2;
-const CONTEXT_FIELD: isize = 0x1000;
 const STACK: Reg = 4;
 const FRAME: Reg = 5;
-const CMP_STORE: u8 = 0x39;
-const CMP_LEN: u8 = 4;
-const DISP8: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HoverDelete {
    pub bar_call:   usize,
-   pub props_call: usize,
    pub delete:     usize,
    pub can_delete: usize,
    pub message:    usize,
-   pub author:     usize,
-   pub author_id:  usize,
-   pub signed_in:  usize,
-   pub me:         usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,19 +65,11 @@ pub fn hover_delete(ix: &Index<'_>) -> Found<HoverDelete> {
          "hover bar delete flag {delete:#x} does not fit the action block {block_delete:#x}"
       ));
    }
-   let (perms, signed_in, me) = permissions(ix, &ctor)?;
-   let (author, author_id) = author_check(ix, &perms)?;
-   let props_call = hookable_site(ix, ctor.start, "hover bar props")?;
    Ok(HoverDelete {
       bar_call,
-      props_call,
       delete: unsigned(delete)?,
       can_delete: unsigned(perms_base + perm)?,
       message: unsigned(message)?,
-      author: unsigned(author)?,
-      author_id: unsigned(author_id)?,
-      signed_in: unsigned(signed_in)?,
-      me: unsigned(me)?,
    })
 }
 
@@ -263,87 +243,6 @@ fn action_delete(action_set: &Func<'_>) -> Found<(isize, isize)> {
    perms.sort_unstable();
    perms.dedup();
    Ok((*block_delete, one("the delete permission", &perms)?))
-}
-
-fn permissions<'ix>(ix: &'ix Index<'_>, ctor: &Func<'_>) -> Found<(Func<'ix>, isize, isize)> {
-   let context = ix.isa.arg(1).ok_or("no second argument")?;
-   let mut found = ctor
-      .calls()
-      .into_iter()
-      .filter_map(|callee| {
-         let func = ix.func(callee).ok()?;
-         let head = func.head(PERMS_HEAD);
-         let gate = head.iter().position(|step| {
-            matches!(step.op, Op::CmpMem { base, size: 4, value: NO_USER, .. } if base == context)
-         })?;
-         let Op::CmpMem {
-            offset: signed_in, ..
-         } = head[gate].op
-         else {
-            return None;
-         };
-         let me = head[gate..].iter().find_map(|step| match step.op {
-            Op::Load {
-               offset, size: 8, ..
-            } if offset >= CONTEXT_FIELD => Some(offset),
-            _ => None,
-         })?;
-         Some((func, signed_in, me))
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|(func, ..)| func.start);
-   found.dedup_by_key(|(func, ..)| func.start);
-   match found.as_slice() {
-      [only] => Ok(*only),
-      _ => Err(format!("message permission checks: {}", found.len())),
-   }
-}
-
-fn author_check(ix: &Index<'_>, perms: &Func<'_>) -> Found<(isize, isize)> {
-   let message = ix.isa.arg(0).ok_or("no first argument")?;
-   let mut checks = perms
-      .calls()
-      .into_iter()
-      .filter_map(|callee| {
-         let head = ix.func(callee).ok()?.head(AUTHOR_HEAD);
-         let [load, set, compare, branch] = head.as_slice() else {
-            return None;
-         };
-         let Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } = load.op
-         else {
-            return None;
-         };
-         let sets_true = matches!(set.op, Op::Imm { value: 1, .. });
-         if base != message || !sets_true || !matches!(branch.op, Op::Branch(_)) {
-            return None;
-         }
-         Some((callee, offset, compared_field(ix, compare, reg)?))
-      })
-      .collect::<Vec<_>>();
-   checks.sort_unstable();
-   checks.dedup();
-   match checks.as_slice() {
-      [(_, author, id)] => Ok((*author, *id)),
-      _ => Err(format!("message author checks: {checks:x?}")),
-   }
-}
-
-fn compared_field(ix: &Index<'_>, step: &Step, reg: Reg) -> Option<isize> {
-   if step.len != CMP_LEN {
-      return None;
-   }
-   let [rex, opcode, modrm, disp] = ix.image.read(step.at, usize::from(CMP_LEN))? else {
-      return None;
-   };
-   let base = (rex & 1) << 3 | modrm & 7;
-   let mode = modrm >> 6;
-   (*opcode == CMP_STORE && mode == DISP8 && base == reg)
-      .then(|| isize::from(i8::from_le_bytes([*disp])))
 }
 
 fn unsigned(offset: isize) -> Found<usize> {
