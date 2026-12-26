@@ -23,6 +23,8 @@ pub mod session;
 pub mod system;
 pub mod tabs;
 pub mod voice;
+pub mod recording;
+pub mod sharing;
 
 use std::{
    borrow::Cow,
@@ -147,7 +149,7 @@ impl Manifest {
    }
 }
 
-const GRANTED: [(&str, Option<Permission>); 30] = [
+const GRANTED: [(&str, Option<Permission>); 32] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -173,6 +175,8 @@ const GRANTED: [(&str, Option<Permission>); 30] = [
    ("navigation", Some(Permission::Navigation)),
    ("presence", Some(Permission::Presence)),
    ("voice", Some(Permission::Voice)),
+   ("recording", Some(Permission::Recording)),
+   ("sharing", Some(Permission::Sharing)),
    ("lists", None),
    ("system", None),
    ("composer", Some(Permission::Messages)),
@@ -545,7 +549,10 @@ impl Host {
       let cached = self.cache_path(print);
       match self.cached(name, &cached) {
          Some(component) => Ok(component),
-         None => self.build(name, &bytes()?, &cached),
+         None => {
+            let built = self.build(name, &bytes()?, &cached)?;
+            Ok(self.cached(name, &cached).unwrap_or(built))
+         },
       }
    }
 

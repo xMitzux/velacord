@@ -75,7 +75,7 @@ type UserMentionFn = unsafe extern "C" fn(
 ) -> *mut u8;
 type RgbFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
 
-const MAX_ENTRIES: usize = 8192;
+const MAX_ENTRIES: usize = 2048;
 const MAX_LINKS: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

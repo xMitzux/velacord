@@ -40,10 +40,10 @@ static TURN: Mutex<()> = Mutex::new(());
 static CLIENT: Mutex<Option<usize>> = Mutex::new(None);
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("go_live::go_live", || go_live::go_live(ix)) {
+   let found = match crate::located::get("go_live::start_and_end", || go_live::go_live(ix)) {
       Ok(found) => found,
       Err(err) => {
-         log::warn!("go live: {err}, text streams stay off");
+         log::warn!("go live: {err}, plugins can't start streams");
          return;
       },
    };
@@ -87,7 +87,7 @@ fn variant(tag: u32) -> &'static str {
    }
 }
 
-pub fn start(window: isize) -> Result<(), StreamRefusal> {
+pub fn start(source: &str) -> Result<(), StreamRefusal> {
    let calls = CALLS.get().ok_or(StreamRefusal::Unavailable)?;
    let (Some(alloc), _) = host_allocator() else {
       return Err(StreamRefusal::Unavailable);
@@ -97,7 +97,6 @@ pub fn start(window: isize) -> Result<(), StreamRefusal> {
       log::warn!("go live: no account client yet");
       return Err(StreamRefusal::Unavailable);
    }
-   let source = format!("window:{}", window.cast_unsigned());
    if source.len() > MOST_SOURCE {
       return Err(StreamRefusal::NoWindow);
    }
@@ -121,12 +120,12 @@ pub fn start(window: isize) -> Result<(), StreamRefusal> {
       let user = crate::client_commands::user_in(arc).map_or_else(|| "an unknown account".to_owned(), |user| user.to_string());
       let tag = answer.0[..4].try_into().map_or(0, u32::from_le_bytes);
       if tag == STARTED {
-         log::info!("go live: Discord started the text stream on {user}'s client");
+         log::info!("go live: Discord started the stream on {user}'s client");
          CLIENT.lock().unwrap_or_else(PoisonError::into_inner).replace(arc);
          return Ok(());
       }
       log::warn!(
-         "go live: {user}'s client did not start the text stream: {} ({tag}): {}",
+         "go live: {user}'s client did not start the stream: {} ({tag}): {}",
          variant(tag),
          reason(&answer)
       );
@@ -162,7 +161,7 @@ pub fn stop(key: &str) {
    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
    unsafe { (calls.stop)(&raw const handle, key.as_ptr(), key.len()) };
    drop(turn);
-   log::info!("go live: asked Discord to end the text stream");
+   log::info!("go live: asked Discord to end the stream");
 }
 
 #[cfg(test)]

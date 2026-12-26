@@ -76,6 +76,14 @@ world with-voice {
    import voice;
 }
 
+world with-recording {
+   import recording;
+}
+
+world with-sharing {
+   import sharing;
+}
+
 world plugin {
    include base;
    include with-rewrite;
@@ -88,6 +96,8 @@ world plugin {
    include with-navigation;
    include with-presence;
    include with-voice;
+   include with-recording;
+   include with-sharing;
    export settings-handler;
    export ui-handler;
    export menu-handler;

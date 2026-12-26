@@ -46,6 +46,7 @@ pub enum Hold {
    StreamHeight(u16),
    StreamRate(u16),
    StreamKilobits(u32),
+   StreamCodec(crate::stream_codec::Wanted),
    SharperStreams(crate::upscale::Upscaler),
    CollapsedChannels,
    ExpandRoles,
@@ -91,6 +92,7 @@ impl Hold {
          Self::FavoriteMedia => "favorite media",
          Self::StreamQuality => "stream quality",
          Self::StreamHeight(_) | Self::StreamRate(_) | Self::StreamKilobits(_) => "stream size",
+         Self::StreamCodec(_) => "stream codec",
          Self::SharperStreams(_) => "sharper streams",
          Self::CollapsedChannels => "channel sidebar",
          Self::ExpandRoles => "profile roles",
@@ -196,6 +198,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::VoiceUnblock => crate::voice_unblock::ready(),
       #[cfg(not(windows))]
       Hold::VoiceUnblock => false,
+      Hold::StreamCodec(_) => crate::stream_codec::ready(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -284,6 +287,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::StreamHeight(_)
          | Hold::StreamRate(_)
          | Hold::StreamKilobits(_)
+         | Hold::StreamCodec(_)
          | Hold::SuperReactions
          | Hold::HiddenCalls
          | Hold::HiddenRow(_)
@@ -358,6 +362,9 @@ fn apply(held: &[Held]) {
    crate::hover_delete::enable(held.iter().any(|entry| entry.hold == Hold::QuickDeleteButton));
    #[cfg(windows)]
    crate::voice_unblock::enable(held.iter().any(|entry| entry.hold == Hold::VoiceUnblock));
+   crate::stream_codec::set(newest(held, |hold| {
+      if let Hold::StreamCodec(wanted) = hold { Some(wanted) } else { None }
+   }));
    stream::reshape(stream::Shape {
       height:   newest(held, |hold| if let Hold::StreamHeight(at) = hold { Some(at) } else { None }),
       rate:     newest(held, |hold| if let Hold::StreamRate(at) = hold { Some(at) } else { None }),

@@ -102,7 +102,7 @@ pub struct Drawn(HashMap<u64, Instant>);
 
 impl Drawn {
    const LATELY: Duration = Duration::from_millis(400);
-   const MOST: usize = 8192;
+   const MOST: usize = 1024;
 
    pub fn note(&mut self, id: u64, now: Instant) {
       if self.0.len() >= Self::MOST {

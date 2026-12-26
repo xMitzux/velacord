@@ -1,6 +1,6 @@
 {
    "discord": "2.0.102170",
-   "key": "4f8b90d31b797a2f:569367480:3827031824260646346",
+   "key": "8ed72643a4b016db:569367480:3827031824260646346",
    "base": 5368709120,
    "end": 5938132348,
    "results": {
@@ -57,7 +57,7 @@
       "gif_menu::gif_menu": {"Ok":{"build":5419207699,"entry":56,"entry_size":56,"icon":8,"icon_tag":5,"item_new":5597861248,"item_size":232,"menu_size":176,"on_click":5418755500,"push":5597863378,"with_icon":5543935152}},
       "gif_picker::gif_picker": {"Ok":{"header_row":null,"render":5418243422,"search_bar":5417932309}},
       "gif_picker::gif_send": {"Ok":5470808710},
-      "go_live::go_live": {"Ok":{"start":5579190160,"stop":5579050528}},
+      "go_live::start_and_end": {"Ok":{"start":5579190160,"stop":5443611342}},
       "gpui::app_borrow": {"Ok":{"app_ptr":128,"app_this":768,"borrow_flag":120,"entities":{"app_entities":40,"generation":4,"len":16,"ptr":8,"stride":24,"vacant":0,"vacant_mask":255},"finish_update":5562827936,"post_update":5586624416,"post_update_arg":"App","quitting":1659,"strong_drop":5586324944,"update_depth":1520}},
       "gpui::composer_input": {"Ok":{"active":15112,"editor":6824,"field":5470950743,"insert":{"Update":{"name":5706467896,"name_size":54,"table":5706532680,"update":5562854816}}}},
       "gpui::composer_input::focus": {"Ok":{"args":"Context","entity":8,"focused":17224,"handle":288,"observer":5556231712}},
@@ -168,6 +168,7 @@
       "sticker::sticker_queue": {"Ok":5470810494},
       "sticker::sticker_send": {"Ok":5470820367},
       "stream::stream_quality": {"Ok":{"hd":{"Check":5583322624},"perks":5583331856,"stream_high":81,"stream_mid":80}},
+      "stream_codec::codec_writer": {"Ok":{"encode":54,"kind":24,"name":0,"priority":48,"size":64,"write":5638665621}},
       "stream_menu::stream_menus": {"Ok":{"camera":{"Ok":{"build":5442427345,"id_arg":0,"items":null,"rows":5443867366}},"quality":{"Ok":{"checked":481,"pick":5443691397,"rows":5443692851}},"start":{"Ok":{"boxed":5516586700,"build":5447609021}},"watched":{"Ok":5402772736}}},
       "stream_picture::shape": {"Ok":{"is_stream":848,"settle":5642462117}},
       "stream_picture::upscale": {"Ok":{"mode":5576348032,"platform":5619607456,"refresh":5576347712}},

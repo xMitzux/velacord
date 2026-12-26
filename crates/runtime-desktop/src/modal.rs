@@ -2,6 +2,7 @@ use std::{
    collections::{
       BTreeSet,
       HashMap,
+      HashSet,
    },
    ffi::c_void,
    mem::MaybeUninit,
@@ -977,14 +978,31 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
 });
 
 struct PageFieldState {
-   entity: RawEntity,
-   seen:   String,
-   refill: bool,
-   written: Option<String>,
+   entity:      RawEntity,
+   multiline:   bool,
+   placeholder: &'static str,
+   seen:        String,
+   refill:      bool,
+   written:     Option<String>,
 }
 
-static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
-   LazyLock::new(|| Mutex::new(HashMap::new()));
+struct FreeField {
+   entity:      RawEntity,
+   multiline:   bool,
+   placeholder: &'static str,
+}
+
+struct PageFields {
+   live: HashMap<String, PageFieldState>,
+   free: Vec<FreeField>,
+}
+
+static PAGE_FIELDS: LazyLock<Mutex<PageFields>> = LazyLock::new(|| {
+   Mutex::new(PageFields {
+      live: HashMap::new(),
+      free: Vec::new(),
+   })
+});
 
 struct PageSliderState {
    entity: RawEntity,
@@ -1004,18 +1022,55 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
-pub fn recycle_sliders(page: u64) {
-   let prefix = format!("velacord-tree-{page}-");
-   let mut sliders = PAGE_SLIDERS.lock().unwrap_or_else(PoisonError::into_inner);
-   let PageSliders { live, free } = &mut *sliders;
-   live.retain(|id, slider| {
-      let open = !id.starts_with(&prefix);
-      if !open {
-         free.push(slider.entity);
+fn left_page(id: &str, page: &str, keys: &HashSet<u32>) -> bool {
+   id.strip_prefix(page)
+      .is_some_and(|key| !key.parse().is_ok_and(|key| keys.contains(&key)))
+}
+
+fn node_keys(node: &PageNode, keys: &mut HashSet<u32>) {
+   keys.insert(node.key);
+   for child in &node.children {
+      node_keys(child, keys);
+   }
+}
+
+pub fn recycle_replaced(page: u64, root: &PageNode) {
+   let mut keys = HashSet::new();
+   node_keys(root, &mut keys);
+   recycle(page, &keys);
+}
+
+pub fn recycle_page(page: u64) {
+   recycle(page, &HashSet::new());
+}
+
+fn recycle(page: u64, keys: &HashSet<u32>) {
+   let page = format!("velacord-tree-{page}-");
+   {
+      let mut sliders = PAGE_SLIDERS.lock().unwrap_or_else(PoisonError::into_inner);
+      let PageSliders { live, free } = &mut *sliders;
+      live.retain(|id, slider| {
+         let left = left_page(id, &page, keys);
+         if left {
+            free.push(slider.entity);
+         }
+         !left
+      });
+   }
+   let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+   let PageFields { live, free } = &mut *fields;
+   live.retain(|id, field| {
+      let left = left_page(id, &page, keys);
+      if left {
+         free.push(FreeField {
+            entity:      field.entity,
+            multiline:   field.multiline,
+            placeholder: field.placeholder,
+         });
       }
-      open
+      !left
    });
-   drop(sliders);
+   drop(fields);
 }
 
 type PageJob = Box<dyn FnOnce() + Send>;
@@ -1046,6 +1101,7 @@ pub fn clear_page_field(id: &str) {
    if let Some(field) = PAGE_FIELDS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .live
       .get_mut(id)
    {
       field.refill = true;
@@ -1056,6 +1112,7 @@ pub fn refill_page_fields() {
    for field in PAGE_FIELDS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .live
       .values_mut()
    {
       field.refill = true;
@@ -1069,19 +1126,27 @@ fn ensure_page_field(
    multiline: bool,
    placeholder: &'static str,
 ) -> Option<RawEntity> {
-   let existing = PAGE_FIELDS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(id)
-      .map(|field| field.entity);
-   if let Some(entity) = existing {
-      return Some(entity);
-   }
-   let entity = unsafe { new_field_entity(app, window, multiline, placeholder) }?;
+   let spare = {
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(field) = fields.live.get(id) {
+         return Some(field.entity);
+      }
+      let fits = fields
+         .free
+         .iter()
+         .position(|field| field.multiline == multiline && field.placeholder == placeholder);
+      fits.map(|at| fields.free.swap_remove(at).entity)
+   };
+   let entity = match spare {
+      Some(entity) => entity,
+      None => unsafe { new_field_entity(app, window, multiline, placeholder) }?,
+   };
    {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      fields.entry(id.to_owned()).or_insert(PageFieldState {
+      fields.live.entry(id.to_owned()).or_insert(PageFieldState {
          entity,
+         multiline,
+         placeholder,
          seen: String::new(),
          refill: true,
          written: None,
@@ -1113,7 +1178,7 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       };
       unsafe { set_field_text(app, window, &entity, initial) };
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some(field) = fields.get_mut(id) {
+      if let Some(field) = fields.live.get_mut(id) {
          field.refill = false;
          field.written = Some(initial.to_owned());
       }
@@ -4701,7 +4766,7 @@ unsafe fn page_field(
 
    let (entity, refill) = {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      let field = fields.get_mut(id)?;
+      let field = fields.live.get_mut(id)?;
       let refill = field.refill;
       if refill {
          field.refill = false;
@@ -4716,7 +4781,7 @@ unsafe fn page_field(
       if refill {
          unsafe { set_field_text(app, window, &entity, initial) };
          let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-         if let Some(field) = fields.get_mut(id) {
+         if let Some(field) = fields.live.get_mut(id) {
             field.written = Some(initial.to_owned());
          }
          drop(fields);
@@ -4733,7 +4798,7 @@ unsafe fn page_field(
       };
 
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(field) = fields.get_mut(id) else {
+      let Some(field) = fields.live.get_mut(id) else {
          break 'sync;
       };
       let changed = if let Some(written) = field.written.take() {
@@ -5166,6 +5231,37 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   #[test]
+   fn only_fields_of_replaced_parts_are_used_again() {
+      use std::collections::HashSet;
+
+      use phoenix_runtime::{
+         PageKind,
+         PageNode,
+      };
+
+      use super::{
+         left_page,
+         node_keys,
+      };
+
+      let node = |key, children| {
+         PageNode {
+            key,
+            kind: PageKind::Divider,
+            children,
+         }
+      };
+      let mut keys = HashSet::new();
+      node_keys(&node(1, vec![node(2, vec![node(12, vec![])])]), &mut keys);
+      let page = "velacord-tree-7-";
+      assert!(!left_page("velacord-tree-7-12", page, &keys));
+      assert!(left_page("velacord-tree-7-3", page, &keys));
+      assert!(left_page("velacord-tree-7-12", page, &HashSet::new()));
+      assert!(!left_page("velacord-tree-71-3", page, &keys));
+      assert!(!left_page("theme-studio-color", page, &keys));
+   }
+
    #[test]
    fn every_new_window_starts_fresh() {
       let page = |id| {

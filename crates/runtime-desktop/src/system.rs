@@ -122,6 +122,40 @@ mod windows {
       time: u32,
    }
 
+   #[repr(C)]
+   #[derive(Default)]
+   struct Installed {
+      size:  u32,
+      load:  u32,
+      bytes: [u64; 7],
+   }
+
+   const COMMITTED: u32 = 0x1000;
+   const PRIVATE: u32 = 0x2_0000;
+   const UNREADABLE: u32 = 0x100 | 0x01;
+   const EXECUTABLE: u32 = 0xF0;
+
+   #[repr(C)]
+   #[derive(Default)]
+   struct Region {
+      base:            usize,
+      allocation:      usize,
+      first_protect:   u32,
+      partition:       u16,
+      size:            usize,
+      state:           u32,
+      protect:         u32,
+      kind:            u32,
+   }
+
+   impl Region {
+      const fn holds_data(&self) -> bool {
+         self.state == COMMITTED
+            && self.kind == PRIVATE
+            && self.protect & (UNREADABLE | EXECUTABLE) == 0
+      }
+   }
+
    #[link(name = "kernel32")]
    unsafe extern "system" {
       fn GetCurrentProcess() -> isize;
@@ -129,11 +163,21 @@ mod windows {
       fn CloseHandle(handle: isize) -> i32;
       fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, size: u32) -> i32;
       fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+      fn GetProcessTimes(
+         process: isize,
+         started: *mut u64,
+         ended: *mut u64,
+         kernel: *mut u64,
+         user: *mut u64,
+      ) -> i32;
       fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
       fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
       fn GetProcessHeap() -> *mut c_void;
       fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
-      fn SetProcessWorkingSetSize(process: isize, min: usize, max: usize) -> i32;
+      fn GlobalMemoryStatusEx(status: *mut Installed) -> i32;
+      fn VirtualQuery(at: usize, region: *mut Region, size: usize) -> usize;
+      fn VirtualLock(at: usize, size: usize) -> i32;
+      fn VirtualUnlock(at: usize, size: usize) -> i32;
       fn GetTickCount() -> u32;
       fn LoadLibraryW(name: *const u16) -> *mut u8;
       fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
@@ -352,19 +396,58 @@ mod windows {
          more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
       }
       unsafe { CloseHandle(snapshot) };
-      let mut family = vec![std::process::id()];
+      family(&links, std::process::id(), started_at)
+   }
+
+   fn started_at(pid: u32) -> Option<u64> {
+      let process = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
+      if process == 0 {
+         return None;
+      }
+      let (mut started, mut ended, mut kernel, mut user) = (0, 0, 0, 0);
+      let known = unsafe {
+         GetProcessTimes(
+            process,
+            &raw mut started,
+            &raw mut ended,
+            &raw mut kernel,
+            &raw mut user,
+         )
+      } != 0;
+      unsafe { CloseHandle(process) };
+      known.then_some(started)
+   }
+
+   pub(super) fn family(links: &[(u32, u32)], root: u32, started_at: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
+      let mut found = vec![(root, started_at(root).unwrap_or(0))];
       let mut at = 0;
-      while at < family.len() {
-         let parent = family[at];
-         for &(pid, of) in &links {
-            if of == parent && pid != 0 && !family.contains(&pid) {
-               family.push(pid);
+      while let Some(&(parent, parent_started)) = found.get(at) {
+         for &(pid, of) in links {
+            if of == parent
+               && pid != 0
+               && !found.iter().any(|&(known, _)| known == pid)
+               && let Some(started) = started_at(pid)
+               && started >= parent_started
+            {
+               found.push((pid, started));
             }
          }
          at += 1;
       }
-      family.remove(0);
-      family
+      found.into_iter().skip(1).map(|(pid, _)| pid).collect()
+   }
+
+   pub fn own_memory_mb() -> Option<u32> {
+      let bytes = used_by(unsafe { GetCurrentProcess() })?;
+      Some(u32::try_from(bytes.div_ceil(MB)).unwrap_or(u32::MAX))
+   }
+
+   pub fn memory_load() -> Option<u32> {
+      let mut installed = Installed {
+         size: u32::try_from(size_of::<Installed>()).ok()?,
+         ..Installed::default()
+      };
+      (unsafe { GlobalMemoryStatusEx(&raw mut installed) } != 0).then_some(installed.load)
    }
 
    pub fn memory_use() -> Option<MemoryUse> {
@@ -483,8 +566,23 @@ mod windows {
       if !heap.is_null() {
          unsafe { HeapCompact(heap, 0) };
       }
-      let trimmed = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
-      if heap.is_null() && trimmed == 0 { Err(UiRefusal::Failed) } else { Ok(()) }
+      let mut region = Region::default();
+      let mut at = 0usize;
+      let mut rested = 0usize;
+      while unsafe { VirtualQuery(at, &raw mut region, size_of::<Region>()) } != 0 {
+         if region.holds_data() {
+            let was_locked = unsafe { VirtualUnlock(region.base, region.size) } != 0;
+            if was_locked {
+               unsafe { VirtualLock(region.base, region.size) };
+            }
+            rested += region.size;
+         }
+         let Some(next) = region.base.checked_add(region.size).filter(|next| *next > at) else {
+            break;
+         };
+         at = next;
+      }
+      if rested == 0 { Err(UiRefusal::Failed) } else { Ok(()) }
    }
 }
 
@@ -496,7 +594,9 @@ pub use windows::{
    idle_ms,
    keep_restore_clicks,
    main_window,
+   memory_load,
    memory_use,
+   own_memory_mb,
    press_escape,
    running_programs,
    trim_memory,
@@ -597,4 +697,35 @@ pub fn restart_in_background() -> Result<(), UiRefusal> {
 #[cfg(not(windows))]
 pub const fn restart_in_background() -> Result<(), UiRefusal> {
    Err(UiRefusal::NotOnThisPlatform)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_cleanup_gives_memory_back_and_keeps_the_data() {
+      const SIZE: usize = 64 << 20;
+      let data = (0..SIZE).map(|at| (at / 4096 % 251) as u8).collect::<Vec<_>>();
+      let before = memory_use().expect("Windows counts memory").window_mb;
+      trim_memory().expect("there is data to rest");
+      let after = memory_use().expect("Windows counts memory").window_mb;
+      assert!(after + 48 < before, "{before} MB before, {after} MB after");
+      assert!(data.iter().enumerate().all(|(at, byte)| usize::from(*byte) == at / 4096 % 251));
+   }
+
+   #[test]
+   fn a_reused_process_number_brings_no_strangers_into_the_family() {
+      let links = [(20, 10), (30, 20), (40, 30), (50, 30), (60, 40), (10, 5)];
+      let started = |pid: u32| {
+         match pid {
+            10 => Some(1000),
+            20 | 30 => Some(1005),
+            40 => Some(300),
+            60 => Some(2000),
+            _ => None,
+         }
+      };
+      assert_eq!(windows::family(&links, 10, started), [20, 30]);
+   }
 }

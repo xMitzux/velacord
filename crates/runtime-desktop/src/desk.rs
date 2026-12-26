@@ -529,7 +529,7 @@ mod windows {
       let Some((mut child, hwnd)) = open_card(&text) else {
          return Err(StreamRefusal::NoWindow);
       };
-      if let Err(refused) = crate::go_live::start(hwnd) {
+      if let Err(refused) = crate::go_live::start(&format!("window:{}", hwnd.cast_unsigned())) {
          let _ = child.kill();
          let _ = child.wait();
          return Err(refused);

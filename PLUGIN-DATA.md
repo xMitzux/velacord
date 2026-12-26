@@ -153,6 +153,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Stranger Info | Asks Discord for the profile of people who are not your friends, to count servers and friends you share. Nothing is saved |
 | Stranger Link Lock | Saves the IDs of the people whose links you unlocked, up to 3000, on this PC. Nothing is sent anywhere |
 | Stream History | Saves who streamed, where and when on this PC |
+| Stream Panel | Starts streams right away, without Discord's preview: everyone in the voice channel can watch. The codec of the picked profile also counts for your camera and for streams you start the normal way. People whose Discord can't play that codec may not see your stream |
 | Stream Stats | Saves who watched your streams and for how long on this PC |
 | Theme Studio | Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins |
 | Timezones | Saves the time zones you set for people, with their user IDs, on this PC |
@@ -161,6 +162,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Valid User | Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC |
 | Visibility Log | Saves when you were online, idle or invisible, on this PC |
 | Voice Activity | Saves who was in voice in your servers and for how long, on this PC |
+| Voice Replay | Keeps the last 30 seconds of your calls in memory (15 seconds to 5 minutes, you pick): everything Discord plays and your microphone while you aren't muted (never with push to talk). It makes a file only when you save, in your Music folder or a folder you pick. Leaving the call clears the memory. Nothing is sent anywhere. Nobody in the call is told, and in many countries you need their okay first |
 | Voice Rush Hours | Saves how many people are in voice in your servers at each hour, on this PC. No names are saved |
 | Voice Stats | Saves how long you were in voice with each person, on this PC |
 | Voice Timeline | Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left |

@@ -254,12 +254,55 @@ impl guest_log::Host for Guest {
    }
 }
 
+const STORED_REST: Duration = Duration::from_mins(5);
+
 #[derive(Default)]
 pub(crate) struct Stored {
    values:  Option<BTreeMap<String, Box<RawValue>>>,
+   used:    Option<Instant>,
+   watched: bool,
    dirty:   bool,
    writing: bool,
    failed:  bool,
+}
+
+impl Stored {
+   fn rest(&mut self) -> Option<Duration> {
+      if self.dirty || self.writing || self.failed {
+         return Some(STORED_REST);
+      }
+      let left = self
+         .used
+         .map(|used| STORED_REST.saturating_sub(used.elapsed()))
+         .filter(|left| !left.is_zero());
+      if left.is_none() {
+         self.values = None;
+         self.watched = false;
+      }
+      left
+   }
+}
+
+fn rest_later(stored: &Arc<Mutex<Stored>>, wait: Duration) -> bool {
+   let Some(exec) = exec() else {
+      return false;
+   };
+   let stored = Arc::downgrade(stored);
+   exec.after(
+      wait,
+      Box::new(move || {
+         let Some(stored) = stored.upgrade() else {
+            return;
+         };
+         let left = lock(&stored).rest();
+         if let Some(left) = left
+            && !rest_later(&stored, left)
+         {
+            lock(&stored).watched = false;
+         }
+      }),
+   );
+   true
 }
 
 static STORED: Mutex<BTreeMap<PathBuf, Weak<Mutex<Stored>>>> = Mutex::new(BTreeMap::new());
@@ -346,6 +389,10 @@ impl Guest {
          Some(values) => values,
          None => self.read_stored()?,
       };
+      stored.used = Some(Instant::now());
+      if !stored.watched {
+         stored.watched = rest_later(&self.plugin.stored, STORED_REST);
+      }
       Ok(use_values(stored.values.insert(values)))
    }
 
@@ -700,7 +747,9 @@ fn remember_voice(voices: &mut Voices, state: &Json) {
    };
    let key = (id_text(state, "guild_id"), user);
    if voices.len() < VOICES_KEPT || voices.contains_key(&key) {
-      voices.insert(key, state.to_string().into());
+      let left = id_text(state, "channel_id").is_none();
+      let text = if left { String::new() } else { state.to_string() };
+      voices.insert(key, text.into());
    }
 }
 
@@ -3544,6 +3593,7 @@ mod tests {
    use std::{
       collections::BTreeMap,
       sync::Arc,
+      time::Instant,
    };
 
    use super::{
@@ -3553,6 +3603,8 @@ mod tests {
       Links,
       PanelButtonId,
       Permissions,
+      STORED_REST,
+      Stored,
       Voices,
       Vouched,
       add_presences,
@@ -3568,6 +3620,40 @@ mod tests {
       user_key,
       written,
    };
+
+   fn loaded(used: Option<Instant>) -> Stored {
+      Stored {
+         values: Some(BTreeMap::new()),
+         used,
+         watched: true,
+         ..Stored::default()
+      }
+   }
+
+   #[test]
+   fn stored_data_leaves_memory_when_nobody_uses_it() {
+      let mut recent = loaded(Some(Instant::now()));
+      assert!(recent.rest().is_some_and(|left| left <= STORED_REST));
+      assert!(recent.values.is_some() && recent.watched);
+      let mut quiet = loaded(Instant::now().checked_sub(STORED_REST));
+      assert_eq!(quiet.rest(), None);
+      assert!(quiet.values.is_none() && !quiet.watched);
+   }
+
+   #[test]
+   fn stored_data_that_is_not_on_the_disk_yet_stays() {
+      let changes: [fn(&mut Stored); 3] = [
+         |stored| stored.dirty = true,
+         |stored| stored.writing = true,
+         |stored| stored.failed = true,
+      ];
+      for change in changes {
+         let mut stored = loaded(Instant::now().checked_sub(STORED_REST));
+         change(&mut stored);
+         assert_eq!(stored.rest(), Some(STORED_REST));
+         assert!(stored.values.is_some());
+      }
+   }
 
    #[test]
    fn a_response_writer_never_edits_the_tree_an_observer_reads() {

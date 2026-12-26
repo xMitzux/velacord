@@ -334,7 +334,7 @@ static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
-const MAX_CACHE_ENTRIES: usize = 8192;
+const MAX_CACHE_ENTRIES: usize = 2048;
 
 pub fn set_active_count(count: usize) {
    ACTIVE_COUNT.store(count, Ordering::Release);

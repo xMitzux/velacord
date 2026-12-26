@@ -61,6 +61,8 @@ mod folder_icons;
 #[cfg(all(windows, x86_desktop))]
 mod folders;
 mod forward;
+#[cfg(windows)]
+mod frame_limit;
 mod frames;
 mod gateway_send;
 mod gif_menu;
@@ -95,6 +97,8 @@ mod image_server;
 #[cfg(x86_desktop)]
 mod dm_list;
 mod members;
+#[cfg(windows)]
+mod memory;
 #[cfg(x86_desktop)]
 mod mention_colors;
 #[cfg(x86_desktop)]
@@ -163,6 +167,11 @@ mod voice_join;
 mod voice_request;
 #[cfg(windows)]
 mod voice_unblock;
+#[cfg(windows)]
+mod voice_buffer;
+#[cfg(all(windows, x86_desktop))]
+mod share;
+mod stream_codec;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
@@ -572,6 +581,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("camera", || camera::install(&image, &ix));
    #[cfg(windows)]
    feature("go_live", || go_live::install(&ix));
+   feature("stream_codec", || stream_codec::install(&image, &ix));
    #[cfg(any(windows, target_os = "linux"))]
    feature("resend", || resend::install(&ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
@@ -636,6 +646,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::save();
    drop(ix);
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
+   #[cfg(windows)]
+   {
+      memory::start();
+   }
    Ok(())
 }
 
@@ -1056,7 +1070,7 @@ impl Platform for Desktop {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-         modal::recycle_sliders(id);
+         modal::recycle_page(id);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
       let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
@@ -1075,6 +1089,7 @@ impl Platform for Desktop {
          .copied();
       if let Some(shown) = shown {
          modal::replace_page(shown, page_modal(id, page));
+         modal::recycle_replaced(id, &page.root);
       }
    }
 
@@ -1086,7 +1101,7 @@ impl Platform for Desktop {
       if let Some(shown) = shown {
          modal::close_page(shown);
       }
-      modal::recycle_sliders(id);
+      modal::recycle_page(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
@@ -1129,6 +1144,9 @@ impl Platform for Desktop {
          Tweak::StreamRate(rate) if (5..=144).contains(&rate) => Hold::StreamRate(rate),
          Tweak::StreamKilobits(kilobits) if (500..=50_000).contains(&kilobits) => {
             Hold::StreamKilobits(kilobits)
+         },
+         Tweak::StreamCodec(first, second) => {
+            Hold::StreamCodec(stream_codec::Wanted { first, second })
          },
          Tweak::SharperStreams => Hold::SharperStreams(upscale::Upscaler::AnyCard),
          Tweak::SharperStreamsNvidia if cfg!(windows) => Hold::SharperStreams(upscale::Upscaler::Nvidia),
@@ -1663,6 +1681,61 @@ impl Platform for Desktop {
          })
    }
 
+   #[cfg(windows)]
+   fn start_recording(
+      &self,
+      plugin: &str,
+      seconds: u32,
+      microphone: bool,
+   ) -> Result<(), phoenix_runtime::RecordingRefusal> {
+      voice_buffer::start(plugin, seconds, microphone)
+   }
+
+   #[cfg(windows)]
+   fn record_microphone(&self, plugin: &str, on: bool) {
+      voice_buffer::set_microphone(plugin, on);
+   }
+
+   #[cfg(windows)]
+   fn save_recording(&self, plugin: &str) -> Result<String, phoenix_runtime::RecordingRefusal> {
+      voice_buffer::save(plugin)
+   }
+
+   #[cfg(windows)]
+   fn stop_recording(&self, plugin: &str) {
+      voice_buffer::stop(plugin);
+   }
+
+   #[cfg(windows)]
+   fn recordings_folder(&self) -> String {
+      voice_buffer::folder()
+   }
+
+   #[cfg(windows)]
+   fn pick_recordings_folder(&self) -> Result<String, phoenix_runtime::RecordingRefusal> {
+      voice_buffer::pick_folder()
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn screens(&self) -> Vec<(String, String)> {
+      share::screens()
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn front_window(&self) -> Option<String> {
+      share::front_window()
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn share_screen(&self, source: &str) -> Result<(), phoenix_runtime::ShareRefusal> {
+      share::start(source)
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn stop_sharing(&self, key: &str) -> Result<(), phoenix_runtime::ShareRefusal> {
+      share::stop(key)
+   }
+
    #[cfg(all(windows, x86_desktop))]
    fn join_voice(&self, channel: u64) -> Result<(), phoenix_runtime::VoiceRefusal> {
       voice_request::join(channel)
@@ -1781,6 +1854,8 @@ impl Platform for Desktop {
          Err(err) => log::info!("discord startup stays with Discord: {err}"),
       }
       let _ = managed::applied();
+      #[cfg(windows)]
+      frame_limit::follow_settings();
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {

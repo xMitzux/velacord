@@ -125,7 +125,7 @@ pub(super) fn delete(file: String) {
       };
       if let Some(shown) = shown {
          crate::modal::close_page(shown.shown);
-         crate::modal::recycle_sliders(shown.tree);
+         crate::modal::recycle_page(shown.tree);
       }
       let forgot = {
          let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -285,7 +285,7 @@ pub(super) fn open_settings(file: String) {
          .replace(settings);
       drop(opening);
       if let Some(older) = older {
-         crate::modal::recycle_sliders(older.tree);
+         crate::modal::recycle_page(older.tree);
       }
    });
 }
@@ -296,7 +296,7 @@ fn close(tree: u64) {
       *slot = None;
    }
    drop(slot);
-   crate::modal::recycle_sliders(tree);
+   crate::modal::recycle_page(tree);
    if !UNSAVED
       .lock()
       .unwrap_or_else(PoisonError::into_inner)

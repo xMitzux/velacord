@@ -18,6 +18,8 @@ const MOST_WRAPPER: usize = 0x40;
 const LEAST_STOP: usize = 0x80;
 const MOST_STOP: usize = 0x400;
 const MOST_STOP_CALLERS: usize = 16;
+const MOST_END: usize = 0x100;
+const MOST_END_CALLS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GoLive {
@@ -31,7 +33,7 @@ pub fn go_live(ix: &Index<'_>) -> Found<GoLive> {
    }
    Ok(GoLive {
       start: start(ix)?,
-      stop:  stop(ix)?,
+      stop:  end(ix, forget(ix)?)?,
    })
 }
 
@@ -86,7 +88,25 @@ fn starts_with_source(ix: &Index<'_>, wrapper: &Func<'_>, activity: &BTreeSet<us
    })
 }
 
-fn stop(ix: &Index<'_>) -> Found<usize> {
+fn end(ix: &Index<'_>, forget: usize) -> Found<usize> {
+   let ends = ix
+      .func(forget)?
+      .callers()
+      .into_iter()
+      .filter(|func| {
+         let calls = func.calls();
+         func.size() <= MOST_END
+            && calls.len() <= MOST_END_CALLS
+            && calls.iter().position(|&call| call == forget).is_some_and(|before| before > 0)
+      })
+      .map(|func| func.start)
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+   crate::one("Go Live end", &ends)
+}
+
+fn forget(ix: &Index<'_>) -> Found<usize> {
    let left = ix.literal(LEFT).one("Go Live channel leave")?;
    let reconnect = ix.literal(RECONNECT).one("Go Live reconnect end")?;
    let ended = reconnect.calls().into_iter().collect::<BTreeSet<_>>();
@@ -102,5 +122,5 @@ fn stop(ix: &Index<'_>) -> Found<usize> {
          })
       })
       .collect::<Vec<_>>();
-   crate::one("Go Live stop", &stops)
+   crate::one("Go Live cleanup", &stops)
 }

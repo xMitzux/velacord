@@ -130,6 +130,8 @@ pub mod svg;
 #[cfg(desktop_locators)]
 pub mod stream;
 #[cfg(desktop_locators)]
+pub mod stream_codec;
+#[cfg(desktop_locators)]
 pub mod stream_menu;
 #[cfg(desktop_locators)]
 pub mod stream_picture;
@@ -1005,6 +1007,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "go live",
       families: DESKTOP,
       run:      |ix| go_live::go_live(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice codecs",
+      families: DESKTOP,
+      run:      |ix| stream_codec::codec_writer(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {

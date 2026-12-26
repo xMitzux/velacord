@@ -150,6 +150,40 @@ pub fn main_account(files: &Path) -> Option<String> {
       .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Microphone {
+   pub device:       Option<String>,
+   pub push_to_talk: bool,
+}
+
+#[must_use]
+pub fn microphone(files: &Path) -> Option<Microphone> {
+   #[derive(serde::Deserialize)]
+   struct Prefs {
+      #[serde(rename = "libdiscord.voice.preferences")]
+      voice: Option<String>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Voice {
+      input_device: Option<String>,
+      input_mode:   Option<Mode>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Mode {
+      push_to_talk: Option<bool>,
+   }
+   let prefs: Prefs =
+      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
+   let voice: Voice = serde_json::from_str(&prefs.voice?).ok()?;
+   Some(Microphone {
+      device:       voice.input_device.filter(|id| id.starts_with('{')),
+      push_to_talk: voice
+         .input_mode
+         .and_then(|mode| mode.push_to_talk)
+         .unwrap_or(false),
+   })
+}
+
 pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreError> {
    let rows = query(
       database,
@@ -299,6 +333,25 @@ mod tests {
    };
 
    use super::*;
+
+   #[test]
+   fn reads_the_microphone_and_push_to_talk() {
+      let files = std::env::temp_dir().join(format!("phoenix-microphone-{}", std::process::id()));
+      fs::create_dir_all(&files).unwrap();
+      let read = |voice: &str| {
+         let prefs = serde_json::json!({ "libdiscord.voice.preferences": voice });
+         fs::write(files.join("device_prefs.json"), prefs.to_string()).unwrap();
+         microphone(&files)
+      };
+      let found = read(r#"{"input_device":"{0.0.1}.{a}","input_mode":{"push_to_talk":true}}"#).unwrap();
+      assert_eq!(found.device.as_deref(), Some("{0.0.1}.{a}"));
+      assert!(found.push_to_talk);
+      let found = read(r#"{"input_device":"default"}"#).unwrap();
+      assert_eq!(found, Microphone::default());
+      assert_eq!(read("broken"), None);
+      fs::remove_dir_all(&files).unwrap();
+      assert_eq!(microphone(&files), None);
+   }
 
    #[test]
    fn database_prefers_the_main_account() {

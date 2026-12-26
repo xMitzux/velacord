@@ -36,6 +36,11 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   #[cfg(windows)]
+   {
+      root = heading(b, root, "Performance");
+      root = b.push_div(root, performance_card(b));
+   }
    root = heading(b, root, "Uninstall");
    root = b.push_div(root, uninstall_card(b));
    root
@@ -147,6 +152,140 @@ fn uninstall_card(b: &Builder) -> RawDiv {
          BtnVariant::Critical,
          BtnSize::Medium,
          Action::UninstallVelacord,
+      ),
+   )
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frames {
+   InFront,
+   Behind,
+}
+
+#[cfg(windows)]
+pub(super) fn set_frames(which: Frames, frames: u16) {
+   let change = |frames| {
+      crate::config::update(|config| {
+         match which {
+            Frames::InFront => config.front_frames = frames,
+            Frames::Behind => config.behind_frames = frames,
+         }
+      });
+   };
+   change(frames);
+   if !crate::frame_limit::follow_settings() {
+      change(0);
+      phoenix_ui_desktop::toast("Velacord can't change how often Discord draws on this PC.");
+   }
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .frames_open = None;
+   std::thread::spawn(crate::config::save_or_report);
+   crate::settings::refresh();
+}
+
+#[cfg(windows)]
+fn frames_row(
+   b: &Builder,
+   which: Frames,
+   id: &str,
+   text: [&str; 2],
+   now: u16,
+   options: &[(&str, u16)],
+) -> RawDiv {
+   let chosen = options.iter().position(|&(_, frames)| frames == now);
+   let names = options.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+   let mut row = b.h_row(16.0, true);
+   b.style_div(&mut row, |s| s.pad_xy(0.0, 10.0));
+   let mut about = b.push_div(b.raw_div(), b.text_block(text[0], text[1]));
+   b.style_div(&mut about, |s| s.length(s.at.size[0], fraction(0.66)));
+   row = b.push_div(row, about);
+   let choose = register_action(Action::Choose(
+      options
+         .iter()
+         .map(|&(_, frames)| Action::SetFrames(which, frames))
+         .collect(),
+   ));
+   if b.sym.div_push_any.is_some()
+      && let Some(mut select) = native_select(id, &names, chosen, &raw const SELECT_FN_VTBL, choose)
+   {
+      let mut wrap = b.raw_div();
+      b.style_div(&mut wrap, |s| s.length(s.at.size[0], fraction(0.3)));
+      if b.push_any(&mut wrap, &mut select) {
+         return b.push_div(row, wrap);
+      }
+   }
+   let open = UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .frames_open
+      == Some(which);
+   let labels = names
+      .iter()
+      .enumerate()
+      .map(|(at, &name)| (name, Some(at) == chosen))
+      .collect::<Vec<_>>();
+   let shown = chosen.map_or(names[0], |at| names[at]);
+   let (picker, menu) = b.dropdown(shown, open, &labels, false, |div, at| {
+      b.clickable(
+         div,
+         at.map_or(Action::ToggleFramesMenu(which), |at| {
+            Action::SetFrames(which, options[at].1)
+         }),
+      )
+   });
+   let mut stack = b.push_div(b.v_stack(8.0), row);
+   stack = b.push_div(stack, picker);
+   match menu {
+      Some(menu) => b.push_div(stack, menu),
+      None => stack,
+   }
+}
+
+#[cfg(windows)]
+fn performance_card(b: &Builder) -> RawDiv {
+   let config = crate::config::load();
+   let mut card = b.card(12.0, 16.0, 8.0, 0.20);
+   card = b.push_div(
+      card,
+      b.switch_row(
+         "velacord-low-memory",
+         "Keep memory use low",
+         Some("Hands memory Discord isn't using back to Windows, also while Discord is open or you are in a call. Nothing is lost, Windows brings it back when Discord needs it."),
+         config.low_memory,
+         Action::SetStartupSetting(|config, on| config.low_memory = on),
+      ),
+   );
+   card = b.push_div(card, b.divider());
+   card = b.push_div(
+      card,
+      frames_row(
+         b,
+         Frames::InFront,
+         "velacord-frames-front",
+         [
+            "Frame rate while you use Discord",
+            "How often Discord draws at most, roughly. Lower saves processor and graphics card time, higher looks smoother when you scroll.",
+         ],
+         config.front_frames,
+         &[("No limit", 0), ("60 FPS", 60), ("30 FPS", 30)],
+      ),
+   );
+   card = b.push_div(card, b.divider());
+   b.push_div(
+      card,
+      frames_row(
+         b,
+         Frames::Behind,
+         "velacord-frames-behind",
+         [
+            "Frame rate while you use another app",
+            "The same while a game or another app is in front. Streams and videos you watch on the side run at this rate too.",
+         ],
+         config.behind_frames,
+         &[("Same as above", 0), ("60 FPS", 60), ("30 FPS", 30), ("15 FPS", 15)],
       ),
    )
 }

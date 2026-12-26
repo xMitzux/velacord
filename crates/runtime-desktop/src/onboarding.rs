@@ -105,7 +105,7 @@ fn spec() -> PageModalSpec {
          ModalSection::Text {
             title: None,
             text:  "Velacord is running inside Discord. Choose how it starts; you can change this \
-                    any time in User Settings -> Velacord -> General."
+                    any time in Discord's settings under Velacord."
                .to_owned(),
          },
          switch(

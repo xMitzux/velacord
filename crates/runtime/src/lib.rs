@@ -130,8 +130,10 @@ pub use platform::{
    Platform,
    PresenceRefusal,
    ProgressSpec,
+   RecordingRefusal,
    Rendered,
    SelectEntry,
+   ShareRefusal,
    ShortcutSpec,
    SliderMark,
    SoundSource,
@@ -144,6 +146,7 @@ pub use platform::{
    ThemeInfo,
    Tweak,
    UiRefusal,
+   VideoCodec,
    VoiceRefusal,
    WasmAction,
    WasmCommand,
@@ -1418,6 +1421,10 @@ impl State {
 
    pub fn choices_path(&self) -> PathBuf {
       self.home.join("plugins.json")
+   }
+
+   pub fn recordings_path(&self) -> PathBuf {
+      self.home.join("recordings-folder.txt")
    }
 
    pub fn files_dir(&self) -> PathBuf {

@@ -96,7 +96,6 @@ use crate::detect::{
       MAX_AGE_MS,
       MIN_PLAUSIBLE,
       ScamList,
-      parse_domain_list,
    },
    token::contains_own_token,
 };
@@ -513,6 +512,14 @@ struct State {
    checked:    u64,
    warned:     u64,
    recent:     VecDeque<(u64, String)>,
+}
+
+impl State {
+   fn forget_reports(&mut self) {
+      self.reports.clear();
+      self.order.clear();
+      self.asked.clear();
+   }
 }
 
 #[derive(Clone)]
@@ -1540,20 +1547,17 @@ async fn refresh_scam_list(force: bool) -> Result<usize, String> {
       return Err(format!("HTTP {}", response.status));
    }
    let body = String::from_utf8_lossy(&response.body);
-   let domains = parse_domain_list(&body).ok_or_else(|| "unexpected response".to_owned())?;
-   if domains.len() < MIN_PLAUSIBLE {
-      return Err(format!("only {} entries", domains.len()));
+   let list = ScamList::from_list(&body, now()).ok_or_else(|| "unexpected response".to_owned())?;
+   if list.len() < MIN_PLAUSIBLE {
+      return Err(format!("only {} entries", list.len()));
    }
-   let list = ScamList::new(domains, now());
    let count = list.len();
    if let Err(err) = storage::set(LIST_KEY, &list.to_json()) {
       log(&format!("saving the scam list: {err:?}"));
    }
    STATE.with_borrow_mut(|state| {
       state.scam_list = list;
-      state.reports.clear();
-      state.order.clear();
-      state.asked.clear();
+      state.forget_reports();
    });
    redraw(None);
    Ok(count)
@@ -1963,7 +1967,7 @@ struct Shield;
    grants: [gateway, discord_read, http, messages],
    description: "Looks for warning signs in DMs and servers: disguised programs, macros and hidden programs in documents and ZIPs, IP loggers, scam sites, lookalike links, scam messages and fake invites. It does not scan for known viruses, so keep your own antivirus. Nothing is run or uploaded.",
    warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
-   version: "1.1.7",
+   version: "1.1.8",
    author: "Velacord",
 )]
 impl Plugin for Shield {
@@ -2129,16 +2133,22 @@ impl Plugin for Shield {
       }
    }
 
+   async fn account_switched(_user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.forget_reports();
+         state.friends = Friends::default();
+         state.places.clear();
+         state.servers_at = 0;
+      });
+      redraw(None);
+   }
+
    async fn setting_changed(key: String, _value: SettingValue) {
       if key == SCAM_LIST && Options::load().scam_list {
          update_list_now().await;
          return;
       }
-      STATE.with_borrow_mut(|state| {
-         state.reports.clear();
-         state.order.clear();
-         state.asked.clear();
-      });
+      STATE.with_borrow_mut(State::forget_reports);
       redraw(None);
    }
 

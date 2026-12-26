@@ -544,6 +544,7 @@ pub(crate) fn plugin_stopped(plugin: &str) {
    let plugin = plugin.to_owned();
    detach(move || {
       platform.stop_audio(&plugin);
+      platform.stop_recording(&plugin);
       platform.clear_activity(&plugin);
       platform.plugin_stopped(&plugin);
    });

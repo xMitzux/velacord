@@ -129,7 +129,7 @@ pub fn jobs_left() -> bool {
    JOBS_LEFT.load(Ordering::Acquire)
 }
 
-const SEEN_URLS: usize = 32_768;
+const SEEN_URLS: usize = 8_192;
 
 #[derive(Default)]
 pub(crate) struct SeenUrls {

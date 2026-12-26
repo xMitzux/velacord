@@ -325,6 +325,7 @@ impl Platform for Mobile {
          | Tweak::StreamHeight(_)
          | Tweak::StreamRate(_)
          | Tweak::StreamKilobits(_)
+         | Tweak::StreamCodec(..)
          | Tweak::VoiceUnblock => Err(UiRefusal::NotOnThisPlatform),
       }
    }

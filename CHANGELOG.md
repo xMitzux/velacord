@@ -4,6 +4,50 @@ All notable changes to Velacord. Versions are named after their build date.
 
 ## Beta, Update 37
 
+### Discord uses much less memory
+- **Velacord now keeps Discord's memory low by itself**, for everyone on Windows. You don't need RAM Saver for it anymore, and it also works in a call or while you stream.
+  - Discord holds on to a lot of data it doesn't touch for a long time. Velacord hands that back to Windows once, about half a minute after the start. After that it does so at most every 15 minutes, and only when you haven't used Discord for 2 minutes and it has grown by about 50 MB.
+  - Measured on one Windows PC with 98 plugins, the Discord window only: about 60 MB instead of 145 a minute after the start, and about 120 instead of 185 after going through several servers. In a call with a 1440p stream it went from 137 to 53 MB and was at 76 three minutes later. The stream kept running without a stutter.
+  - This lowers what Discord itself uses. The part that handles voice and video is a program of its own, Velacord leaves that one alone.
+  - An earlier version did this too often and we took it out. This time we counted: while switching servers, the longest stutter was about 0.1 seconds, with and without the cleanup. All stutters together went up a little, from 0.65 to 0.75 seconds over nine switches. If your PC's memory is almost full, the first click can take longer.
+  - Nothing is lost. Windows keeps the data compressed or in its swap file and brings it back when Discord needs it.
+  - Don't want it? Open Velacord's settings and turn off "Keep memory use low" under "Performance".
+- **The RAM button could show far too much.** Windows gives the number of a closed program to a new one, and so the button sometimes counted a program that has nothing to do with Discord. Fixed.
+- **Plugins need less memory:**
+  - Shield keeps its list of scam sites in a much smaller form, about 2 MB instead of 8. Global Badges needs about 2 MB instead of 5.
+  - After a plugin update, Discord held on to extra memory until you restarted it. That no longer happens.
+  - The saved data of your plugins no longer stays in memory all the time. After five minutes without use Velacord lets go of it and reads it again when a plugin needs it. This works on every system.
+  - Plugin windows with text fields no longer take a little more memory each time they change.
+
+### Discord can draw less often
+- Discord draws every movement as often as your display can show it. In Velacord's settings, under "Performance", you can now pick how often it does that at most: one choice while you use Discord, and one while a game or another app is in front. Windows only, and there is no limit until you pick one.
+  - Measured on one Windows PC with a 720p video playing in the chat: 42 % of one processor core without a limit, 16 % at 30 FPS. The graphics card had about 40 % less to do.
+  - Lower looks less smooth when you scroll. Streams and videos inside Discord run at the rate you picked too.
+  - The rate is a rough one, because it depends on your display. On a 144 Hz display, 60 FPS become about 72.
+  - If Discord is completely covered or minimized, it draws nothing anyway, so the limit changes nothing there.
+
+### Shield
+- If you use two accounts: after switching, Shield now checks messages again that were your own before.
+
+### New plugins
+- **Voice Replay:** keeps the last seconds of your voice call in memory. When something good happens, press "Save now" in its window or Control+Alt+R, also in a game, and you get a sound file.
+  - You choose how much it keeps, from 15 seconds to 5 minutes. 30 seconds take about 6 MB of memory, 5 minutes about 60.
+  - Your own voice is in it while you aren't muted. With push to talk it is always left out. You can also turn it off with "My own voice too".
+  - Files go to Music\Velacord, or to a folder you pick with "Choose folder".
+  - It asks you once before it keeps anything. Leaving the call clears the memory, and "Turn off" in the same window stops it. Nothing is sent anywhere.
+  - **Nobody in the call is told.** In many countries you need their okay first, so please ask.
+- **Stream Panel:** start and stop your stream from a button beside Mute. Pick a screen or a window and the video codec Discord should use: AV1, H.265, H.264, VP9 or VP8, and a second one if the first isn't possible. Save it all as profiles, for example one for games and one for films.
+  - The stream starts right away, without Discord's preview.
+  - The codec also counts for your camera and for streams you start the normal way. People whose Discord can't play it may not see your stream.
+- Both work on Windows only and stay off until you turn them on.
+- Plugins that record sound or start streams now need a permission of their own. You see it on the plugin's page on velacord.dev.
+
+### RAM Saver
+- "Clean up now" and the RAM button now leave Discord's program code in memory, so Discord is quicker again afterwards. Windows only.
+
+### Fake Live
+- Turning it off now ends the stream the same way Discord's own button does.
+
 ### Permissions Viewer
 - **Open someone's profile from a role:** in the "View Permissions" window of a server, go to "Members" and click a person. Discord's small profile card opens next to the list, the same one you get when you click a name in the chat. Press Esc or click somewhere else to close it.
 - If someone isn't loaded on your device yet, the click also fills in their name.

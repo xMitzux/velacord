@@ -65,7 +65,7 @@ enum CacheEntry {
    Ready(Vec<RenderedAccessory>),
 }
 
-const MAX_CACHE_ENTRIES: usize = 8192;
+const MAX_CACHE_ENTRIES: usize = 2048;
 const RETRY_BUSY: std::time::Duration = std::time::Duration::from_millis(50);
 const MOST_RETRIES: u8 = 120;
 const QUICK_RETRIES: u8 = 20;

@@ -23,7 +23,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native, audio, navigation, presence, voice"
+       discord-write, http, messages, hooks, native, audio, navigation, presence, voice, recording, sharing"
    )]
    Unknown(String),
 }
@@ -43,6 +43,8 @@ pub enum Permission {
    Navigation,
    Presence,
    Voice,
+   Recording,
+   Sharing,
 }
 
 impl Permission {
@@ -62,6 +64,8 @@ impl Permission {
          Self::Navigation => "Navigation",
          Self::Presence => "Rich presence",
          Self::Voice => "Voice channels",
+         Self::Recording => "Sound recording",
+         Self::Sharing => "Screen sharing",
       }
    }
 
@@ -81,6 +85,8 @@ impl Permission {
          Self::Navigation => "opens channels and messages",
          Self::Presence => "shows an activity on your profile",
          Self::Voice => "joins voice channels as you",
+         Self::Recording => "records Discord's sound and your microphone",
+         Self::Sharing => "starts and stops streams of your screen",
       }
    }
 }
@@ -101,6 +107,8 @@ impl fmt::Display for Permission {
          Self::Navigation => "navigation",
          Self::Presence => "presence",
          Self::Voice => "voice",
+         Self::Recording => "recording",
+         Self::Sharing => "sharing",
       })
    }
 }
@@ -123,6 +131,8 @@ impl FromStr for Permission {
          "navigation" => Ok(Self::Navigation),
          "presence" => Ok(Self::Presence),
          "voice" => Ok(Self::Voice),
+         "recording" => Ok(Self::Recording),
+         "sharing" => Ok(Self::Sharing),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }

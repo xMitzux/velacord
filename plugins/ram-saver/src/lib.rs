@@ -175,7 +175,7 @@ fn define_settings() {
       select(
          BACKGROUND_MINUTES,
          "Clean up in the background",
-         "Clean up once Discord has been minimized or in the tray this many minutes, then again every 15 minutes. While you can see Discord, for example on a second screen, it is left alone.",
+         "Clean up once Discord has been minimized or in the tray this many minutes, then again every 15 minutes.",
          &[("1", "1"), ("2", "2"), ("3", "3"), ("5", "5"), ("10", "10"), ("15", "15")],
          "3",
       ),
@@ -420,7 +420,7 @@ struct RamSaver;
    platform: ["windows-x86_64", "linux-x86_64"],
    grants: [gateway],
    description: "Frees Discord's memory while it is in the background, and restarts it in the tray when it still uses too much. Everything stays on your PC, nothing is sent to Discord.",
-   version: "1.0.7",
+   version: "1.0.8",
    author: "Velacord",
    warning: "Restarts Discord by itself while it is in the background and still uses more than the Restart limit (1000 MB by default) after a cleanup, at most once an hour and never during a call. Set the limit to 0 to turn this off",
 )]

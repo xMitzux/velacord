@@ -138,6 +138,50 @@ pub enum VoiceRefusal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingRefusal {
+   NotOnThisPlatform,
+   Busy,
+   NothingYet,
+   Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareRefusal {
+   NotOnThisPlatform,
+   NotReady,
+   Gone,
+   Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+   Av1,
+   H265,
+   H264,
+   Vp9,
+   Vp8,
+}
+
+impl VideoCodec {
+   #[must_use]
+   pub const fn name(self) -> &'static str {
+      match self {
+         Self::Av1 => "AV1",
+         Self::H265 => "H265",
+         Self::H264 => "H264",
+         Self::Vp9 => "VP9",
+         Self::Vp8 => "VP8",
+      }
+   }
+
+   fn named(name: &str) -> Option<Self> {
+      [Self::Av1, Self::H265, Self::H264, Self::Vp9, Self::Vp8]
+         .into_iter()
+         .find(|codec| codec.name() == name)
+   }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamRefusal {
    Unavailable,
    NoWindow,
@@ -186,6 +230,7 @@ pub enum Tweak {
    StreamHeight(u16),
    StreamRate(u16),
    StreamKilobits(u32),
+   StreamCodec(VideoCodec, Option<VideoCodec>),
    ReplyPingFor(u64),
    ReplyPingRole(u64),
 }
@@ -195,6 +240,8 @@ const SOUND_VOLUME: &str = "sound-volume-";
 const STREAM_HEIGHT: &str = "stream-height-";
 const STREAM_RATE: &str = "stream-rate-";
 const STREAM_KILOBITS: &str = "stream-kilobits-";
+const STREAM_CODEC: &str = "stream-codec-";
+const NO_CODEC: &str = "none";
 const REPLY_PING_FOR: &str = "reply-ping-for-";
 const REPLY_PING_ROLE: &str = "reply-ping-role-";
 
@@ -243,6 +290,18 @@ impl FromStr for Tweak {
             }
             if let Some(kilobits) = name.strip_prefix(STREAM_KILOBITS) {
                return kilobits.parse().map(Self::StreamKilobits).map_err(drop);
+            }
+            if let Some((first, second)) = name
+               .strip_prefix(STREAM_CODEC)
+               .and_then(|codecs| codecs.split_once('-'))
+            {
+               let first = VideoCodec::named(first).ok_or(())?;
+               let second = if second == NO_CODEC {
+                  None
+               } else {
+                  Some(VideoCodec::named(second).ok_or(())?)
+               };
+               return Ok(Self::StreamCodec(first, second));
             }
             if let Some(user) = name.strip_prefix(REPLY_PING_FOR) {
                return user.parse().map(Self::ReplyPingFor).map_err(drop);
@@ -1437,6 +1496,47 @@ pub trait Platform: Sync {
 
    fn open_in_client(&self, _link: &str) -> Result<(), NavigationRefusal> {
       Err(NavigationRefusal::NotOnThisPlatform)
+   }
+
+   fn start_recording(
+      &self,
+      _plugin: &str,
+      _seconds: u32,
+      _microphone: bool,
+   ) -> Result<(), RecordingRefusal> {
+      Err(RecordingRefusal::NotOnThisPlatform)
+   }
+
+   fn record_microphone(&self, _plugin: &str, _on: bool) {}
+
+   fn save_recording(&self, _plugin: &str) -> Result<String, RecordingRefusal> {
+      Err(RecordingRefusal::NotOnThisPlatform)
+   }
+
+   fn stop_recording(&self, _plugin: &str) {}
+
+   fn recordings_folder(&self) -> String {
+      String::new()
+   }
+
+   fn pick_recordings_folder(&self) -> Result<String, RecordingRefusal> {
+      Err(RecordingRefusal::NotOnThisPlatform)
+   }
+
+   fn screens(&self) -> Vec<(String, String)> {
+      Vec::new()
+   }
+
+   fn front_window(&self) -> Option<String> {
+      None
+   }
+
+   fn share_screen(&self, _source: &str) -> Result<(), ShareRefusal> {
+      Err(ShareRefusal::NotOnThisPlatform)
+   }
+
+   fn stop_sharing(&self, _key: &str) -> Result<(), ShareRefusal> {
+      Err(ShareRefusal::NotOnThisPlatform)
    }
 
    fn join_voice(&self, _channel: u64) -> Result<(), VoiceRefusal> {

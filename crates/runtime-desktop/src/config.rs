@@ -9,6 +9,8 @@ use std::{
 use phoenix_runtime::update::Channel;
 use phoenix_ui_desktop::Autostart;
 
+pub const FRAMES: [u16; 3] = [60, 30, 15];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "the config's keys are flags")]
 pub struct LauncherConfig {
@@ -16,6 +18,9 @@ pub struct LauncherConfig {
    pub auto_start:         bool,
    pub start_minimized:    bool,
    pub auto_update:        bool,
+   pub low_memory:         bool,
+   pub front_frames:       u16,
+   pub behind_frames:      u16,
    pub patch_build_expiry: bool,
    pub developer_mode:     bool,
    pub channel:            Channel,
@@ -28,6 +33,9 @@ impl Default for LauncherConfig {
          auto_start:         true,
          start_minimized:    false,
          auto_update:        true,
+         low_memory:         true,
+         front_frames:       0,
+         behind_frames:      0,
          patch_build_expiry: true,
          developer_mode:     false,
          channel:            Channel::Stable,
@@ -47,6 +55,15 @@ impl LauncherConfig {
             config.channel = Channel::parse(value).unwrap_or_default();
             continue;
          }
+         if let Some(frames) = config.frames(key.trim()) {
+            *frames = value
+               .trim()
+               .parse()
+               .ok()
+               .filter(|frames| FRAMES.contains(frames))
+               .unwrap_or(0);
+            continue;
+         }
          let value = match value.trim() {
             "true" => true,
             "false" => false,
@@ -57,6 +74,7 @@ impl LauncherConfig {
             "auto_start" => config.auto_start = value,
             "start_minimized" => config.start_minimized = value,
             "auto_update" => config.auto_update = value,
+            "low_memory" => config.low_memory = value,
             "patch_build_expiry" => config.patch_build_expiry = value,
             "developer_mode" => config.developer_mode = value,
             _ => {},
@@ -65,14 +83,25 @@ impl LauncherConfig {
       config
    }
 
+   fn frames(&mut self, key: &str) -> Option<&mut u16> {
+      match key {
+         "front_frames" => Some(&mut self.front_frames),
+         "behind_frames" => Some(&mut self.behind_frames),
+         _ => None,
+      }
+   }
+
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nlow_memory={}\nfront_frames={}\nbehind_frames={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
          self.auto_update,
+         self.low_memory,
+         self.front_frames,
+         self.behind_frames,
          self.patch_build_expiry,
          self.developer_mode
       );
@@ -113,10 +142,20 @@ static SAVE: Mutex<()> = Mutex::new(());
 static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn load() -> LauncherConfig {
-   *CURRENT
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get_or_insert_with(load_from_disk)
+   let mut current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
+   known(&mut current, path().is_some(), load_from_disk)
+}
+
+fn known(
+   current: &mut Option<LauncherConfig>,
+   started: bool,
+   read: impl FnOnce() -> LauncherConfig,
+) -> LauncherConfig {
+   if started {
+      *current.get_or_insert_with(read)
+   } else {
+      current.unwrap_or_default()
+   }
 }
 
 fn load_from_disk() -> LauncherConfig {
@@ -172,7 +211,22 @@ mod tests {
    use super::{
       Channel,
       LauncherConfig,
+      known,
    };
+
+   #[test]
+   fn settings_asked_for_too_early_are_read_again_after_the_start() {
+      let saved = LauncherConfig {
+         onboarded: true,
+         behind_frames: 30,
+         ..LauncherConfig::default()
+      };
+      let mut current = None;
+      assert_eq!(known(&mut current, false, || saved), LauncherConfig::default());
+      assert_eq!(current, None);
+      assert_eq!(known(&mut current, true, || saved), saved);
+      assert_eq!(known(&mut current, false, LauncherConfig::default), saved);
+   }
 
    #[test]
    fn missing_file_means_defaults() {
@@ -183,6 +237,9 @@ mod tests {
             && defaults.auto_start
             && !defaults.start_minimized
             && defaults.auto_update
+            && defaults.low_memory
+            && defaults.front_frames == 0
+            && defaults.behind_frames == 0
             && defaults.patch_build_expiry
             && !defaults.developer_mode
             && defaults.channel == Channel::Stable
@@ -196,6 +253,9 @@ mod tests {
          auto_start:         false,
          start_minimized:    true,
          auto_update:        false,
+         low_memory:         false,
+         front_frames:       60,
+         behind_frames:      15,
          patch_build_expiry: false,
          developer_mode:     true,
          channel:            Channel::Prerelease,
@@ -215,6 +275,13 @@ mod tests {
       assert_eq!(
          LauncherConfig::parse("channel=nightly\n").channel,
          Channel::Stable
+      );
+      assert_eq!(
+         LauncherConfig::parse("front_frames=1\nbehind_frames = 30\n"),
+         LauncherConfig {
+            behind_frames: 30,
+            ..LauncherConfig::default()
+         }
       );
    }
 }

@@ -402,7 +402,7 @@ fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
 static AUTHORS: LazyLock<RwLock<BoundedCache<u64>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
 static RESOLVER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
-const MAX_AUTHORS: usize = 8192;
+const MAX_AUTHORS: usize = 2048;
 
 #[derive(serde::Deserialize)]
 struct Authored {

@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "global-badges"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "ram-saver"
-version = "1.0.6"
+version = "1.0.8"
 dependencies = [
  "velacord-sdk",
 ]
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "shield"
-version = "1.1.7"
+version = "1.1.8"
 dependencies = [
  "miniz_oxide",
  "regress",
@@ -2739,6 +2739,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-panel"
+version = "1.0.0"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
 name = "stream-proof"
 version = "1.0.1"
 dependencies = [
@@ -2949,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk"
-version = "1.18.3"
+version = "1.19.0"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -2958,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.18.3"
+version = "1.19.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3055,6 +3062,13 @@ dependencies = [
 [[package]]
 name = "voice-party-alert"
 version = "1.0.1"
+dependencies = [
+ "velacord-sdk",
+]
+
+[[package]]
+name = "voice-replay"
+version = "1.0.0"
 dependencies = [
  "velacord-sdk",
 ]

@@ -1,0 +1,21 @@
+package velacord:plugin@0.1.0;
+
+interface sharing {
+   enum sharing-error {
+      not-on-this-platform,
+      refused,
+      not-ready,
+      gone,
+      failed,
+   }
+
+   record screen {
+      id: string,
+      name: string,
+   }
+
+   screens: func() -> list<screen>;
+   front-window: func() -> option<string>;
+   start: async func(source: string) -> result<_, sharing-error>;
+   stop: async func(key: string) -> result<_, sharing-error>;
+}

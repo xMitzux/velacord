@@ -400,6 +400,8 @@ struct UiState {
    catalog_filter_open: bool,
    #[cfg(any(windows, target_os = "linux"))]
    manifest_open:       bool,
+   #[cfg(windows)]
+   frames_open:         Option<general::Frames>,
 }
 
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -420,6 +422,8 @@ impl Default for UiState {
          catalog_filter_open: false,
          #[cfg(any(windows, target_os = "linux"))]
          manifest_open:       false,
+         #[cfg(windows)]
+         frames_open:         None,
       }
    }
 }
@@ -445,6 +449,10 @@ enum Action {
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   #[cfg(windows)]
+   SetFrames(general::Frames, u16),
+   #[cfg(windows)]
+   ToggleFramesMenu(general::Frames),
    SetPrerelease,
    ChannelStep(ChannelStep),
    ReloadAll,
@@ -620,6 +628,13 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ToggleCatalogFilterMenu => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
+         },
+         #[cfg(windows)]
+         Action::SetFrames(which, frames) => general::set_frames(which, frames),
+         #[cfg(windows)]
+         Action::ToggleFramesMenu(which) => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.frames_open = (ui.frames_open != Some(which)).then_some(which);
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),

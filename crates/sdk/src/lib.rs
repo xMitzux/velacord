@@ -167,6 +167,11 @@ pub fn stream_rate(frames: u16) -> String {
 }
 
 #[must_use]
+pub fn stream_codec(first: &str, second: Option<&str>) -> String {
+   format!("stream-codec-{first}-{}", second.unwrap_or("none"))
+}
+
+#[must_use]
 pub fn stream_kilobits(kilobits: u32) -> String {
    format!("stream-kilobits-{kilobits}")
 }

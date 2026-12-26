@@ -1,0 +1,18 @@
+package velacord:plugin@0.1.0;
+
+interface recording {
+   enum recording-error {
+      not-on-this-platform,
+      refused,
+      busy,
+      nothing-yet,
+      failed,
+   }
+
+   start: async func(seconds: u32, microphone: bool) -> result<_, recording-error>;
+   set-microphone: func(on: bool);
+   save: async func() -> result<string, recording-error>;
+   stop: async func();
+   folder: func() -> string;
+   choose-folder: async func() -> result<string, recording-error>;
+}
