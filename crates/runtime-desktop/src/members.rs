@@ -120,6 +120,7 @@ impl Place {
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
+         | Decoration::MessageContentAbove
          | Decoration::MessageHeader
          | Decoration::MessageText
          | Decoration::ServerTooltip

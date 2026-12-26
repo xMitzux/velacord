@@ -2,6 +2,31 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 38
+
+### Less memory while you use Discord
+- **Velacord hands unused memory back to Windows sooner:** once you haven't used Discord for a minute, and at most every 5 minutes. Before, it waited 2 minutes and did it at most every 15, so Discord could stay large for a long time after you had looked through a few servers. It still only does so when Discord has grown by about 50 MB. While you use Discord, the memory still goes up, because Discord needs that data then. Windows only.
+- **Less work in the background:** a few plugins, like Role Color Everywhere, Mention Avatars and Stranger Info, ask twice a second which channel is open. Velacord read Discord's saved data from the disk each time. Now it only does that after something changed.
+- **Show Hidden Channels** no longer saves its whole list again when nothing about the channels has changed.
+
+### Message Logger
+- **Pick how deleted messages look:** color the background, like before, or only the text. You can also choose the color and hide the line with the time. Earlier versions of edited messages can have a color of their own.
+  - Press "Style and preview" in the plugin's settings, or right-click a deleted or edited message and click "Message Logger Style". You see both styles next to each other before you pick one.
+  - Nothing changes until you pick something else.
+- **See each version of an edited message on its own:** right-click it and click "Edit History". Every version has its own tab with its time, and you can copy it. In the same window you can turn off the earlier versions in the chat.
+- **Earlier versions can go above the message:** the old text comes first and the newest one is at the bottom. Below the message, like before, stays the normal place. You switch it in the same "Message Logger Style" window, which shows both next to each other. On a Mac with an Apple chip they stay below.
+
+### Role Color Everywhere
+- Mentions now get a light background in the role color too, not only the name. Not on Macs with an Apple chip.
+
+### Show Hidden Channels
+- **Clicking a locked voice channel opens its page:** you see who is in it, and next to it which roles and members have access. You don't join anything.
+- If you are already in a voice channel, Discord still asks whether you want to switch. Before, nothing happened when you confirmed. Now the page opens and you stay in your call.
+- The plugin asks for one more permission for this: opening channels in Discord.
+
+### Fixes
+- **Right-click menu of a message:** rows of plugins could be missing if you right-clicked the same message again right after it was edited or deleted.
+
 ## Beta, Update 37
 
 ### Discord uses much less memory

@@ -500,13 +500,21 @@ pub async fn ghost_ping(id: u64) {
    refresh_page().await;
 }
 
-fn when(at: u64) -> String {
+fn local_seconds(at: u64) -> (i64, i64) {
    let offset = local_offset(at).map_or(0, i64::from);
-   let seconds = i64::try_from(at / 1000).unwrap_or(0) + offset;
+   (i64::try_from(at / 1000).unwrap_or(0) + offset, offset)
+}
+
+pub fn time_of_day(at: u64) -> String {
+   let in_day = local_seconds(at).0.rem_euclid(86_400);
+   format!("{:02}:{:02}", in_day / 3600, (in_day / 60) % 60)
+}
+
+pub fn when(at: u64) -> String {
+   let (seconds, offset) = local_seconds(at);
    let day = seconds.div_euclid(86_400);
    let today = (i64::try_from(now() / 1000).unwrap_or(0) + offset).div_euclid(86_400);
-   let in_day = seconds.rem_euclid(86_400);
-   let clock = format!("{:02}:{:02}", in_day / 3600, (in_day / 60) % 60);
+   let clock = time_of_day(at);
    match today - day {
       0 => clock,
       1 => format!("yesterday {clock}"),
@@ -622,13 +630,13 @@ async fn collect(filter: Filter, search: &str) -> Vec<Row> {
       .collect()
 }
 
-fn node(tag: u32, component: &Component) -> Option<Node> {
+pub fn node(tag: u32, component: &Component) -> Option<Node> {
    Node::create(tag, component)
       .inspect_err(|err| write(Level::Warn, &format!("building the logs page: {}", err.name())))
       .ok()
 }
 
-fn stack(gap: Space, align: Align) -> Stack {
+pub fn stack(gap: Space, align: Align) -> Stack {
    Stack {
       gap,
       align,
@@ -636,7 +644,7 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn text(value: &str, style: TextStyle) -> Option<Node> {
+pub fn text(value: &str, style: TextStyle) -> Option<Node> {
    node(
       0,
       &Component::Text(Text {
@@ -647,7 +655,7 @@ fn text(value: &str, style: TextStyle) -> Option<Node> {
    )
 }
 
-fn button(hook: Hook, label: &str, style: ButtonStyle) -> Option<Node> {
+pub fn button(hook: Hook, label: &str, style: ButtonStyle) -> Option<Node> {
    node(
       hook.into(),
       &Component::Button(Button {
@@ -660,7 +668,7 @@ fn button(hook: Hook, label: &str, style: ButtonStyle) -> Option<Node> {
    )
 }
 
-fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
+pub fn card(title: Option<&str>, accent: Option<u32>) -> Option<Node> {
    Node::create_card(0, &Card {
       title: title.map(str::to_owned),
       accent,

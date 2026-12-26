@@ -329,6 +329,7 @@ pub enum Decoration {
    ServerTooltip,
    ProfileSection,
    MessageContentMarkup,
+   MessageContentAbove,
    MentionName,
    ReactionFaces,
 }
@@ -997,7 +998,6 @@ pub enum Holding {
 pub struct Here {
    pub channel: Option<String>,
    pub guild:   Option<String>,
-   pub me:      Option<String>,
 }
 
 pub enum Notice<'a> {

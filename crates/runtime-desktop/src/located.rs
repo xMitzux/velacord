@@ -452,6 +452,14 @@ pub static BODY_LAYOUT: Locator<BodyLayout> = Locator::new("body_layout::body_la
    let style = GPUI_LAYOUTS.get(ix)?.style;
    body_layout::body_layout(ix, &CHANNEL_SIDEBAR.get(ix)?, &style)
 });
+#[cfg(x86_desktop)]
+pub static POST_FILL: Locator<locate::post_bar::PostFill> =
+   Locator::new("post_bar::fill", |ix| locate::post_bar::post_fill(ix));
+#[cfg(x86_desktop)]
+pub static OWN_DRAWING: Locator<locate::own_drawing::OwnDrawing> =
+   Locator::new("own_drawing::own_drawing", |ix| {
+      locate::own_drawing::own_drawing(ix, POST_FILL.get(ix)?.drawn, HEADER.get(ix)?.child_node)
+   });
 pub static SIDE_PANEL: Locator<SidePanel> = Locator::new("side_panel::side_panel", |ix| {
    side_panel::side_panel(ix, GPUI.get(ix)?.div_new)
 });

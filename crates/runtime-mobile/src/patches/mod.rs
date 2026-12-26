@@ -419,7 +419,6 @@ pub fn here() -> phoenix_runtime::Here {
    phoenix_runtime::Here {
       channel: context.channel_id,
       guild:   None,
-      me:      context.current_user_id,
    }
 }
 

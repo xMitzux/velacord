@@ -12,8 +12,8 @@ const FIRST_LOOK: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_secs(30);
 const STARTED: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_secs(5);
-const UNUSED: Duration = Duration::from_mins(2);
-const AGAIN: Duration = Duration::from_mins(15);
+const UNUSED: Duration = Duration::from_mins(1);
+const AGAIN: Duration = Duration::from_mins(5);
 const GROWN_MB: u32 = 48;
 const NEARLY_FULL: u32 = 90;
 
@@ -111,12 +111,12 @@ mod tests {
    #[test]
    fn rests_again_only_when_unused_and_grown() {
       let mins = Duration::from_mins;
-      assert!(due(HOUR, mins(3), 200, 50, rested(16, 110)));
-      assert!(due(HOUR, mins(3), 111, 50, rested(16, 52)), "a call with a stream");
-      assert!(!due(HOUR, mins(3), 80, 50, rested(16, 53)), "what comes back by itself");
-      assert!(!due(HOUR, mins(3), 150, 50, rested(16, 110)), "barely grown");
-      assert!(!due(HOUR, mins(1), 200, 50, rested(16, 110)), "still in use");
-      assert!(!due(HOUR, mins(3), 200, 50, rested(14, 110)), "too soon");
+      assert!(due(HOUR, mins(2), 200, 50, rested(6, 110)));
+      assert!(due(HOUR, mins(2), 111, 50, rested(6, 52)), "a call with a stream");
+      assert!(!due(HOUR, mins(2), 80, 50, rested(6, 53)), "what comes back by itself");
+      assert!(!due(HOUR, mins(2), 150, 50, rested(6, 110)), "barely grown");
+      assert!(!due(HOUR, Duration::from_secs(50), 200, 50, rested(6, 110)), "still in use");
+      assert!(!due(HOUR, mins(2), 200, 50, rested(4, 110)), "too soon");
    }
 
    #[test]

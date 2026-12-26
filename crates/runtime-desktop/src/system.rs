@@ -30,7 +30,17 @@ pub use crate::shortcuts::linux::window_focused;
 
 #[cfg(windows)]
 mod windows {
-   use std::ffi::c_void;
+   use std::{
+      ffi::c_void,
+      sync::{
+         Mutex,
+         PoisonError,
+      },
+      time::{
+         Duration,
+         Instant,
+      },
+   };
 
    use phoenix_runtime::{
       MemoryUse,
@@ -399,6 +409,23 @@ mod windows {
       family(&links, std::process::id(), started_at)
    }
 
+   fn helpers() -> Vec<(u32, u64)> {
+      const LOOK_AGAIN: Duration = Duration::from_secs(30);
+      static KNOWN: Mutex<Option<(Instant, Vec<(u32, u64)>)>> = Mutex::new(None);
+      let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some((at, helpers)) = &*known
+         && at.elapsed() < LOOK_AGAIN
+      {
+         return helpers.clone();
+      }
+      let helpers = descendants()
+         .into_iter()
+         .filter_map(|pid| Some((pid, started_at(pid)?)))
+         .collect::<Vec<_>>();
+      *known = Some((Instant::now(), helpers.clone()));
+      helpers
+   }
+
    fn started_at(pid: u32) -> Option<u64> {
       let process = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
       if process == 0 {
@@ -453,7 +480,10 @@ mod windows {
    pub fn memory_use() -> Option<MemoryUse> {
       let window = used_by(unsafe { GetCurrentProcess() })?;
       let mut total = window;
-      for pid in descendants() {
+      for (pid, started) in helpers() {
+         if started_at(pid) != Some(started) {
+            continue;
+         }
          let process = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
          if process == 0 {
             continue;

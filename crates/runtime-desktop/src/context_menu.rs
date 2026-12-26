@@ -1445,20 +1445,44 @@ static FROZEN: LazyLock<Mutex<HashMap<(u64, u64), bool>>> =
 static FROZEN_ROWS: LazyLock<Mutex<HashMap<(u64, u64), Vec<ChoiceSpec>>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static OPEN_MENU: Mutex<Option<u64>> = Mutex::new(None);
+const MENU_CLOSED: std::time::Duration = std::time::Duration::from_millis(700);
 
-const fn same_menu(open: Option<u64>, target_id: u64) -> bool {
-   matches!(open, Some(held) if held == target_id)
+struct OpenMenu {
+   target:  u64,
+   built:   std::time::Instant,
+   changed: bool,
+}
+
+static OPEN_MENU: Mutex<Option<OpenMenu>> = Mutex::new(None);
+
+fn same_menu(open: Option<&OpenMenu>, target_id: u64, now: std::time::Instant) -> bool {
+   open.is_some_and(|open| {
+      open.target == target_id && !(open.changed && now.duration_since(open.built) > MENU_CLOSED)
+   })
 }
 
 fn menu_built(target_id: u64) {
+   let now = std::time::Instant::now();
    let mut open = OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner);
-   if !same_menu(*open, target_id) {
+   let same = same_menu(open.as_ref(), target_id, now);
+   if !same {
       thaw(None);
       #[cfg(x86_desktop)]
       crate::dm_list::menu_opened();
    }
-   *open = Some(target_id);
+   *open = Some(OpenMenu {
+      target:  target_id,
+      built:   now,
+      changed: same && open.as_ref().is_some_and(|open| open.changed),
+   });
+}
+
+pub fn message_changed(message: u64) {
+   if let Some(open) = OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+      && open.target == message
+   {
+      open.changed = true;
+   }
 }
 
 #[cfg(x86_desktop)]
@@ -2429,16 +2453,29 @@ mod tests {
       assert!(frozen_rows(key).is_none());
    }
 
+   const fn opened(target: u64, built: std::time::Instant, changed: bool) -> OpenMenu {
+      OpenMenu { target, built, changed }
+   }
+
    #[test]
    fn a_menu_stays_the_same_while_its_target_stays() {
-      let target = 900_002;
-      assert!(same_menu(Some(target), target));
+      let now = std::time::Instant::now();
+      let later = now + MENU_CLOSED * 2;
+      assert!(same_menu(Some(&opened(900_002, now, false)), 900_002, later));
+   }
+
+   #[test]
+   fn a_menu_of_a_changed_message_is_asked_again_once_it_was_closed() {
+      let now = std::time::Instant::now();
+      let open = opened(900_004, now, true);
+      assert!(same_menu(Some(&open), 900_004, now + MENU_CLOSED / 2));
+      assert!(!same_menu(Some(&open), 900_004, now + MENU_CLOSED * 2));
    }
 
    #[test]
    fn a_menu_counts_as_new_on_another_target() {
-      let target = 900_003;
-      assert!(!same_menu(None, target));
-      assert!(!same_menu(Some(target), target + 1));
+      let now = std::time::Instant::now();
+      assert!(!same_menu(None, 900_003, now));
+      assert!(!same_menu(Some(&opened(900_003, now, false)), 900_005, now));
    }
 }

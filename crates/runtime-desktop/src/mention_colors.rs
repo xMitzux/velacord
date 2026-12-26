@@ -181,6 +181,7 @@ static CACHE: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 static SETTLED: Condvar = Condvar::new();
 static REDRAW: AtomicBool = AtomicBool::new(false);
+const ROLE_FILL: f32 = 0.15;
 const HEADER_WAIT: Duration = Duration::from_millis(25);
 const HEADER_REST: Duration = Duration::from_millis(250);
 const RETRY_BUSY: Duration = Duration::from_millis(100);
@@ -188,6 +189,7 @@ const MOST_RETRIES: u8 = 100;
 
 thread_local! {
    static LAST: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+   static COLORED: Cell<Option<[u8; 16]>> = const { Cell::new(None) };
    static COMPOSER_USER: Cell<u64> = const { Cell::new(0) };
    static HEADER_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -242,7 +244,7 @@ fn install_runs(image: &Image<'static>, func: usize, run: TextRun, gradient: Opt
    };
    let _ = RUN_STYLE.set((original, run));
    if install_color(image, func) {
-      log::info!("mention colors: hooked @ {func:#x}, text runs @ {:#x}", run.style);
+      log::info!("mention colors: hooked @ {func:#x}, text runs @ {:#x}, fill {:x?}", run.style, run.fill);
       install_gradient(image, gradient);
    }
 }
@@ -750,6 +752,7 @@ unsafe extern "C" fn detour(
       rgb(converted.as_mut_ptr().cast(), context, 1, color & 0x00FF_FFFF);
       if converted[0] != 0 {
          std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), out, 16);
+         COLORED.set(Some(out.cast::<[u8; 16]>().read_unaligned()));
       }
    }
    result
@@ -764,6 +767,18 @@ fn convert(color: u32, context: *const u8) -> Option<[u8; 16]> {
       unsafe { std::ptr::copy_nonoverlapping(converted.as_ptr().add(1).cast::<u8>(), hsla.as_mut_ptr(), 16) };
       hsla
    })
+}
+
+fn faded(mut hsla: [u8; 16], strength: f32) -> [u8; 16] {
+   hsla[12..16].copy_from_slice(&strength.to_le_bytes());
+   hsla
+}
+
+unsafe fn fill_behind(out: *mut u8, fill: isize, color: [u8; 16]) {
+   let drawn = unsafe { out.offset(fill) };
+   if unsafe { drawn.cast::<u32>().read_unaligned() } == 1 {
+      unsafe { drawn.add(4).cast::<[u8; 16]>().write_unaligned(faded(color, ROLE_FILL)) };
+   }
 }
 
 #[repr(C)]
@@ -810,9 +825,7 @@ unsafe extern "C" fn pair_detour(out: *mut u8, cx: *const u8) -> *mut u8 {
    {
       unsafe {
          std::ptr::copy_nonoverlapping(hsla.as_ptr(), out, 16);
-         let mut tint = hsla;
-         tint[12..16].copy_from_slice(&0.2f32.to_le_bytes());
-         std::ptr::copy_nonoverlapping(tint.as_ptr(), out.add(16), 16);
+         std::ptr::copy_nonoverlapping(faded(hsla, 0.2).as_ptr(), out.add(16), 16);
       }
    }
    result
@@ -830,8 +843,14 @@ unsafe extern "C" fn run_style_detour(out: *mut u8, span: *const u8, flat: usize
       let held = |offset: isize| unsafe { span.offset(offset).cast::<usize>().read_unaligned() };
       LAST.set((span as usize, held(run.model), held(run.start)));
    }
+   COLORED.set(None);
    let result = unsafe { original(out, span, flat, theme, fallback) };
    LAST.set((0, 0, 0));
+   if let (Some(fill), Some(color)) = (run.fill, COLORED.take())
+      && !out.is_null()
+   {
+      unsafe { fill_behind(out, fill, color) };
+   }
    result
 }
 
@@ -1026,6 +1045,22 @@ mod tests {
          tint: Some(0xFFFF_0000),
          ..Look::default()
       }
+   }
+
+   #[test]
+   fn the_background_takes_the_name_color_only_where_discord_draws_one() {
+      let color = [0.5f32, 0.6, 0.7, 1.0];
+      let bytes = |parts: [f32; 4]| unsafe { std::mem::transmute::<[f32; 4], [u8; 16]>(parts) };
+      let drawn = |present: u32| {
+         let mut run = [0u32; 12];
+         run[7] = present;
+         unsafe { fill_behind(run.as_mut_ptr().cast(), 0x1C, bytes(color)) };
+         run
+      };
+      assert_eq!(drawn(0), [0; 12]);
+      let run = drawn(1);
+      assert_eq!(run[7..12], [1, 0.5f32.to_bits(), 0.6f32.to_bits(), 0.7f32.to_bits(), ROLE_FILL.to_bits()]);
+      assert_eq!(run[..7], [0; 7]);
    }
 
    #[test]

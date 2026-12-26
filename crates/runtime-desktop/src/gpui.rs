@@ -1830,11 +1830,6 @@ pub fn wrap_with_accessories(
    lines: &[Line],
    tint: Option<u32>,
 ) -> bool {
-   let muted = crate::mana_theme::color_to_hsla(
-      crate::mana_theme::velacord_palette().text_muted,
-      Some(0.85),
-   );
-
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -1870,31 +1865,7 @@ pub fn wrap_with_accessories(
       if !header.is_empty() {
          acc_box = b.push_div(acc_box, inline_row(&b, header, 12.0));
       }
-      for Line {
-         text,
-         color,
-         markup,
-         pieces,
-      } in lines
-      {
-         if !pieces.is_empty() {
-            acc_box = b.push_div(acc_box, inline_row(&b, pieces, PICTURE_LINE_PX));
-            continue;
-         }
-         if let Some(markup) = markup {
-            acc_box = b.push_div(acc_box, markup::draw(&b, markup, message, *color));
-            continue;
-         }
-         let hsla = color.map_or(muted, argb_to_hsla);
-         for subline in text.lines() {
-            if subline.is_empty() {
-               continue;
-            }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
-               acc_box = b.push_div(acc_box, line_div);
-            }
-         }
-      }
+      acc_box = push_lines(&b, acc_box, lines, message);
       outer = b.push_div(outer, acc_box);
    }
 
@@ -1911,6 +1882,49 @@ pub fn wrap_with_accessories(
 
    b.write_any(outer, sret);
    true
+}
+
+fn push_lines(b: &Builder, mut stack: RawDiv, lines: &[Line], message: u64) -> RawDiv {
+   let muted = accessory_muted();
+   for Line {
+      text,
+      color,
+      markup,
+      pieces,
+   } in lines
+   {
+      if !pieces.is_empty() {
+         stack = b.push_div(stack, inline_row(b, pieces, PICTURE_LINE_PX));
+         continue;
+      }
+      if let Some(markup) = markup {
+         stack = b.push_div(stack, markup::draw(b, markup, message, *color));
+         continue;
+      }
+      let hsla = color.map_or(muted, argb_to_hsla);
+      for subline in text.lines() {
+         if subline.is_empty() {
+            continue;
+         }
+         if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
+            stack = b.push_div(stack, line_div);
+         }
+      }
+   }
+   stack
+}
+
+#[cfg(x86_desktop)]
+pub fn lines_any(lines: &[Line], message: u64) -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   sym.str_into_any?;
+   let b = Builder::new(sym).zoomed();
+   let mut stack = push_lines(&b, b.v_stack(2.0), lines, message);
+   b.style_div(&mut stack, |s| {
+      let [_, _, bottom, _] = s.at.padding;
+      s.length(bottom, gpui_rems(0.125));
+   });
+   div_any(stack)
 }
 
 fn accessory_muted() -> [f32; 4] {

@@ -94,6 +94,7 @@ pub struct RenderedAccessory {
    pub icons:      Vec<gpui::Icon>,
    pub side:       Side,
    pub header:     bool,
+   pub above:      bool,
    pub markup:     Option<Arc<crate::markup::Prepared>>,
    pub pieces:     Vec<gpui::Piece>,
 }
@@ -119,6 +120,7 @@ impl RenderedAccessory {
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
          side,
          header: false,
+         above: false,
          markup: None,
          pieces: if rendered.pieces.iter().any(|piece| !piece.icons.is_empty()) && rendered.pieces.len() > 1 {
             rendered.pieces.iter().take(MOST_PIECES).map(Self::piece_of).collect()
@@ -140,7 +142,8 @@ impl RenderedAccessory {
          _ => {
             Self {
                header: decoration == Decoration::MessageHeader,
-               markup: (decoration == Decoration::MessageContentMarkup)
+               above: decoration == Decoration::MessageContentAbove,
+               markup: matches!(decoration, Decoration::MessageContentMarkup | Decoration::MessageContentAbove)
                   .then(|| crate::markup::prepare(&rendered.text(), message_id))
                   .flatten(),
                ..Self::from_wasm(rendered, Side::Start)
@@ -154,6 +157,19 @@ impl RenderedAccessory {
          text:  piece.text.clone(),
          color: piece.color,
          icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+      }
+   }
+
+   fn is_above(&self) -> bool {
+      self.above && !(self.text.is_empty() && self.pieces.is_empty())
+   }
+
+   fn line(self) -> gpui::Line {
+      gpui::Line {
+         text:   self.text,
+         color:  self.color,
+         markup: self.markup,
+         pieces: self.pieces,
       }
    }
 
@@ -291,7 +307,8 @@ pub fn active() -> bool {
    ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
 }
 
-const MESSAGE_PLACES: [Decoration; 4] = [
+const MESSAGE_PLACES: [Decoration; 5] = [
+   Decoration::MessageContentAbove,
    Decoration::MessageContent,
    Decoration::MessageHeader,
    Decoration::MessageContentMarkup,
@@ -765,7 +782,49 @@ unsafe extern "C" fn build_body_detour(
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, s3)) }
+   let built = unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, s3)) };
+   #[cfg(x86_desktop)]
+   let built = unsafe { with_lines_above(msg, built) };
+   built
+}
+
+#[cfg(x86_desktop)]
+unsafe fn with_lines_above(msg: *const c_void, body: *mut c_void) -> *mut c_void {
+   if !active() || msg.is_null() || body.is_null() || !crate::above::ready() {
+      return body;
+   }
+   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
+   let wanted = CACHE.read().is_ok_and(|map| {
+      map.get(message_id).is_some_and(|entry| entry.shown().iter().any(RenderedAccessory::is_above))
+   });
+   if message_id == 0 || !wanted {
+      return body;
+   }
+   unsafe { crate::above::put(body, message_id) }
+}
+
+#[cfg(x86_desktop)]
+pub fn lines_above(message_id: u64) -> Vec<gpui::Line> {
+   CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)).map_or_default(|entry| {
+      entry
+         .shown()
+         .iter()
+         .filter(|item| item.is_above())
+         .cloned()
+         .map(RenderedAccessory::line)
+         .collect()
+   })
+}
+
+#[cfg(x86_desktop)]
+fn drawn_above(message_id: u64) -> bool {
+   crate::above::placed(message_id)
+}
+
+#[cfg(not(x86_desktop))]
+const fn drawn_above(_: u64) -> bool {
+   false
 }
 
 unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
@@ -868,19 +927,14 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
+   let in_text = drawn_above(message_id);
    let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header);
    let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
    let lines = rest
       .into_iter()
       .filter(|item| !item.text.is_empty() || !item.pieces.is_empty())
-      .map(|item| {
-         gpui::Line {
-            text:   item.text,
-            color:  item.color,
-            markup: item.markup,
-            pieces: item.pieces,
-         }
-      })
+      .filter(|item| !(item.above && in_text))
+      .map(RenderedAccessory::line)
       .collect::<Vec<_>>();
    if lines.is_empty() && header.is_empty() && tint.is_none() {
       return;

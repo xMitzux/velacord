@@ -216,6 +216,7 @@ names! {
    Decoration {
       MessageContent = "message-content",
       MessageContentMarkup = "message-content-markup",
+      MessageContentAbove = "message-content-above",
       MessageHeader = "message-header",
       MessageText = "message-text",
       MemberName = "member-name",

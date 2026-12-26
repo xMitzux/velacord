@@ -1,5 +1,7 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
+#[cfg(x86_desktop)]
+mod above;
 mod accessories;
 mod arrange;
 mod picture;
@@ -175,6 +177,7 @@ mod stream_codec;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
+   cell::LazyCell,
    collections::HashMap,
    ffi::c_void,
    path::{
@@ -187,7 +190,10 @@ use std::{
       Mutex,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -588,6 +594,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("post_bar", || post_bar::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("above", || above::install(&ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -1208,30 +1216,21 @@ impl Platform for Desktop {
    }
 
    fn here(&self) -> Here {
-      #[derive(serde::Deserialize)]
-      struct Me {
-         id: String,
-      }
-
-      let Some(database) = phoenix_runtime::state()
-         .and_then(|state| store::database(&state.files_dir()).ok())
-      else {
-         return Here::default();
+      let database = LazyCell::new(|| store::database(&phoenix_runtime::state()?.files_dir()).ok());
+      let selected = || {
+         let database = database.as_deref()?;
+         place::selected(database, || {
+            let raw = store::meta(database, "selected").ok().flatten()?;
+            serde_json::from_str(&raw).ok()
+         })
       };
-      let meta = |key| store::meta(&database, key).ok().flatten();
       let (channel, guild) = place::shown(
          place::COMPOSER.last(),
          place::CHANNEL_LIST.last(),
-         meta("selected").and_then(|raw| serde_json::from_str(&raw).ok()),
-         |channel| guild_of(&database, channel),
+         selected,
+         |channel| guild_of(|| database.as_deref(), channel),
       );
-      Here {
-         channel,
-         guild,
-         me:      meta("me")
-            .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
-            .map(|me| me.id),
-      }
+      Here { channel, guild }
    }
 
    #[cfg(any(x86_desktop, arm64_desktop))]
@@ -2293,7 +2292,13 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageHeader
       | Decoration::MessageContentMarkup
-      | Decoration::MessageText => accessories::redecorate(id),
+      | Decoration::MessageContentAbove
+      | Decoration::MessageText => {
+         if let Some(message) = id {
+            context_menu::message_changed(message);
+         }
+         accessories::redecorate(id);
+      },
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       #[cfg(x86_desktop)]
       Decoration::MentionName => mention_colors::redecorate(id),
@@ -2757,20 +2762,30 @@ fn account_of(files: &std::path::Path, channel: u64) -> Option<u64> {
    owner
 }
 
-fn guild_of(database: &std::path::Path, channel: u64) -> Option<String> {
+fn guild_of<'a>(database: impl FnOnce() -> Option<&'a std::path::Path>, channel: u64) -> Option<String> {
    const MOST_KNOWN: usize = 256;
+   const LOOK_AGAIN: Duration = Duration::from_secs(5);
    static KNOWN: std::sync::Mutex<Vec<(u64, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+   static MISSING: std::sync::Mutex<Option<(u64, Instant)>> = std::sync::Mutex::new(None);
    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
    if let Some((_, guild)) = known.iter().find(|(seen, _)| *seen == channel) {
       return guild.clone();
    }
+   let mut missing = MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   if missing.is_some_and(|(seen, at)| seen == channel && at.elapsed() < LOOK_AGAIN) {
+      return None;
+   }
    let rows = store::query(
-      database,
+      database()?,
       "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
       &[format!("%:{channel:020}")],
    )
    .ok()?;
-   let key = rows.first("k").and_then(|cell| cell.text())?.to_owned();
+   let Some(key) = rows.first("k").and_then(|cell| cell.text()) else {
+      *missing = Some((channel, Instant::now()));
+      return None;
+   };
+   drop(missing);
    let guild = key
       .split(':')
       .next()

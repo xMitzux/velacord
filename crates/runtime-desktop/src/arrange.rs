@@ -116,8 +116,8 @@ const OVERFLOW_HIDDEN: u8 = 1;
 const LONGEST_PATH: usize = 400;
 const JUMP_MARK: &[u8] = b"rail_unread.rs";
 const ABSOLUTE: u8 = 1;
-const ELEMENT: u32 = 0;
-const CHILD: usize = 0x20;
+pub const ELEMENT: u32 = 0;
+pub const CHILD: usize = 0x20;
 const MOST_CHILDREN: usize = 32;
 const WORKSPACE: &[u8] = b"workspace";
 const PANEL: &[u8] = b"user-panels-host";
@@ -2136,6 +2136,10 @@ pub unsafe fn bring_forward(node: *mut u8, found: &BodyLayout, to: usize, from: 
       let held = unsafe { std::slice::from_raw_parts_mut(start.cast::<[u64; CHILD / 8]>(), count) };
       held[to..].rotate_right(count - from);
    }
+}
+
+pub unsafe fn floats(node: *mut u8, found: &BodyLayout) -> bool {
+   unsafe { styled(node, found, |style| style.read(style.at.position) == ABSOLUTE) }.unwrap_or(false)
 }
 
 pub unsafe fn slots(node: *mut u8, found: &BodyLayout) -> Option<(*mut u8, usize)> {

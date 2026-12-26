@@ -1,5 +1,7 @@
 mod extras;
+mod look;
 mod markup;
+mod versions;
 
 use std::{
    cell::{
@@ -52,6 +54,7 @@ use velacord::plugin::{
    },
    settings::{
       Kind,
+      Select,
       Spec,
       SwitchSpec,
    },
@@ -85,22 +88,73 @@ use velacord_sdk::{
    MEDIA_HIDDEN,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Choice)]
+enum Look {
+   #[choice(value = "background", label = "Color the background")]
+   Background,
+   #[choice(value = "text", label = "Color only the text")]
+   Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, velacord_sdk::Choice)]
+enum Spot {
+   #[choice(value = "below", label = "Below the message")]
+   Below,
+   #[choice(value = "above", label = "Above the message")]
+   Above,
+}
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "keepDeleted",
       title = "Keep deleted messages",
-      description = "Keep deleted messages, in red",
+      description = "Deleted messages stay in the chat and are marked as deleted",
       default = true
    )]
    keep_deleted:         bool,
    #[setting(
+      key = "deletedLook",
+      title = "Deleted message style",
+      description = "Color the whole message like before, or only its text",
+      default = Look::Background
+   )]
+   deleted_look:         Look,
+   #[setting(
+      key = "deletedColor",
+      title = "Color of deleted messages",
+      description = "A color code like #f23f43",
+      default = "#f23f43"
+   )]
+   deleted_color:        String,
+   #[setting(
+      key = "deletedTime",
+      title = "Show when it was deleted",
+      description = "A line with the time under the deleted message. Without text, like a picture, it always shows if you color only the text",
+      default = true
+   )]
+   deleted_time:         bool,
+   #[setting(
       key = "keepEdits",
-      title = "Keep edit history",
-      description = "Show earlier versions under edited messages",
+      title = "Show earlier versions in the chat",
+      description = "Right-click the message and pick Edit History to see each version on its own",
       default = true
    )]
    keep_edits:           bool,
+   #[setting(
+      key = "earlierPlace",
+      title = "Where earlier versions show",
+      description = "Below the message like before, or above it, so the newest version is at the bottom",
+      default = Spot::Below
+   )]
+   earlier_place:        Spot,
+   #[setting(
+      key = "editedColor",
+      title = "Color of earlier versions",
+      description = "A color code like #4e9bf5. Empty keeps them gray",
+      default = ""
+   )]
+   edited_color:         String,
    #[setting(
       key = "keepAttachments",
       title = "Keep removed attachments",
@@ -198,9 +252,27 @@ enum Hook {
    GuildMenu,
    Channels,
    Dms,
+   DeletedText,
+   EditHistory,
+   VersionsRoot,
+   VersionsTab,
+   VersionsCopy,
+   VersionsInChat,
+   StyleMenu,
+   LookRoot,
+   LookBackground,
+   LookText,
+   LookTime,
+   LookInChat,
+   LookBelow,
+   LookAbove,
+   LookDeletedColor,
+   LookDeletedCode,
+   LookEditedColor,
+   LookEditedCode,
+   LookReset,
 }
 
-const RED: u32 = 0xFFF23F43;
 const LIMIT: usize = 8192;
 const CHANGES_LIMIT: usize = 50;
 const RESTORE_DELAY_MS: u32 = 300;
@@ -221,6 +293,8 @@ struct Change {
    text:    String,
    removed: bool,
    at:      u64,
+   #[json(default)]
+   since:   Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -261,12 +335,15 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<velacord::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DELETED_TEXT: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
+   static SHOWN_ABOVE: Flag<bool> = const { Flag::new(false) };
 }
 
 const MARKUP: &str = "message-content-markup";
+const PRIORITY: i32 = 1;
 
 #[derive(Default)]
 struct Names {
@@ -371,12 +448,39 @@ fn excluded(
 }
 
 fn redraw_all() {
-   for decorator in [&HISTORY, &DELETED] {
+   for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(None);
          }
       });
+   }
+}
+
+fn place_history(wanted: Spot) -> Result<(), velacord::plugin::ui::UiError> {
+   let above = (wanted == Spot::Above)
+      .then(|| {
+         decorate(Hook::History.into(), Decoration::MessageContentAbove.name(), PRIORITY)
+            .inspect_err(|err| write(Level::Info, &format!("nothing can go above a message: {}", err.name())))
+            .ok()
+      })
+      .flatten();
+   SHOWN_ABOVE.set(above.is_some());
+   let history = match above {
+      Some(above) => above,
+      None => {
+         let below = if HOST_MARKUP.get() { MARKUP } else { Decoration::MessageContent.name() };
+         decorate(Hook::History.into(), below, PRIORITY)?
+      },
+   };
+   HISTORY.set(Some(history));
+   Ok(())
+}
+
+fn move_history(wanted: Spot) {
+   if let Err(err) = place_history(wanted) {
+      write(Level::Warn, &format!("could not move the earlier versions: {}", err.name()));
+      toast("Couldn't move the earlier versions");
    }
 }
 
@@ -783,11 +887,13 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let Some((history, copy)) = marked else {
       return false;
    };
-   DELETED.with_borrow(|decorator| {
-      if let Some(decorator) = decorator.as_ref() {
-         decorator.invalidate(Some(id));
-      }
-   });
+   for decorator in [&DELETED, &DELETED_TEXT] {
+      decorator.with_borrow(|decorator| {
+         if let Some(decorator) = decorator.as_ref() {
+            decorator.invalidate(Some(id));
+         }
+      });
+   }
    if history {
       HISTORY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
@@ -951,7 +1057,7 @@ fn unmark_deleted(id: u64) {
 }
 
 fn redraw(id: u64) {
-   for decorator in [&HISTORY, &DELETED] {
+   for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
@@ -1113,11 +1219,11 @@ async fn confirm_clear() -> bool {
    true
 }
 
-fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
+fn add_menu_row(tag: Hook, label: &str, icon: &str, danger: bool) -> Option<Action> {
    add_message_action(tag.into(), &MessageAction {
       row:         Choice {
          label: label.to_owned(),
-         icon: Some(Icon::Mana("Trash".to_owned())),
+         icon: Some(Icon::Mana(icon.to_owned())),
          danger,
       },
       priority:    0,
@@ -1224,8 +1330,8 @@ struct MessageLogger;
 
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Keeps deleted messages and edit history, warns you about ghost pings and lists everything on a logs page",
-   version: "0.7.0",
+   description: "Keeps deleted messages and every version of edited ones, warns you about ghost pings and lists everything on a logs page",
+   version: "0.8.0",
    author: "Velacord",
    warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,
@@ -1252,24 +1358,27 @@ impl Plugin for MessageLogger {
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
          subscribe(Hook::Channels.into(), Event::ChannelCreate.name(), all)?,
       ];
-      let (history, deleted) = match decorate(Hook::History.into(), MARKUP, 1) {
-         Ok(history) => {
+      let deleted = match decorate(Hook::Deleted.into(), MARKUP, PRIORITY) {
+         Ok(deleted) => {
             HOST_MARKUP.set(true);
-            (history, decorate(Hook::Deleted.into(), MARKUP, 1)?)
+            deleted
          },
          Err(_) => {
             HOST_MARKUP.set(false);
-            (
-               decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?,
-               decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?,
-            )
+            decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), PRIORITY)?
          },
       };
-      HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      place_history(Options::load().earlier_place)?;
+      let deleted_text = decorate(Hook::DeletedText.into(), Decoration::MessageText.name(), PRIORITY)
+         .inspect_err(|err| write(Level::Info, &format!("no text color for deleted messages: {}", err.name())))
+         .ok();
+      DELETED_TEXT.set(deleted_text);
       let menu = [
-         add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", true),
-         add_menu_row(Hook::ClearLogs, "Clear Message Logs", true),
+         add_menu_row(Hook::EditHistory, "Edit History", "Clock", false),
+         add_menu_row(Hook::StyleMenu, "Message Logger Style", "PaintPalette", false),
+         add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", "Trash", true),
+         add_menu_row(Hook::ClearLogs, "Clear Message Logs", "Trash", true),
       ];
       MENU.set(menu.into_iter().flatten().collect());
 
@@ -1366,6 +1475,10 @@ impl Plugin for MessageLogger {
                   text: old.content.clone(),
                   removed: false,
                   at,
+                  since: old
+                     .message
+                     .as_deref()
+                     .and_then(|snapshot| versions::written_at(id, snapshot)),
                });
             }
             let keep_attachments = Options::load().keep_attachments;
@@ -1398,6 +1511,7 @@ impl Plugin for MessageLogger {
                      .join(", "),
                   removed: true,
                   at,
+                  since: None,
                });
             }
             let changed = changes.len() != known;
@@ -1529,7 +1643,11 @@ impl Plugin for MessageLogger {
             if !options.keep_edits || entry.changes.is_empty() {
                return None;
             }
-            let color = entry.deleted_at.is_some().then_some(RED);
+            let color = if entry.deleted_at.is_some() {
+               Some(look::deleted_color(&options))
+            } else {
+               look::edited_color(&options)
+            };
             if HOST_MARKUP.get() {
                return Some(Rendered {
                   pieces: vec![Piece {
@@ -1560,8 +1678,28 @@ impl Plugin for MessageLogger {
                tint:   None,
             })
          },
+         Hook::DeletedText => {
+            entry.deleted_at?;
+            (look::look(&options) == Look::Text).then(|| {
+               Rendered {
+                  pieces: Vec::new(),
+                  tint:   Some(look::deleted_color(&options)),
+               }
+            })
+         },
          Hook::Deleted => {
             let at = entry.deleted_at?;
+            let color = look::deleted_color(&options);
+            let style = look::look(&options);
+            let tint = (style == Look::Background).then_some(color);
+            if !look::shows_time(options.deleted_time, style, !entry.content.trim().is_empty()) {
+               return tint.map(|tint| {
+                  Rendered {
+                     pieces: Vec::new(),
+                     tint:   Some(tint),
+                  }
+               });
+            }
             Some(Rendered {
                pieces: vec![Piece {
                   text:  if HOST_MARKUP.get() {
@@ -1569,10 +1707,10 @@ impl Plugin for MessageLogger {
                   } else {
                      format!("Deleted · {}", clock(at))
                   },
-                  color: Some(RED),
+                  color: Some(color),
                   icons: Vec::new(),
                }],
-               tint:   Some(RED),
+               tint,
             })
          },
          _ => None,
@@ -1747,19 +1885,17 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::EarlierPlace => move_history(Options::load().earlier_place),
          OptionsKey::IgnoreSelf
          | OptionsKey::IgnoreBots
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
-         | OptionsKey::IgnoreGuilds => {
-            for decorator in [&HISTORY, &DELETED] {
-               decorator.with_borrow(|decorator| {
-                  if let Some(decorator) = decorator.as_ref() {
-                     decorator.invalidate(None);
-                  }
-               });
-            }
-         },
+         | OptionsKey::IgnoreGuilds
+         | OptionsKey::KeepEdits
+         | OptionsKey::DeletedLook
+         | OptionsKey::DeletedColor
+         | OptionsKey::DeletedTime
+         | OptionsKey::EditedColor => redraw_all(),
          _ => {},
       }
    }
@@ -1770,6 +1906,8 @@ impl Plugin for MessageLogger {
          toast("Saved history cleared");
       } else if key == "openLogs" {
          extras::open_logs().await;
+      } else if key == "openStyle" {
+         look::open();
       }
    }
 
@@ -1778,7 +1916,24 @@ impl Plugin for MessageLogger {
       event: exports::velacord::plugin::ui_handler::Event,
       _place: velacord::plugin::types::Place,
    ) {
-      extras::ui_event(tag, event).await;
+      match tag {
+         Hook::VersionsRoot | Hook::VersionsTab | Hook::VersionsCopy | Hook::VersionsInChat => {
+            versions::ui_event(tag, event);
+         },
+         Hook::LookRoot
+         | Hook::LookBackground
+         | Hook::LookText
+         | Hook::LookTime
+         | Hook::LookInChat
+         | Hook::LookBelow
+         | Hook::LookAbove
+         | Hook::LookDeletedColor
+         | Hook::LookDeletedCode
+         | Hook::LookEditedColor
+         | Hook::LookEditedCode
+         | Hook::LookReset => look::ui_event(tag, event),
+         _ => extras::ui_event(tag, event).await,
+      }
    }
 
    async fn command(
@@ -1812,8 +1967,9 @@ impl Plugin for MessageLogger {
          return false;
       };
       let shown: fn(&Entry) -> bool = match tag {
+         Hook::EditHistory => |entry| !entry.changes.is_empty(),
          Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
-         Hook::ClearLogs => has_history,
+         Hook::ClearLogs | Hook::StyleMenu => has_history,
          _ => return false,
       };
       ensure_account();
@@ -1828,6 +1984,12 @@ impl Plugin for MessageLogger {
 
    async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
       match tag {
+         Hook::EditHistory => {
+            if let Some(id) = message.id() {
+               versions::open(id).await;
+            }
+         },
+         Hook::StyleMenu => look::open(),
          Hook::RemoveDeleted => {
             if let Some(id) = message.id() {
                remove(id);
@@ -2045,9 +2207,47 @@ async fn resolve_names(id: u64) {
 fn define_settings() {
    velacord::plugin::settings::define(&[
       Spec {
+         key:         "openStyle".to_owned(),
+         title:       "Style and preview".to_owned(),
+         description: Some(
+            "Change how deleted and edited messages look and see it right away. You can also \
+             right-click such a message and pick Message Logger Style"
+               .to_owned(),
+         ),
+         kind:        Kind::Button(None),
+      },
+      Spec {
          key:         "keepDeleted".to_owned(),
          title:       "Keep deleted messages".to_owned(),
-         description: Some("Keep deleted messages, in red".to_owned()),
+         description: Some("Deleted messages stay in the chat and are marked as deleted".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "deletedLook".to_owned(),
+         title:       "Deleted message style".to_owned(),
+         description: Some("Color the whole message like before, or only its text".to_owned()),
+         kind:        Kind::Select(Select {
+            options: Look::choices(),
+            default: Look::Background.as_str().to_owned(),
+         }),
+      },
+      Spec {
+         key:         "deletedColor".to_owned(),
+         title:       "Color of deleted messages".to_owned(),
+         description: Some("A color code like #f23f43".to_owned()),
+         kind:        Kind::Text(look::RED_CODE.to_owned()),
+      },
+      Spec {
+         key:         "deletedTime".to_owned(),
+         title:       "Show when it was deleted".to_owned(),
+         description: Some(
+            "A line with the time under the deleted message. Without text, like a picture, it always \
+             shows if you color only the text"
+               .to_owned(),
+         ),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,
@@ -2055,12 +2255,31 @@ fn define_settings() {
       },
       Spec {
          key:         "keepEdits".to_owned(),
-         title:       "Keep edit history".to_owned(),
-         description: Some("Show earlier versions under edited messages".to_owned()),
+         title:       "Show earlier versions in the chat".to_owned(),
+         description: Some(
+            "Right-click the message and pick Edit History to see each version on its own".to_owned(),
+         ),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
             holds:   None,
          }),
+      },
+      Spec {
+         key:         "earlierPlace".to_owned(),
+         title:       "Where earlier versions show".to_owned(),
+         description: Some(
+            "Below the message like before, or above it, so the newest version is at the bottom".to_owned(),
+         ),
+         kind:        Kind::Select(Select {
+            options: Spot::choices(),
+            default: Spot::Below.as_str().to_owned(),
+         }),
+      },
+      Spec {
+         key:         "editedColor".to_owned(),
+         title:       "Color of earlier versions".to_owned(),
+         description: Some("A color code like #4e9bf5. Empty keeps them gray".to_owned()),
+         kind:        Kind::Text(String::new()),
       },
       Spec {
          key:         "keepAttachments".to_owned(),

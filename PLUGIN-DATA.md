@@ -143,7 +143,7 @@ Velacord itself does not send your messages, your token or your files anywhere. 
 | Session Notifier | Asks Discord for your signed-in devices every 20 minutes by default and right away when Discord reports a new session, only for the account you have open. Saves their session IDs and the device kinds, without places, on this PC |
 | Shared By | Opens the link you click in your browser |
 | Shared Songs | Opens the link you click in your browser |
-| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
+| Show Hidden Channels | Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. When you click a locked voice channel, it opens that channel's page instead of joining. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there |
 | Silence Users | Saves the IDs of the people you silence with a right click on this PC. Nothing is sent anywhere |
 | Split Large Messages | Sends a long message as several messages in a row by itself |
 | Status History | Saves your friends' custom statuses on this PC |

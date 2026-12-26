@@ -82,6 +82,8 @@ pub mod message;
 #[cfg(desktop_locators)]
 pub mod message_fade;
 #[cfg(desktop_locators)]
+pub mod own_drawing;
+#[cfg(desktop_locators)]
 pub mod post_bar;
 #[cfg(desktop_locators)]
 pub mod modal;
@@ -1365,6 +1367,20 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             post_bar::post_fill(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "own drawing",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            let drawn = post_bar::post_fill(ix)?.drawn;
+            let child_node = header::message_header(ix)?.child_node;
+            own_drawing::own_drawing(ix, drawn, child_node).map(|found| format!("{found:x?}"))
          }
       },
    },

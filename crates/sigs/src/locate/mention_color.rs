@@ -317,6 +317,7 @@ pub struct TextRun {
    pub style: usize,
    pub model: isize,
    pub start: isize,
+   pub fill:  Option<isize>,
 }
 
 pub fn mention_color(ix: &Index<'_>) -> Found<MentionColor> {
@@ -486,11 +487,56 @@ fn text_run(ix: &Index<'_>, trees: &Funcs<'_>, color: usize) -> Found<TextRun> {
             && let Some((model, start)) = run_slots(ix, tree.start, tree.end, call)
          {
             crate::locate::entry_hookable(ix, style)?;
-            found.push(TextRun { style, model, start });
+            let fill = ix.function(style).and_then(|func| run_fill(ix, &func));
+            found.push(TextRun {
+               style,
+               model,
+               start,
+               fill,
+            });
          }
       }
    }
    only(found, "mention text run")
+}
+
+const OPTIONAL_COLOR: i64 = 0x14;
+const FILL_INSNS: usize = 4;
+
+fn run_fill(ix: &Index<'_>, func: &Func<'_>) -> Option<isize> {
+   let insns = decoded(ix, func.start, func.end)?;
+   let present = |at: usize| {
+      let insn = &insns[at];
+      let place = (insn.mnemonic() == Mnemonic::Mov && insn.memory_size().size() == 4)
+         .then(|| slot(insn, 0))
+         .flatten()?;
+      let one = if insn.op_kind(1) == OpKind::Register {
+         let from = insn.op1_register().full_register();
+         let set = insns[..at].iter().rev().find(|insn| writes(insn, from))?;
+         set.mnemonic() == Mnemonic::Mov && set.op_kind(1) == OpKind::Immediate32 && set.immediate32() == 1
+      } else {
+         insn.op_kind(1) == OpKind::Immediate32 && insn.immediate32() == 1
+      };
+      one.then_some(place)
+   };
+   let mut found = Vec::new();
+   for at in 0..insns.len() {
+      let Some((base, color)) = present(at) else {
+         continue;
+      };
+      found.extend(
+         (at + 1..insns.len().min(at + 1 + FILL_INSNS))
+            .filter_map(present)
+            .filter(|&(other, fill)| other == base && fill == color + OPTIONAL_COLOR)
+            .map(|(_, fill)| fill as isize),
+      );
+   }
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [fill] if (0..0x100).contains(&fill) => Some(fill),
+      _ => None,
+   }
 }
 
 fn slot(insn: &Instruction, operand: u32) -> Option<(Register, i64)> {

@@ -9,6 +9,7 @@ use std::{
 use exports::velacord::plugin::{
    discord_write_handler::RequestVerdict,
    rewrite_handler::Verdict,
+   voice_join_handler::Verdict as JoinVerdict,
 };
 use velacord::plugin::{
    discord::{
@@ -49,6 +50,7 @@ use velacord::plugin::{
       Level,
       write,
    },
+   navigation::open_message,
    rewrite::{
       enqueue,
       intercept,
@@ -71,10 +73,14 @@ use velacord::plugin::{
       GlyphArt,
       MenuAction,
       MenuTarget,
+      Mounted,
       Piece,
       Rendered,
       add_menu_action,
+      current_place,
       decorate,
+      hook_voice_join_requests,
+      place_moved,
       toast,
    },
 };
@@ -94,10 +100,12 @@ const ORIGINAL_PREFIX: &str = "original:";
 const FINE_PREFIX: &str = "fine:";
 const HIDDEN_NAME: &str = "___hidden___";
 const NO_ACCESS: &str = "No access";
+const CANT_JOIN: &str = "This voice channel is locked, you can't join it";
 const LOCKED_TOPIC: &str = "Locked. Discord hides the name and messages of this channel from you.";
 const LISTED: usize = 20;
 const UPDATE_PAUSE_MS: u32 = 300;
 const LOOK_PAUSE_MS: u32 = 100;
+const PLACE_WAIT_MS: u32 = 600_000;
 const SETTLE_PAUSES_MS: [u32; 2] = [3_000, 9_000];
 const JUST_STOPPED: &str = "stopped";
 const MOST_FADED: usize = 20_000;
@@ -172,6 +180,9 @@ enum Hook {
    TurnOn,
    TurnOff,
    Back,
+   Join,
+   Page,
+   Watch,
 }
 
 #[derive(Default, Clone)]
@@ -195,6 +206,8 @@ struct State {
    eye:    Option<Decorator>,
    closed: BTreeSet<u64>,
    menus:  Vec<Action>,
+   joins:  Option<Mounted>,
+   page:   Option<u64>,
 }
 
 thread_local! {
@@ -449,11 +462,11 @@ fn can_view(guild: u64, me: u64, overwrites: &[Value]) -> Option<bool> {
       if info.owner? == me {
          return Some(true);
       }
-      sees(info, guild, me, info.mine.get(&me)?, overwrites)
+      may(info, guild, me, info.mine.get(&me)?, overwrites, VIEW_CHANNEL)
    })
 }
 
-fn sees(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value]) -> Option<bool> {
+fn may(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value], needed: u64) -> Option<bool> {
    let everyone = *info.roles.get(&guild)?;
    let mut permissions = everyone;
    for role in mine {
@@ -485,7 +498,7 @@ fn sees(info: &GuildInfo, guild: u64, me: u64, mine: &[u64], overwrites: &[Value
    if let Some((_, _, allow, deny)) = parsed.iter().find(|(id, kind, ..)| *id == me && *kind == MEMBER_OVERWRITE) {
       permissions = (permissions & !deny) | allow;
    }
-   Some(permissions & VIEW_CHANNEL != 0)
+   Some(permissions & needed == needed)
 }
 
 fn opened_overwrites(overwrites: &[Value], me: u64, kind: u64) -> String {
@@ -548,7 +561,7 @@ fn same_but_newer(known: &Value, next: &Value) -> bool {
       let mut fields = channel
          .entries()
          .into_iter()
-         .filter(|(key, _)| key != "last_message_id" && key != "last_pin_timestamp")
+         .filter(|(key, _)| !["last_message_id", "last_pin_timestamp", "version"].contains(&key.as_str()))
          .map(|(key, value)| (key, value.to_text()))
          .collect::<Vec<_>>();
       fields.sort();
@@ -638,6 +651,10 @@ fn opened_for(channel: &Value, me: u64) -> bool {
          && overwrite.get("type").and_then(|kind| kind.unsigned()) == Some(MEMBER_OVERWRITE)
          && id_of(overwrite.get("allow")).unwrap_or(0) & VIEW_CHANNEL != 0
    })
+}
+
+fn needed_for(kind: u64) -> u64 {
+   if VOICE_TYPES.contains(&kind) { VIEW_CHANNEL | CONNECT } else { VIEW_CHANNEL }
 }
 
 fn may_connect(channel: &Value, me: u64) -> bool {
@@ -921,18 +938,18 @@ fn listed(mentions: &[String]) -> String {
    text
 }
 
-fn roles_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value]) -> Vec<String> {
+fn roles_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value], needed: u64) -> Vec<String> {
    let mut roles = info
       .roles
       .keys()
       .copied()
-      .filter(|role| *role != guild && sees(info, guild, 0, &[*role], overwrites) == Some(true))
+      .filter(|role| *role != guild && may(info, guild, 0, &[*role], overwrites, needed) == Some(true))
       .collect::<Vec<_>>();
    roles.sort_by_key(|role| (std::cmp::Reverse(info.positions.get(role).copied().unwrap_or(0)), *role));
    roles.iter().map(|role| format!("<@&{role}>")).collect()
 }
 
-async fn members_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value]) -> Vec<String> {
+async fn members_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value], needed: u64) -> Vec<String> {
    let rows = sql(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.roles') FROM members WHERE k LIKE ?".to_owned(),
       vec![format!("{guild:020}:%")],
@@ -955,7 +972,7 @@ async fn members_with_access(info: &GuildInfo, guild: u64, overwrites: &[Value])
          continue;
       };
       let roles = list(Value::parse(roles)).iter().filter_map(|role| role.unsigned()).collect::<Vec<_>>();
-      if sees(info, guild, user, &roles, overwrites) == Some(true) {
+      if may(info, guild, user, &roles, overwrites, needed) == Some(true) {
          members.push(format!("<@{user}>"));
       }
    }
@@ -967,9 +984,17 @@ fn field(name: &str, value: &str) -> String {
 }
 
 fn lock_embed(original: &Value, info: &GuildInfo, guild: u64, members: &[String]) -> String {
-   let description = "Discord hides the name and messages of this channel from you, so there is nothing to read here. \
-                      Velacord sent nothing to Discord.";
-   let roles = roles_with_access(info, guild, &list(original.get("permission_overwrites")));
+   let kind = kind_of(original);
+   let (title, description) = if VOICE_TYPES.contains(&kind) {
+      ("🔒 Locked voice channel", "You can't join this voice channel or read its chat. Velacord sent nothing to Discord.")
+   } else {
+      (
+         "🔒 Locked channel",
+         "Discord hides the name and messages of this channel from you, so there is nothing to read here. \
+          Velacord sent nothing to Discord.",
+      )
+   };
+   let roles = roles_with_access(info, guild, &list(original.get("permission_overwrites")), needed_for(kind));
    let mut people = info.owner.map(|owner| format!("<@{owner}> (owner)")).into_iter().collect::<Vec<_>>();
    people.extend_from_slice(members);
    let mut fields = Vec::new();
@@ -987,7 +1012,7 @@ fn lock_embed(original: &Value, info: &GuildInfo, guild: u64, members: &[String]
    };
    format!(
       "{{\"type\":\"rich\",\"title\":{},\"description\":{},\"color\":9133302,\"fields\":[{}],\"footer\":{{\"text\":{}}}}}",
-      quoted("🔒 Locked channel"),
+      quoted(title),
       quoted(description),
       fields.join(","),
       quoted(note),
@@ -1032,7 +1057,8 @@ async fn add_members(channel: u64) {
    let Some((original, info, guild)) = lock_parts(channel) else {
       return;
    };
-   let members = members_with_access(&info, guild, &list(original.get("permission_overwrites"))).await;
+   let overwrites = list(original.get("permission_overwrites"));
+   let members = members_with_access(&info, guild, &overwrites, needed_for(kind_of(&original))).await;
    if members.is_empty() {
       return;
    }
@@ -1040,6 +1066,37 @@ async fn add_members(channel: u64) {
    let message = lock_message(channel, guild, &lock_embed(&original, &info, guild, &members));
    if let Err(err) = enqueue(Event::MessageUpdate.name(), &message) {
       write(Level::Warn, &format!("show-hidden-channels: could not list the members: {}", err.name()));
+   }
+}
+
+fn show_page(channel: u64) -> bool {
+   STATE.with_borrow_mut(|state| state.page = Some(channel));
+   open_message(guild_of(MenuTarget::Channel, channel), channel, channel)
+      .inspect_err(|err| {
+         write(Level::Info, &format!("show-hidden-channels: page of a locked voice channel not opened: {}", err.name()));
+      })
+      .is_ok()
+}
+
+fn is_locked_voice(channel: u64) -> bool {
+   STATE.with_borrow(|state| state.shown.contains_key(&channel))
+      && current_user()
+         .and_then(|me| original_of(me, channel))
+         .is_some_and(|original| VOICE_TYPES.contains(&kind_of(&original)))
+}
+
+async fn watch_place() {
+   while !STATE.with_borrow(|state| state.leaving) {
+      let here = current_place().channel;
+      if STATE.with_borrow(|state| state.page) != here {
+         match here.filter(|&channel| is_locked_voice(channel)) {
+            Some(channel) => {
+               show_page(channel);
+            },
+            None => STATE.with_borrow_mut(|state| state.page = None),
+         }
+      }
+      place_moved(PLACE_WAIT_MS).await;
    }
 }
 
@@ -1082,11 +1139,11 @@ struct ShowHiddenChannels;
 #[velacord_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite, discord_write],
+   grants: [rewrite, discord_write, navigation],
    min_velacord: "2026.12.25.1905",
    description: "Shows the channels a server hides from you, marked with a lock, a crossed-out eye or in gray. Open one to see which roles and members can always get in",
-   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.2.0",
+   warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. When you click a locked voice channel, it opens that channel's page instead of joining. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
+   version: "1.3.0",
    author: "Velacord",
    enabled: false,
 )]
@@ -1122,9 +1179,15 @@ impl Plugin for ShowHiddenChannels {
             suffix: None,
          }),
       })];
+      let joins = hook_voice_join_requests(Hook::Join.into())
+         .inspect_err(|err| {
+            write(Level::Info, &format!("show-hidden-channels: only Discord refuses locked voice channels here: {}", err.name()));
+         })
+         .ok();
       STATE.with_borrow_mut(|state| {
          state.hooks = hooks;
          state.guards = guards;
+         state.joins = joins;
       });
       drop_shared_originals();
       load_closed();
@@ -1135,6 +1198,7 @@ impl Plugin for ShowHiddenChannels {
          let opened = open_cached(&options, None).await;
          write(Level::Info, &format!("show-hidden-channels: opened {opened} hidden channels"));
       }
+      defer(Hook::Watch.into(), 0);
       if storage::get(JUST_STOPPED).is_some() {
          storage::delete(JUST_STOPPED);
          defer(Hook::Settle.into(), 0);
@@ -1145,6 +1209,16 @@ impl Plugin for ShowHiddenChannels {
    async fn deferred(tag: Hook, id: u64) {
       if tag == Hook::Access {
          add_members(id).await;
+         return;
+      }
+      if tag == Hook::Page {
+         if !show_page(id) {
+            toast(CANT_JOIN);
+         }
+         return;
+      }
+      if tag == Hook::Watch {
+         watch_place().await;
          return;
       }
       if tag == Hook::Look {
@@ -1194,7 +1268,7 @@ impl Plugin for ShowHiddenChannels {
          let paging = request
             .query
             .iter()
-            .any(|(key, _)| matches!(key.as_str(), "before" | "after" | "around"));
+            .any(|(key, _)| matches!(key.as_str(), "before" | "after"));
          match rest.as_str() {
             "messages" if !paging => {
                defer(Hook::Access.into(), channel);
@@ -1206,6 +1280,14 @@ impl Plugin for ShowHiddenChannels {
          }
       }
       RequestVerdict::Drop
+   }
+
+   fn voice_join_requested(_tag: Hook, channel: u64) -> JoinVerdict {
+      if STATE.with_borrow(|state| state.shown.contains_key(&channel)) {
+         defer(Hook::Page.into(), channel);
+         return JoinVerdict::Drop;
+      }
+      JoinVerdict::Keep
    }
 
    fn render(tag: Hook, id: u64) -> Option<Rendered> {
@@ -1293,7 +1375,10 @@ impl Plugin for ShowHiddenChannels {
          | Hook::Menu
          | Hook::TurnOn
          | Hook::TurnOff
-         | Hook::Back => {},
+         | Hook::Back
+         | Hook::Join
+         | Hook::Page
+         | Hook::Watch => {},
       }
    }
 

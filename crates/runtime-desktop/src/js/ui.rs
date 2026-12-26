@@ -191,6 +191,7 @@ fn parse_rendered(
          icons: Vec::new(),
          side: Side::Start,
          header: false,
+         above: false,
          markup: None,
          pieces: Vec::new(),
       });
@@ -232,6 +233,7 @@ fn parse_rendered(
          icons,
          side: Side::Start,
          header: false,
+         above: false,
          markup,
          pieces: Vec::new(),
       });

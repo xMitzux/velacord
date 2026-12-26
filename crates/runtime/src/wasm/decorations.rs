@@ -31,7 +31,7 @@ struct Registration {
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-static COUNTS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
+static COUNTS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -48,6 +48,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::MentionName => 10,
       Decoration::ReactionFaces => 11,
       Decoration::AuthorRole => 12,
+      Decoration::MessageContentAbove => 13,
    }
 }
 
@@ -56,6 +57,7 @@ pub fn named(name: &str) -> Option<Decoration> {
    Some(match name {
       "message-content" => Decoration::MessageContent,
       "message-content-markup" => Decoration::MessageContentMarkup,
+      "message-content-above" => Decoration::MessageContentAbove,
       "message-header" => Decoration::MessageHeader,
       "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,

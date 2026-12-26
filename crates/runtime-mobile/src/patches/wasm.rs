@@ -135,7 +135,9 @@ fn take_down(owned: Owned) {
 
 const fn decorated(decoration: Decoration) -> Option<Target> {
    match decoration {
-      Decoration::MessageContent | Decoration::MessageContentMarkup => Some(Target::Content),
+      Decoration::MessageContent | Decoration::MessageContentMarkup | Decoration::MessageContentAbove => {
+         Some(Target::Content)
+      },
       Decoration::MessageHeader => Some(Target::Timestamp),
       Decoration::MemberName => Some(Target::Member),
       Decoration::AuthorName | Decoration::AuthorRole => Some(Target::Author),
@@ -153,7 +155,7 @@ pub fn decorator_added(decorator: &WasmDecorator) {
    let Some(target) = decorated(decorator.decoration) else {
       return;
    };
-   if decorator.decoration == Decoration::MessageContentMarkup {
+   if matches!(decorator.decoration, Decoration::MessageContentMarkup | Decoration::MessageContentAbove) {
       markup().insert(decorator.id);
    }
    stand_in(Owned::Decorator(decorator.id), Contribution {

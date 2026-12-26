@@ -1,13 +1,23 @@
 use std::{
    cell::RefCell,
    collections::HashSet,
-   sync::atomic::{
-      AtomicU64,
-      Ordering,
+   fs,
+   path::{
+      Path,
+      PathBuf,
+   },
+   sync::{
+      Mutex,
+      PoisonError,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
    },
    time::{
       Duration,
       Instant,
+      SystemTime,
    },
 };
 
@@ -91,13 +101,57 @@ pub struct Selected {
    pub favorites:  bool,
 }
 
+type Stamp = [Option<(SystemTime, u64)>; 2];
+
+struct Saved {
+   database: PathBuf,
+   stamp:    Stamp,
+   selected: Option<Selected>,
+}
+
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+fn stamp(database: &Path) -> Stamp {
+   let mut log = database.as_os_str().to_owned();
+   log.push("-wal");
+   [database, Path::new(&log)].map(|file| {
+      let found = fs::metadata(file).ok()?;
+      Some((found.modified().ok()?, found.len()))
+   })
+}
+
+pub fn selected(database: &Path, read: impl FnOnce() -> Option<Selected>) -> Option<Selected> {
+   let stamp = stamp(database);
+   let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(saved) = saved.as_ref()
+      && saved.database == database
+      && saved.stamp == stamp
+   {
+      return saved.selected.clone();
+   }
+   let selected = read();
+   *saved = Some(Saved {
+      database: database.to_owned(),
+      stamp,
+      selected: selected.clone(),
+   });
+   selected
+}
+
 pub fn shown(
    composer: Option<(u64, u64)>,
    list: Option<(u64, u64)>,
-   selected: Option<Selected>,
+   selected: impl FnOnce() -> Option<Selected>,
    guild_of: impl Fn(u64) -> Option<String>,
 ) -> (Option<String>, Option<String>) {
-   let selected = selected.unwrap_or_default();
+   if let Some((channel, drawn)) = composer {
+      let guild = guild_of(channel);
+      let listed = list.filter(|&(_, at)| at > drawn).and_then(|(channel, _)| guild_of(channel));
+      if listed.is_none() || listed == guild {
+         return (Some(channel.to_string()), guild);
+      }
+   }
+   let selected = selected().unwrap_or_default();
    let saved = selected.channel_id.as_deref().and_then(|channel| channel.parse().ok());
    let open = composer.or_else(|| saved.map(|channel| (channel, 0)));
    let guild = open.and_then(|(channel, _)| guild_of(channel));
@@ -154,38 +208,67 @@ mod tests {
    #[test]
    fn a_page_without_a_message_box_belongs_to_the_listed_server() {
       let stale = selected(Some("1"), "10", false);
-      assert_eq!(shown(Some((10, 1)), Some((20, 2)), stale, guild_of), place(None, Some("2")));
+      assert_eq!(shown(Some((10, 1)), Some((20, 2)), || stale, guild_of), place(None, Some("2")));
       let voice = selected(Some("2"), "25", false);
-      assert_eq!(shown(Some((10, 1)), Some((20, 2)), voice, guild_of), place(Some("25"), Some("2")));
+      assert_eq!(shown(Some((10, 1)), Some((20, 2)), || voice, guild_of), place(Some("25"), Some("2")));
       let from_dm = selected(None, "99", false);
-      assert_eq!(shown(Some((99, 1)), Some((20, 2)), from_dm, guild_of), place(None, Some("2")));
+      assert_eq!(shown(Some((99, 1)), Some((20, 2)), || from_dm, guild_of), place(None, Some("2")));
    }
 
    #[test]
    fn the_message_box_wins_when_it_was_drawn_last() {
       let dm = selected(None, "99", false);
-      assert_eq!(shown(Some((99, 5)), Some((20, 2)), dm, guild_of), place(Some("99"), None));
+      assert_eq!(shown(Some((99, 5)), Some((20, 2)), || dm, guild_of), place(Some("99"), None));
    }
 
    #[test]
    fn the_open_chat_stays_while_its_own_server_is_listed() {
       let open = selected(Some("1"), "10", false);
-      assert_eq!(shown(Some((12, 1)), Some((15, 2)), open, guild_of), place(Some("12"), Some("1")));
+      assert_eq!(shown(Some((12, 1)), Some((15, 2)), || open, guild_of), place(Some("12"), Some("1")));
+   }
+
+   #[test]
+   fn an_open_chat_needs_no_look_into_the_store() {
+      let never = || -> Option<Selected> { panic!("the store was read") };
+      assert_eq!(shown(Some((12, 1)), Some((15, 2)), never, guild_of), place(Some("12"), Some("1")));
+      assert_eq!(shown(Some((12, 3)), Some((20, 2)), never, guild_of), place(Some("12"), Some("1")));
+      assert_eq!(shown(Some((99, 1)), None, never, guild_of), place(Some("99"), None));
+      assert_eq!(shown(Some((99, 1)), Some((98, 2)), never, guild_of), place(Some("99"), None));
+   }
+
+   #[test]
+   fn the_saved_channel_is_read_again_only_after_a_change() {
+      let dir = std::env::temp_dir().join(format!("velacord-place-{}", std::process::id()));
+      fs::create_dir_all(&dir).expect("a folder");
+      let database = dir.join("cache.sqlite");
+      let log = dir.join("cache.sqlite-wal");
+      fs::write(&database, "a").expect("a file");
+      let first = || selected(Some("1"), "10", false);
+      let second = || selected(Some("2"), "20", false);
+      assert_eq!(super::selected(&database, first), first());
+      assert_eq!(super::selected(&database, second), first());
+      fs::write(&log, "change").expect("a file");
+      assert_eq!(super::selected(&database, second), second());
+      assert_eq!(super::selected(&database, first), second());
+      fs::write(&log, "change and more").expect("a file");
+      assert_eq!(super::selected(&database, || None), None);
+      assert_eq!(super::selected(&dir.join("other.sqlite"), first), first());
+      fs::remove_dir_all(&dir).expect("a clean end");
    }
 
    #[test]
    fn favorites_list_channels_of_many_servers() {
       let open = selected(Some("1"), "10", true);
-      assert_eq!(shown(Some((10, 1)), Some((20, 2)), open, guild_of), place(Some("10"), Some("1")));
+      assert_eq!(shown(Some((10, 1)), Some((20, 2)), || open, guild_of), place(Some("10"), Some("1")));
    }
 
    #[test]
    fn before_anything_is_drawn_the_saved_channel_counts() {
       let saved = selected(Some("2"), "21", false);
-      assert_eq!(shown(None, None, saved, guild_of), place(Some("21"), Some("2")));
-      assert_eq!(shown(None, None, None, guild_of), place(None, None));
+      assert_eq!(shown(None, None, || saved, guild_of), place(Some("21"), Some("2")));
+      assert_eq!(shown(None, None, || None, guild_of), place(None, None));
       let stale = selected(Some("2"), "21", false);
-      assert_eq!(shown(None, Some((10, 1)), stale, guild_of), place(None, Some("1")));
-      assert_eq!(shown(None, Some((10, 1)), None, guild_of), place(None, Some("1")));
+      assert_eq!(shown(None, Some((10, 1)), || stale, guild_of), place(None, Some("1")));
+      assert_eq!(shown(None, Some((10, 1)), || None, guild_of), place(None, Some("1")));
    }
 }
