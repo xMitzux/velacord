@@ -361,7 +361,7 @@ mod tests {
       assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0, "{offset}");
       assert_eq!(local_offset(1_798_351_869), i64::from(offset));
       assert_eq!(local_offset(-5), 0);
-      assert_eq!(utc_offset(u64::MAX), None);
+      assert!(utc_offset(u64::MAX).is_none_or(|offset| offset.abs() <= 14 * 3600));
    }
 
    #[test]

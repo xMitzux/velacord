@@ -25,6 +25,7 @@ use windows_sys::Win32::{
       WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
       WINHTTP_FLAG_SECURE,
       WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+      WINHTTP_QUERY_CONTENT_LENGTH,
       WINHTTP_QUERY_FLAG_NUMBER,
       WINHTTP_QUERY_STATUS_CODE,
       WinHttpCloseHandle,
@@ -62,21 +63,35 @@ const WAITING: usize = 4;
 const TEXT_AT_MOST: usize = 4 << 20;
 const FILE_AT_MOST: usize = 64 << 20;
 
-type Part = Result<Option<Vec<u8>>>;
+type Part = Result<Arrived>;
+
+enum Arrived {
+   Size(Option<u64>),
+   Bytes(Vec<u8>),
+   End,
+}
 
 pub fn text(url: &str, limit: Duration) -> Result<String> {
    let mut whole = Vec::new();
-   get(url, limit, TEXT_AT_MOST, |part| {
+   get(url, limit, TEXT_AT_MOST, |part, _| {
       whole.extend_from_slice(part);
       Ok(())
    })?;
    String::from_utf8(whole).map_err(|_| format!("{url}: the answer is not text").into())
 }
 
-pub fn download(url: &str, to: &Path, limit: Duration) -> Result<()> {
+pub fn download(
+   url: &str,
+   to: &Path,
+   limit: Duration,
+   seen: &mut dyn FnMut(u64, Option<u64>) -> Result<()>,
+) -> Result<()> {
+   let mut got = 0;
    let writing = || format!("writing {}", to.display());
    let mut file = BufWriter::new(File::create(to).explain(writing)?);
-   get(url, limit, FILE_AT_MOST, |part| {
+   get(url, limit, FILE_AT_MOST, |part, whole| {
+      got += part.len() as u64;
+      seen(got, whole)?;
       file.write_all(part).explain(writing)
    })?;
    file.flush().explain(writing)
@@ -86,7 +101,7 @@ fn get(
    url: &str,
    limit: Duration,
    at_most: usize,
-   mut take: impl FnMut(&[u8]) -> Result<()>,
+   mut take: impl FnMut(&[u8], Option<u64>) -> Result<()>,
 ) -> Result<()> {
    let until = Instant::now() + limit;
    let address = Address::read(url)?;
@@ -94,11 +109,12 @@ fn get(
    thread::Builder::new()
       .name("velacord-http".to_owned())
       .spawn(move || {
-         let last = address.fetch(limit, &parts).map(|()| None);
+         let last = address.fetch(limit, &parts).map(|()| Arrived::End);
          let _ = parts.send(last);
       })?;
 
    let mut size = 0;
+   let mut whole = None;
    loop {
       let left = until.saturating_duration_since(Instant::now());
       let part = match arriving.recv_timeout(left) {
@@ -106,14 +122,19 @@ fn get(
          Err(RecvTimeoutError::Disconnected) => return Err(format!("{url}: it broke off").into()),
          _ => return Err(format!("{url} took over {} s", limit.as_secs_f32()).into()),
       };
-      let Some(part) = part else {
-         return Ok(());
+      let part = match part {
+         Arrived::Size(size) => {
+            whole = size;
+            continue;
+         },
+         Arrived::Bytes(part) => part,
+         Arrived::End => return Ok(()),
       };
       size += part.len();
       if size > at_most {
          return Err(format!("{url} is larger than {at_most} bytes").into());
       }
-      take(&part)?;
+      take(&part, whole)?;
    }
 }
 
@@ -208,9 +229,13 @@ impl Address {
          WinHttpReceiveResponse(request.0, ptr::null_mut())
       })?;
 
-      let status = request.status()?;
+      let status = request.number(WINHTTP_QUERY_STATUS_CODE)?;
       if !(200..300).contains(&status) {
          return Err(format!("HTTP {status}").into());
+      }
+      let size = request.number(WINHTTP_QUERY_CONTENT_LENGTH).ok();
+      if parts.send(Ok(Arrived::Size(size.map(u64::from)))).is_err() {
+         return Ok(());
       }
       loop {
          let mut part = vec![0; AT_ONCE];
@@ -224,7 +249,7 @@ impl Address {
             )
          })?;
          part.truncate(read as usize);
-         if part.is_empty() || parts.send(Ok(Some(part))).is_err() {
+         if part.is_empty() || parts.send(Ok(Arrived::Bytes(part))).is_err() {
             return Ok(());
          }
       }
@@ -238,20 +263,20 @@ impl Handle {
       done(step, i32::from(!handle.is_null())).map(|()| Self(handle))
    }
 
-   fn status(&self) -> Result<u32> {
-      let mut status = 0_u32;
-      let mut size = size_of_val(&status) as u32;
+   fn number(&self, header: u32) -> Result<u32> {
+      let mut number = 0_u32;
+      let mut size = size_of_val(&number) as u32;
       done("WinHttpQueryHeaders", unsafe {
          WinHttpQueryHeaders(
             self.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            header | WINHTTP_QUERY_FLAG_NUMBER,
             ptr::null(),
-            (&raw mut status).cast(),
+            (&raw mut number).cast(),
             &raw mut size,
             ptr::null_mut(),
          )
       })?;
-      Ok(status)
+      Ok(number)
    }
 }
 
@@ -394,8 +419,19 @@ pub mod tests {
          ("/bytes", vec![0xFF, 0xFE]),
       ]);
       let to = std::env::temp_dir().join(format!("velacord-http-{}", std::process::id()));
-      download(&format!("{site}/long"), &to, limit).unwrap();
+      let whole = Some(long.len() as u64);
+      let mut steps = Vec::new();
+      let mut seen = |got, of| {
+         steps.push((got, of));
+         Ok(())
+      };
+      download(&format!("{site}/long"), &to, limit, &mut seen).unwrap();
       assert_eq!(std::fs::read(&to).unwrap(), long);
+      assert!(steps.is_sorted() && steps.iter().all(|&(_, of)| of == whole));
+      assert_eq!(steps.last(), Some(&(long.len() as u64, whole)));
+      let stop = &mut |_, _| Err("closed".into());
+      let stopped = download(&format!("{site}/long"), &to, limit, stop).unwrap_err();
+      assert_eq!(stopped.to_string(), "closed");
       std::fs::remove_file(&to).unwrap();
 
       assert_eq!(text(&format!("{site}/text"), limit).unwrap(), "Grüße");
@@ -406,8 +442,8 @@ pub mod tests {
       let nobody = text("http://127.0.0.1:1/x", limit).unwrap_err();
       assert!(nobody.to_string().contains("(os error 12029)"), "{nobody}");
       let url = format!("{site}/long");
-      assert!(get(&url, limit, long.len(), |_| Ok(())).is_ok());
-      assert!(get(&url, limit, long.len() - 1, |_| Ok(())).is_err());
+      assert!(get(&url, limit, long.len(), |_, _| Ok(())).is_ok());
+      assert!(get(&url, limit, long.len() - 1, |_, _| Ok(())).is_err());
    }
 
    #[test]

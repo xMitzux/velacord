@@ -15,6 +15,7 @@
 #[cfg(windows)] mod registry;
 #[cfg(all(test, windows))] mod scratch;
 #[cfg(windows)] mod settings;
+#[cfg(windows)] mod setup;
 #[cfg(windows)] mod shortcuts;
 #[cfg(windows)] mod signing;
 #[cfg(windows)] mod staged;

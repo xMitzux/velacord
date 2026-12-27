@@ -25,6 +25,10 @@ impl Trouble {
       }
       format!("{}\n\nDetails: {}", self.headline, self.details.join(": "))
    }
+
+   pub fn cause(&self) -> &str {
+      self.details.last().unwrap_or(&self.headline)
+   }
 }
 
 impl fmt::Display for Trouble {
@@ -92,5 +96,7 @@ mod tests {
          "Velacord couldn't download its files.: fetching version.json: HTTP 404"
       );
       assert_eq!(Trouble::from("one line").for_people(), "one line");
+      assert_eq!(trouble.cause(), "HTTP 404");
+      assert_eq!(Trouble::from("one line").cause(), "one line");
    }
 }

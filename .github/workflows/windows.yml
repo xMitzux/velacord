@@ -1,0 +1,62 @@
+name: Windows loader
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Loader version, the same one the other builds carry
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: x86_64
+    runs-on: windows-latest
+    env:
+      VELACORD_VERSION: ${{ inputs.version }}
+      LLVM_MINGW_TAG: "20261202"
+      LLVM_MINGW_SHA256: 89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the version
+        run: |
+          case "$VELACORD_VERSION" in
+            *[!A-Za-z0-9.-]* | "" | *-pre.*)
+              echo "version must look like 2026.12.13.1200-abcdef012, got '$VELACORD_VERSION'" >&2
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      - name: Get llvm-mingw
+        run: |
+          name="llvm-mingw-$LLVM_MINGW_TAG-ucrt-x86_64"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o mingw.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$name.zip"
+          echo "$LLVM_MINGW_SHA256 *mingw.zip" | sha256sum -c -
+          7z x -y -bso0 mingw.zip
+          echo "LLVM_MINGW=$RUNNER_TEMP\\$name" >> "$GITHUB_ENV"
+
+      - name: Get Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: Build
+        run: sh scripts/build-windows.sh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velacord-windows
+          path: |
+            out/velacord-windows-x86_64.exe
+            out/phoenix-windows-x86_64.dll
+          if-no-files-found: error

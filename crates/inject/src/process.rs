@@ -425,7 +425,10 @@ mod tests {
          .iter()
          .find(|process| process.pid == child.id())
          .unwrap();
-      assert!(ours.has_loaded("kernel32.dll".as_ref()));
+      while !ours.has_loaded("kernel32.dll".as_ref()) {
+         assert!(started.elapsed() < Duration::from_secs(10));
+         std::thread::sleep(Duration::from_millis(20));
+      }
       assert!(!ours.has_loaded("phoenix.dll".as_ref()));
       assert!(running(&system.join("missing").join("PING.EXE")).is_empty());
       assert!(!bring_to_front(&[child.id()]));

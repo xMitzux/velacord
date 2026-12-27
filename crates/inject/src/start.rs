@@ -38,6 +38,7 @@ use crate::{
       Process,
    },
    settings::Settings,
+   setup,
    staged,
    trouble::{
       Explain as _,
@@ -75,6 +76,13 @@ pub fn run() -> Result<()> {
    };
 
    let installing = order.loader.is_none() && !process::is_this_program(&home.launcher())?;
+   if installing
+      && !updated_itself
+      && order == Order::default()
+      && let Some(ended) = setup::run(&local, &home, asked.discord.as_deref(), asked.channel)
+   {
+      return ended;
+   }
    let Some(app) = pick(&local, &home, asked.discord, installing) else {
       return Ok(());
    };

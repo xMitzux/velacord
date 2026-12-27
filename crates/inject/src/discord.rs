@@ -126,9 +126,8 @@ pub fn version(app: &Path) -> Option<Vec<u32>> {
    version_info::of(&client(app)?)
 }
 
-pub fn title(app: &Path) -> String {
-   let kind = app
-      .ancestors()
+pub fn kind(app: &Path) -> &'static str {
+   app.ancestors()
       .filter_map(|folder| folder.file_name()?.to_str())
       .find_map(|folder| {
          match folder {
@@ -138,12 +137,15 @@ pub fn title(app: &Path) -> String {
             _ => None,
          }
       })
-      .unwrap_or("Discord");
+      .unwrap_or("Discord")
+}
+
+pub fn title(app: &Path) -> String {
    let version = version(app).map_or_else(
       || "of an unknown version".to_owned(),
       |version| version_info::display(&version),
    );
-   format!("{kind} {version}")
+   format!("{} {version}", kind(app))
 }
 
 #[cfg(test)]

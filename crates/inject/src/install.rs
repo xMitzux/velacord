@@ -56,6 +56,14 @@ pub enum Ready {
    NewLauncherStarted,
 }
 
+pub enum Stage {
+   Loading { got: u64, whole: Option<u64> },
+   Checking,
+   Placing,
+}
+
+pub type Seen<'a> = &'a mut dyn FnMut(Stage) -> Result<()>;
+
 pub struct Install<'a> {
    pub home:           &'a Home,
    pub app:            &'a Path,
@@ -66,18 +74,40 @@ pub struct Install<'a> {
 
 impl Install<'_> {
    pub fn run(&self) -> Result<Ready> {
+      let channel = self.channel_now()?;
+      self.settle_launcher()?;
+      self.bring(channel, &mut |_| Ok(()))
+   }
+
+   pub fn first_time(&self, seen: Seen<'_>) -> Result<()> {
+      let channel = self.channel_now()?;
+      fs::create_dir_all(self.home.folder()).explain(|| self.no_place())?;
+      self.bring(channel, seen)?;
+      seen(Stage::Placing)?;
+      self.settle_launcher()
+   }
+
+   fn channel_now(&self) -> Result<Channel> {
       if let Some(channel) = self.channel {
          self.settings.switch_to(channel)?;
       }
-      let channel = self.channel.unwrap_or_else(|| self.settings.channel());
-      self.settle_launcher()?;
+      Ok(self.channel.unwrap_or_else(|| self.settings.channel()))
+   }
 
+   fn no_place(&self) -> String {
+      format!(
+         "Velacord couldn't install itself into {}.",
+         self.home.folder().display()
+      )
+   }
+
+   fn bring(&self, channel: Channel, seen: Seen<'_>) -> Result<Ready> {
       let loader = self.home.loader();
       let switching = Channel::that_built(&self.home.version()) != channel;
       if loader.is_file() && !switching && !self.settings.updates() {
          return Ok(Ready::Loader(loader));
       }
-      match self.update(channel, switching) {
+      match self.update(channel, switching, seen) {
          Err(trouble) if !loader.is_file() => Err(trouble.under(NO_FILES)),
          Ok(Ready::NewLauncherStarted) => Ok(Ready::NewLauncherStarted),
          _ => Ok(Ready::Loader(loader)),
@@ -90,12 +120,7 @@ impl Install<'_> {
       clear(&with_ending(&launcher, "old"));
       let copied = !is_this_program(&launcher)?;
       if copied {
-         fs::copy(env::current_exe()?, &launcher).explain(|| {
-            format!(
-               "Velacord couldn't install itself into {}.",
-               self.home.folder().display()
-            )
-         })?;
+         fs::copy(env::current_exe()?, &launcher).explain(|| self.no_place())?;
       }
       let picked = self
          .home
@@ -114,7 +139,7 @@ impl Install<'_> {
       Ok(())
    }
 
-   fn update(&self, channel: Channel, switching: bool) -> Result<Ready> {
+   fn update(&self, channel: Channel, switching: bool, seen: Seen<'_>) -> Result<Ready> {
       let loader = self.home.loader();
       let have_loader = loader.is_file();
       let root = site()?;
@@ -144,7 +169,7 @@ impl Install<'_> {
       }
       let build = staged::version_to_start(&self.home.waiting_discord(), self.app);
       let wanted = list.loader_for(build.as_deref(), &root, &site)?;
-      fetch_loader(self.home, &wanted)?;
+      fetch_loader(self.home, &wanted, seen)?;
       Ok(Ready::Loader(loader))
    }
 }
@@ -200,7 +225,8 @@ fn update_itself(site: &str, launcher: &Path, seal: Seal<'_>) -> Result<bool> {
       format!("{site}/plugins")
    };
    let fresh = Fresh::next_to(launcher);
-   http::download(&format!("{folder}/{LAUNCHER}"), &fresh.0, FILE_TIME)?;
+   let address = format!("{folder}/{LAUNCHER}");
+   http::download(&address, &fresh.0, FILE_TIME, &mut |_, _| Ok(()))?;
    if !seal.is_program(&fs::read(&fresh.0)?) {
       return Err("the downloaded velacord.exe is not the one version.json lists".into());
    }
@@ -212,7 +238,7 @@ fn update_itself(site: &str, launcher: &Path, seal: Seal<'_>) -> Result<bool> {
    Ok(true)
 }
 
-fn fetch_loader(home: &Home, wanted: &Loader<'_>) -> Result<()> {
+fn fetch_loader(home: &Home, wanted: &Loader<'_>, seen: Seen<'_>) -> Result<()> {
    let loader = home.loader();
    let have_loader = loader.is_file();
    if have_loader && home.version() == wanted.version {
@@ -220,8 +246,11 @@ fn fetch_loader(home: &Home, wanted: &Loader<'_>) -> Result<()> {
    }
    let fresh = Fresh::next_to(&loader);
    again(if have_loader { 1 } else { 3 }, || {
-      http::download(&wanted.url, &fresh.0, FILE_TIME)
+      http::download(&wanted.url, &fresh.0, FILE_TIME, &mut |got, whole| {
+         seen(Stage::Loading { got, whole })
+      })
    })?;
+   seen(Stage::Checking)?;
    if !fs::read(&fresh.0).is_ok_and(|bytes| wanted.seal.is_loader(&bytes)) {
       return Err("the downloaded phoenix.dll doesn't match the one version.json lists".into());
    }
@@ -363,11 +392,12 @@ mod tests {
       let sha = sha_of(real);
       let site = serve(vec![("/real", real.to_vec()), ("/fake", fake.to_vec())]);
       let fetch = |file: &str, bytes: &[u8]| {
-         fetch_loader(&home, &Loader {
+         let wanted = Loader {
             url:     format!("{site}/{file}"),
             version: "2",
             seal:    seal(bytes, &sha),
-         })
+         };
+         fetch_loader(&home, &wanted, &mut |_| Ok(()))
       };
       for (file, bytes) in [("fake", fake), ("fake", real), ("missing", real)] {
          assert!(fetch(file, bytes).is_err(), "{file}");

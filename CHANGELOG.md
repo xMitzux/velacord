@@ -2,6 +2,16 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, new Windows installer
+
+December 27, 2026. Only the Windows launcher changed. Velacord itself and the plugins are the same as in Update 39.
+
+- **A window for the first install:** it shows which Discord Velacord goes into and what changes in Windows. Nothing is installed until you press Install. If you have more than one Discord, you pick one there.
+- **Download progress:** you see the percentage and the megabytes while Velacord downloads.
+- **Discord is still open?** The window asks before it restarts Discord, because that ends a call.
+- **If the download stops,** the window tells you why, and you can try again.
+- **You already have Velacord?** Then you won't see this window. The launcher updates itself, and your settings and plugins stay as they are.
+
 ## Beta, Update 39
 
 This update is mostly work on the inside. Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, tell us in #bug-reports.
