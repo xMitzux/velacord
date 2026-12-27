@@ -12,28 +12,32 @@ use velacord::plugin::{
       add_menu_action,
       add_message_action,
       copy,
+      toast,
    },
 };
 
+const COPY_LINK: u32 = 1;
+const PROFILES: &str = "https://discord.com/users/";
+
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
-fn copy_url(user: u64) {
-   copy(&format!("https://discord.com/users/{user}"));
+fn copy_link(user: u64) {
+   copy(&format!("{PROFILES}{user}"));
 }
 
 struct CopyUserUrls;
 
 #[velacord_sdk::plugin(
    grants: [],
-   description: "Adds a menu row that copies the link to someone's profile",
+   description: "Copies the link to someone's Discord profile when you right-click them",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for CopyUserUrls {
    async fn init() -> Result<(), String> {
-      let row = MenuAction {
+      let entry = MenuAction {
          row:         Choice {
             label:  "Copy User URL".to_owned(),
             icon:   Some(Icon::Mana("Link".to_owned())),
@@ -43,22 +47,22 @@ impl Plugin for CopyUserUrls {
          conditional: false,
          children:    Vec::new(),
       };
-      let action = match add_menu_action(0, MenuTarget::User, &row) {
-         Err(UiError::NotOnThisPlatform) => add_message_action(0, &row),
-         placed => placed,
-      }
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      let row = match add_menu_action(COPY_LINK, MenuTarget::User, &entry) {
+         Err(UiError::NotOnThisPlatform) => add_message_action(COPY_LINK, &entry)?,
+         placed => placed?,
+      };
+      ROW.set(Some(row));
       Ok(())
    }
 
    async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      copy_url(id);
+      copy_link(id);
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      if let Some(author) = message.author().and_then(|author| author.id()) {
-         copy_url(author);
+      match message.author().and_then(|author| author.id()) {
+         Some(author) => copy_link(author),
+         None => toast("Couldn't tell who sent this message"),
       }
    }
 }

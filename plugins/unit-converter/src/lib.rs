@@ -286,8 +286,7 @@ struct UnitConverter;
 )]
 impl Plugin for UnitConverter {
    async fn init() -> Result<(), String> {
-      let decorator =
-         decorate(0, Decoration::MessageContent.name(), 0).map_err(|err| err.name().to_owned())?;
+      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Convert units".to_owned(),
@@ -297,8 +296,7 @@ impl Plugin for UnitConverter {
          priority:    0,
          conditional: true,
          children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+      })?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
          state.action = Some(action);

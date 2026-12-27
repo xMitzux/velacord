@@ -255,14 +255,25 @@ fn names(quests: &[&Quest]) -> String {
    }
 }
 
+fn counted(count: usize, one: &str, many: &str) -> Option<String> {
+   match count {
+      0 => None,
+      1 => Some(one.to_owned()),
+      _ => Some(format!("{count} {many}")),
+   }
+}
+
+fn headline(fresh: usize, done: usize) -> Option<String> {
+   if fresh > 0 && done > 0 {
+      return Some(format!("Quests: {fresh} new, {done} to claim"));
+   }
+   counted(fresh, "New quest", "new quests")
+      .or_else(|| counted(done, "Quest ready to claim", "quests ready to claim"))
+}
+
 fn announce(new: &[&Quest], ready: &[&Quest]) {
-   let title = match (new.len(), ready.len()) {
-      (0, 0) => return,
-      (1, 0) => "New quest".to_owned(),
-      (count, 0) => format!("{count} new quests"),
-      (0, 1) => "Quest ready to claim".to_owned(),
-      (0, count) => format!("{count} quests ready to claim"),
-      (fresh, done) => format!("{fresh} new, {done} ready to claim"),
+   let Some(title) = headline(new.len(), ready.len()) else {
+      return;
    };
    let all = new.iter().chain(ready).copied().collect::<Vec<_>>();
    notify(&title, Some(&names(&all)), false);
@@ -789,6 +800,7 @@ mod tests {
       LOOKS,
       by_itself,
       due,
+      headline,
       quest_link,
       wait_ms,
    };
@@ -802,6 +814,17 @@ mod tests {
       for id in ["", "12/../shop", "12?x=1", "abc", "123456789012345678901"] {
          assert_eq!(quest_link(id), None);
       }
+   }
+
+   #[test]
+   fn the_headline_says_what_happened() {
+      let title = |fresh, done| headline(fresh, done).unwrap_or_default();
+      assert_eq!(headline(0, 0), None);
+      assert_eq!(title(1, 0), "New quest");
+      assert_eq!(title(3, 0), "3 new quests");
+      assert_eq!(title(0, 1), "Quest ready to claim");
+      assert_eq!(title(0, 2), "2 quests ready to claim");
+      assert_eq!(title(1, 2), "Quests: 1 new, 2 to claim");
    }
 
    #[test]

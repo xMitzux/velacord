@@ -152,18 +152,19 @@ fn inspect(bytes: &[u8]) -> Result<Audio, &'static str> {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(letter))),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 async fn discord(method: WriteMethod, path: String, body: String) -> Result<String, String> {

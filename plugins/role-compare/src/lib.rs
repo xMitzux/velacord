@@ -97,13 +97,12 @@ thread_local! {
    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+fn parsed(cell: &Cell) -> Option<Value> {
+   match cell {
+      Cell::Text(text) => Value::parse(text),
+      Cell::Blob(bytes) => Value::parse(std::str::from_utf8(bytes).ok()?),
       _ => None,
    }
-   .filter(|text| !text.is_empty())
 }
 
 async fn cached_roles(guild: u64) -> Result<Vec<Role>, String> {
@@ -112,12 +111,7 @@ async fn cached_roles(guild: u64) -> Result<Vec<Role>, String> {
       vec![format!("{guild:020}")],
    )
    .await?;
-   let Some(value) = rows
-      .rows
-      .first()
-      .and_then(|row| cell_text(row.first()))
-      .and_then(|text| Value::parse(&text))
-   else {
+   let Some(value) = rows.rows.first().and_then(|row| parsed(row.first()?)) else {
       return Ok(Vec::new());
    };
    let items = match value.kind() {

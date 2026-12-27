@@ -67,16 +67,15 @@ thread_local! {
 }
 
 fn encode(text: &str) -> String {
-   text
-      .bytes()
-      .map(|byte| {
-         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':') {
-            char::from(byte).to_string()
-         } else {
-            format!("%{byte:02X}")
-         }
-      })
-      .collect()
+   let mut path = String::new();
+   for letter in text.chars() {
+      if letter.is_ascii_alphanumeric() || "-_.~:".contains(letter) {
+         path.push(letter);
+      } else {
+         path.extend(letter.to_string().bytes().map(|byte| format!("%{byte:02X}")));
+      }
+   }
+   path
 }
 
 fn reactions_in(json: &Value) -> Vec<Reaction> {

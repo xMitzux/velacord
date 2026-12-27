@@ -1,13 +1,13 @@
 #[derive(velacord_sdk::Settings)]
-#[expect(dead_code, reason = "the host reads these switches itself")]
 struct Options {
    #[setting(
       key = "messageFade",
       title = "Message fade",
-      description = "Show new and deleted messages immediately instead of fading them in and out",
+      description = "Messages appear and disappear at once, without fading",
       default = true,
       tweak = NoAnimationMessageFade
    )]
+   #[expect(dead_code, reason = "the switch itself holds the change")]
    message_fade: bool,
 }
 
@@ -17,7 +17,7 @@ struct NoAnimations;
    platform: ["windows-x86_64", "linux-x86_64", "macos-x86_64"],
    settings: Options,
    grants: [],
-   description: "Shows new and deleted messages at once instead of fading them in and out, without the rest of Reduced Motion",
+   description: "Takes the fade away from new and deleted messages and leaves Discord's other animations alone",
    version: "0.1.1",
    author: "Velacord",
    enabled: false,

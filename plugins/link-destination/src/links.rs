@@ -41,6 +41,25 @@ pub fn host_of(url: &str) -> String {
    host.trim_end_matches('.').to_lowercase()
 }
 
+pub fn resolve(base: &str, location: &str) -> String {
+   let location = location.trim();
+   let scheme = location.split_once("://").map(|(scheme, _)| scheme);
+   if scheme.is_some_and(|scheme| !scheme.contains(['/', '?', '#'])) {
+      return location.to_owned();
+   }
+   let base = base.split(['?', '#']).next().unwrap_or(base);
+   let host = base.find("://").map_or(0, |at| at + 3);
+   let path = base[host..].find('/').map_or(base.len(), |at| host + at);
+   if location.starts_with("//") {
+      format!("{}{location}", &base[..host.saturating_sub(2)])
+   } else if location.starts_with('/') {
+      format!("{}{location}", &base[..path])
+   } else {
+      let folder = base[path..].rfind('/').map_or(path, |at| path + at);
+      format!("{}/{location}", &base[..folder])
+   }
+}
+
 pub fn links_in(text: &str) -> Vec<Link> {
    let lower = text.to_ascii_lowercase();
    let mut found = Vec::new();
@@ -184,6 +203,26 @@ mod tests {
       assert_eq!(found[0].url, "https://Example.com/a_(b)");
       assert_eq!(found[0].host, "example.com");
       assert_eq!(found[1].host, "x.y");
+   }
+
+   #[test]
+   fn follows_every_kind_of_redirect() {
+      let base = "https://a.example/one/two?back=/x/y#top";
+      for (location, target) in [
+         (" http://b.example/z ", "http://b.example/z"),
+         ("//b.example/z", "https://b.example/z"),
+         ("/z?q=1", "https://a.example/z?q=1"),
+         ("/z?next=https://b.example", "https://a.example/z?next=https://b.example"),
+         ("z?next=https://b.example", "https://a.example/one/z?next=https://b.example"),
+         ("z", "https://a.example/one/z"),
+         ("", "https://a.example/one/"),
+      ] {
+         assert_eq!(resolve(base, location), target);
+      }
+      for bare in ["https://a.example", "https://a.example?q=/x", "https://a.example/"] {
+         assert_eq!(resolve(bare, "z"), "https://a.example/z");
+         assert_eq!(resolve(bare, "/z"), "https://a.example/z");
+      }
    }
 
    #[test]

@@ -459,17 +459,15 @@ impl Plugin for FollowUser {
             if let Some(updated) = json.get("updated_voice_states") {
                collect(&updated, guild, &mut found);
             }
-            let removed = json
-               .get("removed_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default();
-            found.extend(removed.iter().filter_map(|user| user.unsigned()).map(|user| {
-               Placed {
-                  user,
-                  guild,
-                  channel: None,
-               }
-            }));
+            if let Some(gone) = json.get("removed_voice_states") {
+               found.extend(gone.items().iter().filter_map(|user| {
+                  Some(Placed {
+                     user: user.unsigned()?,
+                     guild,
+                     channel: None,
+                  })
+               }));
+            }
             for placed in &found {
                learn(placed);
             }

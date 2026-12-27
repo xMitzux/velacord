@@ -3,6 +3,7 @@ use std::{
    collections::HashMap,
 };
 
+use exports::velacord::plugin::ui_handler::Event as UiEvent;
 use velacord::plugin::{
    discord::get,
    gateway::{
@@ -11,17 +12,18 @@ use velacord::plugin::{
       Subscription,
       subscribe,
    },
-   json::{
-      Kind,
-      Value,
-   },
+   json::Value,
    log::{
       Level,
       write,
    },
-   types::Icon,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
+      Align,
       Choice,
       Component,
       Image,
@@ -29,6 +31,11 @@ use velacord::plugin::{
       MenuTarget,
       Mounted,
       Node,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      UiError,
       add_menu_action,
       open_page,
       toast,
@@ -36,122 +43,139 @@ use velacord::plugin::{
 };
 use velacord_sdk::Event;
 
+const WIDTH: u32 = 960;
+const HEIGHT: u32 = 540;
+const MISSING: u16 = 404;
+
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
-   Voice,
-   Supplemental,
-   Guild,
-   Passive,
-   CallCreate,
-   Menu,
+   Row,
    Page,
+   One,
+   Many,
+   Server,
+   ServerGone,
+   Call,
+   CallGone,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Stream {
-   guild:   Option<u64>,
+   server:  Option<u64>,
    channel: u64,
 }
 
 impl Stream {
-   fn key(self, user: u64) -> String {
-      match self.guild {
-         Some(guild) => format!("guild:{guild}:{}:{user}", self.channel),
-         None => format!("call:{}:{user}", self.channel),
-      }
+   fn preview_path(self, user: u64) -> String {
+      let channel = self.channel;
+      self.server.map_or_else(
+         || format!("/streams/call:{channel}:{user}/preview"),
+         |server| format!("/streams/guild:{server}:{channel}:{user}/preview"),
+      )
    }
 }
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   action:  Option<Action>,
    streams: HashMap<u64, Stream>,
+   hooks:   Vec<Subscription>,
+   row:     Option<Action>,
    page:    Option<Mounted>,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
 impl State {
-   fn read(&mut self, json: &Value, guild: Option<u64>) {
-      match json.kind() {
-         Kind::Array => {
-            for item in json.items() {
-               self.read(&item, guild);
-            }
-         },
-         Kind::Object => {
-            let guild = id(json, "guild_id").or_else(|| id(json, "id")).or(guild);
-            if let Some(user) = id(json, "user_id") {
-               self.track(user, json, guild);
-            }
-            if let Some(states) = json.get("voice_states") {
-               self.read(&states, guild);
-            }
-            if let Some(guilds) = json.get("guilds") {
-               self.read(&guilds, None);
-            }
-         },
-         _ => {},
-      }
-   }
-
-   fn track(&mut self, user: u64, state: &Value, guild: Option<u64>) {
-      let streaming = state.get("self_stream").and_then(|flag| flag.boolean()) == Some(true);
-      match id(state, "channel_id") {
-         Some(channel) if streaming => {
-            self.streams.insert(user, Stream { guild, channel });
+   fn read(&mut self, voice: &Value, server: Option<u64>, channel: Option<u64>) {
+      let Some(user) = number(voice, "user_id") else {
+         return;
+      };
+      let live = voice
+         .get("self_stream")
+         .and_then(|live| live.boolean())
+         .unwrap_or(false);
+      let server = number(voice, "guild_id").or(server);
+      match number(voice, "channel_id").or(channel) {
+         Some(channel) if live => {
+            self.streams.insert(user, Stream { server, channel });
          },
          _ => {
             self.streams.remove(&user);
          },
       }
    }
+
+   fn read_list(&mut self, event: &Value, key: &str, server: Option<u64>, channel: Option<u64>) {
+      for voice in event.get(key).map(|list| list.items()).unwrap_or_default() {
+         self.read(&voice, server, channel);
+      }
+   }
+
+   fn read_server(&mut self, server: &Value) {
+      let Some(id) = number(server, "id") else {
+         return;
+      };
+      if server.get("voice_states").is_none() {
+         return;
+      }
+      self.streams.retain(|_, stream| stream.server != Some(id));
+      self.read_list(server, "voice_states", Some(id), None);
+   }
 }
 
-fn id(json: &Value, key: &str) -> Option<u64> {
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+}
+
+fn number(json: &Value, key: &str) -> Option<u64> {
    json.get(key)?.unsigned()
 }
 
-async fn show(user: u64) {
-   let Some(stream) = STATE.with_borrow(|state| state.streams.get(&user).copied()) else {
-      return;
-   };
-   let response = match get(format!("/streams/{}/preview", stream.key(user))).await {
-      Ok(response) => response,
-      Err(err) => {
-         write(Level::Warn, &format!("stream preview: {}", err.name()));
-         toast("Couldn't load the stream preview. Try again in a moment");
-         return;
-      },
-   };
-   if response.status == 404 {
-      toast("This stream has no preview yet");
-      return;
+fn only_unreachable(gone: &Value) -> bool {
+   gone
+      .get("unavailable")
+      .and_then(|unavailable| unavailable.boolean())
+      .unwrap_or(false)
+}
+
+async fn picture_of(user: u64, stream: Stream) -> Result<String, &'static str> {
+   let answer = get(stream.preview_path(user)).await.map_err(|err| {
+      write(Level::Warn, &format!("the preview didn't load: {}", err.name()));
+      "The preview didn't load. Check your connection and try again"
+   })?;
+   if answer.status == MISSING {
+      return Err("This stream has no preview yet");
    }
-   let url = (response.status == 200)
-      .then(|| Value::parse(&response.body))
-      .flatten()
-      .and_then(|body| body.get("url")?.text());
-   let Some(url) = url else {
-      write(Level::Warn, &format!("stream preview: status {}", response.status));
-      toast("Discord didn't share a preview for this stream");
-      return;
-   };
-   let image = Component::Image(Image {
-      url,
-      width: 960,
-      height: 540,
-   });
-   let page = Node::create(Hook::Page.into(), &image)
-      .ok()
-      .and_then(|root| open_page("Stream Preview", &root).ok());
-   match page {
-      Some(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
-      None => write(Level::Warn, "the stream preview page did not open"),
+   if answer.status != 200 {
+      write(
+         Level::Warn,
+         &format!("the preview didn't load, status {}", answer.status),
+      );
+      return Err("Discord didn't give out this preview");
    }
+   Value::parse(&answer.body)
+      .and_then(|answer| answer.get("url")?.text())
+      .filter(|url| !url.is_empty())
+      .ok_or("This stream has no preview yet")
+}
+
+fn show(picture: String) -> Result<Mounted, UiError> {
+   let root = Node::create(Hook::Page.into(), &Component::Column(Stack {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  false,
+   }))?;
+   let image = Node::create(Hook::Page.into(), &Component::Image(Image {
+      url:    picture,
+      width:  WIDTH,
+      height: HEIGHT,
+   }))?;
+   let note = Node::create(Hook::Page.into(), &Component::Text(Text {
+      value: "This is a still picture. Open it again to get a newer one.".to_owned(),
+      style: TextStyle::Muted,
+      color: None,
+   }))?;
+   root.insert(&image, None);
+   root.insert(&note, None);
+   open_page("Stream Preview", &root)
 }
 
 struct BiggerStreamPreview;
@@ -159,86 +183,119 @@ struct BiggerStreamPreview;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [gateway, discord_read],
-   description: "Opens the preview of someone's stream full size from the menu on them (Desktop)",
+   description: "Adds a row to the menu of people who are streaming that shows the stream's preview picture in full size (Desktop)",
    version: "1.0.1",
    author: "Velacord",
    tags: Hook,
 )]
 impl Plugin for BiggerStreamPreview {
    async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = vec![subscribe(
-         Hook::Voice.into(),
-         Event::VoiceStateUpdate.name(),
-         all,
-      )?];
-      for (hook, event) in [
-         (Hook::Supplemental, Event::ReadySupplemental.name()),
-         (Hook::Guild, Event::GuildCreate.name()),
-         (Hook::Passive, Event::PassiveUpdateV2.name()),
-         (Hook::CallCreate, Event::CallCreate.name()),
-      ] {
-         match subscribe(hook.into(), event, all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => write(Level::Warn, &format!("{event} is not tracked: {err:?}")),
-         }
-      }
-      let row = MenuAction {
+      let row = add_menu_action(Hook::Row.into(), MenuTarget::User, &MenuAction {
          row:         Choice {
             label:  "View Stream Preview".to_owned(),
-            icon:   Some(Icon::Mana("ScreenArrow".to_owned())),
+            icon:   Some(Icon::Mana("ScreenStream".to_owned())),
             danger: false,
          },
          priority:    0,
          conditional: true,
          children:    Vec::new(),
-      };
-      let action = add_menu_action(Hook::Menu.into(), MenuTarget::User, &row)
-         .map_err(|err| format!("no menu row on people: {}", err.name()))?;
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.action = Some(action);
-      });
+      })?;
+      STATE.with_borrow_mut(|state| state.row = Some(row));
+      for (tag, event) in [
+         (Hook::Many, Event::ReadySupplemental),
+         (Hook::Many, Event::VoiceStateUpdateBatch),
+         (Hook::Many, Event::PassiveUpdateV2),
+         (Hook::One, Event::VoiceStateUpdate),
+         (Hook::Server, Event::GuildCreate),
+         (Hook::ServerGone, Event::GuildDelete),
+         (Hook::Call, Event::CallCreate),
+         (Hook::CallGone, Event::CallDelete),
+      ] {
+         let everywhere = Filter {
+            channel: None,
+            guild:   None,
+            author:  None,
+         };
+         match subscribe(tag.into(), event.name(), everywhere) {
+            Ok(hook) => STATE.with_borrow_mut(|state| state.hooks.push(hook)),
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("{} can't be read, some streams may be missed: {}", event.name(), err.name()),
+               );
+            },
+         }
+      }
       Ok(())
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+      let event = payload.json();
       STATE.with_borrow_mut(|state| {
          match tag {
-            Hook::Supplemental => {
-               state.streams.clear();
-               state.read(&json, None);
-            },
-            Hook::Passive => {
-               let Some(guild) = id(&json, "guild_id") else {
-                  return;
-               };
-               if let Some(updated) = json.get("updated_voice_states") {
-                  state.read(&updated, Some(guild));
+            Hook::One => state.read(&event, None, None),
+            Hook::Many => {
+               for server in event.get("guilds").map(|list| list.items()).unwrap_or_default() {
+                  state.read_server(&server);
                }
-               let removed = json
+               let server = number(&event, "guild_id");
+               state.read_list(&event, "voice_states", server, None);
+               state.read_list(&event, "updated_voice_states", server, None);
+               let gone = event
                   .get("removed_voice_states")
                   .map(|list| list.items())
                   .unwrap_or_default();
-               for user in removed.iter().filter_map(Value::unsigned) {
-                  state.streams.remove(&user);
+               for user in gone.iter().filter_map(Value::unsigned) {
+                  if state.streams.get(&user).is_some_and(|stream| stream.server == server) {
+                     state.streams.remove(&user);
+                  }
                }
             },
-            _ => state.read(&json, None),
+            Hook::Server => state.read_server(&event),
+            Hook::ServerGone | Hook::CallGone if only_unreachable(&event) => {},
+            Hook::ServerGone => {
+               let server = number(&event, "id");
+               state.streams.retain(|_, stream| stream.server != server);
+            },
+            Hook::Call => state.read_list(&event, "voice_states", None, number(&event, "channel_id")),
+            Hook::CallGone => {
+               let channel = number(&event, "channel_id");
+               state.streams.retain(|_, stream| Some(stream.channel) != channel);
+            },
+            Hook::Row | Hook::Page => {},
          }
       });
    }
 
-   fn menu_action_visible(_tag: Hook, target: MenuTarget, id: u64) -> bool {
-      target == MenuTarget::User && STATE.with_borrow(|state| state.streams.contains_key(&id))
+   fn menu_action_visible(_tag: Hook, _target: MenuTarget, user: u64) -> bool {
+      STATE.with_borrow(|state| state.streams.contains_key(&user))
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-      show(id).await;
+   async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, user: u64) {
+      let Some(stream) = STATE.with_borrow(|state| state.streams.get(&user).copied()) else {
+         toast("This stream has ended");
+         return;
+      };
+      let picture = match picture_of(user, stream).await {
+         Ok(picture) => picture,
+         Err(reason) => {
+            toast(reason);
+            return;
+         },
+      };
+      STATE.with_borrow_mut(|state| state.page = None);
+      match show(picture) {
+         Ok(page) => STATE.with_borrow_mut(|state| state.page = Some(page)),
+         Err(err) => {
+            write(Level::Warn, &format!("the preview can't be shown: {}", err.name()));
+            toast("The preview can't be shown in this Discord version");
+         },
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+      if tag == Hook::Page && matches!(event, UiEvent::Dismissed) {
+         STATE.with_borrow_mut(|state| state.page = None);
+      }
    }
 }

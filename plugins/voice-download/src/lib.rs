@@ -21,32 +21,40 @@ use velacord::plugin::{
    },
 };
 
+const COPY_ROW: u32 = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Download,
 }
 
-const OPEN_IN_BROWSER: u32 = 0;
-const COPY_LINK: u32 = 1;
-
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
-fn voice_file(message: &Message) -> Option<String> {
+fn recording_in(message: &Message) -> Option<String> {
    if !message.flags().contains(MessageFlags::IS_VOICE_MESSAGE) {
       return None;
    }
-   message
-      .attachments()
-      .iter()
-      .find_map(|attachment| attachment.url().or_else(|| attachment.proxy_url()))
+   message.attachments().first()?.url()
 }
 
-fn row(label: &str, icon: Option<&str>) -> Choice {
+fn recording_link(message: &Message) -> Option<String> {
+   recording_in(message).or_else(|| message.snapshots().iter().find_map(recording_in))
+}
+
+fn open_in_browser(link: &str) {
+   if let Err(err) = open_url(link) {
+      write(Level::Warn, &format!("voice-download: the browser did not open: {}", err.name()));
+      copy(link);
+      toast("Your browser didn't open, so the link was copied");
+   }
+}
+
+fn choice(label: &str, icon: &str) -> Choice {
    Choice {
       label:  label.to_owned(),
-      icon:   icon.map(|name| Icon::Mana(name.to_owned())),
+      icon:   Some(Icon::Mana(icon.to_owned())),
       danger: false,
    }
 }
@@ -56,50 +64,39 @@ struct VoiceDownload;
 #[velacord_sdk::plugin(
    grants: [],
    tags: Hook,
-   description: "Lets you download voice messages from the message menu",
+   description: "Opens the file of a voice message in your browser so you can save it, or copies its link",
    version: "1.0.0",
    author: "Velacord",
 )]
 impl Plugin for VoiceDownload {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(Hook::Download.into(), &MessageAction {
-         row:         row("Download voice message", Some("Headphones")),
+      let row = add_message_action(Hook::Download.into(), &MessageAction {
+         row:         choice("Download voice message", "Download"),
          priority:    0,
          conditional: true,
          children:    vec![
-            row("Open in browser to save", None),
-            row("Copy voice message link", None),
+            choice("Open in browser to save", "WindowLaunch"),
+            choice("Copy voice message link", "Link"),
          ],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      })?;
+      ROW.set(Some(row));
       Ok(())
    }
 
    fn action_visible(_tag: Hook, message: &Message) -> bool {
-      voice_file(message).is_some()
+      recording_link(message).is_some()
    }
 
    async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
-      let Some(url) = voice_file(message) else {
-         toast("This voice message has no file to download");
+      let Some(link) = recording_link(message) else {
+         toast("This message has no recording");
          return;
       };
-      if child == Some(COPY_LINK) {
-         copy(&url);
+      if child == Some(COPY_ROW) {
+         copy(&link);
          toast("Voice message link copied");
-         return;
-      }
-      if child.is_some() && child != Some(OPEN_IN_BROWSER) {
-         return;
-      }
-      match open_url(&url) {
-         Ok(()) => toast("Opening the voice message in your browser, save it from there"),
-         Err(err) => {
-            write(Level::Warn, &format!("voice-download: {}", err.name()));
-            copy(&url);
-            toast("Couldn't open your browser, so the link was copied instead");
-         },
+      } else {
+         open_in_browser(&link);
       }
    }
 }

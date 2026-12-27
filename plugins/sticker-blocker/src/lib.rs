@@ -229,9 +229,8 @@ impl Plugin for StickerBlocker {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+         children:    Vec::new(),
+      })?;
       let command = register(
          Hook::Unblock.into(),
          "unblockstickers",

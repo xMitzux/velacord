@@ -1,21 +1,22 @@
 #[derive(velacord_sdk::Settings)]
-#[expect(dead_code, reason = "the host reads these switches itself")]
 struct Options {
    #[setting(
       key = "keepPlayingInVoice",
       title = "No auto-pause",
-      description = "Keep Spotify playing after 30 seconds of talking in voice",
+      description = "Your music goes on when you talk in voice for longer than 30 seconds",
       default = true,
       tweak = SpotifyKeepPlayingInVoice
    )]
+   #[expect(dead_code, reason = "the switch itself holds the change")]
    keep_playing_in_voice:   bool,
    #[setting(
       key = "keepActivityWhenIdle",
       title = "Keep activity while idle",
-      description = "Keep showing what you listen to when you go idle",
+      description = "Your profile still shows the song when Discord sets you to idle",
       default = true,
       tweak = SpotifyKeepActivityWhenIdle
    )]
+   #[expect(dead_code, reason = "the switch itself holds the change")]
    keep_activity_when_idle: bool,
 }
 
@@ -25,7 +26,7 @@ struct SpotifyTweaks;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Keeps Spotify playing while you talk in voice and keeps its activity while you are idle",
+   description: "Stops Discord from pausing your Spotify in voice and from hiding the song when you are idle",
    version: "0.2.0",
    author: "Velacord",
    enabled: false,

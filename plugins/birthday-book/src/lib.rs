@@ -243,13 +243,8 @@ fn parse_date(text: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let year_of_era = year - era * 400;
-   let shifted_month = (month + 9) % 12;
-   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let before = usize::try_from(month - 1).unwrap_or(0);
+   clock::new_year(year) + clock::month_lengths(year).iter().take(before).sum::<i64>() + day - 1
 }
 
 fn celebrated_on(birthday: &Birthday, year: i64) -> i64 {
@@ -296,32 +291,24 @@ fn upcoming_line(birthday: &Birthday, today: i64) -> String {
    }
 }
 
-fn cell_text(cell: Option<&Cell>) -> Option<String> {
-   match cell? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-   .filter(|text| !text.is_empty())
-}
-
 async fn name_of(user: u64) -> String {
    let found = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.username') \
-       FROM users WHERE k = ? LIMIT 1"
+      "SELECT COALESCE(NULLIF(json_extract(CAST(v AS TEXT), '$.global_name'), ''), \
+       json_extract(CAST(v AS TEXT), '$.username')) FROM users WHERE k = ? LIMIT 1"
          .to_owned(),
       vec![format!("{user:020}")],
    )
    .await;
-   match found {
-      Ok(rows) => {
-         let row = rows.rows.into_iter().next().unwrap_or_default();
-         cell_text(row.first()).or_else(|| cell_text(row.get(1))).unwrap_or_else(|| format!("User {user}"))
-      },
+   let name = match found {
+      Ok(rows) => rows.rows.into_iter().flatten().next(),
       Err(err) => {
          write(Level::Debug, &format!("birthday-book: name: {err}"));
-         format!("User {user}")
+         None
       },
+   };
+   match name {
+      Some(Cell::Text(name)) if !name.is_empty() => name,
+      _ => format!("User {user}"),
    }
 }
 

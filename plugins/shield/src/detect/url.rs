@@ -88,24 +88,18 @@ fn valid_port(port: &str) -> bool {
 }
 
 pub fn form_decode(text: &str) -> String {
-   let bytes = text.as_bytes();
-   let mut out = Vec::with_capacity(bytes.len());
-   let mut at = 0;
-   while at < bytes.len() {
-      match bytes[at] {
-         b'+' => out.push(b' '),
-         b'%' => {
-            let hex = text.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            if let Some(byte) = hex {
-               out.push(byte);
-               at += 2;
-            } else {
-               out.push(b'%');
-            }
-         },
-         byte => out.push(byte),
+   let plain = |part: &str| part.replace('+', " ").into_bytes();
+   let mut parts = text.split('%');
+   let mut out = parts.next().map(plain).unwrap_or_default();
+   for part in parts {
+      let escaped = part.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+      if let Some(byte) = escaped {
+         out.push(byte);
+         out.extend(plain(&part[2..]));
+      } else {
+         out.push(b'%');
+         out.extend(plain(part));
       }
-      at += 1;
    }
    String::from_utf8_lossy(&out).into_owned()
 }

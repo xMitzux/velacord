@@ -11,7 +11,10 @@ use crate::detect::{
       matches_token,
       punycode_decode,
    },
-   url::hostname_of,
+   url::{
+      form_decode,
+      hostname_of,
+   },
 };
 
 const TRUSTED: [&str; 5] = ["github.com", "youtube.com", "x.com", "tenor.com", "twitch.tv"];
@@ -292,4 +295,21 @@ fn links_in_text_include_masked_markdown_links() {
    assert_eq!(found[0].url, "https://example.org/login");
    assert_eq!(found[1].url, "https://grabify.link/x");
    assert!(found[1].anchor.is_none());
+}
+
+#[test]
+fn decodes_form_text() {
+   for (coded, plain) in [
+      ("", ""),
+      ("a+b", "a b"),
+      ("a%2Bb%20c", "a+b c"),
+      ("%C3%A4", "ä"),
+      ("100%", "100%"),
+      ("%%41", "%A"),
+      ("%4%41", "%4A"),
+      ("%ä1", "%ä1"),
+      ("%FF", "\u{fffd}"),
+   ] {
+      assert_eq!(form_decode(coded), plain);
+   }
 }

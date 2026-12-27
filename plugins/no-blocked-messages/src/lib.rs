@@ -1,6 +1,16 @@
-use std::cell::RefCell;
+mod history;
+mod people;
 
-use exports::velacord::plugin::rewrite_handler;
+use std::{
+   cell::RefCell,
+   collections::{
+      BTreeMap,
+      BTreeSet,
+      VecDeque,
+   },
+};
+
+use exports::velacord::plugin::rewrite_handler::Verdict;
 use velacord::plugin::{
    discord::{
       Interceptor,
@@ -8,15 +18,21 @@ use velacord::plugin::{
       Request,
       Response,
       Route,
+      get,
    },
    discord_write::intercept_responses,
+   entities::Body,
    gateway::{
       Filter,
       Payload,
       Subscription,
       subscribe,
    },
-   host::now,
+   host::{
+      current_user,
+      defer,
+      sleep,
+   },
    json::Value,
    log::{
       Level,
@@ -37,397 +53,279 @@ use velacord_sdk::{
    Event,
 };
 
+use crate::people::People;
+
+const SAVED: &str = "relationships";
+const LIST: &str = "/users/@me/relationships";
+
+const SETTLE_MS: u32 = 3_000;
+const CLEANING_ROUNDS: u32 = 5;
+const MOST_AT_ONCE: usize = 100;
+const MOST_NOTED: usize = 4_000;
+const FIRST_RETRY_MS: u32 = 5_000;
+const LONGEST_RETRY_MS: u32 = 300_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   Message,
+   Ready,
+   Changed,
+   Removed,
+   History,
+   Clean,
+   Refresh,
+}
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "applyToIgnored",
       title = "Also hide ignored users",
-      description = "Hide messages from users you marked as Ignored (Discord Ignore), not only \
-                     Blocked",
+      description = "Messages from people you set to Ignore disappear too, just like from people you blocked",
       default = true
    )]
    apply_to_ignored: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
-enum Hook {
-   MessageCreate,
-   MessageUpdate,
-   RelationshipAdd,
-   RelationshipUpdate,
-   RelationshipRemove,
-   RelationshipsGet,
-   MessagesGet,
+struct Note {
+   channel: u64,
+   message: u64,
+   author:  u64,
 }
 
-const REL_BLOCKED: u64 = 2;
-const CACHE_KEY: &str = "relationships";
-const TOP_UP_PAGES: usize = 3;
-const TOP_UP_BUDGET_MS: u64 = 2500;
-const RETRY_MS: u64 = 5_000;
-const RETRY_MAX_MS: u64 = 300_000;
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::new());
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
-}
-
-#[derive(velacord_sdk::ToJson)]
-struct Cache {
-   blocked: Vec<String>,
-   ignored: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-struct Retry {
-   at:    u64,
-   delay: u64,
-}
-
+#[derive(Default)]
 struct State {
-   blocked: Vec<String>,
-   ignored: Vec<String>,
-   retry:   Option<Retry>,
+   people:       People,
+   with_ignored: bool,
+   hidden:       BTreeSet<u64>,
+   cleaning:     u64,
+   refreshing:   u64,
+   failures:     u32,
+   notes:        VecDeque<Note>,
+   hooks:        Vec<Subscription>,
+   history:      Option<Interceptor>,
 }
 
 impl State {
-   fn new() -> State {
-      State {
-         blocked: Vec::new(),
-         ignored: Vec::new(),
-         retry:   None,
+   fn update(&mut self) {
+      let mut hidden = self.people.hidden(self.with_ignored);
+      if let Some(me) = current_user() {
+         hidden.remove(&me);
+      }
+      let somebody_new = hidden.difference(&self.hidden).next().is_some();
+      self.hidden = hidden;
+      if somebody_new {
+         self.cleaning += 1;
+         defer(Hook::Clean.into(), self.cleaning);
       }
    }
 
-   fn should_hide(&self, user_id: Option<&str>) -> bool {
-      let Some(user_id) = user_id else {
-         return false;
-      };
-      self.blocked.iter().any(|id| id == user_id)
-         || (Options::load().apply_to_ignored && self.ignored.iter().any(|id| id == user_id))
+   fn note(&mut self, channel: u64, message: u64, author: u64) {
+      if self.notes.len() >= MOST_NOTED {
+         self.notes.pop_front();
+      }
+      self.notes.push_back(Note {
+         channel,
+         message,
+         author,
+      });
    }
 
-   fn hidden(&self) -> Vec<String> {
-      let mut ids = self.blocked.clone();
-      if Options::load().apply_to_ignored {
-         ids.extend(self.ignored.iter().cloned());
-      }
-      ids
-   }
-
-   fn apply_relationship(&mut self, rel: &Value) {
-      let Some(id) = relationship_id(rel) else {
-         return;
-      };
-      let blocked = rel.get("type").and_then(|v| v.unsigned()) == Some(REL_BLOCKED);
-      self.blocked.retain(|existing| existing != &id);
-      if blocked {
-         self.blocked.push(id.clone());
-      }
-      let ignored = rel
-         .get("user_ignored")
-         .and_then(|v| v.boolean())
-         .unwrap_or(false);
-      self.ignored.retain(|existing| existing != &id);
-      if ignored {
-         self.ignored.push(id);
-      }
-   }
-
-   fn remove_relationship(&mut self, rel: &Value) {
-      let Some(id) = relationship_id(rel) else {
-         return;
-      };
-      self.blocked.retain(|existing| existing != &id);
-      self.ignored.retain(|existing| existing != &id);
-   }
-
-   fn replace_from_list(&mut self, list: &[Value]) {
-      self.retry = None;
-      self.blocked.clear();
-      self.ignored.clear();
-      for rel in list {
-         self.apply_relationship(rel);
-      }
-      let cache = Cache {
-         blocked: self.blocked.clone(),
-         ignored: self.ignored.clone(),
-      };
-      if let Err(err) = storage::set(CACHE_KEY, &cache.to_json()) {
-         write(Level::Warn, &format!("no-blocked-messages: list not saved: {}", err.name()));
-      }
-   }
-
-   fn read_cache(&mut self) {
-      let Some(cached) = storage::get(CACHE_KEY) else {
-         return;
-      };
-      let Some(cached) = Value::parse(&cached) else {
-         return;
-      };
-      if let Some(blocked) = cached.get("blocked") {
-         for id in blocked.items() {
-            if let Some(id) = id.text() {
-               self.blocked.push(id);
-            }
+   fn noted_messages(&mut self) -> BTreeMap<u64, Vec<u64>> {
+      let hidden = &self.hidden;
+      let mut channels: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+      self.notes.retain(|note| {
+         let gone = hidden.contains(&note.author);
+         if gone {
+            channels.entry(note.channel).or_default().push(note.message);
          }
+         !gone
+      });
+      channels
+   }
+
+   const fn wait(&self) -> u32 {
+      if self.failures == 0 {
+         return SETTLE_MS;
       }
-      if let Some(ignored) = cached.get("ignored") {
-         for id in ignored.items() {
-            if let Some(id) = id.text() {
-               self.ignored.push(id);
-            }
-         }
-      }
+      let tries = if self.failures > 7 { 7 } else { self.failures };
+      let wait = FIRST_RETRY_MS * (1 << (tries - 1));
+      if wait > LONGEST_RETRY_MS { LONGEST_RETRY_MS } else { wait }
    }
 }
 
-fn snowflake_str(value: &Value) -> Option<String> {
-   if value.kind() == velacord::plugin::json::Kind::Text {
-      return value.text();
-   }
-   value.unsigned().map(|id| id.to_string())
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn relationship_id(rel: &Value) -> Option<String> {
-   snowflake_str(&rel.get("id")?).or_else(|| {
-      rel.get("user")
-         .and_then(|user| user.get("id"))
-         .and_then(|id| snowflake_str(&id))
-   })
-}
-
-fn author_id(message: &Value) -> Option<String> {
-   message
-      .get("author")
-      .and_then(|author| author.get("id"))
-      .and_then(|id| snowflake_str(&id))
-}
-
-fn text_author_id(text: &str) -> Option<String> {
-   author_id(&Value::parse(text)?)
-}
-
-fn text_id(text: &str) -> Option<String> {
-   Value::parse(text).and_then(|v| v.get("id").and_then(|id| snowflake_str(&id)))
-}
-
-fn raw_visible(raw: &[String]) -> Vec<String> {
-   raw.iter()
-      .filter(|text| {
-         !STATE.with(|state| state.borrow().should_hide(text_author_id(text).as_deref()))
-      })
-      .cloned()
-      .collect()
-}
-
-fn visible(list: &[Value]) -> Vec<String> {
-   list
-      .iter()
-      .filter(|message| {
-         !STATE.with(|state| state.borrow().should_hide(author_id(message).as_deref()))
-      })
-      .map(|message| message.to_text())
-      .collect()
-}
-
-fn to_array_text(items: &[String]) -> String {
-   let mut out = String::from("[");
-   for (index, item) in items.iter().enumerate() {
-      if index > 0 {
-         out.push(',');
+fn people_are(people: People) {
+   STATE.with_borrow_mut(|state| {
+      if state.people == people {
+         return;
       }
-      out.push_str(item);
-   }
-   out.push(']');
-   out
-}
-
-fn query_value(query: &[(String, String)], key: &str) -> Option<String> {
-   query
-      .iter()
-      .find(|(existing, _)| existing == key)
-      .map(|(_, value)| value.clone())
-}
-
-async fn stored_relationships() -> Vec<Value> {
-   let rows = match sql(
-      "SELECT CAST(v AS TEXT) FROM relationships".to_owned(),
-      Vec::new(),
-   )
-   .await
-   {
-      Ok(rows) => rows,
-      Err(err) => {
+      if let Err(err) = storage::set(SAVED, &people.to_saved()) {
          write(
             Level::Warn,
-            &format!("reading Phoenix's relationships: {err}"),
+            &format!("the list of blocked people can't be saved: {}", err.name()),
          );
-         return Vec::new();
-      },
-   };
-   rows
-      .rows
-      .into_iter()
-      .filter_map(|row| {
-         match row.into_iter().next()? {
-            Cell::Text(text) => Value::parse(&text),
-            Cell::Blob(bytes) => Value::parse(&String::from_utf8(bytes).ok()?),
-            _ => None,
-         }
-      })
-      .collect()
+      }
+      state.people = people;
+      state.update();
+   });
 }
 
-async fn replace_relationships(fetched: Vec<Value>) {
-   let mut list = fetched;
-   for rel in stored_relationships().await {
-      let id = relationship_id(&rel);
-      if id.is_some() && !list.iter().any(|known| relationship_id(known) == id) {
-         list.push(rel);
-      }
-   }
-   STATE.with_borrow_mut(|state| state.replace_from_list(&list));
+fn refresh_soon() {
+   let request = STATE.with_borrow_mut(|state| {
+      state.refreshing += 1;
+      state.refreshing
+   });
+   defer(Hook::Refresh.into(), request);
 }
 
-async fn load_relationships() -> Result<(), String> {
-   let fetched = async {
-      let response = velacord::plugin::discord::get("/users/@me/relationships".to_owned()).await?;
-      if !(200..300).contains(&response.status) {
-         return Err(format!("relationships HTTP {}", response.status));
-      }
-      let Some(data) = Value::parse(&response.body) else {
-         return Err("relationships JSON".to_owned());
-      };
-      if data.kind() != velacord::plugin::json::Kind::Array {
-         return Err("relationships is not a JSON array".to_owned());
-      }
-      Ok(data.items())
-   }
-   .await;
-   match fetched {
-      Ok(list) => {
-         replace_relationships(list).await;
-         Ok(())
+async fn refresh() {
+   let account = current_user();
+   let answer = match get(LIST.to_owned()).await {
+      Ok(response) if response.status == 200 => Value::parse(&response.body),
+      Ok(response) => {
+         write(
+            Level::Warn,
+            &format!("the block list didn't load, status {}", response.status),
+         );
+         None
       },
       Err(err) => {
-         let stored = stored_relationships().await;
-         if !stored.is_empty() {
-            STATE.with_borrow_mut(|state| {
-               let retry = state.retry;
-               state.replace_from_list(&stored);
-               state.retry = retry;
-            });
-         }
-         Err(err)
+         write(Level::Info, &format!("the block list didn't load: {}", err.name()));
+         None
+      },
+   };
+   let Some(relationships) = answer else {
+      STATE.with_borrow_mut(|state| state.failures = state.failures.saturating_add(1));
+      refresh_soon();
+      return;
+   };
+   STATE.with_borrow_mut(|state| state.failures = 0);
+   if current_user() == account {
+      people_are(People::from_list(&relationships));
+   }
+}
+
+fn text_in(cell: Option<&Cell>) -> Option<String> {
+   match cell? {
+      Cell::Text(text) => Some(text.clone()),
+      Cell::Integer(number) => Some(number.to_string()),
+      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      Cell::Null | Cell::Real(_) => None,
+   }
+}
+
+async fn rows(query: &str, argument: String) -> Vec<Vec<Cell>> {
+   match sql(query.to_owned(), vec![argument]).await {
+      Ok(found) => found.rows,
+      Err(err) => {
+         write(Level::Warn, &format!("Discord's saved messages can't be read: {err}"));
+         Vec::new()
       },
    }
 }
 
-async fn purge(users: Vec<String>) {
-   if users.is_empty() {
+async fn saved_messages(hidden: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
+   let authors = hidden
+      .iter()
+      .map(|user| format!("\"{user}\""))
+      .collect::<Vec<_>>()
+      .join(",");
+   let found = rows(
+      "SELECT json_extract(CAST(v AS TEXT), '$.channel_id'), \
+       json_extract(CAST(v AS TEXT), '$.id') FROM messages \
+       WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) \
+       IN (SELECT value FROM json_each(?))",
+      format!("[{authors}]"),
+   )
+   .await;
+   let mut channels: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+   for row in found {
+      let id = |index: usize| text_in(row.get(index))?.parse::<u64>().ok();
+      if let (Some(channel), Some(message)) = (id(0), id(1)) {
+         channels.entry(channel).or_default().push(message);
+      }
+   }
+   channels
+}
+
+async fn server_of(channel: u64) -> Option<u64> {
+   let found = rows(
+      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+      format!("%:{channel:020}"),
+   )
+   .await;
+   let key = text_in(found.first()?.first())?;
+   let server = key.split(':').next()?.parse::<u64>().ok()?;
+   (server != 0).then_some(server)
+}
+
+async fn take_out(channel: u64, messages: &[u64]) {
+   let server = server_of(channel)
+      .await
+      .map(|server| format!(r#","guild_id":"{server}""#))
+      .unwrap_or_default();
+   for some in messages.chunks(MOST_AT_ONCE) {
+      let ids = some
+         .iter()
+         .map(|message| format!("\"{message}\""))
+         .collect::<Vec<_>>()
+         .join(",");
+      let event = format!(r#"{{"ids":[{ids}],"channel_id":"{channel}"{server}}}"#);
+      if let Err(err) = enqueue(Event::MessageDeleteBulk.name(), &event) {
+         write(
+            Level::Warn,
+            &format!("saved messages can't be removed: {}", err.name()),
+         );
+         return;
+      }
+   }
+}
+
+async fn clean(request: u64) {
+   let open = STATE.with_borrow_mut(State::noted_messages);
+   for (channel, messages) in open {
+      take_out(channel, &messages).await;
+   }
+   for round in 0..CLEANING_ROUNDS {
+      let hidden = STATE.with_borrow(|state| {
+         (state.cleaning == request).then(|| state.hidden.clone())
+      });
+      let Some(hidden) = hidden.filter(|hidden| !hidden.is_empty()) else {
+         return;
+      };
+      let channels = saved_messages(&hidden).await;
+      if channels.is_empty() && round > 0 {
+         return;
+      }
+      for (channel, messages) in channels {
+         take_out(channel, &messages).await;
+      }
+      sleep(SETTLE_MS).await;
+   }
+}
+
+fn signed_in(ready: &Value) {
+   let account = ready
+      .get("user")
+      .and_then(|user| user.get("id")?.unsigned());
+   let front = current_user();
+   if front.is_some() && account != front {
       return;
    }
-   let marks = vec!["?"; users.len()].join(",");
-   let query = format!(
-      "SELECT k FROM messages WHERE CAST(json_extract(CAST(v AS TEXT), '$.author.id') AS TEXT) IN \
-       ({marks})"
-   );
-   let rows = match sql(query, users).await {
-      Ok(rows) => rows,
-      Err(err) => {
-         write(Level::Warn, &format!("reading Phoenix's messages: {err}"));
-         return;
-      },
-   };
-   let mut dropped = 0;
-   for row in rows.rows {
-      let key = match row.into_iter().next() {
-         Some(Cell::Text(text)) => text,
-         Some(Cell::Blob(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-         _ => continue,
-      };
-      let Some((channel, message)) = key.split_once(':') else {
-         continue;
-      };
-      let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>()) else {
-         continue;
-      };
-      let delete = format!(r#"{{"id":"{message}","channel_id":"{channel}"}}"#);
-      match enqueue(Event::MessageDelete.name(), &delete) {
-         Ok(()) => dropped += 1,
-         Err(err) => {
-            write(Level::Warn, &format!("dropping a cached message: {err:?}"));
-            return;
-         },
-      }
+   if let Some(relationships) = ready.get("relationships") {
+      people_are(People::from_list(&relationships));
    }
-   if dropped > 0 {
-      write(Level::Info, &format!("dropped {dropped} cached messages"));
-   }
-}
-
-async fn full_page(channel_path: &str, direction: &str, page: &[Value]) -> Option<Vec<String>> {
-   let texts: Vec<String> = page.iter().map(|value| value.to_text()).collect();
-   let started = now();
-   let mut kept = visible(page);
-   let mut raw: Vec<String> = texts;
-   for _ in 0..TOP_UP_PAGES {
-      if kept.len() >= page.len() {
-         break;
-      }
-      if now() - started > TOP_UP_BUDGET_MS {
-         return None;
-      }
-      let anchor = if direction == "before" {
-         raw.last().and_then(|text| text_id(text))
-      } else {
-         raw.first().and_then(|text| text_id(text))
-      };
-      let anchor = anchor?;
-      let response =
-         velacord::plugin::discord::get(format!("{channel_path}?limit=100&{direction}={anchor}"))
-            .await
-            .ok()?;
-      if !(200..300).contains(&response.status) {
-         return None;
-      }
-      let more = Value::parse(&response.body)?;
-      if more.kind() != velacord::plugin::json::Kind::Array {
-         return None;
-      }
-      let more: Vec<String> = more.items().iter().map(|item| item.to_text()).collect();
-      raw = more;
-      let more_visible: Vec<String> = raw_visible(&raw);
-      if direction == "before" {
-         kept.extend(more_visible);
-      } else {
-         let mut next = more_visible;
-         next.extend(kept);
-         kept = next;
-      }
-      if raw.len() < 100 {
-         break;
-      }
-   }
-   if kept.len() < page.len() && raw.len() == 100 {
-      return None;
-   }
-   if direction == "before" {
-      kept.truncate(page.len());
-   } else {
-      let start = kept.len().saturating_sub(page.len());
-      kept = kept[start..].to_vec();
-   }
-   Some(kept)
 }
 
 struct NoBlockedMessages;
 
 #[velacord_sdk::plugin(
-      grants: [rewrite, discord_write],
-   description: "Removes messages from blocked (and optionally ignored) users completely, with no blocked message placeholder",
+   grants: [rewrite, discord_write],
+   description: "Makes messages from people you blocked or ignored disappear completely, without the line that Discord leaves behind",
    warning: "Reads your block list from Discord and saves the IDs of blocked and ignored people on this PC. Deletes their messages from the message cache on this PC. Nothing is sent anywhere",
    version: "1.2.2",
    author: "Velacord",
@@ -438,155 +336,114 @@ struct NoBlockedMessages;
 )]
 impl Plugin for NoBlockedMessages {
    async fn init() -> Result<(), String> {
-      STATE.with_borrow_mut(|state| state.read_cache());
-      let all = Filter {
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      let mut hooks = Vec::new();
-      hooks.push(intercept(
-         Hook::MessageCreate.into(),
-         Event::MessageCreate.name(),
-         all,
-      )?);
-      hooks.push(intercept(
-         Hook::MessageUpdate.into(),
-         Event::MessageUpdate.name(),
-         all,
-      )?);
-      for (tag, name) in [
-         (Hook::RelationshipAdd, Event::RelationshipAdd.name()),
-         (Hook::RelationshipUpdate, Event::RelationshipUpdate.name()),
-         (Hook::RelationshipRemove, Event::RelationshipRemove.name()),
-      ] {
-         hooks.push(subscribe(tag.into(), name, all)?);
-      }
-      HOOKS.set(hooks);
-      let interceptors = vec![
-         intercept_responses(Hook::RelationshipsGet.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Relationships.into(),
-         }),
-         intercept_responses(Hook::MessagesGet.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Messages.into(),
-         }),
+      let hooks = vec![
+         intercept(Hook::Message.into(), Event::MessageCreate.name(), everywhere)?,
+         intercept(Hook::Message.into(), Event::MessageUpdate.name(), everywhere)?,
+         subscribe(Hook::Ready.into(), Event::Ready.name(), everywhere)?,
+         subscribe(Hook::Changed.into(), Event::RelationshipAdd.name(), everywhere)?,
+         subscribe(Hook::Changed.into(), Event::RelationshipUpdate.name(), everywhere)?,
+         subscribe(Hook::Removed.into(), Event::RelationshipRemove.name(), everywhere)?,
       ];
-      INTERCEPTORS.set(interceptors);
-      if let Err(err) = load_relationships().await {
-         write(Level::Warn, &format!("loading relationships: {err}"));
-         STATE.with_borrow_mut(|state| {
-            state.retry = Some(Retry {
-               at:    0,
-               delay: RETRY_MS,
-            });
-         });
-      }
-      purge(STATE.with(|state| state.borrow().hidden())).await;
+      let history = intercept_responses(Hook::History.into(), &Route {
+         method:   Some(Method::Get),
+         endpoint: Api::Messages.into(),
+      });
+      let saved = storage::get(SAVED).and_then(|text| People::from_saved(&text));
+      STATE.with_borrow_mut(|state| {
+         state.with_ignored = Options::load().apply_to_ignored;
+         state.people = saved.unwrap_or_default();
+         state.hooks = hooks;
+         state.history = Some(history);
+         state.update();
+      });
+      refresh().await;
       Ok(())
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
-      purge(STATE.with(|state| state.borrow().hidden())).await;
+   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+      let Some(author) = payload.author() else {
+         return Verdict::Keep;
+      };
+      STATE.with_borrow_mut(|state| {
+         if state.hidden.contains(&author) {
+            return Verdict::Drop;
+         }
+         if payload.event() == Event::MessageCreate.name()
+            && let (Some(channel), Some(message)) = (payload.channel(), payload.id())
+         {
+            state.note(channel, message, author);
+         }
+         Verdict::Keep
+      })
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
-      let was = STATE.with(|state| state.borrow().hidden());
-      match tag {
-         Hook::RelationshipAdd | Hook::RelationshipUpdate => {
-            STATE.with_borrow_mut(|state| state.apply_relationship(&json));
-         },
-         Hook::RelationshipRemove => {
-            STATE.with_borrow_mut(|state| state.remove_relationship(&json));
-         },
-         _ => return,
+      if tag == Hook::Ready {
+         signed_in(&json);
+         return;
       }
-      let mut now = STATE.with(|state| state.borrow().hidden());
-      now.retain(|id| !was.contains(id));
-      purge(now).await;
-   }
-
-   fn rewrite(tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      let json = payload.json();
-      match tag {
-         Hook::MessageCreate | Hook::MessageUpdate => {
-            if STATE.with(|state| state.borrow().should_hide(author_id(&json).as_deref())) {
-               rewrite_handler::Verdict::Drop
-            } else {
-               rewrite_handler::Verdict::Keep
-            }
-         },
-         _ => rewrite_handler::Verdict::Keep,
+      let mut people = STATE.with_borrow(|state| state.people.clone());
+      if tag == Hook::Removed {
+         people.removed(&json);
+      } else {
+         people.changed(&json);
       }
+      people_are(people);
+      refresh_soon();
    }
 
    async fn discord_rewrite_response(
-      tag: Hook,
+      _tag: Hook,
       request: Request,
       status: u16,
-      body: &velacord::plugin::entities::Body,
+      body: &Body,
    ) -> Option<Response> {
-      if tag == Hook::RelationshipsGet {
-         if !(200..300).contains(&status) {
-            return None;
-         }
-         let text = body.text()?;
-         let data = Value::parse(&text)?;
-         if data.kind() == velacord::plugin::json::Kind::Array {
-            replace_relationships(data.items()).await;
-         }
+      if status != 200 {
          return None;
       }
-      if tag != Hook::MessagesGet {
-         return None;
-      }
-      let due = STATE.with_borrow_mut(|state| {
-         let retry = state.retry.filter(|retry| now() >= retry.at)?;
-         state.retry = Some(Retry {
-            at:    now() + retry.delay,
-            delay: (retry.delay * 2).min(RETRY_MAX_MS),
-         });
-         Some(())
+      let messages = body.json()?;
+      let hidden = STATE.with_borrow_mut(|state| {
+         if let Some(channel) = request.channel {
+            for (message, author) in history::authors(&messages) {
+               state.note(channel, message, author);
+            }
+         }
+         state.hidden.clone()
       });
-      if due.is_some()
-         && let Err(err) = load_relationships().await
-      {
-         write(Level::Warn, &format!("loading relationships: {err}"));
-      }
-      if !(200..300).contains(&status) {
+      if hidden.is_empty() {
          return None;
       }
-      let text = body.text()?;
-      let list = Value::parse(&text)?;
-      if list.kind() != velacord::plugin::json::Kind::Array {
-         return None;
-      }
-      let list = list.items();
-      let kept = visible(&list);
-      if kept.len() == list.len() {
-         return None;
-      }
-      let query = &request.query;
-      let limit = query_value(query, "limit")
-         .and_then(|value| value.parse::<usize>().ok())
-         .unwrap_or(50);
-      let refill = match request.channel {
-         Some(channel) if list.len() >= limit && query_value(query, "around").is_none() => {
-            let channel_path = format!("/channels/{channel}/messages");
-            let direction = if query_value(query, "after").is_some() {
-               "after"
-            } else {
-               "before"
-            };
-            full_page(&channel_path, direction, &list).await
+      let body = history::without(&request, &messages, &hidden).await?;
+      Some(Response { status, body })
+   }
+
+   async fn deferred(tag: Hook, id: u64) {
+      match tag {
+         Hook::Clean => clean(id).await,
+         Hook::Refresh => {
+            sleep(STATE.with_borrow(State::wait)).await;
+            if STATE.with_borrow(|state| state.refreshing == id) {
+               refresh().await;
+            }
          },
-         _ => None,
-      };
-      Some(Response {
-         status,
-         body: to_array_text(&refill.unwrap_or(kept)),
-      })
+         Hook::Message | Hook::Ready | Hook::Changed | Hook::Removed | Hook::History => {},
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      refresh().await;
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      STATE.with_borrow_mut(|state| {
+         state.with_ignored = options.apply_to_ignored;
+         state.update();
+      });
    }
 }

@@ -1,13 +1,13 @@
 #[derive(velacord_sdk::Settings)]
-#[expect(dead_code, reason = "the host reads this switch itself")]
 struct Options {
    #[setting(
       key = "gift",
       title = "Hide Gift button",
-      description = "Remove the Nitro Gift button from the chat composer",
+      description = "Takes away the button for gifting Nitro next to the message box",
       default = true,
       hide = "composer.gift"
    )]
+   #[expect(dead_code, reason = "Velacord reads this switch itself and hides the button")]
    gift: bool,
 }
 
@@ -16,7 +16,7 @@ struct HideComposerButtons;
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [],
-   description: "Hides the Gift button in the message bar",
+   description: "Takes the Gift button away from the message box",
    version: "1.1.1",
    author: "Velacord",
    enabled: false,

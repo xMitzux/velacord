@@ -1,3 +1,5 @@
+mod devices;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -9,12 +11,15 @@ use std::{
 use velacord::plugin::{
    discord::{
       Endpoint,
+      Interceptor,
       Method,
-      Request as DiscordRequest,
+      Pattern,
+      Request,
       Response,
       Route,
    },
    discord_write::intercept_responses,
+   entities::Body,
    gateway::{
       Filter,
       Payload,
@@ -23,499 +28,302 @@ use velacord::plugin::{
    },
    host::{
       current_user,
+      defer,
       running_on,
    },
-   json::Value as Json,
+   http::require_grant,
+   json::Value,
+   log::{
+      Level,
+      write,
+   },
+   stores::{
+      Cell,
+      sql,
+   },
+   types::Platform,
    ui::{
-      Piece,
+      Decorator,
       Rendered,
       decorate,
    },
 };
-use velacord_sdk::{
-   Decoration,
-   Event,
-};
+use velacord_sdk::Decoration;
+
+use crate::devices::Online;
+
+const MOST_PEOPLE: usize = 20_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   Members,
+   Headers,
+   Profile,
+   Presence,
+   Presences,
+   Chunk,
+   SignIn,
+   List,
+   Sessions,
+   Message,
+   ReadBots,
+}
+
+const EVENTS: [(Hook, &str); 7] = [
+   (Hook::Presence, "PRESENCE_UPDATE"),
+   (Hook::Presences, "PRESENCES_REPLACE"),
+   (Hook::Chunk, "GUILD_MEMBERS_CHUNK"),
+   (Hook::SignIn, "READY_SUPPLEMENTAL"),
+   (Hook::List, "GUILD_MEMBER_LIST_UPDATE"),
+   (Hook::Sessions, "SESSIONS_REPLACE"),
+   (Hook::Message, "MESSAGE_CREATE"),
+];
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "memberList",
       title = "Show in the member list",
-      description = "Next to each member's name, and in the DM list",
+      description = "The devices after a name in the member list and in your list of direct messages",
       default = true
    )]
    member_list:     bool,
    #[setting(
       key = "messageHeaders",
       title = "Show in message headers",
-      description = "Next to each author's name",
+      description = "The devices after the name above a message",
       default = true
    )]
    message_headers: bool,
    #[setting(
       key = "profileBadges",
       title = "Show on profiles",
-      description = "Show the devices as badges on people's profiles",
+      description = "One badge for each device when you open someone's profile",
       default = true
    )]
    profile_badges:  bool,
-   #[setting(key = "ignoreBots", title = "Ignore bots", description = "Don't show devices for bot accounts", default = true)]
+   #[setting(
+      key = "ignoreBots",
+      title = "Ignore bots",
+      description = "Bots get no device icons",
+      default = true
+   )]
    ignore_bots:     bool,
-   #[setting(key = "showSelf", title = "Show my own", description = "Also show the devices you are online from", default = true)]
+   #[setting(
+      key = "showSelf",
+      title = "Show my own",
+      description = "You also see the devices you are signed in on yourself",
+      default = true
+   )]
    show_self:       bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
-enum Hook {
-   MemberList,
-   MessageHeaders,
-   ProfileBadges,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Status {
-   Online,
-   Idle,
-   DnD,
-}
-
-impl Status {
-   fn from_str(text: &str) -> Option<Self> {
-      match text {
-         "online" => Some(Self::Online),
-         "idle" => Some(Self::Idle),
-         "dnd" => Some(Self::DnD),
-         _ => None,
-      }
-   }
-
-   fn label(self) -> &'static str {
-      match self {
-         Self::Online => "Online",
-         Self::Idle => "Idle",
-         Self::DnD => "Do Not Disturb",
-      }
-   }
-
-   fn color(self) -> u32 {
-      match self {
-         Self::Online => 0xFF23A55A,
-         Self::Idle => 0xFFF0B232,
-         Self::DnD => 0xFFF23F43,
-      }
-   }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Platform {
-   Desktop,
-   Mobile,
-   Web,
-   Embedded,
-   Vr,
-}
-
-impl Platform {
-   const ALL: [Self; 5] = [
-      Self::Desktop,
-      Self::Mobile,
-      Self::Web,
-      Self::Embedded,
-      Self::Vr,
-   ];
-
-   fn from_str(text: &str) -> Option<Self> {
-      match text {
-         "desktop" => Some(Self::Desktop),
-         "mobile" => Some(Self::Mobile),
-         "web" => Some(Self::Web),
-         "embedded" => Some(Self::Embedded),
-         "vr" => Some(Self::Vr),
-         _ => None,
-      }
-   }
-
-   fn label(self) -> &'static str {
-      match self {
-         Self::Desktop => "Desktop",
-         Self::Mobile => "Mobile",
-         Self::Web => "Web",
-         Self::Embedded => "Console",
-         Self::Vr => "VR",
-      }
-   }
-
-   fn emoji(self) -> &'static str {
-      match self {
-         Self::Desktop => "🖥️",
-         Self::Mobile => "📱",
-         Self::Web => "🌐",
-         Self::Embedded => "🎮",
-         Self::Vr => "🥽",
-      }
-   }
-
-   fn icon(self) -> &'static str {
-      match self {
-         Self::Desktop => {
-            "M4 2.5c-1.103 0-2 .897-2 2v11c0 1.104.897 2 2 2h7v2H7v2h10v-2h-4v-2h7c1.103 0 2-.896 \
-             2-2v-11c0-1.103-.897-2-2-2H4Zm16 2v9H4v-9h16Z"
-         },
-         Self::Mobile => {
-            "M 187 0 L 813 0 C 916.277 0 1000 83.723 1000 187 L 1000 1313 C 1000 1416.277 916.277 \
-             1500 813 1500 L 187 1500 C 83.723 1500 0 1416.277 0 1313 L 0 187 C 0 83.723 83.723 0 \
-             187 0 Z M 125 1000 L 875 1000 L 875 250 L 125 250 Z M 500 1125 C 430.964 1125 375 \
-             1180.964 375 1250 C 375 1319.036 430.964 1375 500 1375 C 569.036 1375 625 1319.036 \
-             625 1250 C 625 1180.964 569.036 1125 500 1125 Z"
-         },
-         Self::Web => {
-            "M12 1.5a10.5 10.5 0 1 0 0 21 10.5 10.5 0 0 0 0-21Zm-1.4 2.72C9.5 5.9 8.83 8.06 8.7 \
-             10.6H4.2a7.8 7.8 0 0 1 6.4-6.38Zm2.8 0a7.8 7.8 0 0 1 6.4 6.38h-4.5c-.13-2.54-.8-4.7-1.9-6.38ZM12 \
-             5.2c.9 1.3 1.42 3.12 1.52 5.4h-3.04c.1-2.28.62-4.1 1.52-5.4ZM4.2 13.4h4.5c.13 2.54.8 4.7 1.9 \
-             6.38a7.8 7.8 0 0 1-6.4-6.38Zm6.28 0h3.04c-.1 2.28-.62 4.1-1.52 5.4-.9-1.3-1.42-3.12-1.52-5.4Zm4.82 \
-             0h4.5a7.8 7.8 0 0 1-6.4 6.38c1.1-1.68 1.77-3.84 1.9-6.38Z"
-         },
-         Self::Embedded => {
-            "M3.06 20.4q-1.53 0-2.37-1.065T.06 16.74l1.26-9q.27-1.8 1.605-2.97T6.06 3.6h11.88q1.8 \
-             0 3.135 1.17t1.605 2.97l1.26 9q.21 1.53-.63 2.595T20.94 20.4q-.63 0-1.17-.225T18.78 \
-             19.5l-2.7-2.7H7.92l-2.7 2.7q-.45.45-.99.675t-1.17.225Zm14.94-7.2q.51 0 .855-.345T19.2 \
-             12q0-.51-.345-.855T18 10.8q-.51 0-.855.345T16.8 12q0 .51.345 .855T18 \
-             13.2Zm-2.4-3.6q.51 0 .855-.345T16.8 8.4q0-.51-.345-.855T15.6 7.2q-.51 0-.855.345T14.4 \
-             8.4q0 .51.345 .855T15.6 9.6ZM6.9 \
-             13.2h1.8v-2.1h2.1v-1.8h-2.1v-2.1h-1.8v2.1h-2.1v1.8h2.1v2.1Z"
-         },
-         Self::Vr => {
-            "M8.46 8.64a1 1 0 0 1 1 1c0 .44-.3.8-.72.92l-.11.07c-.08.06-.2.19-.2.41a.99.99 0 0 \
-             1-.98.86h-.06a1 1 0 0 1-.94-1.05l.02-.32c.05-1.06.92-1.9 1.99-1.9ZM15.55 5a5.5 5.5 0 \
-             0 1 5.15 3.67h.3a2 2 0 0 1 2 2v3.18a2 2 0 0 1-2 1.99h-.2A4.54 4.54 0 0 1 16.55 \
-             19a4.45 4.45 0 0 1-3.6-1.83 1.2 1.2 0 0 0-1.9 0 4.44 4.44 0 0 1-3.9 1.82 4.54 4.54 0 \
-             0 1-3.94-3.15H3a2 2 0 0 1-2-2v-3.18c0-1.1.9-1.99 2-1.99h.3A5.5 5.5 0 0 1 8.46 \
-             5h7.09Zm-7.1 2C6.6 7 5.06 8.5 4.97 10.41l-.02.66v3.18c0 1.43 1.05 2.66 2.34 \
-             2.74.85.06 1.63-.32 2.14-1.01a3.2 3.2 0 0 1 2.57-1.3c1 0 1.97.48 2.57 1.3.5.69 1.3 \
-             1.08 2.14 1.01 1.3-.08 2.34-1.31 2.34-2.74l-.02-3.84a3.54 3.54 0 0 0-3.49-3.43H8.45Z"
-         },
-      }
-   }
-
-   fn bounds(self) -> (f64, f64, f64, f64) {
-      match self {
-         Self::Mobile => (-250.0, 0.0, 1500.0, 1500.0),
-         _ => (0.0, 0.0, 24.0, 24.0),
-      }
-   }
-}
-
-#[derive(Clone, Copy)]
-struct Place {
-   size: f64,
-   top:  f64,
-}
-
-const HEADER: Place = Place {
-   size: 20.0 / 24.0,
-   top:  0.04,
-};
-
-fn svg(platform: Platform, place: Place) -> String {
-   let (x, y, w, h) = platform.bounds();
-   let view = h / place.size;
-   let bounds = format!(
-      "{} {} {} {}",
-      x - (view - w) / 2.0,
-      y - place.top * view,
-      view,
-      view
-   );
-   format!(
-      r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{bounds}"><path d="{}"/></svg>"#,
-      platform.icon()
-   )
-}
-
-fn mobile() -> bool {
-   matches!(
-      running_on(),
-      velacord::plugin::types::Platform::Android | velacord::plugin::types::Platform::Ios
-   )
-}
-
-fn asset(platform: Platform, status: Status) -> String {
-   let ext = if mobile() { "png" } else { "svg" };
-   format!(
-      "https://velacord.dev/assets/platform-indicators/{}-{}.{ext}",
-      match platform {
-         Platform::Desktop => "desktop",
-         Platform::Mobile => "mobile",
-         Platform::Web => "web",
-         Platform::Embedded => "embedded",
-         Platform::Vr => "vr",
-      },
-      match status {
-         Status::Online => "online",
-         Status::Idle => "idle",
-         Status::DnD => "dnd",
-      }
-   )
-}
-
-#[derive(Clone, Default)]
-struct Presence {
-   status:    Option<Status>,
-   platforms: HashMap<Platform, Status>,
-}
-
-impl Presence {
-   fn devices(&self) -> Vec<Platform> {
-      Platform::ALL
-         .into_iter()
-         .filter(|platform| self.platforms.contains_key(platform))
-         .collect()
-   }
-
-   fn key(&self) -> String {
-      self
-         .devices()
-         .into_iter()
-         .map(|platform| {
-            let status = self.platforms[&platform];
-            format!(
-               "{}{}",
-               match platform {
-                  Platform::Desktop => "desktop",
-                  Platform::Mobile => "mobile",
-                  Platform::Web => "web",
-                  Platform::Embedded => "embedded",
-                  Platform::Vr => "vr",
-               },
-               match status {
-                  Status::Online => "online",
-                  Status::Idle => "idle",
-                  Status::DnD => "dnd",
-               }
-            )
-         })
-         .collect::<Vec<_>>()
-         .join(",")
-   }
-}
-
-#[derive(Default)]
 struct State {
-   presences: HashMap<u64, Presence>,
-   drawn:     HashSet<u64>,
-   bots:      HashSet<u64>,
-   self_id:   Option<u64>,
-   members:   Option<velacord::plugin::ui::Decorator>,
-   headers:   Option<velacord::plugin::ui::Decorator>,
+   options:       Options,
+   pixels:        bool,
+   people:        HashMap<u64, Online>,
+   bots:          HashSet<u64>,
+   drawn:         HashSet<u64>,
+   sessions_know: Option<u64>,
+   members:       Option<Decorator>,
+   headers:       Option<Decorator>,
+   _profiles:     Interceptor,
+   hooks:         Vec<Subscription>,
+}
+
+impl State {
+   fn redraw(&self, user: Option<u64>) {
+      for decorator in [&self.members, &self.headers].into_iter().flatten() {
+         decorator.invalidate(user);
+      }
+   }
+
+   fn redraw_drawn(&self, user: u64) {
+      if self.drawn.contains(&user) || self.drawn.len() >= MOST_PEOPLE {
+         self.redraw(Some(user));
+      }
+   }
+
+   fn make_room(&mut self) {
+      if self.people.len() < MOST_PEOPLE {
+         return;
+      }
+      let drawn = &self.drawn;
+      self.people.retain(|user, _| drawn.contains(user));
+      if self.people.len() >= MOST_PEOPLE {
+         self.people.clear();
+         self.drawn.clear();
+         self.redraw(None);
+      }
+   }
+
+   fn put(&mut self, user: u64, online: Online) {
+      let before = if online.is_nothing() {
+         self.people.remove(&user)
+      } else {
+         self.make_room();
+         self.people.insert(user, online)
+      };
+      if before.unwrap_or_default() != online {
+         self.redraw_drawn(user);
+      }
+   }
+
+   fn note_bot(&mut self, user: u64) {
+      if self.bots.insert(user) && self.options.ignore_bots {
+         self.redraw_drawn(user);
+      }
+   }
+
+   fn read_user(&mut self, user: &Value) -> Option<u64> {
+      let id = user.get("id")?.unsigned()?;
+      if user.get("bot").and_then(|bot| bot.boolean()).unwrap_or(false) {
+         self.note_bot(id);
+      }
+      Some(id)
+   }
+
+   fn read_presence(&mut self, presence: &Value, owner: Option<u64>) {
+      let user = presence
+         .get("user")
+         .and_then(|user| self.read_user(&user))
+         .or_else(|| presence.get("user_id")?.unsigned())
+         .or(owner);
+      let Some(user) = user else {
+         return;
+      };
+      if self.sessions_know == Some(user) {
+         return;
+      }
+      if let Some(online) = Online::from_presence(presence) {
+         self.put(user, online);
+      }
+   }
+
+   fn read_member(&mut self, member: &Value) {
+      let user = member.get("user").and_then(|user| self.read_user(&user));
+      if let Some(presence) = member.get("presence") {
+         self.read_presence(&presence, user);
+      }
+   }
+
+   fn read_list(&mut self, list: &Value) {
+      for change in items(list, "ops") {
+         let one = change.get("item");
+         for item in items(&change, "items").iter().chain(&one) {
+            if let Some(member) = item.get("member") {
+               self.read_member(&member);
+            }
+         }
+      }
+   }
+
+   fn shown(&self, user: u64) -> Option<&Online> {
+      if self.options.ignore_bots && self.bots.contains(&user) {
+         return None;
+      }
+      if !self.options.show_self && current_user() == Some(user) {
+         return None;
+      }
+      self.people.get(&user)
+   }
 }
 
 thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static RESPONSES: RefCell<Vec<velacord::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
+   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-fn set_presence(user_id: u64, presence: Option<Presence>) {
-   STATE.with_borrow_mut(|state| {
-      let before = state
-         .presences
-         .get(&user_id)
-         .map(Presence::key)
-         .unwrap_or_default();
-      let presence = presence.filter(|presence| !presence.devices().is_empty());
-      match presence {
-         Some(presence) => {
-            if state.presences.len() >= 20_000
-               && let Some(key) = state.presences.keys().next().copied()
+fn items(json: &Value, key: &str) -> Vec<Value> {
+   json.get(key).map(|list| list.items()).unwrap_or_default()
+}
+
+fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
+   STATE.with_borrow_mut(|state| state.as_mut().map(run))
+}
+
+fn beside_names(spot: Hook, decoration: Decoration) -> Option<Decorator> {
+   match decorate(spot.into(), decoration.name(), 0) {
+      Ok(decorator) => Some(decorator),
+      Err(err) => {
+         write(
+            Level::Info,
+            &format!("no devices at {} here: {}", decoration.name(), err.name()),
+         );
+         None
+      },
+   }
+}
+
+async fn read_bots() {
+   let query = "SELECT CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) FROM users \
+                WHERE json_extract(CAST(v AS TEXT), '$.bot') = 1";
+   match sql(query.to_owned(), Vec::new()).await {
+      Ok(found) => {
+         let bots = found.rows.iter().filter_map(|row| {
+            match row.first()? {
+               Cell::Text(id) => id.parse::<u64>().ok(),
+               Cell::Null | Cell::Integer(_) | Cell::Real(_) | Cell::Blob(_) => None,
+            }
+         });
+         with_state(|state| {
+            for bot in bots {
+               state.note_bot(bot);
+            }
+         });
+      },
+      Err(err) => write(Level::Info, &format!("the known bots can't be read yet: {err}")),
+   }
+}
+
+fn follow(state: &mut State, tag: Hook, event: &Value) {
+   match tag {
+      Hook::Presence => state.read_presence(event, None),
+      Hook::Presences => {
+         for presence in event.items() {
+            state.read_presence(&presence, None);
+         }
+      },
+      Hook::Chunk => {
+         for member in items(event, "members") {
+            state.read_member(&member);
+         }
+         for presence in items(event, "presences") {
+            state.read_presence(&presence, None);
+         }
+      },
+      Hook::SignIn => {
+         if let Some(merged) = event.get("merged_presences") {
+            let servers = items(&merged, "guilds");
+            for presence in items(&merged, "friends")
+               .into_iter()
+               .chain(servers.iter().flat_map(Value::items))
             {
-               state.presences.remove(&key);
+               state.read_presence(&presence, None);
             }
-            state.presences.insert(user_id, presence);
-         },
-         None => {
-            state.presences.remove(&user_id);
-         },
-      }
-      let after = state
-         .presences
-         .get(&user_id)
-         .map(Presence::key)
-         .unwrap_or_default();
-      if after != before && state.drawn.contains(&user_id) {
-         if let Some(decorator) = state.members.as_ref() {
-            decorator.invalidate(Some(user_id));
          }
-         if let Some(decorator) = state.headers.as_ref() {
-            decorator.invalidate(Some(user_id));
+         defer(Hook::ReadBots.into(), 0);
+      },
+      Hook::List => state.read_list(event),
+      Hook::Sessions => {
+         if let Some(me) = current_user() {
+            state.sessions_know = Some(me);
+            state.put(me, Online::from_sessions(&event.items()));
          }
-      }
-   });
-}
-
-fn read_presence(raw: &Json, user_id: Option<u64>) {
-   if raw.kind() != velacord::plugin::json::Kind::Object {
-      return;
-   }
-   let user = raw.get("user");
-   let id = user
-      .as_ref()
-      .and_then(|user| user.get("id"))
-      .and_then(|id| id.text())
-      .and_then(|id| id.parse::<u64>().ok())
-      .or_else(|| {
-         raw.get("user_id")
-            .and_then(|id| id.text())
-            .and_then(|id| id.parse::<u64>().ok())
-      })
-      .or(user_id);
-   let Some(id) = id else {
-      return;
-   };
-   let mut platforms = HashMap::new();
-   if let Some(client_status) = raw.get("client_status") {
-      for (device, status) in client_status.entries() {
-         let Some(platform) = Platform::from_str(&device) else {
-            continue;
-         };
-         let Some(status_text) = status.text() else {
-            continue;
-         };
-         let Some(status) = Status::from_str(&status_text) else {
-            continue;
-         };
-         platforms.insert(platform, status);
-      }
-   }
-   let status = raw
-      .get("status")
-      .and_then(|status| status.text())
-      .and_then(|status| Status::from_str(&status));
-   set_presence(
-      id,
-      status.map(|status| {
-         Presence {
-            status: Some(status),
-            platforms,
+      },
+      Hook::Message => {
+         if let Some(author) = event.get("author") {
+            state.read_user(&author);
          }
-      }),
-   );
-}
-
-fn shown(user_id: u64, bot: bool) -> Option<Presence> {
-   let options = Options::load();
-   if (bot && options.ignore_bots)
-      || (STATE.with_borrow(|state| state.self_id) == Some(user_id) && !options.show_self)
-   {
-      return None;
+      },
+      Hook::Members | Hook::Headers | Hook::Profile | Hook::ReadBots => {},
    }
-   STATE.with_borrow(|state| state.presences.get(&user_id).cloned())
-}
-
-fn render(place: Place) -> impl Fn(u64) -> Option<Rendered> {
-   move |user_id| {
-      STATE.with_borrow_mut(|state| {
-         if state.drawn.len() > 2_000 {
-            state.drawn.clear();
-         }
-         state.drawn.insert(user_id);
-      });
-      let bot = STATE.with_borrow(|state| state.bots.contains(&user_id));
-      let presence = shown(user_id, bot)?;
-      let status = presence.status?;
-      let devices = presence.devices();
-      let text = devices
-         .iter()
-         .map(|platform| platform.emoji())
-         .collect::<Vec<_>>()
-         .join(" ");
-      let icons = devices
-         .iter()
-         .map(|platform| {
-            let status = presence.platforms[platform];
-            velacord::plugin::ui::Glyph {
-               art:   velacord::plugin::ui::GlyphArt::Svg(svg(*platform, place)),
-               color: Some(status.color()),
-               uri:   Some(asset(*platform, status)),
-            }
-         })
-         .collect();
-      Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: Some(status.color()),
-            icons,
-         }],
-         tint:   None,
-      })
-   }
-}
-
-fn sync(where_: Hook, enabled: bool) {
-   STATE.with_borrow_mut(|state| {
-      let current = match where_ {
-         Hook::MemberList => state.members.as_ref(),
-         Hook::MessageHeaders => state.headers.as_ref(),
-         _ => None,
-      };
-      if enabled && current.is_none() {
-         let decoration = match where_ {
-            Hook::MemberList => Decoration::MemberName.name(),
-            Hook::MessageHeaders => Decoration::AuthorName.name(),
-            _ => return,
-         };
-         let decorator = decorate(u32::from(where_), decoration, 0).ok();
-         match where_ {
-            Hook::MemberList => state.members = decorator,
-            Hook::MessageHeaders => state.headers = decorator,
-            _ => {},
-         }
-      } else if !enabled {
-         match where_ {
-            Hook::MemberList => {
-               state.members = None;
-            },
-            Hook::MessageHeaders => {
-               state.headers = None;
-            },
-            _ => {},
-         }
-      }
-   });
-}
-
-fn update() {
-   STATE.with_borrow(|state| {
-      if let Some(decorator) = state.members.as_ref() {
-         decorator.invalidate(None);
-      }
-      if let Some(decorator) = state.headers.as_ref() {
-         decorator.invalidate(None);
-      }
-   });
-}
-
-fn badge_id(text: &str) -> u64 {
-   let mut hash: u32 = 2166136261;
-   for ch in text.chars() {
-      hash = (hash ^ ch as u32).wrapping_mul(16777619);
-   }
-   1_100_000_000 + u64::from(hash % 900_000_000)
-}
-
-fn to_hex(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 2);
-   for ch in text.chars() {
-      out.push_str(&format!("{:02x}", ch as u32));
-   }
-   out
 }
 
 struct PlatformIndicators;
 
 #[velacord_sdk::plugin(
    grants: [gateway, discord_write, http],
-   description: "Shows every device someone is online from (desktop, mobile, web, console), not just Discord's phone icon",
+   description: "Shows if people are on their PC, phone, browser, console or VR headset, and their status on each of them",
    version: "1.0.6",
    author: "Velacord",
    warning: "Downloads its device icons from velacord.dev, which sees your IP address. No IDs or names are sent",
@@ -525,305 +333,122 @@ struct PlatformIndicators;
 )]
 impl Plugin for PlatformIndicators {
    async fn init() -> Result<(), String> {
-      STATE.with_borrow_mut(|state| {
-         state.self_id = current_user();
-      });
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = [
-         "PRESENCE_UPDATE",
-         "PRESENCES_REPLACE",
-         "GUILD_MEMBERS_CHUNK",
-         Event::ReadySupplemental.name(),
-         "GUILD_MEMBER_LIST_UPDATE",
-         "SESSIONS_REPLACE",
-         Event::MessageCreate.name(),
-      ]
-      .into_iter()
-      .filter_map(|event| subscribe(Hook::MemberList.into(), event, all).ok())
-      .collect();
-      HOOKS.set(hooks);
-      let profile = intercept_responses(Hook::ProfileBadges.into(), &Route {
+      require_grant();
+      let profiles = intercept_responses(Hook::Profile.into(), &Route {
          method:   Some(Method::Get),
-         endpoint: Endpoint::Path(velacord::plugin::discord::Pattern {
+         endpoint: Endpoint::Path(Pattern {
             prefix: "/users/".to_owned(),
             suffix: Some("/profile".to_owned()),
          }),
       });
-      RESPONSES.set(vec![profile]);
-      let options = Options::load();
-      sync(Hook::MemberList, options.member_list);
-      sync(Hook::MessageHeaders, options.message_headers);
+      STATE.set(Some(State {
+         options:       Options::load(),
+         pixels:        matches!(running_on(), Platform::Android | Platform::Ios),
+         people:        HashMap::new(),
+         bots:          HashSet::new(),
+         drawn:         HashSet::new(),
+         sessions_know: None,
+         members:       beside_names(Hook::Members, Decoration::MemberName),
+         headers:       beside_names(Hook::Headers, Decoration::AuthorName),
+         _profiles:     profiles,
+         hooks:         Vec::new(),
+      }));
+      for (tag, event) in EVENTS {
+         let everywhere = Filter {
+            channel: None,
+            guild:   None,
+            author:  None,
+         };
+         match subscribe(tag.into(), event, everywhere) {
+            Ok(hook) => {
+               with_state(|state| state.hooks.push(hook));
+            },
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("{event} can't be read, some devices may be missing: {}", err.name()),
+               );
+            },
+         }
+      }
+      read_bots().await;
       Ok(())
    }
 
-   async fn gateway_event(_tag: Hook, payload: &Payload) {
-      let raw = payload.json();
-      if raw.kind() == velacord::plugin::json::Kind::Array {
-         let sessions = raw.items();
-         if sessions
-            .iter()
-            .all(|session| session.get("session_id").is_some())
-         {
-            let self_id = STATE.with_borrow(|state| state.self_id);
-            if let Some(self_id) = self_id {
-               let mut platforms = HashMap::new();
-               let mut status = None;
-               for session in &sessions {
-                  let Some(status_text) = session.get("status").and_then(|status| status.text())
-                  else {
-                     continue;
-                  };
-                  let Some(status_value) = Status::from_str(&status_text) else {
-                     continue;
-                  };
-                  if session
-                     .get("session_id")
-                     .and_then(|id| id.text())
-                     .as_deref()
-                     == Some("all")
-                  {
-                     status = Some(status_value);
-                  } else if let Some(client) = session
-                     .get("client_info")
-                     .and_then(|client_info| client_info.get("client"))
-                     .and_then(|client| client.text())
-                     .and_then(|client| Platform::from_str(&client))
-                  {
-                     platforms.entry(client).or_insert(status_value);
-                  }
-               }
-               let status = status.or_else(|| {
-                  Platform::ALL
-                     .iter()
-                     .find_map(|platform| platforms.get(platform).copied())
-               });
-               set_presence(
-                  self_id,
-                  status.map(|status| {
-                     Presence {
-                        status: Some(status),
-                        platforms,
-                     }
-                  }),
-               );
-            }
-            return;
-         }
-         for presence in &sessions {
-            read_presence(presence, None);
-         }
-         return;
-      }
-      if raw.kind() != velacord::plugin::json::Kind::Object {
-         return;
-      }
-      if let Some(presences) = raw
-         .get("presences")
-         .filter(|presences| presences.kind() == velacord::plugin::json::Kind::Array)
-      {
-         for presence in presences.items() {
-            read_presence(&presence, None);
-         }
-         return;
-      }
-      if let Some(merged) = raw.get("merged_presences") {
-         if let Some(friends) = merged
-            .get("friends")
-            .filter(|friends| friends.kind() == velacord::plugin::json::Kind::Array)
-         {
-            for presence in friends.items() {
-               read_presence(&presence, None);
-            }
-         }
-         if let Some(guilds) = merged
-            .get("guilds")
-            .filter(|guilds| guilds.kind() == velacord::plugin::json::Kind::Array)
-         {
-            for guild in guilds.items() {
-               if guild.kind() != velacord::plugin::json::Kind::Array {
-                  continue;
-               }
-               for presence in guild.items() {
-                  read_presence(&presence, None);
-               }
-            }
-         }
-         return;
-      }
-      if let Some(ops) = raw
-         .get("ops")
-         .filter(|ops| ops.kind() == velacord::plugin::json::Kind::Array)
-      {
-         for op in ops.items() {
-            let items = op
-               .get("items")
-               .filter(|items| items.kind() == velacord::plugin::json::Kind::Array)
-               .map(|items| items.items())
-               .unwrap_or_else(|| op.get("item").into_iter().collect());
-            for item in items {
-               let Some(member) = item.get("member") else {
-                  continue;
-               };
-               let Some(user) = member.get("user") else {
-                  continue;
-               };
-               let Some(id) = user
-                  .get("id")
-                  .and_then(|id| id.text())
-                  .and_then(|id| id.parse::<u64>().ok())
-               else {
-                  continue;
-               };
-               if user.get("bot").and_then(|bot| bot.boolean()) == Some(true) {
-                  STATE.with_borrow_mut(|state| {
-                     state.bots.insert(id);
-                  });
-               }
-               if let Some(presence) = member.get("presence") {
-                  read_presence(&presence, Some(id));
-               }
-            }
-         }
-         return;
-      }
-      if let Some(author) = raw.get("author")
-         && author.get("bot").and_then(|bot| bot.boolean()) == Some(true)
-         && let Some(id) = author
-            .get("id")
-            .and_then(|id| id.text())
-            .and_then(|id| id.parse::<u64>().ok())
-      {
-         STATE.with_borrow_mut(|state| {
-            state.bots.insert(id);
-         });
-         return;
-      }
-      read_presence(&raw, None);
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      let event = payload.json();
+      with_state(|state| follow(state, tag, &event));
    }
 
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      match tag {
-         Hook::MemberList => {
-            render(Place {
-               size: 1.0,
-               top:  0.0,
-            })(id)
-         },
-         Hook::MessageHeaders => render(HEADER)(id),
-         _ => None,
+   async fn deferred(tag: Hook, _id: u64) {
+      if tag == Hook::ReadBots {
+         read_bots().await;
       }
+   }
+
+   fn render(tag: Hook, user: u64) -> Option<Rendered> {
+      with_state(|state| {
+         let wanted = match tag {
+            Hook::Members => state.options.member_list,
+            Hook::Headers => state.options.message_headers,
+            _ => false,
+         };
+         if !wanted {
+            return None;
+         }
+         if state.drawn.len() < MOST_PEOPLE {
+            state.drawn.insert(user);
+         }
+         let pieces = state.shown(user)?.pieces(state.pixels);
+         Some(Rendered { pieces, tint: None })
+      })?
    }
 
    async fn discord_rewrite_response(
       _tag: Hook,
-      request: DiscordRequest,
+      request: Request,
       status: u16,
-      body: &velacord::plugin::entities::Body,
+      body: &Body,
    ) -> Option<Response> {
       if !(200..300).contains(&status) {
          return None;
       }
-      if !Options::load().profile_badges {
-         return None;
-      }
-      let text = body.text()?;
-      let data = Json::parse(&text)?;
-      if data.kind() != velacord::plugin::json::Kind::Object {
-         return None;
-      }
-      let path = request.path.as_str();
-      let rest = path.strip_prefix("/users/")?;
-      let (id_text, tail) = rest.split_once('/')?;
-      if !tail.starts_with("profile") {
-         return None;
-      }
-      let user_id = if id_text == "@me" {
-         current_user()?
-      } else {
-         id_text.parse::<u64>().ok()?
-      };
-      let bot = data
-         .get("user")
-         .and_then(|user| user.get("bot"))
-         .and_then(|bot| bot.boolean())
-         == Some(true);
-      let presence = shown(user_id, bot)?;
-      let devices = presence.devices();
-      let badges = devices
-         .iter()
-         .map(|platform| {
-            Badge {
-               id:              badge_id(&format!(
-                  "platform-indicators:{}:{}",
-                  platform_name(*platform),
-                  status_name(presence.platforms[platform])
-               ))
-               .to_string(),
-               description:     format!(
-                  "{} · {}",
-                  platform.label(),
-                  presence.platforms[platform].label()
-               ),
-               icon:            format!(
-                  "phx_u_{}",
-                  to_hex(&asset(*platform, presence.platforms[platform]))
-               ),
-               simple_icon_url: asset(*platform, presence.platforms[platform]),
-            }
-         })
-         .collect::<Vec<_>>();
-      let mut items = Vec::new();
-      for badge in &badges {
-         if let Some(value) = Json::parse(&crate::ToJson::to_json(badge)) {
-            items.push(value);
+      let profile = body.json()?;
+      let badges = with_state(|state| {
+         let user = profile
+            .get("user")
+            .and_then(|user| state.read_user(&user))
+            .or(request.user)?;
+         if !state.options.profile_badges {
+            return None;
          }
+         Some(state.shown(user)?.badges(state.pixels))
+      })??;
+      if badges.is_empty() {
+         return None;
       }
-      if let Some(existing) = data.get("badges") {
-         items.extend(existing.items());
-      }
-      data.set("badges", &crate::ToJson::to_json(&items));
-      Some(Response {
+      let all = badges
+         .into_iter()
+         .chain(items(&profile, "badges").iter().map(Value::to_text))
+         .collect::<Vec<_>>()
+         .join(",");
+      profile.set("badges", &format!("[{all}]")).then(|| Response {
          status,
-         body: data.to_text(),
+         body: profile.to_text(),
       })
    }
 
-   async fn setting_changed(key: OptionsKey, _options: Options) {
-      match key {
-         OptionsKey::MemberList => sync(Hook::MemberList, Options::load().member_list),
-         OptionsKey::MessageHeaders => sync(Hook::MessageHeaders, Options::load().message_headers),
-         OptionsKey::IgnoreBots | OptionsKey::ShowSelf => update(),
-         _ => {},
-      }
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      with_state(|state| {
+         state.options = options;
+         state.redraw(None);
+      });
    }
-}
 
-#[derive(velacord_sdk::ToJson)]
-struct Badge {
-   id:              String,
-   description:     String,
-   icon:            String,
-   simple_icon_url: String,
-}
-
-fn platform_name(platform: Platform) -> &'static str {
-   match platform {
-      Platform::Desktop => "desktop",
-      Platform::Mobile => "mobile",
-      Platform::Web => "web",
-      Platform::Embedded => "embedded",
-      Platform::Vr => "vr",
-   }
-}
-
-fn status_name(status: Status) -> &'static str {
-   match status {
-      Status::Online => "online",
-      Status::Idle => "idle",
-      Status::DnD => "dnd",
+   async fn account_switched(_user: u64) {
+      with_state(|state| {
+         state.sessions_know = None;
+         state.redraw(None);
+      });
    }
 }

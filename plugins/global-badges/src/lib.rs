@@ -1,3 +1,7 @@
+mod answers;
+mod art;
+mod community;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -25,7 +29,7 @@ use velacord::plugin::{
       Method as HttpMethod,
       Request as HttpRequest,
    },
-   json::Value,
+   json::Kind,
    log::{
       Level,
       write,
@@ -50,14 +54,14 @@ struct Options {
    #[setting(
       key = "showCustom",
       title = "Badge source",
-      description = "Label community badges in Badge Directory",
+      description = "In the badge directory, say if a badge comes from Velacord or from the community",
       default = true
    )]
    show_custom: bool,
    #[setting(
       key = "badgeVault",
       title = "BadgeVault badges",
-      description = "Show BadgeVault badges, which any user can make",
+      description = "Also show badges people made for themselves on BadgeVault",
       default = false
    )]
    badge_vault: bool,
@@ -89,13 +93,14 @@ enum Hook {
 const API: &str = "https://badges.equicord.org/users";
 const TTL: u64 = 6 * 60 * 60 * 1000;
 const RETRY_DELAY: u64 = 30 * 1000;
-const BADGE_ID_BASE: u64 = 900_000;
+const RETRY_DOUBLINGS: u32 = 7;
 const CACHE_KEY: &str = "equibadges";
 const CACHED_AT_KEY: &str = "equibadgesat";
 const TEAM_API: &str = "https://velacord.dev/badges.json";
 const TEAM_CACHE_KEY: &str = "velacordbadges";
 const TEAM_FORMAT: u32 = 1;
 const TEAM_SOURCE: &str = "Velacord";
+const OWN_PAGES: &str = "/users/@me/";
 const MEMBERS_API: &str = "https://velacord.dev/api/users";
 const HELLO_API: &str = "https://velacord.dev/api/hello";
 const MEMBERS_CACHE_KEY: &str = "velacordusers";
@@ -107,6 +112,7 @@ const MEMBERS_TTL: u64 = 5 * 60 * 1000;
 const HELLO_TTL: u64 = 12 * 60 * 60 * 1000;
 const SIGN_IN_WAIT: u32 = 5_000;
 const NAP: u32 = 60_000;
+const SHORTEST_NAP: u32 = 1_000;
 const ASK_BATCH: usize = 50;
 const MEMBERS_LIMIT: usize = 5_000;
 const TIP_MARK: &str = "#velacord-tip=";
@@ -116,190 +122,47 @@ const CODE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24
 const SHIELD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6 2h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4zM12 5.5l5 1.9v3.9c0 3.2-2.1 6-5 7-2.9-1-5-3.8-5-7V7.4z"/></svg>"#;
 const VEE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6 2h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4zM6.6 7.5h2.7L12 13.4l2.7-5.9h2.7L13.3 16.5h-2.6z"/></svg>"#;
 
-const ART_OVERRIDES: [(&str, &str); 1] = [(
-   "vencord:vencord contributor",
-   "https://cdn.discordapp.com/emojis/1562267648857997356.webp?size=128",
-)];
-
-const ART_HOSTS: [&str; 7] = [
-   "velacord.dev",
-   "*.equicord.org",
-   "badges.vencord.dev",
-   "gb.obamabot.me",
-   "nekocord.dev",
-   "codeberg.org",
-   "paicord.llsc12.me",
-];
-
-const PROVIDER_NAMES: [(&str, &str); 17] = [
-   ("aliucord", "Aliucord"),
-   ("equicord", "Equicord"),
-   ("nekocord", "Nekocord"),
-   ("raincord", "Raincord"),
-   ("replugged", "Replugged"),
-   ("reviewdb", "ReviewDB"),
-   ("vencord", "Vencord"),
-   ("enmity", "Enmity"),
-   ("velocity", "Velocity"),
-   ("aero", "Aero"),
-   ("goosemod", "GooseMod"),
-   ("vendroidenhanced", "Vendroid Enhanced"),
-   ("paicord", "Paicord"),
-   ("revenge", "Revenge"),
-   ("betterdiscord", "BetterDiscord"),
-   ("record", "ReCord"),
-   ("bunny", "Bunny"),
-];
-
-#[derive(velacord_sdk::FromJson)]
-struct BadgeEntry {
-   #[json(rename = "mod")]
-   mod_name: Option<String>,
-   badge:    Option<String>,
-   tooltip:  Option<String>,
-}
+const TITLES: [&str; 8] =
+   ["contributor", "early user", "developer", "dev", "donor", "donator", "staff", "team"];
 
 #[derive(velacord_sdk::FromJson)]
 struct Entries {
-   badges: Vec<BadgeEntry>,
+   badges: Vec<community::Entry>,
 }
 
 #[derive(Clone)]
 struct Badge {
-   uri:    String,
-   name:   String,
-   source: String,
-   about:  Option<String>,
+   uri:   String,
+   name:  String,
+   ours:  bool,
+   about: Option<String>,
 }
 
 impl Badge {
-   fn id(&self) -> u64 {
-      let mut hash: u32 = 2166136261;
-      for ch in self.uri.chars() {
-         hash ^= ch as u32;
-         hash = hash.wrapping_mul(16777619);
-      }
-      BADGE_ID_BASE + u64::from(hash % 1_000_000_000)
+   const fn label(&self) -> &'static str {
+      if self.ours { TEAM_SOURCE } else { "Community" }
    }
 
-   fn animated(&self) -> bool {
-      let lower = self.uri.to_ascii_lowercase();
-      let bytes = lower.as_bytes();
-      for (i, _) in lower.match_indices(".gif") {
-         let after = i + 4;
-         if after >= bytes.len() || matches!(bytes[after], b'?' | b'#') {
-            return true;
-         }
-      }
-      for (i, _) in lower.match_indices(".webp") {
-         let after = i + 5;
-         if after >= bytes.len() || matches!(bytes[after], b'?' | b'#') {
-            return true;
-         }
-      }
-      false
-   }
-
-   fn url(&self, animated: bool) -> String {
-      format!(
-         "https://cdn.discordapp.com/badge-icons/phx_u_{}{}",
-         to_hex(&self.uri),
-         if animated { ".gif" } else { ".png" }
-      )
-   }
-
-   fn label(&self) -> &str {
-      if self.source == TEAM_SOURCE { TEAM_SOURCE } else { "Community" }
-   }
-
-   fn display_name(&self) -> String {
-      if self.source == TEAM_SOURCE
-         && role_badge(&self.name)
-         && !self
-            .name
-            .to_ascii_lowercase()
-            .starts_with(&self.source.to_ascii_lowercase())
-      {
-         format!("{} {}", self.source, self.name)
+   fn shown_name(&self) -> String {
+      if self.ours && sounds_like_discords(&self.name) {
+         format!("{TEAM_SOURCE} {}", self.name)
       } else {
          self.name.clone()
       }
    }
 }
 
-fn allowed_art(uri: &str) -> bool {
-   let lower = uri.to_ascii_lowercase();
-   let Some(rest) = lower.strip_prefix("https://") else {
-      return false;
-   };
-   let Some(end) = rest.find(['/', ':', '?', '#']) else {
-      return false;
-   };
-   let host = &rest[..end];
-   if host.is_empty() {
-      return false;
-   }
-   host == "cdn.discordapp.com"
-      || ART_HOSTS.iter().any(|allowed| {
-         if allowed.starts_with("*.") {
-            host.ends_with(&allowed[1..])
-         } else {
-            host == *allowed
-         }
-      })
+fn sounds_like_discords(name: &str) -> bool {
+   let name = name.to_lowercase();
+   !name.starts_with(&TEAM_SOURCE.to_lowercase()) && TITLES.iter().any(|title| has_words(&name, title))
 }
 
-fn to_hex(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() * 2);
-   for ch in text.chars() {
-      out.push_str(&format!("{:02x}", ch as u32));
-   }
-   out
-}
-
-fn provider_name(mod_name: &str) -> String {
-   PROVIDER_NAMES
-      .iter()
-      .find(|(key, _)| *key == mod_name)
-      .map(|(_, name)| (*name).to_owned())
-      .unwrap_or_else(|| mod_name.to_owned())
-}
-
-fn parse_badges(entries: &[BadgeEntry], badge_vault: bool) -> Vec<Badge> {
-   let mut badges = Vec::new();
-   let mut seen = HashSet::new();
-   for entry in entries {
-      let Some(mod_raw) = entry.mod_name.as_deref() else {
-         continue;
-      };
-      let mod_name = mod_raw.trim().to_ascii_lowercase();
-      if mod_name.is_empty() || mod_name == "discord" {
-         continue;
-      }
-      if mod_name == "badgevault" && !badge_vault {
-         continue;
-      }
-      let source = provider_name(&mod_name);
-      let Some(tooltip_raw) = entry.tooltip.as_deref() else {
-         continue;
-      };
-      let name = tooltip_raw.trim().to_owned();
-      let uri = ART_OVERRIDES
-         .iter()
-         .find(|(key, _)| *key == format!("{mod_name}:{}", name.to_ascii_lowercase()))
-         .map(|(_, uri)| (*uri).to_owned())
-         .unwrap_or_else(|| entry.badge.as_deref().unwrap_or("").trim().to_owned());
-      if name.is_empty() || !allowed_art(&uri) || !seen.insert(uri.clone()) {
-         continue;
-      }
-      badges.push(Badge {
-         uri,
-         name,
-         source,
-         about: None,
-      });
-   }
-   badges
+fn has_words(text: &str, words: &str) -> bool {
+   text.match_indices(words).any(|(at, _)| {
+      let before = text[..at].chars().next_back();
+      let after = text[at + words.len()..].chars().next();
+      ![before, after].into_iter().flatten().any(char::is_alphanumeric)
+   })
 }
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -353,13 +216,13 @@ impl TeamFile {
          };
          let name = badge.label.as_deref().unwrap_or("").trim().to_owned();
          let uri = badge.icon.as_deref().unwrap_or("").trim().to_owned();
-         if name.is_empty() || !allowed_art(&uri) || !seen.insert(uri.clone()) {
+         if name.is_empty() || !art::allowed(&uri) || !seen.insert(uri.clone()) {
             continue;
          }
          badges.push(Badge {
             uri,
             name,
-            source: TEAM_SOURCE.to_owned(),
+            ours: true,
             about: badge
                .description
                .as_deref()
@@ -370,72 +233,6 @@ impl TeamFile {
       }
       badges
    }
-}
-
-#[derive(velacord_sdk::ToJson)]
-struct ProfileBadge {
-   id:              String,
-   description:     String,
-   icon:            String,
-   simple_icon_url: String,
-}
-
-#[derive(velacord_sdk::ToJson)]
-struct BadgesEntry {
-   badge_id:                  u64,
-   name:                      String,
-   description:               String,
-   rarity:                    u32,
-   simple_icon_url:           String,
-   simple_icon_raster_url:    String,
-   complex_icon_static_url:   String,
-   is_earnable:               bool,
-   owned:                     bool,
-   hidden:                    bool,
-   #[json(skip_if_none)]
-   info_label:                Option<String>,
-   #[json(skip_if_none)]
-   complex_icon_animated_url: Option<String>,
-}
-
-fn injected_badges(data: &mut Value, injected: Vec<String>) -> String {
-   let mut items = injected;
-   if let Some(existing) = data.get("badges") {
-      items.extend(existing.items().into_iter().map(|item| item.to_text()));
-   }
-   let array = format!("[{}]", items.join(","));
-   let _ = data.set("badges", &array);
-   data.to_text()
-}
-
-fn role_badge(name: &str) -> bool {
-   let lower = name.to_ascii_lowercase();
-   for term in [
-      "contributor",
-      "early user",
-      "developer",
-      "dev",
-      "donor",
-      "donator",
-      "staff",
-      "team",
-   ] {
-      let mut start = 0;
-      while let Some(at) = lower[start..].find(term) {
-         let pos = start + at;
-         let before = pos
-            .checked_sub(1)
-            .map(|i| lower.as_bytes()[i])
-            .unwrap_or(b' ');
-         let after = pos + term.len();
-         let after_char = lower.as_bytes().get(after).copied().unwrap_or(b' ');
-         if !before.is_ascii_alphanumeric() && !after_char.is_ascii_alphanumeric() {
-            return true;
-         }
-         start = after;
-      }
-   }
-   false
 }
 
 #[derive(velacord_sdk::FromJson, velacord_sdk::ToJson)]
@@ -466,8 +263,10 @@ struct Bye {
 
 struct State {
    refresh_at:      u64,
+   refresh_fails:   u32,
    team:            TeamFile,
    team_refresh_at: u64,
+   team_fails:      u32,
    hooks:           Option<(Interceptor, Interceptor)>,
    members:         BTreeMap<String, (bool, u64)>,
    asking:          Vec<u64>,
@@ -484,8 +283,10 @@ type Interceptor = velacord::plugin::discord::Interceptor;
 thread_local! {
    static STATE: RefCell<State> = const { RefCell::new(State {
       refresh_at:      0,
+      refresh_fails:   0,
       team:            TeamFile::empty(),
       team_refresh_at: 0,
+      team_fails:      0,
       hooks:           None,
       members:         BTreeMap::new(),
       asking:          Vec::new(),
@@ -554,6 +355,17 @@ fn whole_list(text: &str) -> Option<&str> {
    None
 }
 
+fn retry_wait(fails: u32) -> u64 {
+   RETRY_DELAY << fails.min(RETRY_DOUBLINGS)
+}
+
+fn retry_users_later() {
+   STATE.with_borrow_mut(|state| {
+      state.refresh_at = now() + retry_wait(state.refresh_fails);
+      state.refresh_fails = state.refresh_fails.saturating_add(1);
+   });
+}
+
 async fn refresh_users() {
    let response = velacord::plugin::http::fetch(HttpRequest {
       method:  HttpMethod::Get,
@@ -568,15 +380,19 @@ async fn refresh_users() {
       .and_then(|response| String::from_utf8(response.body).ok())
       .filter(|list| has_users(list));
    let Some(list) = list else {
-      STATE.with_borrow_mut(|state| state.refresh_at = now() + RETRY_DELAY);
+      retry_users_later();
       return;
    };
    if let Err(err) = storage::set(CACHE_KEY, &list) {
       write(Level::Warn, &format!("saving the badge list: {}", err.name()));
+      retry_users_later();
       return;
    }
    save_text(CACHED_AT_KEY, &now().to_string());
-   STATE.with_borrow_mut(|state| state.refresh_at = now() + TTL);
+   STATE.with_borrow_mut(|state| {
+      state.refresh_at = now() + TTL;
+      state.refresh_fails = 0;
+   });
 }
 
 fn read_team_cache() {
@@ -597,7 +413,10 @@ fn read_team_cache() {
 
 async fn refresh_team() {
    let retry_later = || {
-      STATE.with_borrow_mut(|state| state.team_refresh_at = now() + RETRY_DELAY);
+      STATE.with_borrow_mut(|state| {
+         state.team_refresh_at = now() + retry_wait(state.team_fails);
+         state.team_fails = state.team_fails.saturating_add(1);
+      });
    };
    let response = velacord::plugin::http::fetch(HttpRequest {
       method:  HttpMethod::Get,
@@ -635,6 +454,7 @@ async fn refresh_team() {
    STATE.with_borrow_mut(|state| {
       state.team = team;
       state.team_refresh_at = now() + TTL;
+      state.team_fails = 0;
    });
    redraw(None);
 }
@@ -754,8 +574,23 @@ async fn say_goodbye() {
    });
 }
 
-async fn keep_members_fresh() {
+async fn keep_lists_fresh() -> u32 {
+   if now() >= STATE.with_borrow(|state| state.team_refresh_at) {
+      refresh_team().await;
+   }
+   if now() >= STATE.with_borrow(|state| state.refresh_at) {
+      refresh_users().await;
+   }
+   nap_until(STATE.with_borrow(|state| state.refresh_at.min(state.team_refresh_at)), now())
+}
+
+fn nap_until(due: u64, at: u64) -> u32 {
+   u32::try_from(due.saturating_sub(at)).unwrap_or(NAP).clamp(SHORTEST_NAP, NAP)
+}
+
+async fn keep_fresh() {
    loop {
+      let nap = keep_lists_fresh().await;
       if Options::load().velacord_user {
          if let Some(me) = current_user() {
             say_hello(me.to_string()).await;
@@ -767,7 +602,7 @@ async fn keep_members_fresh() {
          say_goodbye().await;
       }
       recheck_shown_members();
-      sleep(NAP).await;
+      sleep(nap).await;
    }
 }
 
@@ -778,47 +613,12 @@ fn badges_for(user_id: &str, member: bool) -> Vec<Badge> {
       .and_then(|list| Entries::parse(&format!("{{\"badges\":{}}}", entries_of(&list, user_id)?)))
       .map(|entries| entries.badges)
       .unwrap_or_default();
-   for badge in parse_badges(&entries, badge_vault) {
+   for badge in community::badges(&entries, badge_vault) {
       if badges.iter().all(|shown| shown.uri != badge.uri) {
          badges.push(badge);
       }
    }
    badges
-}
-
-enum UserRoute {
-   Profile { id: String },
-   Badges { id: String },
-}
-
-impl UserRoute {
-   fn parse(path: &str) -> Option<Self> {
-      let rest = path.strip_prefix("/users/")?;
-      let (id, tail) = rest.split_once('/')?;
-      let kind =
-         if tail == "profile" || tail.starts_with("profile?") || tail.starts_with("profile#") {
-            0
-         } else if tail == "badges" || tail.starts_with("badges?") || tail.starts_with("badges#") {
-            1
-         } else {
-            return None;
-         };
-      if id == "@me" {
-         if kind == 1 {
-            return None;
-         }
-         let id = current_user()?.to_string();
-         return Some(Self::Profile { id });
-      }
-      if !id.chars().all(|ch| ch.is_ascii_digit()) {
-         return None;
-      }
-      Some(if kind == 0 {
-         Self::Profile { id: id.to_owned() }
-      } else {
-         Self::Badges { id: id.to_owned() }
-      })
-   }
 }
 
 fn sync_names(on: bool) {
@@ -953,7 +753,7 @@ fn name_glyph(state: &State, rank: &str) -> Glyph {
    let icon = badge
       .and_then(|badge| badge.icon.as_deref())
       .map(str::trim)
-      .filter(|icon| allowed_art(icon));
+      .filter(|icon| art::allowed(icon));
    let label = badge.and_then(|badge| badge.label.as_deref()).unwrap_or("Velacord").trim();
    let tip = match badge.and_then(|badge| badge.description.as_deref()).map(str::trim) {
       Some(about) if !about.is_empty() => format!("{label} \u{2014} {about}"),
@@ -964,10 +764,6 @@ fn name_glyph(state: &State, rank: &str) -> Glyph {
       color: Some(color),
       uri:   icon.map(|icon| format!("{icon}{TIP_MARK}{tip}")),
    }
-}
-
-fn show_custom() -> bool {
-   Options::load().show_custom
 }
 
 struct GlobalBadges;
@@ -1009,18 +805,52 @@ impl Plugin for GlobalBadges {
 
    async fn deferred(tag: Hook, _id: u64) {
       match tag {
-         Hook::Fresh => {
-            if now() >= STATE.with_borrow(|state| state.team_refresh_at) {
-               refresh_team().await;
-            }
-            if now() >= STATE.with_borrow(|state| state.refresh_at) {
-               refresh_users().await;
-            }
-            keep_members_fresh().await;
-         },
+         Hook::Fresh => keep_fresh().await,
          Hook::Ask => ask_members().await,
          _ => {},
       }
+   }
+
+   async fn discord_rewrite_response(
+      _tag: Hook,
+      request: DiscordRequest,
+      status: u16,
+      body: &Body,
+   ) -> Option<Response> {
+      let directory = request.endpoint.as_deref() == Some(Api::Badges.name());
+      let person = request.user?;
+      if directory && request.path.starts_with(OWN_PAGES) {
+         return None;
+      }
+      let answer = match status {
+         200..300 => Some(body.json().filter(|answer| answer.kind() == Kind::Object)?),
+         404 if directory => None,
+         _ => return None,
+      };
+      let person = person.to_string();
+      let badges = badges_for(&person, is_member(&person).await);
+      if badges.is_empty() {
+         return None;
+      }
+      let ours = if directory {
+         answers::for_directory(&badges, Options::load().show_custom)
+      } else {
+         answers::for_profile(&badges)
+      };
+      let Some(answer) = answer else {
+         return Some(Response {
+            status: 200,
+            body:   format!("{{\"badges\":{ours}}}"),
+         });
+      };
+      let theirs = answer
+         .get("badges")
+         .filter(|badges| badges.kind() == Kind::Array)
+         .map_or_else(String::new, |badges| badges.to_text());
+      if !answer.set("badges", &answers::in_front(&ours, &theirs)) {
+         write(Level::Warn, "the badges could not be put into Discord's answer");
+      }
+      None
    }
 
    async fn setting_changed(key: OptionsKey, options: Options) {
@@ -1037,98 +867,6 @@ impl Plugin for GlobalBadges {
          _ => {},
       }
    }
-
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      request: DiscordRequest,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
-      let path = request.path.as_str();
-      let route = UserRoute::parse(path)?;
-      let text = body.text()?;
-      match route {
-         UserRoute::Profile { id } => {
-            if !(200..300).contains(&status) {
-               return None;
-            }
-            let mut data = Value::parse(&text)?;
-            if data.kind() != velacord::plugin::json::Kind::Object {
-               return None;
-            }
-            let member = is_member(&id).await;
-            let extra = badges_for(&id, member);
-            if extra.is_empty() {
-               return None;
-            }
-            let injected = extra
-               .iter()
-               .map(|badge| {
-                  ProfileBadge {
-                     id:              badge.id().to_string(),
-                     description:     badge.display_name(),
-                     icon:            format!("phx_u_{}", to_hex(&badge.uri)),
-                     simple_icon_url: badge.uri.clone(),
-                  }
-                  .to_json()
-               })
-               .collect::<Vec<_>>();
-            Some(Response {
-               status,
-               body: injected_badges(&mut data, injected),
-            })
-         },
-         UserRoute::Badges { id } => {
-            let no_badges = status == 404;
-            if !no_badges && !(200..300).contains(&status) {
-               return None;
-            }
-            let member = is_member(&id).await;
-            let extra = badges_for(&id, member);
-            if extra.is_empty() {
-               return None;
-            }
-            let mut data = if no_badges {
-               Value::parse("{}")?
-            } else {
-               let data = Value::parse(&text)?;
-               if data.kind() != velacord::plugin::json::Kind::Object {
-                  return None;
-               }
-               data
-            };
-            let show_custom = show_custom();
-            let injected = extra
-               .iter()
-               .map(|badge| {
-                  BadgesEntry {
-                     badge_id:                  badge.id(),
-                     name:                      badge.display_name(),
-                     description:               match (&badge.about, show_custom) {
-                        (Some(about), _) => about.clone(),
-                        (None, true) => format!("{} badge.", badge.label()),
-                        (None, false) => String::new(),
-                     },
-                     rarity:                    5,
-                     simple_icon_url:           badge.url(false),
-                     simple_icon_raster_url:    badge.url(false),
-                     complex_icon_static_url:   badge.url(false),
-                     is_earnable:               true,
-                     owned:                     true,
-                     hidden:                    false,
-                     info_label:                show_custom.then(|| badge.label().to_owned()),
-                     complex_icon_animated_url: badge.animated().then(|| badge.url(true)),
-                  }
-                  .to_json()
-               })
-               .collect::<Vec<_>>();
-            Some(Response {
-               status: if no_badges { 200 } else { status },
-               body:   injected_badges(&mut data, injected),
-            })
-         },
-      }
-   }
 }
 
 #[cfg(test)]
@@ -1139,12 +877,51 @@ mod tests {
    };
 
    use super::{
+      Badge,
       MEMBERS_TTL,
+      NAP,
       RETRY_DELAY,
+      SHORTEST_NAP,
       entries_of,
       has_users,
       keep_answer,
+      nap_until,
+      retry_wait,
    };
+
+   #[test]
+   fn the_loop_wakes_up_when_a_list_is_due() {
+      assert_eq!(nap_until(1_000 + RETRY_DELAY, 1_000), 30_000);
+      assert_eq!(nap_until(1_000 + 4 * RETRY_DELAY, 1_000), NAP);
+      assert_eq!(nap_until(u64::MAX, 1_000), NAP);
+      assert_eq!(nap_until(0, 1_000), SHORTEST_NAP);
+   }
+
+   #[test]
+   fn velacord_badges_dont_look_like_discords() {
+      let shown = |ours, name: &str| {
+         Badge {
+            uri: String::new(),
+            name: name.to_owned(),
+            ours,
+            about: None,
+         }
+         .shown_name()
+      };
+      assert_eq!(shown(true, "Developer"), "Velacord Developer");
+      assert_eq!(shown(true, "Our EARLY user!"), "Velacord Our EARLY user!");
+      for kept in ["Velacord Developer", "Velacord Owner", "Owner", "Devil", "Steam", "Early Users"] {
+         assert_eq!(shown(true, kept), kept);
+      }
+      assert_eq!(shown(false, "Developer"), "Developer");
+   }
+
+   #[test]
+   fn a_service_that_stays_away_is_asked_less_and_less() {
+      assert_eq!(retry_wait(0), RETRY_DELAY);
+      assert_eq!(retry_wait(3), 8 * RETRY_DELAY);
+      assert_eq!(retry_wait(400), 64 * 60 * 1000);
+   }
 
    #[test]
    fn one_person_is_found_in_the_whole_list() {

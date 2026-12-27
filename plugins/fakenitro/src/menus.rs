@@ -40,6 +40,7 @@ const USUAL: &str = "Discord's choice";
 const NEARLY: f64 = 0.001;
 const SEND_KEY: &str = "sendAs";
 const SHARPEN_KEY: &str = "sharpenStreams";
+const NAME_KEY: &str = "onlyPicture";
 
 thread_local! {
    static ROWS: RefCell<Rows> = const { RefCell::new(Rows::new()) };
@@ -47,16 +48,16 @@ thread_local! {
 
 struct Rows {
    _places:   Vec<Action>,
-   _emojis:   Option<EmojiAction>,
-   _stickers: Option<StickerAction>,
+   _emojis:   Vec<EmojiAction>,
+   _stickers: Vec<StickerAction>,
 }
 
 impl Rows {
    const fn new() -> Self {
       Self {
          _places:   Vec::new(),
-         _emojis:   None,
-         _stickers: None,
+         _emojis:   Vec::new(),
+         _stickers: Vec::new(),
       }
    }
 }
@@ -224,12 +225,25 @@ pub fn show(options: &Options) {
       format!("Send {what} as {}", if files { "links" } else { "image files" })
    };
    let icon = if files { "Link" } else { "ImageFile" };
-   let emojis = add_emoji_action(Hook::SendAsRow.into(), &row(&label("emojis"), icon));
-   let stickers = add_sticker_action(Hook::SendAsRow.into(), &row(&label("stickers"), icon));
+   let mut emojis = Vec::new();
+   let mut stickers = Vec::new();
+   let mut in_pickers = |hook: Hook, emoji_row: &Choice, sticker_row: &Choice| {
+      emojis.extend(kept("the emoji picker", add_emoji_action(hook.into(), emoji_row)));
+      stickers.extend(kept("the sticker picker", add_sticker_action(hook.into(), sticker_row)));
+   };
+   in_pickers(Hook::SendAsRow, &row(&label("emojis"), icon), &row(&label("stickers"), icon));
+   if !files && options.use_hyper_links {
+      let name_row = if options.only_picture {
+         row("Show others the name too", "ImageText")
+      } else {
+         row("Show others only the picture", "Image")
+      };
+      in_pickers(Hook::NameRow, &name_row, &name_row);
+   }
    ROWS.set(Rows {
       _places:   places,
-      _emojis:   kept("the emoji picker", emojis),
-      _stickers: kept("the sticker picker", stickers),
+      _emojis:   emojis,
+      _stickers: stickers,
    });
 }
 
@@ -280,7 +294,21 @@ pub async fn pressed(tag: Hook, child: Option<u32>) -> bool {
    true
 }
 
-pub fn swap_send_as() -> &'static str {
+pub fn picker_row_pressed(tag: Hook) -> &'static str {
+   if tag == Hook::NameRow { swap_name() } else { swap_send_as() }
+}
+
+fn swap_name() -> &'static str {
+   let only_picture = !Options::load().only_picture;
+   save(NAME_KEY, &Value::Switch(only_picture));
+   if only_picture {
+      "Others now see only the picture."
+   } else {
+      "Others now see the name next to the picture."
+   }
+}
+
+fn swap_send_as() -> &'static str {
    let (value, said) = match Options::load().send_as {
       SendAs::Link => ("file", "Emojis and stickers now go out as image files."),
       SendAs::File => ("link", "Emojis and stickers now go out as links."),

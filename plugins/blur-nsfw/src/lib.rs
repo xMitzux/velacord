@@ -1,20 +1,24 @@
+mod cover;
+
 use std::{
    cell::RefCell,
    collections::{
       HashMap,
       HashSet,
+      VecDeque,
    },
 };
 
 use exports::velacord::plugin::{
    discord_write_handler::RequestVerdict,
-   rewrite_handler,
+   rewrite_handler::Verdict,
 };
 use velacord::plugin::{
    discord::{
       Interceptor,
       Method,
       Request,
+      Response,
       Route,
    },
    discord_write::{
@@ -25,6 +29,7 @@ use velacord::plugin::{
       Attachment,
       AttachmentFlags,
       Body,
+      EditError,
       Embed,
       Message,
    },
@@ -40,345 +45,219 @@ use velacord::plugin::{
       write,
    },
    rewrite::intercept,
-   stores::sql,
+   stores::{
+      Cell,
+      sql,
+   },
 };
 use velacord_sdk::{
    Api,
    Event,
 };
 
+const MOST_EDITABLE: usize = 500;
+const RESTRICTED_CHANNELS: &str =
+   "SELECT substr(k, 22) FROM channels WHERE json_extract(CAST(v AS TEXT), '$.nsfw') = 1";
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   Arriving,
+   Channels,
+   Loading,
+   Editing,
+}
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "blurImages",
       title = "Blur images",
-      description = "Conceal images and image link previews in NSFW channels until revealed",
+      description = "Cover pictures and the preview pictures of links in age-restricted channels until you click them",
       default = true
    )]
    blur_images:         bool,
    #[setting(
       key = "blurVideos",
       title = "Blur videos",
-      description = "Conceal videos and video link previews in NSFW channels until revealed",
+      description = "Cover videos and links with a video preview in age-restricted channels until you click them",
       default = true
    )]
    blur_videos:         bool,
    #[setting(
       key = "blurGifs",
       title = "Blur GIFs",
-      description = "Conceal GIF files and GIF embeds in NSFW channels until revealed",
+      description = "Cover GIF files and GIFs from the GIF picker in age-restricted channels until you click them",
       default = true
    )]
    blur_gifs:           bool,
    #[setting(
       key = "ignoreOwnMessages",
       title = "Ignore your own messages",
-      description = "Do not conceal media sent by your own account",
+      description = "What you post yourself stays visible for you",
       default = false
    )]
    ignore_own_messages: bool,
 }
 
-#[derive(Clone, Copy, velacord_sdk::Tag)]
-enum Hook {
-   MessageCreate,
-   MessageUpdate,
-   Ready,
-   GuildCreate,
-   ChannelCreate,
-   ChannelUpdate,
-   ChannelMessagesGet,
-   ChannelMessagesPost,
-   ChannelPinsGet,
-   Search,
-   MessagePatch,
-   Edited,
+#[derive(Clone, Copy)]
+enum Media {
+   Picture,
+   Video,
+   Gif,
 }
 
-thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::new());
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static RESPONSES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+impl Options {
+   const fn covers(&self, media: Media) -> bool {
+      match media {
+         Media::Picture => self.blur_images,
+         Media::Video => self.blur_videos,
+         Media::Gif => self.blur_gifs,
+      }
+   }
 }
 
+#[derive(Default)]
 struct State {
-   nsfw:      HashSet<u64>,
-   concealed: HashMap<u64, Vec<String>>,
+   restricted:    HashSet<u64>,
+   covered:       HashMap<u64, Vec<String>>,
+   order:         VecDeque<u64>,
+   subscriptions: Vec<Subscription>,
+   interceptors:  Vec<Interceptor>,
 }
 
 impl State {
-   fn new() -> State {
-      State {
-         nsfw:      HashSet::new(),
-         concealed: HashMap::new(),
+   fn remember(&mut self, message: u64, parts: Vec<String>) {
+      if self.covered.insert(message, parts).is_none() {
+         self.order.push_back(message);
       }
-   }
-
-   fn record(&mut self, channel: &velacord::plugin::entities::Channel) {
-      let Some(id) = channel.id() else {
-         return;
-      };
-      if channel.nsfw() {
-         self.nsfw.insert(id);
-      } else {
-         self.nsfw.remove(&id);
-      }
-   }
-}
-
-fn ext_after_dot(url: &str, exts: &[&str]) -> bool {
-   let lower = url.to_ascii_lowercase();
-   let Some(dot) = lower.rfind('.') else {
-      return false;
-   };
-   let rest = &lower[dot + 1..];
-   for ext in exts {
-      if rest == *ext {
-         return true;
-      }
-      if let Some(after) = rest.strip_prefix(ext)
-         && (after.is_empty() || after.starts_with('?') || after.starts_with('#'))
+      if self.order.len() > MOST_EDITABLE
+         && let Some(oldest) = self.order.pop_front()
       {
-         return true;
+         self.covered.remove(&oldest);
       }
    }
-   false
 }
 
-fn media_urls(media: &velacord::plugin::entities::Media) -> Vec<String> {
-   let mut out = Vec::new();
-   if let Some(url) = media.url()
-      && !url.is_empty()
-   {
-      out.push(url);
-   }
-   if let Some(url) = media.proxy_url()
-      && !url.is_empty()
-   {
-      out.push(url);
-   }
-   out
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn is_gif_urls(urls: &[String]) -> bool {
-   urls.iter().any(|url| {
-      let lower = url.to_ascii_lowercase();
-      ext_after_dot(url, &["gif", "gifv"])
-         || lower.contains("tenor.com/")
-         || lower.contains("giphy.com/")
-         || lower.contains("klipy.com/")
-   })
+fn media_by_ending(name: &str) -> Option<Media> {
+   let (_, ending) = name.rsplit_once('.')?;
+   match ending.to_ascii_lowercase().as_str() {
+      "gif" => Some(Media::Gif),
+      "png" | "jpg" | "jpeg" | "webp" | "avif" | "bmp" => Some(Media::Picture),
+      "mp4" | "webm" | "mov" | "mkv" | "m4v" => Some(Media::Video),
+      _ => None,
+   }
 }
 
-fn attachment_urls(attachment: &Attachment) -> Vec<String> {
-   let mut out = Vec::new();
-   if let Some(url) = attachment.url()
-      && !url.is_empty()
-   {
-      out.push(url);
+fn media_of_file(file: &Attachment) -> Option<Media> {
+   let kind = file.content_type().unwrap_or_default().to_ascii_lowercase();
+   if kind.starts_with("image/gif") {
+      Some(Media::Gif)
+   } else if kind.starts_with("image/") {
+      Some(Media::Picture)
+   } else if kind.starts_with("video/") {
+      Some(Media::Video)
+   } else {
+      media_by_ending(&file.filename()?)
    }
-   if let Some(url) = attachment.proxy_url()
-      && !url.is_empty()
-   {
-      out.push(url);
-   }
-   if let Some(filename) = attachment.filename()
-      && !filename.is_empty()
-   {
-      out.push(filename);
-   }
-   out
 }
 
-fn is_gif_attachment(attachment: &Attachment) -> bool {
-   if attachment
-      .content_type()
-      .is_some_and(|content_type| content_type.eq_ignore_ascii_case("image/gif"))
-   {
-      return true;
+fn media_of_preview(embed: &Embed) -> Option<Media> {
+   if embed.kind().as_deref() == Some("gifv") {
+      return Some(Media::Gif);
    }
-   is_gif_urls(&attachment_urls(attachment))
-}
-
-fn is_gif_embed(embed: &Embed) -> bool {
-   if embed
-      .kind()
-      .is_some_and(|kind| kind.eq_ignore_ascii_case("gif") || kind.eq_ignore_ascii_case("gifv"))
-   {
-      return true;
+   if embed.video().is_some() {
+      return Some(Media::Video);
    }
-   let mut urls = Vec::new();
-   if let Some(url) = embed.url()
-      && !url.is_empty()
-   {
-      urls.push(url);
+   let picture = embed.image().or_else(|| embed.thumbnail())?;
+   let link = picture.url().unwrap_or_default();
+   let page = link.split(['?', '#']).next().unwrap_or_default();
+   match media_by_ending(page) {
+      Some(Media::Gif) => Some(Media::Gif),
+      _ => Some(Media::Picture),
    }
-   for media in [embed.image(), embed.video(), embed.thumbnail()]
-      .into_iter()
-      .flatten()
-   {
-      urls.extend(media_urls(&media));
-   }
-   is_gif_urls(&urls)
 }
 
-fn is_kind(attachment: &Attachment, kind: &str) -> bool {
-   attachment.content_type().is_some_and(|content_type| {
-      content_type
-         .to_ascii_lowercase()
-         .starts_with(&format!("{kind}/"))
-   })
-}
-
-fn spoiler_attachment(attachment: &Attachment) -> bool {
-   let flags = attachment.flags();
-   if flags.contains(AttachmentFlags::IS_SPOILER) {
-      return false;
-   }
-   attachment.set_flags(flags | AttachmentFlags::IS_SPOILER).is_ok()
-}
-
-fn concealed_link(url: &str) -> String {
-   format!("|| {url} ||")
-}
-
-fn spoiler_link(message: &Message, url: &str) -> bool {
-   let Some(content) = message.content() else {
-      return false;
-   };
-   let concealed = concealed_link(url);
-   if url.is_empty() || !content.contains(url) || content.contains(&concealed) {
-      return false;
-   }
-   message.set_content(&content.replace(url, &concealed)).is_ok()
-}
-
-fn is_mine(message: &Message) -> bool {
-   let author = message.author().and_then(|author| author.id());
-   author.is_some() && author == current_user()
-}
-
-fn remember(message: &Message, links: Vec<String>) {
-   let (Some(id), Some(_)) = (message.id(), message.content()) else {
-      return;
-   };
-   let mine = is_mine(message);
-   STATE.with_borrow_mut(|state| {
-      if links.is_empty() {
-         state.concealed.remove(&id);
-      } else if mine || state.concealed.contains_key(&id) {
-         state.concealed.insert(id, links);
+fn cover_part(part: &Message, options: &Options) -> Result<Vec<String>, EditError> {
+   for file in part.attachments() {
+      if media_of_file(&file).is_some_and(|media| options.covers(media)) {
+         file.set_flags(file.flags() | AttachmentFlags::IS_SPOILER)?;
       }
-   });
-}
-
-fn revealed(body: &str, links: &[String]) -> Option<String> {
-   let shown = links
+   }
+   let previews = part
+      .embeds()
       .iter()
-      .fold(body.to_owned(), |text, url| text.replace(&concealed_link(url), url));
-   (shown != body).then_some(shown)
-}
-
-fn conceal(message: &Message) -> bool {
-   if Options::load().ignore_own_messages && is_mine(message) {
-      return false;
+      .filter(|embed| media_of_preview(embed).is_some_and(|media| options.covers(media)))
+      .map(|embed| embed.url().unwrap_or_default())
+      .collect::<Vec<_>>();
+   if previews.is_empty() {
+      return Ok(Vec::new());
    }
-   let mut changed = false;
-   for attachment in message.attachments() {
-      let options = Options::load();
-      let hide = if is_gif_attachment(&attachment) {
-         options.blur_gifs
-      } else {
-         (options.blur_images && is_kind(&attachment, "image"))
-            || (options.blur_videos && is_kind(&attachment, "video"))
-      };
-      if hide && spoiler_attachment(&attachment) {
-         changed = true;
-      }
-   }
-   let mut embed_links = Vec::new();
-   for embed in message.embeds() {
-      let video = embed
-         .video()
-         .is_some_and(|media| !media_urls(&media).is_empty());
-      let image = [embed.image(), embed.thumbnail()]
-         .into_iter()
-         .flatten()
-         .any(|media| !media_urls(&media).is_empty());
-      let embed_url = embed.url().unwrap_or_default();
-      let options = Options::load();
-      let hide = if is_gif_embed(&embed) {
-         options.blur_gifs
-      } else {
-         (options.blur_videos
-            && (embed.kind().is_some_and(|kind| kind == "video")
-               || video
-               || ext_after_dot(&embed_url, &["mp4", "mov", "webm", "mkv", "m4v", "avi"])))
-            || (options.blur_images && image)
-      };
-      if hide {
-         embed_links.push(embed_url);
-      }
-   }
-   let mut concealed = Vec::new();
-   for embed_url in embed_links {
-      if spoiler_link(message, &embed_url) {
-         changed = true;
-         concealed.push(embed_url);
-      }
-   }
-   remember(message, concealed);
-   for snapshot in message.snapshots() {
-      if conceal(&snapshot) {
-         changed = true;
-      }
-   }
-   changed
-}
-
-fn apply(message: &Message) -> bool {
-   let Some(channel) = message.channel() else {
-      return false;
+   let content = part.content().unwrap_or_default();
+   let Some(covered) = cover::cover_links(&content, &previews) else {
+      return Ok(Vec::new());
    };
-   if !STATE.with_borrow(|state| state.nsfw.contains(&channel)) {
-      return false;
-   }
-   let replied = message
-      .referenced()
-      .is_some_and(|referenced| conceal(&referenced));
-   conceal(message) || replied
+   part.set_content(&covered.text)?;
+   Ok(covered.parts)
 }
 
-fn cache_ids(rows: &velacord::plugin::stores::Rows) -> Vec<u64> {
-   let Some(column) = rows.columns.iter().position(|name| name == "k") else {
-      return Vec::new();
-   };
-   let mut out = Vec::new();
-   for row in &rows.rows {
-      let Some(cell) = row.get(column) else {
-         continue;
-      };
-      let text = match cell {
-         velacord::plugin::stores::Cell::Text(text) => Some(text.clone()),
-         velacord::plugin::stores::Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-         velacord::plugin::stores::Cell::Integer(id) => Some(id.to_string()),
-         _ => None,
-      };
-      if let Some(text) = text
-         && let Some(channel) = text.rsplit(':').next()
-         && let Ok(id) = channel.parse::<u64>()
-      {
-         out.push(id);
-      }
+fn cover_message(message: &Message, options: &Options) -> Result<(), EditError> {
+   let is_restricted = message
+      .channel()
+      .is_some_and(|channel| STATE.with_borrow(|state| state.restricted.contains(&channel)));
+   if !is_restricted {
+      return Ok(());
    }
-   out
+   let author = message.author().and_then(|author| author.id());
+   let is_mine = author.is_some() && author == current_user();
+   if is_mine && options.ignore_own_messages {
+      return Ok(());
+   }
+   for forwarded in message.snapshots() {
+      cover_part(&forwarded, options)?;
+   }
+   let parts = cover_part(message, options)?;
+   if is_mine
+      && !parts.is_empty()
+      && let Some(id) = message.id()
+   {
+      STATE.with_borrow_mut(|state| state.remember(id, parts));
+   }
+   Ok(())
+}
+
+fn cover_and_log(message: &Message, options: &Options) {
+   if let Err(err) = cover_message(message, options) {
+      write(Level::Warn, &format!("blur-nsfw: a message was not covered: {}", err.name()));
+   }
+}
+
+fn id_in(cell: &Cell) -> Option<u64> {
+   match cell {
+      Cell::Text(text) => text.parse().ok(),
+      Cell::Integer(number) => u64::try_from(*number).ok(),
+      _ => None,
+   }
+}
+
+async fn load_restricted_channels() {
+   match sql(RESTRICTED_CHANNELS.to_owned(), Vec::new()).await {
+      Ok(found) => {
+         let ids = found.rows.iter().filter_map(|row| id_in(row.first()?)).collect::<Vec<_>>();
+         STATE.with_borrow_mut(|state| state.restricted.extend(ids));
+      },
+      Err(err) => write(Level::Warn, &format!("blur-nsfw: the saved channels could not be read: {err}")),
+   }
 }
 
 struct BlurNsfw;
 
 #[velacord_sdk::plugin(
-      grants: [rewrite, discord_write],
-   description: "Blurs all images, videos and GIFs in NSFW channels until clicked, not only what Discord flags as sensitive",
+   grants: [rewrite, discord_write],
+   description: "Covers every picture, video and GIF in age-restricted channels until you click it, whatever is in it",
    version: "0.3.2",
    author: "Velacord",
    enabled: false,
@@ -387,107 +266,90 @@ struct BlurNsfw;
 )]
 impl Plugin for BlurNsfw {
    async fn init() -> Result<(), String> {
-      let all = Filter {
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      let mut hooks = vec![
-         intercept(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
-         intercept(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
-         subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
-         subscribe(Hook::ChannelCreate.into(), Event::ChannelCreate.name(), all)?,
-         subscribe(Hook::ChannelUpdate.into(), Event::ChannelUpdate.name(), all)?,
+      let mut subscriptions = vec![
+         intercept(Hook::Arriving.into(), Event::MessageCreate.name(), everywhere)?,
+         intercept(Hook::Arriving.into(), Event::MessageUpdate.name(), everywhere)?,
       ];
-      hooks.extend(subscribe(Hook::Ready.into(), Event::Ready.name(), all).ok());
-      HOOKS.set(hooks);
-
-      let responses = vec![
-         intercept_responses(Hook::ChannelMessagesGet.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Messages.into(),
-         }),
-         intercept_responses(Hook::ChannelMessagesPost.into(), &Route {
-            method:   Some(Method::Post),
-            endpoint: Api::Messages.into(),
-         }),
-         intercept_responses(Hook::ChannelPinsGet.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Pins.into(),
-         }),
-         intercept_responses(Hook::Search.into(), &Route {
-            method:   None,
-            endpoint: Api::Search.into(),
-         }),
-         intercept_responses(Hook::MessagePatch.into(), &Route {
-            method:   Some(Method::Patch),
-            endpoint: Api::Message.into(),
-         }),
-         intercept_requests(Hook::Edited.into(), &Route {
-            method:   Some(Method::Patch),
-            endpoint: Api::Message.into(),
-         }),
-      ];
-
-      RESPONSES.set(responses);
-
-      match sql(
-         "SELECT k FROM channels WHERE json_extract(CAST(v AS TEXT), '$.nsfw') = 1".to_owned(),
-         Vec::new(),
-      )
-      .await
-      {
-         Ok(rows) => {
-            for id in cache_ids(&rows) {
-               STATE.with_borrow_mut(|state| {
-                  state.nsfw.insert(id);
-               });
-            }
-         },
-         Err(err) => write(Level::Warn, &format!("reading the channel cache: {err}")),
+      for event in [Event::Ready, Event::GuildCreate, Event::ChannelCreate, Event::ChannelUpdate] {
+         match subscribe(Hook::Channels.into(), event.name(), everywhere) {
+            Ok(subscription) => subscriptions.push(subscription),
+            Err(err) => write(Level::Warn, &format!("blur-nsfw: no {} events: {}", event.name(), err.name())),
+         }
       }
+      let loading = |api: Api| {
+         intercept_responses(Hook::Loading.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: api.into(),
+         })
+      };
+      let editing = intercept_requests(Hook::Editing.into(), &Route {
+         method:   Some(Method::Patch),
+         endpoint: Api::Message.into(),
+      });
+      STATE.with_borrow_mut(|state| {
+         state.subscriptions = subscriptions;
+         state.interceptors = vec![loading(Api::Messages), loading(Api::Pins), loading(Api::Search), editing];
+      });
+      load_restricted_channels().await;
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      let Some(message) = payload.message() else {
-         return rewrite_handler::Verdict::Keep;
-      };
-      apply(&message);
-      rewrite_handler::Verdict::Keep
+   async fn gateway_event(_tag: Hook, payload: &Payload) {
+      let channels = payload.channels();
+      STATE.with_borrow_mut(|state| {
+         for channel in &channels {
+            let Some(id) = channel.id() else {
+               continue;
+            };
+            if channel.nsfw() {
+               state.restricted.insert(id);
+            } else {
+               state.restricted.remove(&id);
+            }
+         }
+      });
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      match tag {
-         Hook::Ready | Hook::GuildCreate | Hook::ChannelCreate | Hook::ChannelUpdate => {
-            for channel in payload.channels() {
-               STATE.with_borrow_mut(|state| state.record(&channel));
-            }
-         },
-         _ => {},
+   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+      if let Some(message) = payload.message() {
+         cover_and_log(&message, &Options::load());
       }
+      Verdict::Keep
+   }
+
+   async fn discord_rewrite_response(_tag: Hook, _request: Request, status: u16, body: &Body) -> Option<Response> {
+      if (200..300).contains(&status) {
+         let options = Options::load();
+         for message in body.messages() {
+            cover_and_log(&message, &options);
+         }
+      }
+      None
    }
 
    fn discord_request(_tag: Hook, request: Request, body: &Body) -> RequestVerdict {
-      let shown = STATE.with_borrow(|state| {
-         let links = state.concealed.get(&request.message?)?;
-         revealed(&body.text()?, links)
-      });
-      shown.map_or(RequestVerdict::Keep, RequestVerdict::Replace)
-   }
-
-   async fn discord_rewrite_response(
-      _tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<velacord::plugin::discord::Response> {
-      if !(200..300).contains(&status) {
-         return None;
-      }
+      let parts = request
+         .message
+         .and_then(|id| STATE.with_borrow(|state| state.covered.get(&id).cloned()));
+      let Some(parts) = parts else {
+         return RequestVerdict::Keep;
+      };
       for message in body.messages() {
-         apply(&message);
+         let Some(typed) = message.content() else {
+            continue;
+         };
+         let sent = cover::uncover(&typed, &parts);
+         if sent != typed
+            && let Err(err) = message.set_content(&sent)
+         {
+            write(Level::Warn, &format!("blur-nsfw: an edit kept its spoiler marks: {}", err.name()));
+         }
       }
-      None
+      RequestVerdict::Keep
    }
 }

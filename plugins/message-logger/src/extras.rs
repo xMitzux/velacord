@@ -62,16 +62,20 @@ use super::{
    Hook,
    Options,
    STATE,
-   cell_text,
+   cache::{
+      cell_text,
+      rows,
+   },
    clear_channel_logs,
    confirm,
    confirm_clear,
-   ensure_account,
-   fill,
-   last_at,
+   events::fill,
    logged_channel_ids,
+   markup::Clock,
+   memory::last_at,
+   read_account,
+   read_saved,
    redraw_all,
-   rows,
 };
 
 const GHOSTS_LIMIT: usize = 200;
@@ -87,6 +91,7 @@ const BLUE: u32 = 0x5B_8DEF;
 
 #[derive(Clone)]
 struct Ghost {
+   account: u64,
    id:      u64,
    at:      u64,
    author:  Option<u64>,
@@ -190,6 +195,10 @@ pub fn menu_ignored(author: Option<u64>, channel: Option<u64>, guild: Option<u64
    })
 }
 
+pub fn ignores_servers() -> bool {
+   EXTRAS.with_borrow(|extras| !extras.ignored.guilds.is_empty())
+}
+
 fn is_ignored(target: MenuTarget, id: u64) -> bool {
    match target {
       MenuTarget::User => menu_ignored(Some(id), None, None),
@@ -272,10 +281,12 @@ pub async fn load_dms(wait: u64) {
 }
 
 fn logged_channels(target: MenuTarget, id: u64) -> BTreeSet<u64> {
-   ensure_account();
+   read_account();
+   let account = STATE.with_borrow(|state| state.account);
    let mut channels = logged_channel_ids();
    EXTRAS.with_borrow(|extras| {
-      channels.extend(extras.ghosts.iter().filter_map(|ghost| ghost.channel));
+      let ghosts = extras.ghosts.iter().filter(|ghost| Some(ghost.account) == account);
+      channels.extend(ghosts.filter_map(|ghost| ghost.channel));
       channels.retain(|channel| {
          match target {
             MenuTarget::User => extras.dms.get(channel) == Some(&id),
@@ -325,6 +336,7 @@ async fn clear_place(target: MenuTarget, id: u64) {
    if !confirm(&format!("Clear the logs {place}?"), body).await {
       return;
    }
+   read_saved();
    let channels = logged_channels(target, id);
    clear_channel_logs(&channels);
    EXTRAS.with_borrow_mut(|extras| {
@@ -400,7 +412,7 @@ fn snippet(text: &str) -> String {
    format!("{}…", flat.chars().take(SNIPPET_CHARS).collect::<String>().trim_end())
 }
 
-async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
+pub async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
    if ids.is_empty() {
       return HashMap::new();
    }
@@ -419,7 +431,7 @@ async fn user_names(ids: &[u64]) -> HashMap<u64, String> {
       .collect()
 }
 
-async fn channel_names(ids: &[u64]) -> HashMap<u64, String> {
+pub async fn channel_names(ids: &[u64]) -> HashMap<u64, String> {
    let mut found = HashMap::new();
    for id in ids {
       let query = "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
@@ -458,6 +470,7 @@ pub async fn ghost_ping(id: u64) {
       return;
    }
    let ghost = Ghost {
+      account: me,
       id,
       at: now(),
       author: entry.author,
@@ -466,7 +479,7 @@ pub async fn ghost_ping(id: u64) {
       content: entry.content.clone(),
    };
    EXTRAS.with_borrow_mut(|extras| {
-      if extras.ghosts.iter().any(|known| known.id == id) {
+      if extras.ghosts.iter().any(|known| known.id == id && known.account == me) {
          return;
       }
       if extras.ghosts.len() >= GHOSTS_LIMIT {
@@ -505,6 +518,13 @@ fn local_seconds(at: u64) -> (i64, i64) {
    (i64::try_from(at / 1000).unwrap_or(0) + offset, offset)
 }
 
+pub fn clock() -> Clock {
+   Clock {
+      now:    now(),
+      offset: local_offset,
+   }
+}
+
 pub fn time_of_day(at: u64) -> String {
    let in_day = local_seconds(at).0.rem_euclid(86_400);
    format!("{:02}:{:02}", in_day / 3600, (in_day / 60) % 60)
@@ -532,15 +552,18 @@ struct Row {
 }
 
 async fn collect(filter: Filter, search: &str) -> Vec<Row> {
+   read_saved();
    let search = search.trim().to_lowercase();
    let options = Options::load();
    let mut picked: Vec<(u64, Option<u64>, Option<u64>, bool, String, Option<String>)> = match filter {
       Filter::Ghosts => {
+         let account = STATE.with_borrow(|state| state.account);
          EXTRAS.with_borrow(|extras| {
             extras
                .ghosts
                .iter()
                .rev()
+               .filter(|ghost| Some(ghost.account) == account)
                .map(|ghost| (ghost.at, ghost.author, ghost.channel, ghost.guild.is_some(), ghost.content.clone(), None))
                .collect()
          })

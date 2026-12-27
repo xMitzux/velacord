@@ -1,37 +1,45 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
+use std::cell::RefCell;
 
-use exports::velacord::plugin::discord_write_handler;
+use exports::velacord::plugin::discord_write_handler::RequestVerdict;
 use velacord::plugin::{
    discord::{
+      Endpoint,
       Interceptor,
       Method,
+      Pattern,
       Request,
       Route,
    },
    discord_write::intercept_requests,
    entities::Body,
    host::now,
+   json::Value,
    log::{
       Level,
       write,
    },
+   system::random_bytes,
+   ui::toast,
 };
 use velacord_sdk::Api;
 
-const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-const MAX_PART_LEN: usize = 64;
+const LONGEST_NAME: usize = 32;
+const LONGEST_ENDING: usize = 10;
+const FALLBACK_NAME: &str = "image";
+const SPOILER: &str = "SPOILER_";
+const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const FILE_LISTS: [&str; 2] = ["files", "attachments"];
+const NESTED: [&str; 2] = ["message", "data"];
 
-#[derive(Clone, Copy, velacord_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
    Upload,
    Message,
-   Edit,
+   ForumPost,
+   Command,
 }
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum MethodKind {
    #[choice(value = "random", label = "Random characters")]
    Random,
@@ -46,187 +54,103 @@ struct Options {
    #[setting(
       key = "method",
       title = "Anonymising method",
-      description = "How uploaded file names are generated",
+      description = "What the new names look like",
       default = MethodKind::Random
    )]
    method:            MethodKind,
    #[setting(
       key = "randomisedLength",
       title = "Random characters length",
-      description = "Length of the random name when using random characters (1 to 32)",
+      description = "How many random letters and numbers a name gets, from 1 to 32",
       default = 10.0
    )]
    randomised_length: f64,
    #[setting(
       key = "consistent",
       title = "Consistent name",
-      description = "File name used when the consistent method is selected",
+      description = "The name every file gets when you picked Consistent name above",
       default = "image"
    )]
    consistent:        String,
    #[setting(
       key = "prefix",
       title = "Prefix",
-      description = "Optional prefix added before the generated name",
+      description = "Every name starts with this. Only A to Z, numbers, - and _ are used",
       default = ""
    )]
    prefix:            String,
 }
 
 thread_local! {
-   static SEED: Cell<u64> = const { Cell::new(0) };
-   static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
-   static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
 }
 
-struct Rng {
-   state: u64,
-}
-
-impl Rng {
-   fn new() -> Self {
-      let state = SEED.with(|seed| {
-         let existing = seed.get();
-         if existing != 0 {
-            return existing;
-         }
-         let mut z = now().wrapping_add(0x9E37_79B9_7F4A_7C15);
-         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-         let mixed = (z ^ (z >> 31)) | 1;
-         seed.set(mixed);
-         mixed
-      });
-      Self { state }
-   }
-
-   fn next(&mut self) -> u64 {
-      let mut x = self.state;
-      x ^= x << 13;
-      x ^= x >> 7;
-      x ^= x << 17;
-      self.state = x;
-      SEED.with(|seed| seed.set(x));
-      x
-   }
-}
-
-fn next_timestamp() -> u64 {
-   LAST_TIMESTAMP.with(|last| {
-      let next = now().max(last.get().saturating_add(1));
-      last.set(next);
-      next
-   })
-}
-
-const fn random_length(raw: f64) -> usize {
-   if !raw.is_finite() {
-      return 10;
-   }
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_sign_loss,
-      reason = "clamped to 1..=32 first"
-   )]
-   let len = raw.round().clamp(1.0, 32.0) as usize;
-   len
-}
-
-fn random_chars(len: usize, rng: &mut Rng) -> String {
-   let mut out = String::with_capacity(len);
-   for _ in 0..len {
-      let idx = usize::try_from(rng.next() % 36).unwrap_or(0);
-      out.push(ALPHABET[idx] as char);
-   }
-   out
-}
-
-fn sanitize_part(raw: &str) -> String {
-   raw.chars()
-      .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-      .take(MAX_PART_LEN)
+fn plain(typed: &str) -> String {
+   typed
+      .chars()
+      .filter(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_'))
       .collect()
 }
 
-fn extension(filename: &str) -> Option<&str> {
-   let dot = filename.rfind('.')?;
-   let tail = &filename[dot + 1..];
-   if tail.is_empty() || tail.len() > 16 || !tail.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-      return None;
-   }
-   let start = if dot >= 4 && filename.as_bytes()[dot - 4..dot].eq_ignore_ascii_case(b".tar") {
-      dot - 4
-   } else {
-      dot
+fn random_name(length: usize) -> String {
+   random_bytes(u32::try_from(length).unwrap_or(1))
+      .into_iter()
+      .map(|byte| char::from(LETTERS[usize::from(byte) % LETTERS.len()]))
+      .collect()
+}
+
+fn ending(name: &str) -> &str {
+   let Some(dot) = name.rfind('.') else {
+      return "";
    };
-   Some(&filename[start..])
+   let last = &name[dot + 1..];
+   if last.is_empty() || last.len() > LONGEST_ENDING || !last.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+      return "";
+   }
+   if name[..dot].to_ascii_lowercase().ends_with(".tar") {
+      &name[dot - ".tar".len()..]
+   } else {
+      &name[dot..]
+   }
 }
 
-fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
-   let suffix = extension(filename)
-      .filter(|suffix| !filename.starts_with(suffix))
-      .unwrap_or("");
-   let prefix = sanitize_part(&options.prefix);
-   match options.method {
-      MethodKind::Random => {
-         let len = random_length(options.randomised_length);
-         let random = random_chars(len, rng);
-         format!("{prefix}{random}{suffix}")
-      },
+fn new_name(old: &str, options: &Options) -> String {
+   let spoiler = if old.starts_with(SPOILER) { SPOILER } else { "" };
+   let name = match options.method {
+      MethodKind::Random => random_name((options.randomised_length.round() as usize).clamp(1, LONGEST_NAME)),
+      MethodKind::Timestamp => now().to_string(),
       MethodKind::Consistent => {
-         let consistent = sanitize_part(&options.consistent);
-         let base = if consistent.is_empty() {
-            "image"
-         } else {
-            consistent.as_str()
-         };
-         format!("{prefix}{base}{suffix}")
+         match plain(&options.consistent) {
+            empty if empty.is_empty() => FALLBACK_NAME.to_owned(),
+            name => name,
+         }
       },
-      MethodKind::Timestamp => format!("{prefix}{}{suffix}", next_timestamp()),
-   }
+   };
+   format!("{spoiler}{}{name}{}", plain(&options.prefix), ending(old))
 }
 
-fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) {
-   for attachment in body.uploads() {
-      let Some(filename) = attachment.filename() else {
-         continue;
-      };
-      if filename.is_empty() {
-         continue;
-      }
-      let new = anonymise(&filename, options, rng);
-      if let Err(err) = attachment.set_filename(&new) {
-         write(Level::Warn, &format!("a file kept its real name: {err:?}"));
-      }
-   }
+fn rename(file: &Value, options: &Options) -> bool {
+   let Some(old) = file.get("filename").and_then(|name| name.text()) else {
+      return true;
+   };
+   let has_title = file.get("title").is_some();
+   file.set("filename", &new_name(&old, options).to_json()) && (!has_title || file.remove("title"))
 }
 
-fn rename_message_attachments(body: &Body) {
-   for message in body.messages() {
-      for attachment in message.attachments() {
-         let Some(uploaded) = attachment.uploaded_filename() else {
-            continue;
-         };
-         let Some(filename) = attachment.filename() else {
-            continue;
-         };
-         let Some(name) = uploaded
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-         else {
-            continue;
-         };
-         if filename == name && attachment.title().is_none() {
-            continue;
-         }
-         if attachment.set_filename(name).is_ok() {
-            if let Err(err) = attachment.clear_title() {
-            write(Level::Warn, &format!("a file kept its title: {err:?}"));
-         }
-         }
-      }
-   }
+fn files_in(root: &Value) -> Vec<Value> {
+   let nested = NESTED.iter().filter_map(|key| root.get(key)).collect::<Vec<_>>();
+   std::iter::once(root)
+      .chain(&nested)
+      .flat_map(|object| FILE_LISTS.iter().filter_map(|key| object.get(key)))
+      .flat_map(|list| list.items())
+      .collect()
+}
+
+fn path(prefix: &str, suffix: Option<&str>) -> Endpoint {
+   Endpoint::Path(Pattern {
+      prefix: prefix.to_owned(),
+      suffix: suffix.map(str::to_owned),
+   })
 }
 
 struct AnonymiseFileNames;
@@ -235,44 +159,47 @@ struct AnonymiseFileNames;
    tags: Hook,
    settings: Options,
    grants: [discord_write],
-   description: "Anonymises filenames of uploaded attachments while keeping their extensions",
+   description: "Gives every file you upload a new name before it is sent, so the old name stays with you. The ending stays the same",
    version: "1.2.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AnonymiseFileNames {
    async fn init() -> Result<(), String> {
-      let upload = intercept_requests(Hook::Upload.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Api::Attachments.into(),
-      });
-      let message = intercept_requests(Hook::Message.into(), &Route {
-         method:   Some(Method::Post),
-         endpoint: Api::Messages.into(),
-      });
-      let edit = intercept_requests(Hook::Edit.into(), &Route {
-         method:   Some(Method::Patch),
-         endpoint: Api::Message.into(),
-      });
-      HOOKS.set(vec![upload, message, edit]);
+      let routes = [
+         (Hook::Upload, Api::Attachments.into()),
+         (Hook::Message, Api::Messages.into()),
+         (Hook::ForumPost, path("/channels/", Some("/threads"))),
+         (Hook::Command, path("/interactions", None)),
+      ];
+      let interceptors = routes
+         .into_iter()
+         .map(|(hook, endpoint)| {
+            intercept_requests(hook.into(), &Route {
+               method: Some(Method::Post),
+               endpoint,
+            })
+         })
+         .collect();
+      INTERCEPTORS.set(interceptors);
       Ok(())
    }
 
-   fn discord_request(
-      tag: Hook,
-      _request: Request,
-      body: &Body,
-   ) -> discord_write_handler::RequestVerdict {
-      match tag {
-         Hook::Upload => {
-            let options = Options::load();
-            let mut rng = Rng::new();
-            anonymise_attachments(body, &options, &mut rng);
-         },
-         Hook::Message | Hook::Edit => {
-            rename_message_attachments(body);
-         },
+   fn discord_request(_tag: Hook, _request: Request, body: &Body) -> RequestVerdict {
+      let Some(root) = body.json() else {
+         return RequestVerdict::Keep;
+      };
+      let files = files_in(&root);
+      if files.is_empty() {
+         return RequestVerdict::Keep;
       }
-      discord_write_handler::RequestVerdict::Keep
+      let options = Options::load();
+      let renamed = files.iter().filter(|file| rename(file, &options)).count();
+      if renamed < files.len() {
+         write(Level::Warn, "anonymise-file-names: a file could not be renamed, so it was not sent");
+         toast("Your file was not sent, because its name could not be changed");
+         return RequestVerdict::Drop;
+      }
+      RequestVerdict::Keep
    }
 }

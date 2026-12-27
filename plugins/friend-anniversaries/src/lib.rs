@@ -96,13 +96,8 @@ fn wants_notifications() -> bool {
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let year_of_era = year - era * 400;
-   let shifted_month = (month + 9) % 12;
-   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let before = usize::try_from(month - 1).unwrap_or(0);
+   clock::new_year(year) + clock::month_lengths(year).iter().take(before).sum::<i64>() + day - 1
 }
 
 fn parse_iso(text: &str) -> Option<u64> {

@@ -103,26 +103,34 @@ thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+fn civil_from_days(days: i64) -> (i64, usize, i64) {
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
+   let mut left = days - new_year(year);
+   let mut month = 0;
+   for length in month_lengths(year) {
+      if left < length {
+         break;
+      }
+      left -= length;
+      month += 1;
+   }
+   (year, month, left + 1)
+}
+
 fn civil_date(millis: u64) -> String {
-   let days = i64::try_from(millis / 86_400_000).unwrap_or(0) + 719_468;
-   let era = days.div_euclid(146_097);
-   let day_of_era = days.rem_euclid(146_097);
-   let year_of_era =
-      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let shifted_month = (5 * day_of_year + 2) / 153;
-   let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-   let month = if shifted_month < 10 {
-      shifted_month + 3
-   } else {
-      shifted_month - 9
-   };
-   let year = year_of_era + era * 400 + i64::from(month <= 2);
-   let name = usize::try_from(month - 1)
-      .ok()
-      .and_then(|index| MONTHS.get(index))
-      .copied()
-      .unwrap_or("");
+   let (year, month, day) = civil_from_days(i64::try_from(millis / 86_400_000).unwrap_or(0));
+   let name = MONTHS.get(month).copied().unwrap_or("");
    format!("{day} {name} {year}")
 }
 

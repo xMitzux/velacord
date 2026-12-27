@@ -1,18 +1,28 @@
+mod crowd;
+mod links;
+
 use std::{
    cell::RefCell,
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+      VecDeque,
+   },
 };
 
+use exports::velacord::plugin::rewrite_handler::Verdict;
 use velacord::plugin::{
    discord::{
+      Interceptor,
       Method,
-      Request as DiscordRequest,
+      Request,
       Response,
       Route,
    },
    discord_write::intercept_responses,
    entities::{
       Body,
+      EditError,
       Embed,
       Message,
    },
@@ -21,302 +31,313 @@ use velacord::plugin::{
       Payload,
       Subscription,
    },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
+   host::{
+      defer,
+      now,
+      sleep,
    },
    log::{
       Level,
       write,
    },
-   rewrite::enqueue_update,
+   rewrite::{
+      enqueue_update,
+      intercept,
+   },
 };
 use velacord_sdk::{
    Api,
    Event,
 };
 
+use crate::crowd::Rewording;
+
+const NEW_MESSAGE: u32 = 1;
+const HISTORY: u32 = 2;
+const ASK: u32 = 3;
+const HAND_OVER: u32 = 4;
+
+const MOST_REMEMBERED: usize = 2_000;
+const MOST_HELPERS: u32 = 3;
+const PAUSE_MS: u64 = 60_000;
+const HISTORY_SETTLES_MS: u32 = 800;
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "titles",
       title = "Replace titles",
-      description = "Use crowdsourced titles from DeArrow",
+      description = "Show the title people on DeArrow wrote for the video",
       default = true
    )]
    titles:     bool,
    #[setting(
       key = "thumbnails",
       title = "Replace thumbnails",
-      description = "Use crowdsourced thumbnails from DeArrow",
+      description = "Show the frame people on DeArrow picked for the video",
       default = true
    )]
    thumbnails: bool,
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct Branding {
-   #[json(default)]
-   titles:     Vec<CrowdTitle>,
-   #[json(default)]
-   thumbnails: Vec<CrowdThumbnail>,
+struct Parcel {
+   message:      Message,
+   missing:      HashSet<String>,
+   from_history: bool,
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct CrowdTitle {
-   title:    String,
-   original: bool,
-   votes:    i64,
-   locked:   bool,
+#[derive(Default)]
+struct State {
+   rewordings:  HashMap<String, Rewording>,
+   oldest:      VecDeque<String>,
+   parcels:     HashMap<u64, Parcel>,
+   asked:       HashSet<String>,
+   questions:   VecDeque<String>,
+   helpers:     u32,
+   quiet_until: u64,
+   hooks:       Vec<Subscription>,
+   history:     Option<Interceptor>,
 }
 
-impl CrowdTitle {
-   fn trusted(&self) -> bool {
-      !self.original && (self.votes >= 0 || self.locked)
-   }
-}
-
-#[derive(velacord_sdk::FromJson)]
-struct CrowdThumbnail {
-   timestamp: Option<f64>,
-   original:  bool,
-   votes:     i64,
-   locked:    bool,
-}
-
-impl CrowdThumbnail {
-   fn trusted(&self) -> bool {
-      !self.original && (self.votes >= 0 || self.locked)
-   }
-
-   fn url(&self, video_id: &VideoId) -> Option<String> {
-      let timestamp = self.timestamp?;
-      Some(format!(
-         "https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID={}&time={timestamp}",
-         video_id.0
-      ))
-   }
-}
-
-impl Branding {
-   fn trusted_title(&self) -> Option<&CrowdTitle> {
-      self.titles.iter().find(|entry| entry.trusted())
-   }
-
-   fn trusted_thumbnail(&self) -> Option<&CrowdThumbnail> {
-      self.thumbnails.iter().find(|entry| entry.trusted())
-   }
-}
-
-#[derive(Default, Clone)]
-struct Replacement {
-   title:     Option<String>,
-   thumbnail: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct VideoId(String);
-
-impl VideoId {
-   fn from_url(url: &str) -> Option<Self> {
-      let lower = url.to_ascii_lowercase();
-      let (after, watch) = if let Some(at) = lower.find("youtube.com/watch") {
-         (at + "youtube.com/watch".len(), true)
-      } else if let Some(at) = lower.find("youtube.com/shorts/") {
-         (at + "youtube.com/shorts/".len(), false)
-      } else {
-         let at = lower.find("youtu.be/")?;
-         (at + "youtu.be/".len(), false)
-      };
-      let rest = url.get(after..)?;
-      let id = if watch {
-         let query = rest.strip_prefix('?').unwrap_or(rest);
-         let at = query.find("v=")?;
-         let rest = &query[at + 2..];
-         let end = rest.find(['&', '?', '#', '/']).unwrap_or(rest.len());
-         &rest[..end]
-      } else {
-         let end = rest.find(['?', '#', '/']).unwrap_or(rest.len());
-         &rest[..end]
-      };
-      (id.len() == 11).then(|| Self(id.to_owned()))
-   }
-}
-
-fn strip_gt(text: &str) -> String {
-   let mut out = String::with_capacity(text.len());
-   let mut prev: Option<char> = None;
-   let mut chars = text.chars().peekable();
-   while let Some(ch) = chars.next() {
-      let marks = ch == '>'
-         && prev.is_none_or(char::is_whitespace)
-         && chars.peek().is_some_and(|next| !next.is_whitespace());
-      if !marks {
-         out.push(ch);
+impl State {
+   fn remember(&mut self, video: String, rewording: Rewording) {
+      if self.rewordings.insert(video.clone(), rewording).is_none() {
+         self.oldest.push_back(video);
       }
-      prev = Some(ch);
-   }
-   out
-}
-
-struct Cache(HashMap<VideoId, Replacement>);
-
-impl Cache {
-   fn get(&self, id: &VideoId) -> Option<Replacement> {
-      self.0.get(id).cloned()
-   }
-
-   fn insert(&mut self, id: VideoId, replacement: Replacement) {
-      if self.0.len() >= 512
-         && let Some(oldest) = self.0.keys().next().cloned()
+      if self.oldest.len() > MOST_REMEMBERED
+         && let Some(video) = self.oldest.pop_front()
       {
-         self.0.remove(&oldest);
+         self.rewordings.remove(&video);
       }
-      self.0.insert(id, replacement);
+   }
+
+   fn question(&mut self, video: &str) {
+      if !self.asked.insert(video.to_owned()) {
+         return;
+      }
+      self.questions.push_back(video.to_owned());
+      if self.helpers < MOST_HELPERS {
+         self.helpers += 1;
+         defer(ASK, 0);
+      }
+   }
+
+   fn answered(&mut self, video: &str) {
+      self.asked.remove(video);
+      for (id, parcel) in &mut self.parcels {
+         if parcel.missing.remove(video) && parcel.missing.is_empty() {
+            defer(HAND_OVER, *id);
+         }
+      }
    }
 }
 
 thread_local! {
-   static CACHE: RefCell<Cache> = RefCell::new(Cache(HashMap::new()));
-   static HOOKS: RefCell<Option<(Subscription, Subscription, Interceptor)>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-type Interceptor = velacord::plugin::discord::Interceptor;
+#[derive(Default)]
+struct Outcome {
+   changed: bool,
+   missing: HashSet<String>,
+}
 
-async fn lookup(id: &VideoId) -> Replacement {
-   if let Some(cached) = CACHE.with_borrow(|cache| cache.get(id)) {
-      return cached;
+fn reword(embed: &Embed, rewording: &Rewording, options: &Options) -> Result<bool, EditError> {
+   let mut changed = false;
+   if options.titles
+      && let Some(title) = &rewording.title
+      && embed.title().is_some_and(|before| before != *title)
+   {
+      embed.set_title(title)?;
+      changed = true;
    }
-   let response = http_fetch(id).await;
-   let replacement = match response {
-      Ok(branding) => {
-         let title = branding.trusted_title().map(|entry| strip_gt(&entry.title));
-         let thumbnail = branding.trusted_thumbnail().and_then(|entry| entry.url(id));
-         Replacement { title, thumbnail }
-      },
-      Err(err) => {
-         write(Level::Warn, &format!("dearrow {}: {err}", id.0));
-         return Replacement::default();
-      },
-   };
-   CACHE.with_borrow_mut(|cache| cache.insert(id.clone(), replacement.clone()));
-   replacement
-}
-
-async fn http_fetch(id: &VideoId) -> Result<Branding, String> {
-   let response = velacord::plugin::http::fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://sponsor.ajay.app/api/branding?videoID={}", id.0),
-      headers: vec![],
-      body:    None,
-   })
-   .await?;
-   if response.status != 200 {
-      return Ok(Branding {
-         titles:     vec![],
-         thumbnails: vec![],
-      });
+   let before = embed.thumbnail().and_then(|picture| picture.url());
+   if options.thumbnails
+      && let Some(picture) = &rewording.picture
+      && before.is_some_and(|before| before != *picture)
+   {
+      changed |= embed.set_thumbnail(picture)?;
    }
-   let text = String::from_utf8(response.body).map_err(|err| err.to_string())?;
-   Branding::parse(&text).ok_or_else(|| "unparseable branding".to_owned())
+   Ok(changed)
 }
 
-async fn apply(embeds: &[Embed]) -> bool {
+fn reword_all(message: &Message, options: &Options) -> Outcome {
+   let mut outcome = Outcome::default();
+   let mut embeds = message.embeds();
+   for forwarded in message.snapshots() {
+      embeds.extend(forwarded.embeds());
+   }
+   for embed in embeds {
+      let Some(video) = embed.url().and_then(|link| links::video_id(&link)) else {
+         continue;
+      };
+      let known = STATE.with_borrow(|state| state.rewordings.get(&video).cloned());
+      let Some(rewording) = known else {
+         outcome.missing.insert(video);
+         continue;
+      };
+      match reword(&embed, &rewording, options) {
+         Ok(changed) => outcome.changed |= changed,
+         Err(err) => write(Level::Warn, &format!("a preview can't be changed: {}", err.name())),
+      }
+   }
+   outcome
+}
+
+fn look_at(message: &Message, from_history: bool) {
    let options = Options::load();
    if !options.titles && !options.thumbnails {
-      return false;
+      return;
    }
-   let mut changed = false;
-   for embed in embeds {
-      let Some(url) = embed.url() else {
-         continue;
-      };
-      let Some(id) = VideoId::from_url(&url) else {
-         continue;
-      };
-      let replacement = lookup(&id).await;
-      let options = Options::load();
-      let titles_on = options.titles;
-      let thumbnails_on = options.thumbnails;
-      if let Some(title) = replacement.title.as_deref()
-         && titles_on
-         && embed.title().as_deref() != Some(title)
-      {
-         let _ = embed.set_title(title);
-         changed = true;
-      }
-      if let Some(thumbnail) = replacement.thumbnail.as_deref()
-         && thumbnails_on
-         && embed.thumbnail().and_then(|media| media.url()).as_deref() != Some(thumbnail)
-      {
-         let _ = embed.set_thumbnail(thumbnail);
-         changed = true;
-      }
-   }
-   changed
-}
-
-async fn rebrand(message: &Message) {
-   let Ok(copy) = message.detach() else {
+   let missing = reword_all(message, &options).missing;
+   let Some(id) = message.id().filter(|_| !missing.is_empty()) else {
       return;
    };
-   let embeds = copy.embeds();
-   if !apply(&embeds).await {
+   if STATE.with_borrow(|state| now() < state.quiet_until) {
       return;
    }
-   let _ = enqueue_update(&copy);
+   let copy = match message.detach() {
+      Ok(copy) => copy,
+      Err(err) => {
+         write(Level::Warn, &format!("a message can't be changed later: {}", err.name()));
+         return;
+      },
+   };
+   STATE.with_borrow_mut(|state| {
+      for video in &missing {
+         state.question(video);
+      }
+      state.parcels.insert(id, Parcel {
+         message: copy,
+         missing,
+         from_history,
+      });
+   });
 }
 
-struct Dearrow;
+fn next_question() -> Option<String> {
+   STATE.with_borrow_mut(|state| {
+      let question = state.questions.pop_front();
+      if question.is_none() {
+         state.helpers -= 1;
+      }
+      question
+   })
+}
 
-#[velacord_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", warning: "Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app", version: "0.3.2", author: "Velacord", enabled: false)]
-impl Plugin for Dearrow {
-   async fn init() -> Result<(), String> {
-      let all = || {
-         Filter {
-            channel: None,
-            guild:   None,
-            author:  None,
-         }
+async fn ask_the_crowd() {
+   while let Some(video) = next_question() {
+      let quiet = STATE.with_borrow(|state| now() < state.quiet_until);
+      let answer = if quiet {
+         None
+      } else {
+         Some(crowd::rewording_of(&video, Options::load().thumbnails).await)
       };
-      let create = velacord::plugin::gateway::subscribe(0, Event::MessageCreate.name(), all())?;
-      let update = velacord::plugin::gateway::subscribe(0, Event::MessageUpdate.name(), all())?;
-      let interceptor = intercept_responses(0, &Route {
+      STATE.with_borrow_mut(|state| {
+         match answer {
+            Some(Ok(rewording)) => state.remember(video.clone(), rewording),
+            Some(Err(err)) => {
+               state.quiet_until = now() + PAUSE_MS;
+               write(Level::Warn, &format!("no new titles for a minute: {err}"));
+            },
+            None => {},
+         }
+         state.answered(&video);
+      });
+   }
+}
+
+async fn hand_over(id: u64) {
+   let from_history = STATE.with_borrow(|state| {
+      state
+         .parcels
+         .get(&id)
+         .is_some_and(|parcel| parcel.from_history)
+   });
+   if from_history {
+      sleep(HISTORY_SETTLES_MS).await;
+   }
+   let parcel = STATE.with_borrow_mut(|state| {
+      let complete = state.parcels.get(&id)?.missing.is_empty();
+      if complete { state.parcels.remove(&id) } else { None }
+   });
+   let Some(Parcel { message, .. }) = parcel else {
+      return;
+   };
+   if !reword_all(&message, &Options::load()).changed {
+      return;
+   }
+   if let Err(err) = enqueue_update(&message) {
+      write(Level::Warn, &format!("a new title can't be shown: {}", err.name()));
+   }
+}
+
+struct DeArrow;
+
+#[velacord_sdk::plugin(
+   settings: Options,
+   grants: [rewrite, discord_write, http],
+   description: "Shows honest titles and pictures from the DeArrow community in YouTube previews",
+   warning: "Sends the video ID of YouTube links in all messages you receive or open to DeArrow (sponsor.ajay.app). New thumbnails come from dearrow-thumb.ajay.app",
+   version: "0.3.2",
+   author: "Velacord",
+   enabled: false,
+)]
+impl Plugin for DeArrow {
+   async fn init() -> Result<(), String> {
+      let everywhere = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      let hooks = vec![
+         intercept(NEW_MESSAGE, Event::MessageCreate.name(), everywhere)?,
+         intercept(NEW_MESSAGE, Event::MessageUpdate.name(), everywhere)?,
+      ];
+      let history = intercept_responses(HISTORY, &Route {
          method:   Some(Method::Get),
          endpoint: Api::Messages.into(),
       });
-      HOOKS.set(Some((create, update, interceptor)));
+      STATE.with_borrow_mut(|state| {
+         state.hooks = hooks;
+         state.history = Some(history);
+      });
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let Some(message) = payload.message() else {
-         return;
-      };
-      rebrand(&message).await;
+   fn rewrite(_tag: u32, payload: &Payload) -> Verdict {
+      if let Some(message) = payload.message() {
+         look_at(&message, false);
+      }
+      Verdict::Keep
    }
 
    async fn discord_rewrite_response(
       _tag: u32,
-      _request: DiscordRequest,
+      _request: Request,
       status: u16,
       body: &Body,
    ) -> Option<Response> {
-      if status != 200 {
-         return None;
-      }
-      let text = body.text()?;
-      if !(text.contains("youtu.be") || text.contains("youtube")) {
-         return None;
-      }
-      let embeds = body
-         .messages()
-         .into_iter()
-         .flat_map(|message| message.embeds())
-         .collect::<Vec<_>>();
-      if !apply(&embeds).await {
-         return None;
+      if status == 200 {
+         for message in body.messages() {
+            look_at(&message, true);
+         }
       }
       None
+   }
+
+   async fn deferred(tag: u32, id: u64) {
+      match tag {
+         ASK => ask_the_crowd().await,
+         HAND_OVER => hand_over(id).await,
+         _ => {},
+      }
+   }
+
+   async fn setting_changed(_key: OptionsKey, _options: Options) {
+      STATE.with_borrow_mut(|state| {
+         state.rewordings.clear();
+         state.oldest.clear();
+      });
    }
 }

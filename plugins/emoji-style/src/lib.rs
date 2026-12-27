@@ -95,16 +95,12 @@ async fn show(style: &str) -> bool {
 }
 
 async fn ask_restart() {
-   let picked = choose(
-      Some("Restart Discord?".to_owned()),
-      Some("Emojis already on screen change after a restart.".to_owned()),
-      vec![row("Restart"), row("Later")],
-   )
-   .await;
-   if picked == Some(0)
-      && let Err(err) = restart()
-   {
-      failed(&err);
+   let title = "Restart Discord?".to_owned();
+   let reason = "Emojis already on screen change after a restart.".to_owned();
+   let answers = ["Restart now", "Not now"].map(row);
+   match choose(Some(title), Some(reason), answers.to_vec()).await {
+      Some(0) => restart().unwrap_or_else(|err| failed(&err)),
+      _ => {},
    }
 }
 

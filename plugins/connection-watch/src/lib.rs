@@ -19,11 +19,11 @@ use velacord::plugin::{
 const SEEN: &str = "connections:";
 const FIRST_CHECK_MS: u32 = 50_000;
 const NOT_READY_RETRY_MS: u32 = 15_000;
-const SLEEP_SLICE_MS: u64 = 60_000;
+const SLEEP_SLICE_MS: u32 = 60_000;
 const MIN_INTERVAL_MIN: f64 = 10.0;
 const MAX_INTERVAL_MIN: f64 = 240.0;
 const DEFAULT_INTERVAL_MIN: f64 = 30.0;
-const MAX_COOLDOWN_MS: u64 = 6 * 3_600_000;
+const MAX_COOLDOWN_S: f64 = 6.0 * 3_600.0;
 const MAX_CONNECTIONS: usize = 200;
 
 #[derive(velacord_sdk::Settings)]
@@ -69,10 +69,10 @@ struct Seen {
    linked: Vec<Known>,
 }
 
-enum Checked {
-   Done,
+enum Missed {
    NotReady,
-   RateLimited(u64),
+   Failed,
+   RateLimited(f64),
 }
 
 fn service(kind: &str) -> String {
@@ -116,34 +116,19 @@ fn service(kind: &str) -> String {
 #[expect(
    clippy::cast_possible_truncation,
    clippy::cast_sign_loss,
-   reason = "clamped to 10 to 240 minutes"
+   reason = "between ten minutes and six hours"
 )]
-fn interval_ms(minutes: f64) -> u64 {
-   let clamped = if minutes.is_finite() {
-      minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN)
-   } else {
-      DEFAULT_INTERVAL_MIN
-   };
-   (clamped * 60_000.0) as u64
+fn next_check_ms(minutes: f64, retry_after: f64) -> u32 {
+   let minutes = if minutes.is_finite() { minutes } else { DEFAULT_INTERVAL_MIN };
+   let planned = minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0;
+   let asked = if retry_after.is_finite() { retry_after.min(MAX_COOLDOWN_S) } else { 0.0 };
+   (planned.max(asked) * 1_000.0).ceil() as u32
 }
 
-#[expect(
-   clippy::cast_possible_truncation,
-   clippy::cast_sign_loss,
-   reason = "clamped to 0..=MAX_COOLDOWN_MS"
-)]
-fn cooldown_ms(retry_after: f64) -> u64 {
-   if !retry_after.is_finite() || retry_after <= 0.0 {
-      return 0;
-   }
-   (retry_after * 1000.0).ceil().min(MAX_COOLDOWN_MS as f64) as u64
-}
-
-async fn sleep_for(mut remaining: u64) {
+async fn sleep_for(mut remaining: u32) {
    while remaining > 0 {
       let step = remaining.min(SLEEP_SLICE_MS);
-      #[expect(clippy::cast_possible_truncation, reason = "a slice fits in u32")]
-      sleep(step as u32).await;
+      sleep(step).await;
       remaining -= step;
    }
 }
@@ -156,32 +141,33 @@ fn label(known: &Known) -> String {
    }
 }
 
-async fn check() -> Checked {
-   let Some(me) = current_user() else {
-      return Checked::NotReady;
-   };
-   let response = match get("/users/@me/connections".to_owned()).await {
-      Ok(response) => response,
-      Err(RequestError::NoSessionYet) => return Checked::NotReady,
-      Err(err) => {
-         write(Level::Warn, &format!("connection-watch: listing connections: {err:?}"));
-         return Checked::Done;
+fn failed(why: &str) -> Missed {
+   write(Level::Warn, &format!("connection-watch: {why}"));
+   Missed::Failed
+}
+
+async fn fetch() -> Result<Vec<Connection>, Missed> {
+   let response = get("/users/@me/connections".to_owned()).await.map_err(|err| {
+      match err {
+         RequestError::NoSessionYet => Missed::NotReady,
+         err => failed(&format!("listing connections: {err:?}")),
+      }
+   })?;
+   match response.status {
+      200 => Vec::<Connection>::parse(&response.body).ok_or_else(|| failed("unexpected answer")),
+      429 => {
+         let limit = RateLimit::parse(&response.body);
+         Err(Missed::RateLimited(limit.map_or(0.0, |limit| limit.retry_after)))
       },
-   };
-   if response.status == 429 {
-      let cooldown = RateLimit::parse(&response.body).map_or(0, |limit| cooldown_ms(limit.retry_after));
-      return Checked::RateLimited(cooldown);
+      status => Err(failed(&format!("listing connections: HTTP {status}"))),
    }
-   if response.status != 200 {
-      write(Level::Warn, &format!("connection-watch: listing connections: HTTP {}", response.status));
-      return Checked::Done;
-   }
-   let Some(connections) = Vec::<Connection>::parse(&response.body) else {
-      write(Level::Warn, "connection-watch: unexpected answer");
-      return Checked::Done;
-   };
+}
+
+async fn check() -> Result<(), Missed> {
+   let me = current_user().ok_or(Missed::NotReady)?;
+   let connections = fetch().await?;
    if current_user() != Some(me) {
-      return Checked::NotReady;
+      return Err(Missed::NotReady);
    }
    let key = format!("{SEEN}{me}");
    let stored = storage::get(&key).and_then(|text| Seen::parse(&text));
@@ -233,7 +219,7 @@ async fn check() -> Checked {
    if let Err(err) = storage::set(&key, &Seen { linked: current }.to_json()) {
       write(Level::Warn, &format!("connection-watch: saving: {err:?}"));
    }
-   Checked::Done
+   Ok(())
 }
 
 struct ConnectionWatch;
@@ -255,13 +241,15 @@ impl Plugin for ConnectionWatch {
    async fn deferred(_tag: u32, _id: u64) {
       sleep(FIRST_CHECK_MS).await;
       loop {
-         match check().await {
-            Checked::Done => sleep_for(interval_ms(Options::load().interval)).await,
-            Checked::NotReady => sleep(NOT_READY_RETRY_MS).await,
-            Checked::RateLimited(cooldown) => {
-               sleep_for(cooldown.max(interval_ms(Options::load().interval))).await;
+         let retry_after = match check().await {
+            Err(Missed::NotReady) => {
+               sleep(NOT_READY_RETRY_MS).await;
+               continue;
             },
-         }
+            Err(Missed::RateLimited(seconds)) => seconds,
+            Ok(()) | Err(Missed::Failed) => 0.0,
+         };
+         sleep_for(next_check_ms(Options::load().interval, retry_after)).await;
       }
    }
 }

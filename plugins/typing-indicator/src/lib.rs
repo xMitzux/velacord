@@ -1,5 +1,7 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::{
+   cell::RefCell,
+   collections::HashMap,
+};
 
 use velacord::plugin::{
    gateway::{
@@ -10,7 +12,7 @@ use velacord::plugin::{
    },
    host::{
       current_user,
-      now,
+      defer,
       sleep,
    },
    ui::{
@@ -28,63 +30,94 @@ use velacord_sdk::{
    Event,
 };
 
-const TYPING_MS: u64 = 10_000;
-const COLOR: u32 = 0xffdbdee1;
-const FRAMES: usize = 24;
-const FRAME_MS: u32 = 60;
+const ROW: u32 = 1;
+const STARTED: u32 = 2;
+const SENT: u32 = 3;
+const FADED: u32 = 4;
 
-fn dots() -> Vec<String> {
-   (0..FRAMES)
-      .map(|frame| {
-         let circles = [4, 12, 20]
-            .iter()
-            .enumerate()
-            .map(|(i, cx)| {
-               let at = (frame as i64 * i64::from(FRAME_MS) - i as i64 * 160).rem_euclid(1440);
-               let pulse = if at < 576 {
-                  (at as f64 / 576.0 * std::f64::consts::PI).sin()
-               } else {
-                  0.0
-               };
-               format!(
-                  r#"<circle cx="{cx}" cy="12" r="{:.2}" opacity="{:.2}"/>"#,
-                  2.6 + pulse,
-                  0.4 + 0.6 * pulse
-               )
-            })
-            .collect::<String>();
-         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{circles}</svg>"#)
-      })
-      .collect()
+const TYPING_LASTS_MS: u32 = 10_000;
+const FRAME_MS: u32 = 110;
+const DOT_COLOR: u32 = 0xFFB5_BAC1;
+const DOTS_ACROSS: [u32; 3] = [5, 12, 19];
+const HOPS: [u32; 10] = [0, 2, 4, 5, 4, 2, 0, 0, 0, 0];
+const DOT_DELAY: usize = 2;
+
+#[derive(Default)]
+struct State {
+   typists: HashMap<(u64, u64), u64>,
+   notes:   u64,
+   rows:    Option<Decorator>,
+   hooks:   Vec<Subscription>,
+}
+
+impl State {
+   fn busy(&self, channel: u64) -> bool {
+      self.typists.keys().any(|(place, _)| *place == channel)
+   }
+
+   fn redraw(&self, channel: u64) {
+      if let Some(rows) = &self.rows {
+         rows.invalidate(Some(channel));
+      }
+   }
 }
 
 thread_local! {
-   static TYPING: RefCell<HashMap<u64, HashMap<u64, u64>>> = RefCell::new(HashMap::new());
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static SELF_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn prune(channel_id: u64, user_id: Option<u64>) {
-   let empty = TYPING.with_borrow_mut(|typing| {
-      let Some(users) = typing.get_mut(&channel_id) else {
-         return false;
-      };
-      let now = now();
-      users.retain(|user, until| Some(*user) != user_id && *until > now);
-      if users.is_empty() {
-         typing.remove(&channel_id);
-         true
-      } else {
-         false
+fn someone_types(channel: u64, user: u64) {
+   let note = STATE.with_borrow_mut(|state| {
+      let was_busy = state.busy(channel);
+      state.notes += 1;
+      let note = state.notes;
+      state.typists.insert((channel, user), note);
+      if !was_busy {
+         state.redraw(channel);
+      }
+      note
+   });
+   defer(FADED, note);
+}
+
+fn stops_typing(channel: u64, user: u64) {
+   STATE.with_borrow_mut(|state| {
+      if state.typists.remove(&(channel, user)).is_some() && !state.busy(channel) {
+         state.redraw(channel);
       }
    });
-   if empty {
-      DECORATOR.with_borrow(|decorator| {
-         if let Some(decorator) = decorator {
-            decorator.invalidate(Some(channel_id));
-         }
-      });
+}
+
+fn typist_of(note: u64) -> Option<(u64, u64)> {
+   STATE.with_borrow(|state| {
+      state
+         .typists
+         .iter()
+         .find(|(_, latest)| **latest == note)
+         .map(|(typist, _)| *typist)
+   })
+}
+
+fn picture(step: usize) -> String {
+   let dots = DOTS_ACROSS
+      .iter()
+      .enumerate()
+      .map(|(dot, across)| {
+         let hop = HOPS[(step + HOPS.len() - dot * DOT_DELAY) % HOPS.len()];
+         format!(r##"<circle cx="{across}" cy="{}" r="2.5" fill="#fff"/>"##, 15 - hop)
+      })
+      .collect::<String>();
+   format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{dots}</svg>"#)
+}
+
+fn hopping_dots() -> Glyph {
+   Glyph {
+      art:   GlyphArt::Frames(Frames {
+         svgs:     (0..HOPS.len()).map(picture).collect(),
+         frame_ms: FRAME_MS,
+      }),
+      color: Some(DOT_COLOR),
+      uri:   None,
    }
 }
 
@@ -93,90 +126,75 @@ struct TypingIndicator;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [gateway],
-   description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (desktop app)",
+   description: "Puts three moving dots at the end of a channel in the channel list while somebody is typing there (desktop app)",
    version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for TypingIndicator {
    async fn init() -> Result<(), String> {
-      SELF_ID.set(current_user());
-
-      let decorator = decorate(0, Decoration::ChannelEnd.name(), 0)?;
-      DECORATOR.set(Some(decorator));
-
-      let all = Filter {
+      let rows = decorate(ROW, Decoration::ChannelEnd.name(), 0)?;
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      let typing_start = subscribe(0, Event::TypingStart.name(), all)?;
-      let message_create = subscribe(0, Event::MessageCreate.name(), all)?;
-      HOOKS.set(vec![typing_start, message_create]);
+      let hooks = vec![
+         subscribe(STARTED, Event::TypingStart.name(), everywhere)?,
+         subscribe(SENT, Event::MessageCreate.name(), everywhere)?,
+      ];
+      STATE.with_borrow_mut(|state| {
+         state.rows = Some(rows);
+         state.hooks = hooks;
+      });
       Ok(())
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
-      let typing = TYPING.with_borrow(|typing| typing.get(&id).cloned());
-      let users = typing?;
-      let now = now();
-      let active = users.values().any(|until| *until > now);
-      if !active {
+   fn render(_tag: u32, channel: u64) -> Option<Rendered> {
+      if !STATE.with_borrow(|state| state.busy(channel)) {
          return None;
       }
       Some(Rendered {
          pieces: vec![Piece {
-            text:  "...".to_owned(),
-            color: None,
-            icons: vec![Glyph {
-               art:   GlyphArt::Frames(Frames {
-                  svgs:     dots(),
-                  frame_ms: FRAME_MS,
-               }),
-               color: Some(COLOR),
-               uri:   None,
-            }],
+            text:  "…".to_owned(),
+            color: Some(DOT_COLOR),
+            icons: vec![hopping_dots()],
          }],
          tint:   None,
       })
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let event = payload.event();
-      if event == Event::TypingStart.name() {
-         let Some(channel_id) = payload.channel() else {
-            return;
-         };
-         let Some(user_id) = payload.json().get("user_id").and_then(|id| id.unsigned()) else {
-            return;
-         };
-         if SELF_ID.with_borrow(|self_id| *self_id) == Some(user_id) {
-            return;
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      let Some(channel) = payload.channel() else {
+         return;
+      };
+      if tag == SENT {
+         if let Some(author) = payload.author() {
+            stops_typing(channel, author);
          }
-         let is_new = TYPING.with_borrow_mut(|typing| {
-            let is_new = !typing.contains_key(&channel_id);
-            let users = typing.entry(channel_id).or_default();
-            users.insert(user_id, now() + TYPING_MS);
-            is_new
-         });
-         if is_new {
-            DECORATOR.with_borrow(|decorator| {
-               if let Some(decorator) = decorator {
-                  decorator.invalidate(Some(channel_id));
-               }
-            });
-         }
-         sleep(TYPING_MS as u32).await;
-         prune(channel_id, None);
          return;
       }
-      if event == Event::MessageCreate.name()
-         && let Some(message) = payload.message()
-         && let Some(author) = message.author()
-         && let Some(author_id) = author.id()
-         && let Some(channel_id) = message.channel()
+      let typist = payload.json().get("user_id").and_then(|user| user.unsigned());
+      if let Some(user) = typist
+         && typist != current_user()
       {
-         prune(channel_id, Some(author_id));
+         someone_types(channel, user);
       }
+   }
+
+   async fn deferred(_tag: u32, note: u64) {
+      sleep(TYPING_LASTS_MS).await;
+      if let Some((channel, user)) = typist_of(note) {
+         stops_typing(channel, user);
+      }
+   }
+
+   async fn account_switched(_user: u64) {
+      STATE.with_borrow_mut(|state| {
+         state.typists.clear();
+         if let Some(rows) = &state.rows {
+            rows.invalidate(None);
+         }
+      });
    }
 }

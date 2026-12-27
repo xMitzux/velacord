@@ -285,6 +285,18 @@ fn zone_select(picked: i32) -> Select {
    }
 }
 
+fn part(component: &Component) -> Result<Node, UiError> {
+   Node::create(Hook::Dialog.into(), component)
+}
+
+const fn stack(align: Align) -> Stack {
+   Stack {
+      gap: Space::Sm,
+      align,
+      wrap: false,
+   }
+}
+
 fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
    Node::create(
       tag.into(),
@@ -301,32 +313,16 @@ fn button(tag: Hook, label: &str, style: ButtonStyle) -> Result<Node, UiError> {
 fn open_editor(user: u64) -> Result<(), UiError> {
    let stored = stored_offset(user);
    let picked = stored.unwrap_or_else(|| my_offset(now()));
-   let stack = |gap| {
-      Stack {
-         gap,
-         align: Align::Stretch,
-         wrap: false,
-      }
-   };
-   let root = Node::create(Hook::Dialog.into(), &Component::Column(stack(Space::Sm)))?;
-   root.insert(
-      &Node::create(
-         Hook::Dialog.into(),
-         &Component::Text(Text {
-            value: "Pick the time zone this person lives in. It is only saved on this computer."
-               .to_owned(),
-            style: TextStyle::Muted,
-            color: None,
-         }),
-      )?,
-      None,
-   );
-   root.insert(&Node::create_select(Hook::Pick.into(), &zone_select(picked))?, None);
-   let footer = Node::create(Hook::Dialog.into(), &Component::Row(Stack {
-      gap:   Space::Sm,
-      align: Align::Center,
-      wrap:  false,
+   let hint = part(&Component::Text(Text {
+      value: "Pick the time zone this person lives in. It is only saved on this computer.".to_owned(),
+      style: TextStyle::Muted,
+      color: None,
    }))?;
+   let zones = Node::create_select(Hook::Pick.into(), &zone_select(picked))?;
+   let root = part(&Component::Column(stack(Align::Stretch)))?;
+   root.insert(&hint, None);
+   root.insert(&zones, None);
+   let footer = part(&Component::Row(stack(Align::Center)))?;
    if stored.is_some() {
       footer.insert(&button(Hook::Remove, "Remove time zone", ButtonStyle::Danger)?, None);
    }
@@ -391,8 +387,7 @@ impl Plugin for Timezones {
          priority:    0,
          conditional: false,
          children:    Vec::new(),
-      })
-      .map_err(|err| err.name())?;
+      })?;
       STATE.with_borrow_mut(|state| {
          state.zones = load_zones();
          state.menu = Some(menu);

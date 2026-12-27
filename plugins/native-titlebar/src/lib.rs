@@ -1,19 +1,13 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
+use velacord::plugin::tweaks::{
+   Held,
+   take,
 };
 use velacord_sdk::Tweak;
 
 thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static FRAME: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 struct NativeTitlebar;
@@ -21,21 +15,15 @@ struct NativeTitlebar;
 #[velacord_sdk::plugin(
    platform: "linux",
    grants: [],
-   description: "Uses your system's titlebar and window frame in place of Discord's window buttons (Linux, applies after a restart)",
+   description: "Gives Discord the normal window frame of your desktop, with your system's own buttons (Linux, applies after a restart)",
    version: "0.1.0",
    author: "Velacord",
 )]
 impl Plugin for NativeTitlebar {
    async fn init() -> Result<(), String> {
-      match take(Tweak::NativeTitlebar.name()) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!("Discord keeps its titlebar here: {}", err.name()),
-            )
-         },
-      }
+      let held = take(Tweak::NativeTitlebar.name())
+         .map_err(|err| format!("The window frame of your system can't be used: {}", err.name()))?;
+      FRAME.set(Some(held));
       Ok(())
    }
 }

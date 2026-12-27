@@ -82,9 +82,8 @@ impl Plugin for RevealAllSpoilers {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+         children:    Vec::new(),
+      })?;
       ACTION.set(Some(action));
       Ok(())
    }

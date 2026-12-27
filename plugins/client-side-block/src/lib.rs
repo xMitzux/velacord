@@ -314,11 +314,7 @@ async fn top_up(channel: u64, before: bool, page: &[Value], wanted: usize) -> Op
       if !(200..300).contains(&response.status) {
          return None;
       }
-      let more = Value::parse(&response.body)?;
-      if more.kind() != Kind::Array {
-         return None;
-      }
-      let items = more.items();
+      let items = Value::parse(&response.body).filter(|answer| answer.kind() == Kind::Array)?.items();
       (first, last) = edge_ids(&items);
       last_len = items.len();
       let more_kept = visible(&items);

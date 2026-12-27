@@ -810,16 +810,10 @@ impl Plugin for NoReplyMention {
       _request: Request,
       body: &Body,
    ) -> discord_write_handler::RequestVerdict {
-      for message in body.messages() {
-         if message.reply_to().is_none() {
-            continue;
-         }
-         if !message.reply_ping() {
-            continue;
-         }
-         if let Err(err) = message.set_reply_ping(false) {
-            write(Level::Warn, &format!("{PLUGIN}: {err:?}"));
-         }
+      let mut messages = body.messages();
+      messages.retain(|message| message.reply_to().is_some() && message.reply_ping());
+      for failed in messages.iter().filter_map(|reply| reply.set_reply_ping(false).err()) {
+         write(Level::Warn, &format!("{PLUGIN}: {failed:?}"));
       }
       discord_write_handler::RequestVerdict::Keep
    }

@@ -8,6 +8,8 @@ use serde_json::{
    json,
 };
 
+const CUSTOM_STATUS: &str = "Custom status (Discord may clear it, set it again after)";
+
 fn activities() -> Value {
    json!([
       { "type": 0, "name": "Some Game" },
@@ -15,6 +17,10 @@ fn activities() -> Value {
       { "type": 4, "name": "Custom Status" },
       { "type": 6, "name": "Hang Status" },
    ])
+}
+
+fn only_the_custom_status() -> Value {
+   json!([{ "type": 4, "name": "Custom Status" }])
 }
 
 fn press_in_menu(app: &App, label: &str) {
@@ -34,7 +40,7 @@ scenario!(hides_activities_and_shows_them_again, |app| {
 
    press_in_menu(&app, "Hide now");
    assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
-   assert_eq!(app.presence(&activities()), json!([]));
+   assert_eq!(app.presence(&activities()), only_the_custom_status());
 
    press_in_menu(&app, "Show again");
    assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: shown");
@@ -44,16 +50,10 @@ scenario!(hides_activities_and_shows_them_again, |app| {
 scenario!(hides_only_what_was_picked, |app| {
    app.button(MountSlot::AccountActions).press();
    app.page().check("Music, like Spotify", false);
-   app.page().check("Custom status", false);
+   app.page().check(CUSTOM_STATUS, true);
    press_in_menu(&app, "Hide now");
 
-   assert_eq!(
-      app.presence(&activities()),
-      json!([
-         { "type": 2, "name": "Spotify" },
-         { "type": 4, "name": "Custom Status" },
-      ])
-   );
+   assert_eq!(app.presence(&activities()), json!([{ "type": 2, "name": "Spotify" }]));
 });
 
 scenario!(stays_hidden_after_a_restart, |app| {
@@ -61,5 +61,5 @@ scenario!(stays_hidden_after_a_restart, |app| {
    app.restart();
 
    assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
-   assert_eq!(app.presence(&activities()), json!([]));
+   assert_eq!(app.presence(&activities()), only_the_custom_status());
 });

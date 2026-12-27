@@ -5,7 +5,7 @@ use std::cell::{
 
 use exports::velacord::plugin::voice_join_handler::Verdict;
 use velacord::plugin::{
-   host,
+   host::now,
    ui::{
       Mounted,
       hook_voice_join_requests,
@@ -13,27 +13,48 @@ use velacord::plugin::{
    },
 };
 
+const JOIN: u32 = 1;
+const SHORTEST_MS: f64 = 1.0;
+const LONGEST_MS: f64 = 5_000.0;
+
+#[derive(Clone, Copy)]
+struct FirstClick {
+   channel: u64,
+   at:      u64,
+}
+
+thread_local! {
+   static HOOK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static FIRST: Cell<Option<FirstClick>> = const { Cell::new(None) };
+}
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "windowMs",
       title = "Double-click window (ms)",
-      description = "Maximum time between two clicks on the same voice channel to join it",
+      description = "How far apart your two clicks may be, in milliseconds. 1000 is one second, 5000 is the most",
       default = 500.0
    )]
    window_ms: f64,
    #[setting(
       key = "showHint",
       title = "Show hint on single click",
-      description = "Show a short toast when a single click on a voice channel is ignored",
+      description = "Reminds you with a short message when one click didn't join the channel",
       default = false
    )]
    show_hint: bool,
 }
 
-thread_local! {
-   static HOOK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
-   static LAST_CLICK: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+impl Options {
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "the number is between 1 and 5000"
+   )]
+   fn window(&self) -> u64 {
+      self.window_ms.clamp(SHORTEST_MS, LONGEST_MS) as u64
+   }
 }
 
 struct DoubleClickVoiceChannel;
@@ -42,7 +63,7 @@ struct DoubleClickVoiceChannel;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Requires double-clicking a voice channel to join it instead of a single click",
+   description: "Joins a voice channel only when you click it twice, so one wrong click does nothing",
    version: "0.1.0",
    author: "Velacord",
    enabled: false,
@@ -50,9 +71,9 @@ struct DoubleClickVoiceChannel;
 )]
 impl Plugin for DoubleClickVoiceChannel {
    async fn init() -> Result<(), String> {
-      let hook = hook_voice_join_requests(0).map_err(|err| {
+      let hook = hook_voice_join_requests(JOIN).map_err(|err| {
          format!(
-            "voice channels still join on a single click here: {}",
+            "Voice channels still join with one click, this Discord version isn't supported: {}",
             err.name()
          )
       })?;
@@ -62,17 +83,16 @@ impl Plugin for DoubleClickVoiceChannel {
 
    fn voice_join_requested(_tag: u32, channel: u64) -> Verdict {
       let options = Options::load();
-      let window = options.window_ms.clamp(1.0, 5_000.0) as u64;
-      let now = host::now();
-      let double = LAST_CLICK.take().is_some_and(|(last, at)| {
-         last == channel && now.checked_sub(at).is_some_and(|elapsed| elapsed <= window)
+      let at = now();
+      let second = FIRST.take().is_some_and(|first| {
+         first.channel == channel && at.saturating_sub(first.at) <= options.window()
       });
-      if double {
+      if second {
          return Verdict::Keep;
       }
-      LAST_CLICK.set(Some((channel, now)));
+      FIRST.set(Some(FirstClick { channel, at }));
       if options.show_hint {
-         toast("Double-click to join voice channel");
+         toast("Click the channel twice to join");
       }
       Verdict::Drop
    }

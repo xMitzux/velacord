@@ -14,15 +14,17 @@ pub fn unsplit(text: &str) -> String {
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
 
-pub fn utc(year: i64, month: i64, day: i64) -> i64 {
-   let (year, month) = if month <= 2 {
-      (year - 1, month + 12)
-   } else {
-      (year, month)
-   };
-   let era = year.div_euclid(400);
-   let of_era = year - era * 400;
-   let of_year = (153 * (month - 3) + 2) / 5 + day - 1;
-   let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-   (era * 146_097 + of_cycle - 719_468) * DAY
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+pub fn utc(year: i64, month: usize, day: i64) -> i64 {
+   let before = month_lengths(year).iter().take(month - 1).sum::<i64>();
+   (new_year(year) + before + day - 1) * DAY
 }

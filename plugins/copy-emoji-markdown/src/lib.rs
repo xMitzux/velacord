@@ -153,9 +153,8 @@ impl Plugin for CopyEmojiMarkdown {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+         children:    Vec::new(),
+      })?;
       ACTION.set(Some(action));
       Ok(())
    }

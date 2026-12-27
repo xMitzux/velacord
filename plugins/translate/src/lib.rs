@@ -1,20 +1,24 @@
+mod google;
+mod kagi;
+mod web;
+
 use std::{
    cell::RefCell,
-   collections::HashMap,
+   collections::{
+      BTreeSet,
+      HashMap,
+      HashSet,
+      VecDeque,
+   },
 };
 
 use velacord::plugin::{
+   entities::Message,
    gateway::{
       Filter,
       Payload,
       Subscription,
       subscribe,
-   },
-   http::{
-      FetchError,
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
    },
    log::{
       Level,
@@ -23,7 +27,7 @@ use velacord::plugin::{
    types::Icon,
    ui::{
       Action,
-      Choice as UiChoice,
+      Choice,
       Decorator,
       MessageAction,
       Piece,
@@ -37,16 +41,26 @@ use velacord_sdk::{
    Event,
 };
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+const MOST_NOTES: usize = 2000;
+const DEFAULT_TARGET: &str = "en";
+const WORKING: &str = "Translating...";
+const FAILED: &str = "Couldn't translate this message right now. Try again later.";
+const BAD_TOKEN: &str = "Kagi didn't accept your session token. Check it in the settings of Translate.";
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   Row,
+   Note,
+   Listed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum Service {
    #[choice(value = "google", label = "Google Translate")]
    Google,
    #[choice(value = "kagi", label = "Kagi, standard quality")]
    Kagi,
-   #[choice(
-      value = "kagi-best",
-      label = "Kagi, best quality (about 10x the usage)"
-   )]
+   #[choice(value = "kagi-best", label = "Kagi, best quality (about 10x the usage)")]
    KagiBest,
 }
 
@@ -55,405 +69,275 @@ struct Options {
    #[setting(
       key = "channels",
       title = "Channels to translate",
-      description = "Every new message in these channels is translated. Channel IDs, separated by commas",
+      description = "New messages in these channels are translated without a click. Put in channel IDs with commas between them",
       default = ""
    )]
    channels:   String,
    #[setting(
       key = "target",
       title = "Target language",
-      description = "Language code to translate into, like en or de",
+      description = "The language you want to read, as a short code like en, de or fr",
       default = "en"
    )]
    target:     String,
-   #[setting(key = "service", title = "Service", description = "Which translator to use", default = Service::Google)]
+   #[setting(
+      key = "service",
+      title = "Service",
+      description = "Who translates. Kagi needs an account and the session token below",
+      default = Service::Google
+   )]
    service:    Service,
    #[setting(
       key = "kagiToken",
       title = "Kagi session token",
-      description = "The token from the Session Link in kagi.com/settings/user_details",
+      description = "Copy the Session Link in kagi.com/settings/user_details and put its token here",
       default = "",
       secret
    )]
    kagi_token: String,
 }
 
-const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
-const MAX_NOTES: usize = 512;
-
-#[derive(velacord_sdk::FromJson)]
-struct SupportedLanguages {
-   #[json(rename = "sourceLanguages", default)]
-   source_languages: Vec<SourceLanguage>,
+impl Options {
+   fn target(&self) -> &str {
+      match self.target.trim() {
+         "" => DEFAULT_TARGET,
+         code => code,
+      }
+   }
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct SourceLanguage {
-   language: String,
-   name:     String,
+struct Language {
+   code: String,
+   name: Option<String>,
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct GoogleResponse {
-   translation:     String,
-   #[json(rename = "sourceLanguage")]
-   source_language: String,
+struct Translated {
+   text:     String,
+   language: Option<Language>,
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct KagiResponse {
-   translation:       String,
-   #[json(rename = "detected_language")]
-   detected_language: Option<KagiLanguage>,
+enum Reading {
+   Foreign(String),
+   AlreadyIn(String),
 }
 
-#[derive(velacord_sdk::FromJson)]
-struct KagiLanguage {
-   iso:   String,
-   label: String,
+#[derive(Default)]
+struct State {
+   notes:     HashMap<u64, String>,
+   order:     VecDeque<u64>,
+   busy:      HashSet<u64>,
+   row:       Option<Action>,
+   decorator: Option<Decorator>,
+   listed:    Vec<Subscription>,
 }
 
-#[derive(velacord_sdk::ToJson)]
-struct KagiBody {
-   text:            String,
-   #[json(rename = "source_lang")]
-   source_lang:     String,
-   #[json(rename = "target_lang")]
-   target_lang:     String,
-   #[json(rename = "skip_definition")]
-   skip_definition: bool,
-   model:           String,
-}
-
-struct Translation {
-   text:  String,
-   from:  String,
-   label: String,
+impl State {
+   fn note(&mut self, message: u64, text: String) {
+      if self.notes.insert(message, text).is_none() {
+         self.order.push_back(message);
+      }
+      if self.order.len() > MOST_NOTES
+         && let Some(oldest) = self.order.pop_front()
+      {
+         self.notes.remove(&oldest);
+      }
+      if let Some(decorator) = &self.decorator {
+         decorator.invalidate(Some(message));
+      }
+   }
 }
 
 thread_local! {
-   static NOTES: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
-   static LANGUAGE_NAMES: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
-   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn base_language(code: &str) -> String {
-   code.split('-').next().unwrap_or(code).to_ascii_lowercase()
+fn note(message: u64, text: &str) {
+   STATE.with_borrow_mut(|state| state.note(message, text.to_owned()));
 }
 
-async fn language_names() -> HashMap<String, String> {
-   if let Some(map) = LANGUAGE_NAMES.with_borrow(|map| map.clone()) {
-      return map;
+fn start(message: u64) -> bool {
+   STATE.with_borrow_mut(|state| state.busy.insert(message))
+}
+
+fn finish(message: u64) {
+   STATE.with_borrow_mut(|state| state.busy.remove(&message));
+}
+
+fn text_of(message: &Message) -> Option<String> {
+   message.content().filter(|text| !text.trim().is_empty())
+}
+
+fn same_language(left: &str, right: &str) -> bool {
+   let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
+   if left == right {
+      return true;
    }
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key={GOOGLE_KEY}"),
-      headers: vec![],
-      body:    None,
-   })
-   .await;
-   let Ok(response) = response else {
-      return HashMap::new();
-   };
-   let body = String::from_utf8_lossy(&response.body);
-   let Some(parsed) = SupportedLanguages::parse(&body) else {
-      return HashMap::new();
-   };
-   let map = parsed
-      .source_languages
-      .into_iter()
-      .map(|entry| (entry.language, entry.name))
-      .collect::<HashMap<_, _>>();
-   LANGUAGE_NAMES.with_borrow_mut(|slot| *slot = Some(map.clone()));
-   map
-}
-
-async fn language_name(code: &str) -> String {
-   let map = language_names().await;
-   map.get(code).cloned().unwrap_or_else(|| code.to_owned())
-}
-
-fn unreachable_text(service: &str, err: &FetchError) -> String {
-   let reason = match err {
-      FetchError::BadUrl => "bad address",
-      FetchError::Timeout => "timeout",
-      FetchError::TooLarge => "answer too large",
-      FetchError::Network(_) => "network error",
-   };
-   format!("{service} could not be reached: {reason}")
-}
-
-async fn google(text: &str, target: &str) -> Result<Translation, String> {
-   let query = [
-      ("params.client", "gtx"),
-      ("dataTypes", "TRANSLATION"),
-      ("key", GOOGLE_KEY),
-      ("query.sourceLanguage", "auto"),
-      ("query.targetLanguage", target),
-      ("query.text", text),
-   ]
-   .iter()
-   .map(|(name, value)| format!("{name}={}", url_encode(value)))
-   .collect::<Vec<_>>()
-   .join("&");
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://translate-pa.googleapis.com/v1/translate?{query}"),
-      headers: vec![],
-      body:    None,
-   })
-   .await
-   .map_err(|err| unreachable_text("Google", &err))?;
-   if response.status != 200 {
-      return Err(format!("Google answered {}", response.status));
+   match (left.split_once('-'), right.split_once('-')) {
+      (Some((base, _)), None) => base == right,
+      (None, Some((base, _))) => base == left,
+      _ => false,
    }
-   let body = String::from_utf8_lossy(&response.body);
-   let Some(parsed) = GoogleResponse::parse(&body) else {
-      return Err("Google answered something that is not JSON".to_owned());
-   };
-   let label = language_name(&parsed.source_language).await;
-   Ok(Translation {
-      text: parsed.translation,
-      from: parsed.source_language,
-      label,
+}
+
+async fn ask_google(text: &str, target: &str) -> Result<Translated, &'static str> {
+   google::translate(text, target).await.map_err(|reason| {
+      write(Level::Warn, &format!("translate: {reason}"));
+      FAILED
    })
 }
 
-async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Translation, String> {
-   let body = KagiBody {
-      text:            text.to_owned(),
-      source_lang:     "auto".to_owned(),
-      target_lang:     target.to_owned(),
-      skip_definition: true,
-      model:           if best {
-         "best".to_owned()
-      } else {
-         "standard".to_owned()
+async fn ask_service(text: &str, options: &Options) -> Result<Translated, &'static str> {
+   let quality = match options.service {
+      Service::Google => return ask_google(text, options.target()).await,
+      Service::Kagi => kagi::Quality::Standard,
+      Service::KagiBest => kagi::Quality::Best,
+   };
+   match kagi::translate(text, options.target(), &options.kagi_token, quality).await {
+      Ok(translated) => Ok(translated),
+      Err(kagi::Problem::NoToken) => {
+         write(Level::Info, "translate: there is no Kagi session token, Google translates instead");
+         ask_google(text, options.target()).await
       },
-   }
-   .to_json();
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Post,
-      url:     format!(
-         "https://translate.kagi.com/api/translate?token={}",
-         url_encode(token)
-      ),
-      headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
-      body:    Some(body.into_bytes()),
-   })
-   .await
-   .map_err(|err| unreachable_text("Kagi", &err))?;
-   match response.status {
-      200 => {},
-      429 => {
-         write(Level::Warn, "Kagi quota exceeded, using Google");
-         return google(text, target).await;
+      Err(kagi::Problem::LimitReached) => {
+         write(Level::Info, "translate: the Kagi limit is reached, Google translates instead");
+         ask_google(text, options.target()).await
       },
-      401 | 403 => return Err("Kagi rejected the session token".to_owned()),
-      status => return Err(format!("Kagi answered {status}")),
-   }
-   let body = String::from_utf8_lossy(&response.body);
-   let Some(parsed) = KagiResponse::parse(&body) else {
-      return Err("Kagi answered something that is not JSON".to_owned());
-   };
-   let detected = parsed.detected_language;
-   Ok(Translation {
-      text:  parsed.translation,
-      from:  detected
-         .as_ref()
-         .map(|lang| lang.iso.clone())
-         .unwrap_or_default(),
-      label: detected.map(|lang| lang.label).unwrap_or_default(),
-   })
-}
-
-async fn translate(
-   text: &str,
-   target: &str,
-   service: Service,
-   token: &str,
-) -> Result<Translation, String> {
-   match service {
-      Service::Google => google(text, target).await,
-      Service::Kagi => {
-         if token.trim().is_empty() {
-            write(
-               Level::Warn,
-               "Kagi is selected without a session token, using Google",
-            );
-            google(text, target).await
-         } else {
-            kagi(token.trim(), false, text, target).await
-         }
+      Err(kagi::Problem::TokenRefused) => {
+         write(Level::Warn, "translate: Kagi refused the session token");
+         Err(BAD_TOKEN)
       },
-      Service::KagiBest => {
-         if token.trim().is_empty() {
-            write(
-               Level::Warn,
-               "Kagi is selected without a session token, using Google",
-            );
-            google(text, target).await
-         } else {
-            kagi(token.trim(), true, text, target).await
-         }
+      Err(kagi::Problem::Failed(reason)) => {
+         write(Level::Warn, &format!("translate: {reason}"));
+         Err(FAILED)
       },
    }
 }
 
-fn url_encode(value: &str) -> String {
-   let mut out = String::with_capacity(value.len());
-   for byte in value.as_bytes() {
-      match *byte {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-            out.push(*byte as char)
-         },
-         _ => out.push_str(&format!("%{byte:02X}")),
-      }
-   }
-   out
-}
-
-fn show_under(id: u64, text: String) {
-   NOTES.with_borrow_mut(|notes| {
-      notes.retain(|(key, _)| *key != id);
-      notes.push((id, text));
-      if notes.len() > MAX_NOTES {
-         notes.remove(0);
-      }
-   });
-   DECORATOR.with_borrow(|slot| {
-      if let Some(decorator) = slot.as_ref() {
-         decorator.invalidate(Some(id));
-      }
-   });
-}
-
-async fn translate_message(id: u64, content: &str, quiet: bool) {
-   if content.trim().is_empty() {
-      return;
-   }
+async fn read_message(text: &str) -> Result<Reading, &'static str> {
    let options = Options::load();
-   let target = options.target.trim();
-   let target = if target.is_empty() { "en" } else { target };
-   let translation =
-      match translate(content.trim(), target, options.service, &options.kagi_token).await {
-         Ok(translation) => translation,
-         Err(err) => {
-            write(Level::Warn, &format!("translating {id}: {err}"));
-            if !quiet {
-               show_under(
-                  id,
-                  if err.starts_with("Kagi rejected") {
-                     "Kagi didn't accept your session token. Check it in the settings.".to_owned()
-                  } else {
-                     "Couldn't translate this message right now. Try again later.".to_owned()
-                  },
-               );
-            }
-            return;
-         },
-      };
-   if base_language(&translation.from) == base_language(target)
-      || translation.text.trim() == content.trim()
-   {
-      if !quiet {
-         let name = language_name(&base_language(target)).await;
-         show_under(id, format!("Already in {name}"));
-      }
-      return;
+   let translated = ask_service(text, &options).await?;
+   let Some(language) = translated.language else {
+      return Ok(Reading::Foreign(translated.text));
+   };
+   let already_there = same_language(&language.code, options.target());
+   let name = match language.name {
+      Some(name) => name,
+      None => google::language_name(&language.code).await,
+   };
+   if already_there {
+      Ok(Reading::AlreadyIn(name))
+   } else {
+      Ok(Reading::Foreign(format!("{} ({name})", translated.text)))
    }
-   show_under(id, format!("{} ({})", translation.text, translation.label));
+}
+
+fn listen(options: &Options) {
+   let channels = options
+      .channels
+      .split(|letter: char| !letter.is_ascii_digit())
+      .filter_map(|id| id.parse::<u64>().ok())
+      .collect::<BTreeSet<_>>();
+   let mut listed = Vec::new();
+   for channel in channels {
+      let only_here = Filter {
+         channel: Some(channel),
+         guild:   None,
+         author:  None,
+      };
+      match subscribe(Hook::Listed.into(), Event::MessageCreate.name(), only_here) {
+         Ok(subscription) => listed.push(subscription),
+         Err(err) => {
+            write(Level::Warn, &format!("translate: new messages in {channel} are not translated: {}", err.name()));
+         },
+      }
+   }
+   STATE.with_borrow_mut(|state| state.listed = listed);
 }
 
 struct Translate;
 
 #[velacord_sdk::plugin(
    settings: Options,
+   tags: Hook,
    grants: [gateway, http],
-   description: "Translates messages from the message menu, or every message in selected channels, using Kagi or Google",
+   description: "Shows a translation under a message, when you ask for it in the message menu or for every new message in channels you list",
    warning: "Sends the text of a message to Google or Kagi when you translate it. In channels you list, every new message is sent by itself, yours too. If Kagi has no token or its limit is reached, the text goes to Google. Google is asked with a key that is built into the plugin, not with your Google account",
    version: "0.3.4",
    author: "Velacord",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
-      let subscription = subscribe(0, Event::MessageCreate.name(), Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      })?;
-      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
-      let action = add_message_action(0, &MessageAction {
-         row:         UiChoice {
+      let decorator = decorate(Hook::Note.into(), Decoration::MessageContent.name(), 0)?;
+      let row = add_message_action(Hook::Row.into(), &MessageAction {
+         row:         Choice {
             label:  "Translate".to_owned(),
             icon:   Some(Icon::Mana("Language".to_owned())),
             danger: false,
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
+         children:    Vec::new(),
       })?;
-      DECORATOR.set(Some(decorator));
-      HOOKS.set(Some(subscription));
-      ACTION.set(Some(action));
+      STATE.with_borrow_mut(|state| {
+         state.decorator = Some(decorator);
+         state.row = Some(row);
+      });
+      listen(&Options::load());
       Ok(())
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
+   fn action_visible(_tag: Hook, message: &Message) -> bool {
+      text_of(message).is_some()
+   }
+
+   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+      let (Some(id), Some(text)) = (message.id(), text_of(message)) else {
+         return;
+      };
+      if !start(id) {
+         return;
+      }
+      note(id, WORKING);
+      match read_message(&text).await {
+         Ok(Reading::Foreign(translation)) => note(id, &translation),
+         Ok(Reading::AlreadyIn(language)) => note(id, &format!("Already in {language}")),
+         Err(explanation) => note(id, explanation),
+      }
+      finish(id);
+   }
+
+   async fn gateway_event(_tag: Hook, payload: &Payload) {
       let Some(message) = payload.message() else {
          return;
       };
-      let Some(id) = message.id() else {
+      let (Some(id), Some(text)) = (message.id(), text_of(&message)) else {
          return;
       };
-      let Some(channel) = message.channel() else {
-         return;
-      };
-      let options = Options::load();
-      let enabled = options
-         .channels
-         .split(',')
-         .filter_map(|part| part.trim().parse::<u64>().ok())
-         .any(|id| id == channel);
-      if !enabled {
+      let known = STATE.with_borrow(|state| state.notes.contains_key(&id));
+      if known || !start(id) {
          return;
       }
-      let content = message.content().unwrap_or_default();
-      translate_message(id, &content, true).await;
+      if let Ok(Reading::Foreign(translation)) = read_message(&text).await {
+         note(id, &translation);
+      }
+      finish(id);
    }
 
-   fn action_visible(_tag: u32, message: &velacord::plugin::entities::Message) -> bool {
-      message
-         .content()
-         .is_some_and(|content| !content.trim().is_empty())
-   }
-
-   async fn message_action(
-      _tag: u32,
-      _child: Option<u32>,
-      message: &velacord::plugin::entities::Message,
-   ) {
-      let Some(id) = message.id() else {
-         return;
-      };
-      let content = message.content().unwrap_or_default();
-      translate_message(id, &content, false).await;
-   }
-
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
-      NOTES.with_borrow(|notes| {
-         notes.iter().find(|(key, _)| *key == id).map(|(_, text)| {
-            Rendered {
-               pieces: vec![Piece {
-                  text:  text.clone(),
-                  color: None,
-                  icons: vec![],
-               }],
-               tint:   None,
-            }
-         })
+   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+      let text = STATE.with_borrow(|state| state.notes.get(&id).cloned())?;
+      Some(Rendered {
+         pieces: vec![Piece {
+            text,
+            color: None,
+            icons: Vec::new(),
+         }],
+         tint:   None,
       })
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if key == OptionsKey::Channels {
+         listen(&options);
+      }
    }
 }

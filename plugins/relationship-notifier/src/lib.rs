@@ -1,9 +1,13 @@
+mod check;
+mod history;
+mod lists;
+mod own;
+
 use std::{
    cell::RefCell,
    collections::{
-      BTreeMap,
-      HashMap,
-      HashSet,
+      BTreeSet,
+      VecDeque,
    },
 };
 
@@ -19,6 +23,7 @@ use velacord::plugin::{
       observe,
    },
    discord_write::intercept_requests,
+   entities::Body,
    gateway::{
       Filter,
       Payload,
@@ -26,7 +31,10 @@ use velacord::plugin::{
       subscribe,
    },
    host::{
+      current_user,
+      defer,
       now,
+      sleep,
    },
    json::Value,
    log::{
@@ -34,18 +42,10 @@ use velacord::plugin::{
       write,
    },
    settings::{
-      Kind as SettingsKind,
+      self,
+      Kind as Control,
       Spec,
       SwitchSpec,
-      Value as SettingValue,
-      define as define_page,
-      get as get_setting,
-   },
-   storage,
-   stores::{
-      Cell,
-      Rows,
-      sql,
    },
    ui::{
       PictureShape,
@@ -57,802 +57,514 @@ use velacord::plugin::{
 };
 use velacord_sdk::Event;
 
-const FRIEND: u64 = 1;
-const INCOMING_REQUEST: u64 = 3;
-const GROUP_DM: u64 = 3;
-const SELF_ACTION_MS: u64 = 20 * 1000;
-const HISTORY_MAX: usize = 50;
+use crate::{
+   history::Note,
+   lists::{
+      Entry,
+      Kind,
+      Lists,
+      Saved,
+   },
+   own::{
+      Deeds,
+      Target,
+   },
+};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, velacord_sdk::FromJson, velacord_sdk::ToJson)]
-enum Kind {
-   Friend,
-   Request,
-   Server,
-   Group,
+const OFFLINE: &str = "offline";
+const CLEAR: &str = "clearHistory";
+const ENTRY: &str = "entry-";
+const RECIPIENT_GONE: &str = "CHANNEL_RECIPIENT_REMOVE";
+
+const SETTLE_MS: u32 = 2_000;
+const FIRST_LOOK_MS: u32 = 8_000;
+const SECOND_LOOK_MS: u32 = 50_000;
+const SAVE_EVERY_MS: u32 = 60 * 60 * 1000;
+const MOST_NOTICES: usize = 5;
+
+const FRIEND: i64 = 1;
+const BLOCKED: i64 = 2;
+const REQUEST: i64 = 3;
+const GROUP_CHANNEL: i64 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   SignIn,
+   PersonAdded,
+   PersonRemoved,
+   ServerAdded,
+   ServerGone,
+   ChannelKnown,
+   ChannelGone,
+   RecipientGone,
+   Deed,
+   Report,
+   Look,
+   Save,
 }
 
-const KINDS: [(Kind, &str, &str, &str); 4] = [
-   (
-      Kind::Friend,
-      "No longer friends",
-      "is no longer your friend. They removed you or blocked you, or you did it from another \
-       device.",
-      "left your friends list while Discord was closed.",
-   ),
-   (
-      Kind::Request,
-      "Friend request cancelled",
-      "cancelled their friend request.",
-      "cancelled their friend request while Discord was closed.",
-   ),
-   (
-      Kind::Server,
-      "Removed from a server",
-      "is no longer in your servers. You were kicked or banned, or left it from another device.",
-      "left your servers while Discord was closed.",
-   ),
-   (
-      Kind::Group,
-      "Removed from a group",
-      "is no longer in your groups. You were removed, or left it from another device.",
-      "left your groups while Discord was closed.",
-   ),
-];
-
-#[derive(Clone, Debug, Default, velacord_sdk::FromJson, velacord_sdk::ToJson)]
-struct Snapshot {
-   #[json(default)]
-   owner:   Option<String>,
-   #[json(default)]
-   at:      Option<u64>,
-   #[json(default)]
-   friends: BTreeMap<String, String>,
-   #[json(default)]
-   servers: BTreeMap<String, String>,
-   #[json(default)]
-   groups:  BTreeMap<String, String>,
+struct Loss {
+   me:    u64,
+   kind:  Kind,
+   id:    u64,
+   entry: Entry,
 }
 
-#[derive(Clone, Debug, velacord_sdk::FromJson, velacord_sdk::ToJson)]
-struct Entry {
-   at:      u64,
-   kind:    Kind,
-   name:    String,
-   offline: bool,
-}
-
-#[derive(Clone)]
-struct Person {
-   typ:  u64,
-   name: String,
-}
-
-struct SelfAction {
-   at:   u64,
-   done: bool,
-   held: Option<(Kind, String)>,
-}
-
-#[derive(Default)]
 struct State {
-   people:       HashMap<String, Person>,
-   servers:      HashMap<String, String>,
-   groups:       HashMap<String, String>,
-   pictures:     HashMap<String, String>,
-   self_actions: HashMap<String, SelfAction>,
-   me:           Option<String>,
-   owner:        Option<String>,
-   previous:     HashMap<String, Option<Snapshot>>,
-   checked:      HashSet<String>,
+   me:       Option<u64>,
+   lists:    Lists,
+   added:    BTreeSet<(Kind, u64)>,
+   gone:     BTreeSet<(Kind, u64)>,
+   blocked:  BTreeSet<u64>,
+   trusted:  bool,
+   checked:  BTreeSet<u64>,
+   round:    u64,
+   deeds:    Deeds<Loss>,
+   waiting:  VecDeque<Loss>,
+   _events:  Vec<Subscription>,
+   _answers: Vec<Interceptor>,
+}
+
+impl State {
+   fn save(&self) {
+      if let Some(me) = self.me
+         && self.trusted
+      {
+         self.lists.save(me, now());
+      }
+   }
+
+   fn forget_account(&mut self) {
+      self.me = None;
+      self.lists = Lists::default();
+      self.added.clear();
+      self.gone.clear();
+      self.blocked.clear();
+      self.trusted = false;
+   }
+
+   fn put(&mut self, kind: Kind, id: u64, entry: Entry) {
+      self.gone.remove(&(kind, id));
+      self.added.insert((kind, id));
+      let new = self.lists.of_mut(kind).insert(id, entry).is_none();
+      if new {
+         self.save();
+      }
+   }
+
+   fn drop_quietly(&mut self, kind: Kind, id: u64) -> Option<Entry> {
+      self.added.remove(&(kind, id));
+      self.gone.insert((kind, id));
+      self.lists.of_mut(kind).remove(&id)
+   }
+
+   fn lose(&mut self, kind: Kind, id: u64, fallback: Option<Entry>) {
+      let Some(me) = self.me else {
+         return;
+      };
+      if self.gone.contains(&(kind, id)) {
+         return;
+      }
+      let Some(entry) = self.lists.of(kind).get(&id).cloned().or(fallback) else {
+         return;
+      };
+      self.drop_quietly(kind, id);
+      let loss = Loss {
+         me,
+         kind,
+         id,
+         entry,
+      };
+      match self.deeds.hold(Target::new(kind, id), now(), loss) {
+         Some(loss) => {
+            self.waiting.push_back(loss);
+            defer(Hook::Report.into(), 0);
+         },
+         None => self.save(),
+      }
+   }
+
+   fn take_over(&mut self, me: u64, mut fresh: Lists) {
+      if self.me == Some(me) {
+         for (kind, id) in &self.gone {
+            fresh.of_mut(*kind).remove(id);
+         }
+         for (kind, id) in &self.added {
+            if let Some(entry) = self.lists.of(*kind).get(id) {
+               fresh.of_mut(*kind).insert(*id, entry.clone());
+            }
+         }
+      }
+      self.me = Some(me);
+      self.lists = fresh;
+      self.trusted = true;
+   }
+
+   fn returned(&self, loss: &Loss) -> bool {
+      let person = matches!(loss.kind, Kind::Friend | Kind::Request);
+      self.me != Some(loss.me)
+         || self.lists.of(loss.kind).contains_key(&loss.id)
+         || (person && self.blocked.contains(&loss.id))
+         || (loss.kind == Kind::Request && self.lists.of(Kind::Friend).contains_key(&loss.id))
+   }
 }
 
 thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-#[derive(Clone, Copy, velacord_sdk::Tag)]
-enum Hook {
-   RelationshipAdd,
-   RelationshipUpdate,
-   RelationshipRemove,
-   GuildCreate,
-   GuildDelete,
-   ChannelRecipientRemove,
-   ChannelDelete,
-   ReadySupplemental,
-   GuildMeDelete,
-   GuildDeletePath,
-   GuildDeletePost,
-   RelationshipDelete,
-   RelationshipPut,
-   ChannelDeletePath,
+fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
+   STATE.with_borrow_mut(|state| state.as_mut().map(run))
 }
 
-fn plain(id: &str) -> Option<String> {
-   let text = id.split(':').next_back().unwrap_or(id);
-   if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-      return None;
-   }
-   let stripped = text.trim_start_matches('0');
-   Some(if stripped.is_empty() {
-      "0".to_owned()
-   } else {
-      stripped.to_owned()
-   })
+fn number(json: &Value, key: &str) -> Option<u64> {
+   json.get(key)?.unsigned()
 }
 
-fn snowflake_str(value: &Value) -> Option<String> {
-   if value.kind() == velacord::plugin::json::Kind::Text {
-      return value.text().and_then(|text| plain(&text));
-   }
-   value.unsigned().and_then(|n| plain(&n.to_string()))
+fn integer(json: &Value, key: &str) -> Option<i64> {
+   json.get(key)?.integer()
 }
 
-fn string_id(json: &Value, key: &str) -> Option<String> {
-   snowflake_str(&json.get(key)?)
+fn text(json: &Value, key: &str) -> Option<String> {
+   json.get(key)?.text()
 }
 
-fn person_name(username: Option<&str>, display: Option<&str>, id: &str) -> String {
-   match (display, username) {
-      (Some(display), Some(username)) if display != username => format!("{display} (@{username})"),
-      (_, Some(username)) => format!("@{username}"),
-      (Some(display), _) => display.to_owned(),
-      (None, None) => format!("user {id}"),
-   }
-}
-
-const fn target(kind: Kind) -> &'static str {
+const fn switch_of(kind: Kind) -> &'static str {
    match kind {
-      Kind::Friend | Kind::Request => "user",
-      Kind::Server => "server",
-      Kind::Group => "group",
-   }
-}
-
-fn picture_url(target: &str, id: &str, hash: Option<&str>) -> Option<String> {
-   let hash = hash.filter(|hash| {
-      !hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-   });
-   let path = match (target, hash) {
-      ("user", Some(hash)) => format!("avatars/{id}/{hash}.png?size=80"),
-      ("user", None) => format!("embed/avatars/{}.png", (id.parse::<u64>().ok()? >> 22) % 6),
-      ("server", Some(hash)) => format!("icons/{id}/{hash}.png?size=80"),
-      ("group", Some(hash)) => format!("channel-icons/{id}/{hash}.png?size=80"),
-      _ => return None,
-   };
-   Some(format!("https://cdn.discordapp.com/{path}"))
-}
-
-fn user_name(user: &Value, id: &str) -> String {
-   let username = user.get("username").and_then(|value| value.text());
-   let display = user.get("global_name").and_then(|value| value.text());
-   person_name(username.as_deref(), display.as_deref(), id)
-}
-
-fn json_extract(path: &str) -> String {
-   format!("json_extract(CAST(v AS TEXT), '$.{path}')")
-}
-
-fn cell_opt(rows: &Rows, column: &str, row: usize) -> Option<String> {
-   let index = rows.columns.iter().position(|name| name == column)?;
-   match rows.rows.get(row)?.get(index)? {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Integer(value) => Some(value.to_string()),
-      Cell::Real(value) => Some(value.to_string()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-async fn cache_owner() -> Result<Option<String>, String> {
-   let rows = sql(
-      "SELECT json_extract(v, '$.id') AS id FROM meta WHERE k = 'me'".to_owned(),
-      Vec::new(),
-   )
-   .await?;
-   Ok(cell_opt(&rows, "id", 0).and_then(|id| plain(&id)))
-}
-
-async fn load_cache() -> Result<(), String> {
-   let owner = cache_owner().await?;
-   let users = sql(
-      format!(
-         "SELECT k, {} AS username, {} AS global_name, {} AS avatar FROM users",
-         json_extract("username"),
-         json_extract("global_name"),
-         json_extract("avatar"),
-      ),
-      Vec::new(),
-   )
-   .await?;
-   let mut user_names: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-   let mut pictures: HashMap<String, String> = HashMap::new();
-   for i in 0..users.rows.len() {
-      let Some(k) = cell_opt(&users, "k", i) else {
-         continue;
-      };
-      let Some(id) = plain(&k) else {
-         continue;
-      };
-      let username = cell_opt(&users, "username", i).filter(|text| !text.is_empty());
-      let global = cell_opt(&users, "global_name", i).filter(|text| !text.is_empty());
-      let avatar = cell_opt(&users, "avatar", i);
-      if let Some(url) = picture_url("user", &id, avatar.as_deref()) {
-         pictures.insert(format!("user:{id}"), url);
-      }
-      user_names.insert(id, (username, global));
-   }
-
-   let people_rows = sql(
-      format!(
-         "SELECT {} AS id, {} AS type FROM relationships",
-         json_extract("user_id"),
-         json_extract("type"),
-      ),
-      Vec::new(),
-   )
-   .await?;
-   let mut people: HashMap<String, Person> = HashMap::new();
-   for i in 0..people_rows.rows.len() {
-      let Some(k) = cell_opt(&people_rows, "id", i) else {
-         continue;
-      };
-      let Some(id) = plain(&k) else {
-         continue;
-      };
-      let Some(type_text) = cell_opt(&people_rows, "type", i) else {
-         continue;
-      };
-      let Some(typ) = type_text.parse::<u64>().ok() else {
-         continue;
-      };
-      let (username, global) = user_names.get(&id).cloned().unwrap_or((None, None));
-      let name = person_name(username.as_deref(), global.as_deref(), &id);
-      people.insert(id, Person { typ, name });
-   }
-
-   let guilds_rows = sql(
-      format!(
-         "SELECT k, {} AS name, {} AS icon FROM guilds",
-         json_extract("properties.name"),
-         json_extract("properties.icon"),
-      ),
-      Vec::new(),
-   )
-   .await?;
-   let mut servers: HashMap<String, String> = HashMap::new();
-   for i in 0..guilds_rows.rows.len() {
-      let Some(k) = cell_opt(&guilds_rows, "k", i) else {
-         continue;
-      };
-      let Some(id) = plain(&k) else {
-         continue;
-      };
-      let name = cell_opt(&guilds_rows, "name", i).filter(|text| !text.is_empty());
-      let icon = cell_opt(&guilds_rows, "icon", i);
-      if let Some(url) = picture_url("server", &id, icon.as_deref()) {
-         pictures.insert(format!("server:{id}"), url);
-      }
-      servers.insert(id.clone(), name.unwrap_or_else(|| format!("server {id}")));
-   }
-
-   let groups_rows = sql(
-      format!(
-         "SELECT k, {} AS name, {} AS recipients, {} AS icon FROM channels WHERE {} = {GROUP_DM}",
-         json_extract("name"),
-         json_extract("recipient_ids"),
-         json_extract("icon"),
-         json_extract("type"),
-      ),
-      Vec::new(),
-   )
-   .await?;
-   let mut groups: HashMap<String, String> = HashMap::new();
-   for i in 0..groups_rows.rows.len() {
-      let Some(k) = cell_opt(&groups_rows, "k", i) else {
-         continue;
-      };
-      let Some(id) = plain(&k) else {
-         continue;
-      };
-      let icon = cell_opt(&groups_rows, "icon", i);
-      if let Some(url) = picture_url("group", &id, icon.as_deref()) {
-         pictures.insert(format!("group:{id}"), url);
-      }
-      let name_text = cell_opt(&groups_rows, "name", i).filter(|text| !text.is_empty());
-      let mut name = name_text.unwrap_or_default();
-      if name.is_empty() {
-         let recipients_text = cell_opt(&groups_rows, "recipients", i);
-         name = recipients_text
-            .and_then(|text| Value::parse(&text))
-            .map(|ids| {
-               let names: Vec<String> = ids
-                  .items()
-                  .iter()
-                  .take(3)
-                  .map(|id| {
-                     let plain_id = snowflake_str(id).unwrap_or_default();
-                     let (username, global) =
-                        user_names.get(&plain_id).cloned().unwrap_or((None, None));
-                     person_name(username.as_deref(), global.as_deref(), &plain_id)
-                  })
-                  .collect();
-               format!("group with {}", names.join(", "))
-            })
-            .unwrap_or_else(|| "a group".to_owned());
-      }
-      groups.insert(id, name);
-   }
-
-   if owner.is_none() || cache_owner().await? != owner {
-      return Err("the account changed while reading the cache".to_owned());
-   }
-   STATE.with_borrow_mut(|state| {
-      state.owner = owner;
-      state.people = people;
-      state.servers = servers;
-      state.groups = groups;
-      state.pictures.extend(pictures);
-   });
-   Ok(())
-}
-
-fn snapshot() -> Snapshot {
-   STATE.with_borrow(|state| {
-      let friends = state
-         .people
-         .iter()
-         .filter(|(_, person)| person.typ == FRIEND)
-         .map(|(id, person)| (id.clone(), person.name.clone()))
-         .collect();
-      Snapshot {
-         owner: state.owner.clone(),
-         at: Some(now()),
-         friends,
-         servers: state.servers.clone().into_iter().collect(),
-         groups: state.groups.clone().into_iter().collect(),
-      }
-   })
-}
-
-fn save_snapshot() {
-   STATE.with_borrow(|state| {
-      let Some(me) = state.me.clone() else {
-         return;
-      };
-      if state.owner.as_ref() != Some(&me) {
-         return;
-      }
-      let snap = snapshot();
-      if let Err(err) = storage::set(&format!("snapshot:{me}"), &snap.to_json()) {
-         write(Level::Warn, &format!("relationship-notifier: lists not saved: {}", err.name()));
-      }
-   });
-}
-
-fn history(me: &str) -> Vec<Entry> {
-   let Some(text) = storage::get(&format!("history:{me}")) else {
-      return Vec::new();
-   };
-   Vec::<Entry>::parse(&text).unwrap_or_default()
-}
-
-fn save_history(me: &str, entries: &Vec<Entry>) {
-   if let Err(err) = storage::set(&format!("history:{me}"), &entries.to_json()) {
-      write(Level::Warn, &format!("relationship-notifier: history not saved: {}", err.name()));
-   }
-}
-
-fn when(at: u64) -> String {
-   let secs = at / 1000;
-   let days = secs / 86_400;
-   let rem = secs % 86_400;
-   let hour = rem / 3600;
-   let minute = (rem % 3600) / 60;
-   let (year, month, day) = civil_from_days(days);
-   format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
-}
-
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-   let z = days + 719_468;
-   let era = z / 146_097;
-   let doe = z % 146_097;
-   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-   let y = yoe + era * 400;
-   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-   let mp = (5 * doy + 2) / 153;
-   let d = doy - (153 * mp + 2) / 5 + 1;
-   let m = if mp < 10 { mp + 3 } else { mp - 9 };
-   (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn enabled(kind: Kind) -> bool {
-   match get_setting(match kind {
       Kind::Friend => "friends",
       Kind::Request => "requests",
       Kind::Server => "servers",
       Kind::Group => "groups",
-   }) {
-      SettingValue::Switch(on) => on,
-      _ => true,
    }
 }
 
-fn offline_enabled() -> bool {
-   !matches!(get_setting("offline"), SettingValue::Switch(false))
+fn is_on(key: &str) -> bool {
+   !matches!(settings::get(key), settings::Value::Switch(false))
 }
 
-fn saved_name(key: &str, id: &str) -> Option<String> {
-   STATE.with_borrow(|state| {
-      let me = state.me.clone()?;
-      let snap = state.previous.get(&me).cloned().flatten()?;
-      let map = match key {
-         "friends" => &snap.friends,
-         "servers" => &snap.servers,
-         "groups" => &snap.groups,
-         _ => return None,
-      };
-      map.get(id).cloned()
-   })
-}
-
-fn report(kind: Kind, id: &str, name: String, offline: bool) {
-   if !enabled(kind) {
-      return;
-   }
-   let Some((_, title, live, offline_text)) = KINDS.iter().find(|(k, ..)| *k == kind) else {
-      return;
-   };
-   let body = if offline {
-      format!("{name} {offline_text}")
-   } else {
-      format!("{name} {live}")
-   };
-   let key = format!("{}:{id}", target(kind));
-   match STATE.with_borrow(|state| state.pictures.get(&key).cloned()) {
-      Some(url) => {
-         let shape = if kind == Kind::Server {
-            PictureShape::Square
-         } else {
-            PictureShape::Circle
-         };
-         notify_picture(title, Some(&body), true, &url, shape);
-      },
-      None => notify(title, Some(&body), true),
-   }
-   let entry = Entry {
-      at: now(),
-      kind,
-      name,
-      offline,
-   };
-   let Some(me) = STATE.with_borrow(|state| state.me.clone()) else {
-      return;
-   };
-   let mut past = history(&me);
-   past.insert(0, entry);
-   past.truncate(HISTORY_MAX);
-   save_history(&me, &past);
-   define_settings();
-}
-
-fn self_target(tag: Hook, path: &str) -> Option<(&'static str, String)> {
-   match tag {
-      Hook::GuildMeDelete => Some(("server", last_id(path)?)),
-      Hook::GuildDeletePath | Hook::GuildDeletePost => {
-         let rest = path.strip_prefix("/guilds/")?;
-         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-         if digits.is_empty() {
-            return None;
-         }
-         match &rest[digits.len()..] {
-            "" | "/delete" => Some(("server", plain(&digits)?)),
-            _ => None,
-         }
-      },
-      Hook::RelationshipDelete | Hook::RelationshipPut => Some(("user", last_id(path)?)),
-      Hook::ChannelDeletePath => {
-         let id = path
-            .strip_prefix("/channels/")
-            .filter(|rest| !rest.contains('/'))
-            .and_then(plain)?;
-         Some(("group", id))
-      },
-      _ => None,
-   }
-}
-
-fn last_id(path: &str) -> Option<String> {
-   let text = path.split('?').next().unwrap_or(path);
-   let digits: String = text
-      .chars()
-      .rev()
-      .take_while(|c| c.is_ascii_digit())
-      .collect::<String>()
-      .chars()
-      .rev()
-      .collect();
-   if digits.is_empty() {
-      return None;
-   }
-   plain(&digits)
-}
-
-fn self_removal(target: &str, id: &str, kind: Kind, name: &str) -> bool {
-   let at = now();
-   STATE.with_borrow_mut(|state| {
-      let Some(action) = state.self_actions.get_mut(&format!("{target}:{id}")) else {
-         return false;
-      };
-      if at.saturating_sub(action.at) >= SELF_ACTION_MS {
-         return false;
-      }
-      if !action.done {
-         action.held = Some((kind, name.to_owned()));
-      }
-      true
-   })
-}
-
-fn restore(kind: Kind, id: String, name: String) {
-   STATE.with_borrow_mut(|state| {
-      match kind {
-         Kind::Friend => {
-            state.people.insert(id, Person { typ: FRIEND, name });
-         },
-         Kind::Server => {
-            state.servers.insert(id, name);
-         },
-         Kind::Group => {
-            state.groups.insert(id, name);
-         },
-         Kind::Request => {},
-      }
-   });
-}
-
-struct Current {
-   path: &'static str,
-   ids:  fn(&Value) -> Vec<String>,
-}
-
-fn current_list(kind: Kind) -> Current {
-   match kind {
-      Kind::Friend => {
-         Current {
-            path: "/users/@me/relationships",
-            ids:  |body| {
-               body
-                  .items()
-                  .iter()
-                  .filter(|row| row.get("type").and_then(|v| v.unsigned()) == Some(FRIEND))
-                  .filter_map(|row| {
-                     string_id_value(row, "id").or_else(|| {
-                        row.get("user")
-                           .and_then(|user| user.get("id"))
-                           .and_then(|id| id.text())
-                           .and_then(|text| plain(&text))
-                     })
-                  })
-                  .collect()
-            },
-         }
-      },
-      Kind::Server => {
-         Current {
-            path: "/users/@me/guilds?limit=200",
-            ids:  |body| {
-               body
-                  .items()
-                  .iter()
-                  .filter_map(|row| string_id_value(row, "id"))
-                  .collect()
-            },
-         }
-      },
-      Kind::Group => {
-         Current {
-            path: "/users/@me/channels",
-            ids:  |body| {
-               body
-                  .items()
-                  .iter()
-                  .filter(|row| row.get("type").and_then(|v| v.unsigned()) == Some(GROUP_DM))
-                  .filter_map(|row| string_id_value(row, "id"))
-                  .collect()
-            },
-         }
-      },
-      Kind::Request => {
-         Current {
-            path: "/users/@me/relationships",
-            ids:  |_| Vec::new(),
-         }
-      },
-   }
-}
-
-fn string_id_value(row: &Value, key: &str) -> Option<String> {
-   snowflake_str(&row.get(key)?)
-}
-
-async fn current(kind: Kind, me: &str) -> Option<HashSet<String>> {
-   let who = velacord::plugin::discord::get("/users/@me".to_owned()).await.ok()?;
-   if !(200..300).contains(&who.status)
-      || Value::parse(&who.body).and_then(|body| string_id_value(&body, "id")).as_deref()
-         != Some(me)
-   {
-      return None;
-   }
-   let list = current_list(kind);
-   let response = velacord::plugin::discord::get(list.path.to_owned())
-      .await
-      .ok()?;
-   if !(200..300).contains(&response.status) {
-      return None;
-   }
-   let body = Value::parse(&response.body)
-      .filter(|body| body.kind() == velacord::plugin::json::Kind::Array)?;
-   Some((list.ids)(&body).into_iter().collect())
-}
-
-async fn check_offline(previous: &Snapshot, me: &str) {
-   const FRESH: u64 = 3 * 24 * 60 * 60 * 1000;
-   if previous.owner.as_deref() != Some(me)
-      || previous.at.is_none_or(|at| now().saturating_sub(at) > FRESH)
-   {
-      return;
-   }
-   let now_snap = snapshot();
-   let lists = [
-      (Kind::Friend, &previous.friends, &now_snap.friends),
-      (Kind::Server, &previous.servers, &now_snap.servers),
-      (Kind::Group, &previous.groups, &now_snap.groups),
-   ];
-   for (kind, before, after) in lists {
-      let gone: Vec<String> = before
-         .keys()
-         .filter(|id| !after.contains_key(*id))
-         .cloned()
-         .collect();
-      if gone.is_empty() {
-         continue;
-      }
-      let total = before.len();
-      if after.is_empty() || gone.len() > total.max(6) / 2 {
-         for id in gone {
-            if let Some(name) = before.get(&id) {
-               restore(kind, id.clone(), name.clone());
-            }
-         }
-         continue;
-      }
-      let still = current(kind, me).await;
-      for id in gone {
-         let Some(name) = before.get(&id) else {
-            continue;
-         };
-         if still.as_ref().is_none_or(|set| set.contains(&id)) {
-            restore(kind, id.clone(), name.clone());
-         } else {
-            report(kind, &id, name.clone(), true);
-         }
-      }
-   }
-}
-
-fn define_settings() {
-   let mut specs: Vec<Spec> = Vec::new();
-   let switches = [
-      (
-         "friends",
-         "Friends",
-         "When someone is no longer your friend",
-      ),
-      (
-         "requests",
-         "Friend requests",
-         "When someone cancels a friend request they sent you",
-      ),
-      (
-         "servers",
-         "Servers",
-         "When you are kicked or banned from a server",
-      ),
-      ("groups", "Groups", "When you are removed from a group chat"),
-      (
-         "offline",
-         "While Discord was closed",
-         "Check what changed since last time when Discord starts",
-      ),
-   ];
-   for (key, title, description) in switches {
-      specs.push(Spec {
-         key:         key.to_owned(),
-         title:       title.to_owned(),
-         description: Some(description.to_owned()),
-         kind:        SettingsKind::Switch(SwitchSpec {
-            default: true,
-            holds:   None,
-         }),
-      });
-   }
-   let me = STATE.with_borrow(|state| state.me.clone());
-   let past: Vec<Entry> = me.as_deref().map(history).unwrap_or_default();
-   specs.push(Spec {
-      key:         "clearHistory".to_owned(),
-      title:       if past.is_empty() {
-         "History".to_owned()
-      } else {
-         format!("History ({})", past.len())
-      },
-      description: Some(if past.is_empty() {
-         "Nothing yet.".to_owned()
-      } else {
-         "Newest first. Press an entry to copy the name. Press here to clear it.".to_owned()
+fn show_settings() {
+   let switch = |key: &str, title: &str, description: &str| Spec {
+      key:         key.to_owned(),
+      title:       title.to_owned(),
+      description: Some(description.to_owned()),
+      kind:        Control::Switch(SwitchSpec {
+         default: true,
+         holds:   None,
       }),
-      kind:        SettingsKind::Button(None),
-   });
-   for (index, entry) in past.iter().enumerate() {
-      let Some((_, title, ..)) = KINDS.iter().find(|(k, ..)| *k == entry.kind) else {
-         continue;
-      };
-      specs.push(Spec {
-         key:         format!("entry-{index}"),
-         title:       format!("{title}: {}", entry.name),
-         description: Some(format!(
-            "{}{}",
-            when(entry.at),
-            if entry.offline {
-               ", while Discord was closed"
-            } else {
-               ""
-            },
-         )),
-         kind:        SettingsKind::Button(None),
-      });
-   }
-   define_page(&specs);
+   };
+   let notes = current_user().map(history::load).unwrap_or_default();
+   let title = if notes.is_empty() {
+      "History".to_owned()
+   } else {
+      format!("History ({})", notes.len())
+   };
+   let mut rows = vec![
+      switch("friends", "Friends", "Someone is no longer on your friends list"),
+      switch("requests", "Friend requests", "Someone takes back a friend request they sent you"),
+      switch("servers", "Servers", "You were removed from a server, or it was deleted"),
+      switch("groups", "Groups", "You were removed from a group chat"),
+      switch(OFFLINE, "While Discord was closed", "Compares your lists with the last time when Discord starts"),
+      Spec {
+         key: CLEAR.to_owned(),
+         title,
+         description: Some("The last 50 entries, newest first. Press here to clear the list".to_owned()),
+         kind: Control::Button(None),
+      },
+   ];
+   rows.extend(notes.iter().enumerate().map(|(place, note)| Spec {
+      key:         format!("{ENTRY}{place}"),
+      title:       note.name.clone(),
+      description: Some(note.describe()),
+      kind:        Control::Button(None),
+   }));
+   settings::define(&rows);
 }
 
-async fn refresh(check: bool) -> Result<(), String> {
-   let mut loaded = load_cache().await;
-   for _ in 0..2 {
-      if loaded.is_ok() {
-         break;
-      }
-      loaded = load_cache().await;
+fn words(kind: Kind, name: &str, offline: bool) -> (&'static str, String) {
+   let closed = "while Discord was closed";
+   match (kind, offline) {
+      (Kind::Friend, false) => (
+         "A friend is gone",
+         format!("{name} is no longer on your friends list. They removed or blocked you, or you did it on another device."),
+      ),
+      (Kind::Friend, true) => (
+         "A friend is gone",
+         format!("{name} left your friends list {closed}. They removed or blocked you, or you did it on another device."),
+      ),
+      (Kind::Request, false) => (
+         "A friend request is gone",
+         format!("{name} took the request back, or you answered it on another device."),
+      ),
+      (Kind::Request, true) => (
+         "A friend request is gone",
+         format!("The request from {name} disappeared {closed}."),
+      ),
+      (Kind::Server, false) => (
+         "You are out of a server",
+         format!("{name}: you were kicked or banned, the server was deleted, or you left on another device."),
+      ),
+      (Kind::Server, true) => (
+         "You are out of a server",
+         format!("{name} is gone from your list {closed}. You were kicked or banned, it was deleted, or you left on another device."),
+      ),
+      (Kind::Group, false) => (
+         "You are out of a group",
+         format!("{name}: someone removed you, or you left on another device."),
+      ),
+      (Kind::Group, true) => (
+         "You are out of a group",
+         format!("{name} is gone from your list {closed}. Someone removed you, or you left on another device."),
+      ),
    }
-   loaded?;
-   let me = STATE.with_borrow(|state| state.owner.clone());
-   if let Some(me) = &me {
-      STATE.with_borrow_mut(|state| {
-         state.me = Some(me.clone());
-         if !state.previous.contains_key(me) {
-            let saved =
-               storage::get(&format!("snapshot:{me}")).and_then(|text| Snapshot::parse(&text));
-            state.previous.insert(me.clone(), saved);
+}
+
+fn remember(losses: &[Loss], offline: bool) {
+   for loss in losses {
+      history::add(
+         loss.me,
+         Note::new(loss.kind, &loss.entry.name, now(), offline),
+      );
+   }
+   show_settings();
+}
+
+fn announce(loss: &Loss, offline: bool) {
+   let (title, body) = words(loss.kind, &loss.entry.name, offline);
+   let Some(picture) = &loss.entry.picture else {
+      notify(title, Some(&body), true);
+      return;
+   };
+   let shape = if loss.kind == Kind::Server {
+      PictureShape::Square
+   } else {
+      PictureShape::Circle
+   };
+   notify_picture(title, Some(&body), true, picture, shape);
+}
+
+fn report(losses: Vec<Loss>, offline: bool) {
+   let losses = losses
+      .into_iter()
+      .filter(|loss| is_on(switch_of(loss.kind)))
+      .collect::<Vec<_>>();
+   if losses.is_empty() {
+      return;
+   }
+   remember(&losses, offline);
+   for loss in losses.iter().take(MOST_NOTICES) {
+      announce(loss, offline);
+   }
+   let more = losses.len().saturating_sub(MOST_NOTICES);
+   if more > 0 {
+      let body = format!("{more} more are in the plugin's settings under History.");
+      notify("More is gone", Some(&body), true);
+   }
+}
+
+fn picture_of(kind: Kind, id: u64) -> Option<String> {
+   (kind == Kind::Friend).then(|| lists::person(id, None, None, None).picture)?
+}
+
+async fn look(last: bool) {
+   let Some((me, mut lists)) = Lists::read().await else {
+      return;
+   };
+   let checked = with_state(|state| state.checked.contains(&me)).unwrap_or(true);
+   let mut lost = Vec::new();
+   if !checked && let Some(saved) = Saved::load(me) {
+      let missing = if is_on(OFFLINE) {
+         check::missing_since(&saved, &mut lists, me, now()).await
+      } else {
+         Vec::new()
+      };
+      lost.extend(missing.into_iter().map(|(kind, id, name)| Loss {
+         me,
+         kind,
+         id,
+         entry: Entry {
+            name,
+            picture: picture_of(kind, id),
+         },
+      }));
+   }
+   if current_user() != Some(me) {
+      return;
+   }
+   with_state(|state| {
+      if state.me == Some(me) {
+         lost.retain(|loss| !state.gone.contains(&(loss.kind, loss.id)));
+      }
+      state.take_over(me, lists);
+      if last {
+         state.checked.insert(me);
+      }
+      state.save();
+   });
+   report(lost, true);
+}
+
+async fn learn_names() {
+   if let Some((me, lists)) = Lists::read().await {
+      with_state(|state| {
+         if state.me != Some(me) {
+            state.me = Some(me);
+            state.lists = lists;
+            state.trusted = false;
          }
       });
    }
-   if check && let Some(me) = me {
-      let seen = STATE.with_borrow(|state| state.checked.contains(&me));
-      let previous = STATE.with_borrow(|state| state.previous.get(&me).cloned().unwrap_or(None));
-      if offline_enabled()
-         && !seen
-         && let Some(prev) = previous
-      {
-         STATE.with_borrow_mut(|state| {
-            state.checked.insert(me.clone());
-         });
-         check_offline(&prev, &me).await;
-      }
+   show_settings();
+}
+
+fn look_soon() {
+   if let Some(round) = with_state(|state| {
+      state.round += 1;
+      state.round
+   }) {
+      defer(Hook::Look.into(), round);
    }
-   save_snapshot();
-   define_settings();
-   Ok(())
+}
+
+fn person_in(event: &Value, id: u64) -> Option<Entry> {
+   let user = event.get("user")?;
+   Some(lists::person(
+      id,
+      text(&user, "global_name"),
+      text(&user, "username"),
+      text(&user, "avatar"),
+   ))
+}
+
+fn person_added(state: &mut State, event: &Value) {
+   let (Some(id), Some(kind)) = (number(event, "id"), integer(event, "type")) else {
+      return;
+   };
+   let known = |state: &State, kind: Kind| state.lists.of(kind).get(&id).cloned();
+   let entry = person_in(event, id)
+      .or_else(|| known(state, Kind::Friend))
+      .or_else(|| known(state, Kind::Request))
+      .unwrap_or_else(|| lists::person(id, None, None, None));
+   if kind == BLOCKED {
+      state.blocked.insert(id);
+   } else {
+      state.blocked.remove(&id);
+   }
+   if kind != REQUEST {
+      state.drop_quietly(Kind::Request, id);
+   }
+   match kind {
+      FRIEND => state.put(Kind::Friend, id, entry),
+      REQUEST => state.put(Kind::Request, id, entry),
+      _ => {
+         if state.drop_quietly(Kind::Friend, id).is_some() {
+            state.save();
+         }
+      },
+   }
+}
+
+fn person_removed(state: &mut State, event: &Value) {
+   let Some(id) = number(event, "id") else {
+      return;
+   };
+   state.blocked.remove(&id);
+   match integer(event, "type") {
+      Some(FRIEND) => {
+         let unknown = lists::person(id, None, None, None);
+         state.lose(Kind::Friend, id, Some(unknown));
+      },
+      Some(REQUEST) => {
+         let unknown = lists::person(id, None, None, None);
+         state.lose(Kind::Request, id, Some(unknown));
+      },
+      Some(_) => {},
+      None => {
+         state.lose(Kind::Friend, id, None);
+         state.lose(Kind::Request, id, None);
+      },
+   }
+}
+
+fn server_in(event: &Value, id: u64) -> Entry {
+   let about = event.get("properties");
+   let find = |key: &str| {
+      about
+         .as_ref()
+         .and_then(|about| text(about, key))
+         .or_else(|| text(event, key))
+   };
+   lists::server(id, find("name"), find("icon"))
+}
+
+fn group_in(event: &Value, id: u64) -> Entry {
+   let people = event
+      .get("recipients")
+      .map(|people| people.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|person| text(person, "global_name").or_else(|| text(person, "username")))
+      .collect::<Vec<_>>()
+      .join(", ");
+   lists::group(id, text(event, "name"), text(event, "icon"), Some(people))
+}
+
+fn follow(state: &mut State, tag: Hook, event: &Value) {
+   match tag {
+      Hook::PersonAdded => person_added(state, event),
+      Hook::PersonRemoved => person_removed(state, event),
+      Hook::ServerAdded => {
+         if let Some(id) = number(event, "id") {
+            state.put(Kind::Server, id, server_in(event, id));
+         }
+      },
+      Hook::ServerGone => {
+         let unreachable = event
+            .get("unavailable")
+            .and_then(|unavailable| unavailable.boolean())
+            .unwrap_or(false);
+         if let Some(id) = number(event, "id").filter(|_| !unreachable) {
+            state.lose(Kind::Server, id, None);
+         }
+      },
+      Hook::ChannelKnown | Hook::ChannelGone => {
+         let Some(id) = number(event, "id") else {
+            return;
+         };
+         if integer(event, "type") != Some(GROUP_CHANNEL) {
+            return;
+         }
+         if tag == Hook::ChannelKnown {
+            state.put(Kind::Group, id, group_in(event, id));
+         } else {
+            state.lose(Kind::Group, id, Some(group_in(event, id)));
+         }
+      },
+      Hook::RecipientGone => {
+         let gone = event.get("user").and_then(|user| number(&user, "id"));
+         if let Some(id) = number(event, "channel_id").filter(|_| gone.is_some() && gone == state.me) {
+            state.lose(Kind::Group, id, Some(lists::group(id, None, None, None)));
+         }
+      },
+      Hook::SignIn | Hook::Deed | Hook::Report | Hook::Look | Hook::Save => {},
+   }
+}
+
+fn routes() -> Vec<Route> {
+   let route = |method: Method, prefix: &str, suffix: Option<&str>| Route {
+      method:   Some(method),
+      endpoint: Endpoint::Path(Pattern {
+         prefix: prefix.to_owned(),
+         suffix: suffix.map(str::to_owned),
+      }),
+   };
+   vec![
+      route(Method::Delete, "/users/@me/relationships/", None),
+      route(Method::Put, "/users/@me/relationships/", None),
+      route(Method::Delete, "/users/@me/guilds/", None),
+      route(Method::Delete, "/guilds/", None),
+      route(Method::Post, "/guilds/", Some("/delete")),
+      route(Method::Delete, "/channels/", None),
+   ]
 }
 
 struct RelationshipNotifier;
@@ -860,7 +572,7 @@ struct RelationshipNotifier;
 #[velacord_sdk::plugin(
    tags: Hook,
    grants: [gateway, discord_read, discord_write],
-   description: "Notifies you when you lose a friend, a friend request, a server or a group",
+   description: "Tells you when a friend, a friend request, a server or a group chat disappears from your account, and keeps a history",
    version: "1.1.2",
    author: "Velacord",
    warning: "Saves your friends, servers and groups on this PC to notice when one is gone, even after a restart",
@@ -868,305 +580,148 @@ struct RelationshipNotifier;
 )]
 impl Plugin for RelationshipNotifier {
    async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let hooks = vec![
-         subscribe(Hook::RelationshipAdd.into(), Event::RelationshipAdd.name(), all)?,
-         subscribe(Hook::RelationshipUpdate.into(), Event::RelationshipUpdate.name(), all)?,
-         subscribe(Hook::RelationshipRemove.into(), Event::RelationshipRemove.name(), all)?,
-         subscribe(Hook::GuildCreate.into(), Event::GuildCreate.name(), all)?,
-         subscribe(Hook::GuildDelete.into(), Event::GuildDelete.name(), all)?,
-         subscribe(
-            Hook::ChannelRecipientRemove.into(),
-            "CHANNEL_RECIPIENT_REMOVE",
-            all,
-         )?,
-         subscribe(Hook::ChannelDelete.into(), Event::ChannelDelete.name(), all)?,
-         subscribe(Hook::ReadySupplemental.into(), Event::ReadySupplemental.name(), all)?,
-      ];
-      SUBSCRIPTIONS.with_borrow_mut(|slot| *slot = hooks);
-
-      let routes = [
-         (Hook::GuildMeDelete, Method::Delete, "/users/@me/guilds/", None),
-         (Hook::GuildDeletePath, Method::Delete, "/guilds/", None),
-         (Hook::GuildDeletePost, Method::Post, "/guilds/", Some("/delete")),
-         (Hook::RelationshipDelete, Method::Delete, "/users/@me/relationships/", None),
-         (Hook::RelationshipPut, Method::Put, "/users/@me/relationships/", None),
-         (Hook::ChannelDeletePath, Method::Delete, "/channels/", None),
-      ];
-      let mut interceptors = Vec::new();
-      for (tag, method, prefix, suffix) in routes {
-         let route = Route {
-            method:   Some(method),
-            endpoint: Endpoint::Path(Pattern {
-               prefix: prefix.to_owned(),
-               suffix: suffix.map(str::to_owned),
-            }),
+      show_settings();
+      let mut answers = Vec::new();
+      for route in routes() {
+         answers.push(intercept_requests(Hook::Deed.into(), &route));
+         answers.push(observe(Hook::Deed.into(), &route));
+      }
+      STATE.set(Some(State {
+         me:       None,
+         lists:    Lists::default(),
+         added:    BTreeSet::new(),
+         gone:     BTreeSet::new(),
+         blocked:  BTreeSet::new(),
+         trusted:  false,
+         checked:  BTreeSet::new(),
+         round:    0,
+         deeds:    Deeds::new(),
+         waiting:  VecDeque::new(),
+         _events:  Vec::new(),
+         _answers: answers,
+      }));
+      learn_names().await;
+      for (tag, event) in [
+         (Hook::PersonAdded, Event::RelationshipAdd.name()),
+         (Hook::PersonAdded, Event::RelationshipUpdate.name()),
+         (Hook::PersonRemoved, Event::RelationshipRemove.name()),
+         (Hook::ServerAdded, Event::GuildCreate.name()),
+         (Hook::ServerGone, Event::GuildDelete.name()),
+         (Hook::ChannelKnown, Event::ChannelCreate.name()),
+         (Hook::ChannelKnown, Event::ChannelUpdate.name()),
+         (Hook::ChannelGone, Event::ChannelDelete.name()),
+         (Hook::RecipientGone, RECIPIENT_GONE),
+         (Hook::SignIn, Event::ReadySupplemental.name()),
+      ] {
+         let everywhere = Filter {
+            channel: None,
+            guild:   None,
+            author:  None,
          };
-         interceptors.push(intercept_requests(tag.into(), &route));
-         interceptors.push(observe(tag.into(), &route));
+         match subscribe(tag.into(), event, everywhere) {
+            Ok(subscription) => {
+               with_state(|state| state._events.push(subscription));
+            },
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("{event} can't be read, some losses may be missed: {}", err.name()),
+               );
+            },
+         }
       }
-      INTERCEPTORS.with_borrow_mut(|slot| *slot = interceptors);
-
-      if let Err(err) = refresh(false).await {
-         write(Level::Warn, &format!("could not read the cache: {err}"));
-      }
+      defer(Hook::Save.into(), 0);
       Ok(())
    }
 
-   fn discord_request(
-      tag: Hook,
-      request: Request,
-      _body: &velacord::plugin::entities::Body,
-   ) -> RequestVerdict {
-      if let Some((target, id)) = self_target(tag, &request.path) {
-         STATE.with_borrow_mut(|state| {
-            state.self_actions.insert(format!("{target}:{id}"), SelfAction {
-               at:   now(),
-               done: false,
-               held: None,
-            });
-         });
+   async fn gateway_event(tag: Hook, payload: &Payload) {
+      if tag == Hook::SignIn {
+         look_soon();
+         return;
+      }
+      let event = payload.json();
+      with_state(|state| {
+         if state.me.is_some() && state.me == current_user() {
+            follow(state, tag, &event);
+         }
+      });
+   }
+
+   fn discord_request(_tag: Hook, request: Request, _body: &Body) -> RequestVerdict {
+      if let Some(target) = Target::of(&request) {
+         with_state(|state| state.deeds.add(target, now()));
       }
       RequestVerdict::Keep
    }
 
-   async fn discord_response(
-      tag: Hook,
-      request: Request,
-      status: u16,
-      _body: &velacord::plugin::entities::Body,
-   ) {
-      let Some((target, id)) = self_target(tag, &request.path) else {
+   async fn discord_response(_tag: Hook, request: Request, status: u16, _body: &Body) {
+      if status < 400 {
          return;
-      };
-      let key = format!("{target}:{id}");
-      let held = STATE.with_borrow_mut(|state| {
-         if (200..300).contains(&status) {
-            if let Some(action) = state.self_actions.get_mut(&key) {
-               action.done = true;
-            }
-            return None;
-         }
-         state.self_actions.remove(&key)?.held
-      });
-      if let Some((kind, name)) = held {
-         report(kind, &id, name, false);
+      }
+      if let Some(target) = Target::of(&request)
+         && let Some(held) = with_state(|state| state.deeds.refused(target))
+      {
+         report(held, false);
       }
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
+   async fn deferred(tag: Hook, id: u64) {
+      let current = || with_state(|state| state.round == id).unwrap_or(false);
       match tag {
-         Hook::RelationshipAdd => {
-            let id = string_id(&json, "id").or_else(|| {
-               json
-                  .get("user")
-                  .and_then(|user| user.get("id"))
-                  .and_then(|id| id.text())
-                  .and_then(|text| plain(&text))
+         Hook::Report => {
+            sleep(SETTLE_MS).await;
+            let lost = with_state(|state| {
+               let loss = state.waiting.pop_front()?;
+               state.save();
+               let returned = state.returned(&loss);
+               (!returned).then_some(loss)
             });
-            if let Some(id) = id {
-               let typ = json.get("type").and_then(|v| v.unsigned()).unwrap_or(0);
-               let name = json
-                  .get("user")
-                  .map(|user| user_name(&user, &id))
-                  .unwrap_or_else(|| format!("user {id}"));
-               let avatar = json
-                  .get("user")
-                  .and_then(|user| user.get("avatar"))
-                  .and_then(|hash| hash.text());
-               let picture = picture_url("user", &id, avatar.as_deref());
-               STATE.with_borrow_mut(|state| {
-                  if let Some(url) = picture {
-                     state.pictures.insert(format!("user:{id}"), url);
-                  }
-                  state.people.insert(id.clone(), Person { typ, name });
-               });
-               save_snapshot();
-            }
+            report(lost.flatten().into_iter().collect(), false);
          },
-         Hook::RelationshipUpdate => {
-            let Some(id) = string_id(&json, "id") else {
-               return;
-            };
-            let (typ, name) = STATE.with_borrow(|state| {
-               let known = state.people.get(&id);
-               let typ = json
-                  .get("type")
-                  .and_then(|v| v.unsigned())
-                  .or_else(|| known.map(|person| person.typ))
-                  .unwrap_or(0);
-               let name = known
-                  .map(|person| person.name.clone())
-                  .unwrap_or_else(|| format!("user {id}"));
-               (typ, name)
-            });
-            STATE.with_borrow_mut(|state| {
-               state.people.insert(id, Person { typ, name });
-            });
-            save_snapshot();
-         },
-         Hook::RelationshipRemove => {
-            let Some(id) = string_id(&json, "id") else {
-               return;
-            };
-            let known = STATE.with_borrow(|state| state.people.get(&id).cloned());
-            STATE.with_borrow_mut(|state| {
-               state.people.remove(&id);
-            });
-            save_snapshot();
-            let typ = json
-               .get("type")
-               .and_then(|v| v.unsigned())
-               .or_else(|| known.as_ref().map(|person| person.typ))
-               .unwrap_or(0);
-            let name = known
-               .as_ref()
-               .map(|person| person.name.clone())
-               .or_else(|| saved_name("friends", &id))
-               .unwrap_or_else(|| format!("user {id}"));
-            let kind = match typ {
-               FRIEND => Kind::Friend,
-               INCOMING_REQUEST => Kind::Request,
-               _ => return,
-            };
-            if !self_removal("user", &id, kind, &name) {
-               report(kind, &id, name, false);
-            }
-         },
-         Hook::GuildCreate => {
-            let Some(id) = string_id(&json, "id") else {
-               return;
-            };
-            let name = json
-               .get("properties")
-               .and_then(|props| props.get("name"))
-               .or_else(|| json.get("name"))
-               .and_then(|text| text.text())
-               .or_else(|| STATE.with_borrow(|state| state.servers.get(&id).cloned()))
-               .unwrap_or_else(|| format!("server {id}"));
-            let icon = json
-               .get("properties")
-               .and_then(|props| props.get("icon"))
-               .or_else(|| json.get("icon"));
-            STATE.with_borrow_mut(|state| {
-               let key = format!("server:{id}");
-               if let Some(icon) = icon {
-                  match picture_url("server", &id, icon.text().as_deref()) {
-                     Some(url) => state.pictures.insert(key, url),
-                     None => state.pictures.remove(&key),
-                  };
-               }
-               state.servers.insert(id, name);
-            });
-            save_snapshot();
-         },
-         Hook::GuildDelete => {
-            let Some(id) = string_id(&json, "id") else {
-               return;
-            };
-            if json.get("unavailable").and_then(|v| v.boolean()) == Some(true) {
+         Hook::Look => {
+            sleep(FIRST_LOOK_MS).await;
+            if !current() {
                return;
             }
-            let name = STATE
-               .with_borrow(|state| state.servers.get(&id).cloned())
-               .or_else(|| saved_name("servers", &id))
-               .unwrap_or_else(|| format!("server {id}"));
-            STATE.with_borrow_mut(|state| {
-               state.servers.remove(&id);
-            });
-            save_snapshot();
-            if !self_removal("server", &id, Kind::Server, &name) {
-               report(Kind::Server, &id, name, false);
+            look(false).await;
+            sleep(SECOND_LOOK_MS).await;
+            if current() {
+               look(true).await;
             }
          },
-         Hook::ChannelRecipientRemove => {
-            let Some(id) = string_id(&json, "channel_id") else {
-               return;
-            };
-            let user = json.get("user").and_then(|value| {
-               match value.kind() {
-                  velacord::plugin::json::Kind::Object => {
-                     value
-                        .get("id")
-                        .and_then(|id| id.text())
-                        .and_then(|text| plain(&text))
-                  },
-                  velacord::plugin::json::Kind::Text => value.text().and_then(|text| plain(&text)),
-                  velacord::plugin::json::Kind::Number => value.unsigned().map(|n| n.to_string()),
-                  _ => None,
-               }
-            });
-            let Some(user) = user else {
-               return;
-            };
-            let Some(me) = STATE.with_borrow(|state| state.me.clone()) else {
-               return;
-            };
-            if user != me {
-               return;
-            }
-            let name = STATE
-               .with_borrow(|state| state.groups.get(&id).cloned())
-               .or_else(|| saved_name("groups", &id))
-               .unwrap_or_else(|| "a group".to_owned());
-            STATE.with_borrow_mut(|state| {
-               state.groups.remove(&id);
-            });
-            save_snapshot();
-            if !self_removal("group", &id, Kind::Group, &name) {
-               report(Kind::Group, &id, name, false);
-            }
+         Hook::Save => loop {
+            sleep(SAVE_EVERY_MS).await;
+            with_state(|state| state.save());
          },
-         Hook::ChannelDelete => {
-            let Some(id) = string_id(&json, "id") else {
-               return;
-            };
-            let removed = STATE.with_borrow_mut(|state| state.groups.remove(&id));
-            if removed.is_some() {
-               save_snapshot();
-            }
-         },
-         Hook::ReadySupplemental => {
-            if let Err(err) = refresh(true).await {
-               write(Level::Warn, &format!("could not read the cache: {err}"));
-            }
-         },
-         Hook::GuildMeDelete
-         | Hook::GuildDeletePath
-         | Hook::GuildDeletePost
-         | Hook::RelationshipDelete
-         | Hook::RelationshipPut
-         | Hook::ChannelDeletePath => {},
+         _ => {},
       }
+   }
+
+   async fn account_switched(_user: u64) {
+      with_state(State::forget_account);
+      learn_names().await;
+      look_soon();
+   }
+
+   async fn stopping() {
+      with_state(|state| state.save());
    }
 
    async fn setting_pressed(key: String) {
-      if key == "clearHistory" {
-         if let Some(me) = STATE.with_borrow(|state| state.me.clone()) {
-            save_history(&me, &Vec::new());
-         }
-         define_settings();
+      let Some(me) = current_user() else {
+         return;
+      };
+      if key == CLEAR {
+         history::clear(me);
+         show_settings();
          toast("History cleared");
          return;
       }
-      let Some(index) = key.strip_prefix("entry-") else {
-         return;
-      };
-      let Ok(index) = index.parse::<usize>() else {
-         return;
-      };
-      let name = STATE.with_borrow(|state| {
-         let me = state.me.clone()?;
-         let past = history(&me);
-         past.get(index).map(|entry| entry.name.clone())
-      });
-      if let Some(name) = name {
-         copy(&name);
+      let place = key
+         .strip_prefix(ENTRY)
+         .and_then(|place| place.parse::<usize>().ok());
+      if let Some(note) = place.and_then(|place| history::load(me).into_iter().nth(place)) {
+         copy(&note.name);
          toast("Name copied");
       }
    }

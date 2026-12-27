@@ -1,6 +1,9 @@
+mod swaps;
+
 use std::cell::RefCell;
 
-use exports::velacord::plugin::messages_handler;
+use exports::velacord::plugin::messages_handler::Verdict;
+use swaps::Swap;
 use velacord::plugin::{
    messages::{
       SendHook,
@@ -9,93 +12,22 @@ use velacord::plugin::{
    types::Place,
 };
 
-#[derive(velacord_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "twitter",
-      title = "X / Twitter",
-      description = "Rewrite x.com and twitter.com links",
-      default = true
-   )]
-   twitter:                 bool,
-   #[setting(
-      key = "twitterDomain",
-      title = "X / Twitter mirror",
-      description = "Preset replacement domain",
-      default = TwitterMirror::Fixupx
-   )]
-   twitter_domain:          TwitterMirror,
-   #[setting(
-      key = "customTwitterDomain",
-      title = "Custom X / Twitter domain",
-      description = "Overrides preset when non-empty (e.g. fixupx.com)",
-      default = ""
-   )]
-   custom_twitter_domain:   String,
-   #[setting(
-      key = "instagram",
-      title = "Instagram",
-      description = "Rewrite instagram.com links",
-      default = true
-   )]
-   instagram:               bool,
-   #[setting(
-      key = "instagramDomain",
-      title = "Instagram mirror",
-      description = "Preset replacement domain",
-      default = InstagramMirror::Kkinstagram
-   )]
-   instagram_domain:        InstagramMirror,
-   #[setting(
-      key = "customInstagramDomain",
-      title = "Custom Instagram domain",
-      description = "Overrides preset when non-empty",
-      default = ""
-   )]
-   custom_instagram_domain: String,
-   #[setting(
-      key = "tiktok",
-      title = "TikTok",
-      description = "Rewrite tiktok.com links",
-      default = true
-   )]
-   tiktok:                  bool,
-   #[setting(
-      key = "tiktokDomain",
-      title = "TikTok mirror",
-      description = "Preset replacement domain",
-      default = TiktokMirror::Tnktok
-   )]
-   tiktok_domain:           TiktokMirror,
-   #[setting(
-      key = "customTiktokDomain",
-      title = "Custom TikTok domain",
-      description = "Overrides preset when non-empty",
-      default = ""
-   )]
-   custom_tiktok_domain:    String,
-   #[setting(
-      key = "customRules",
-      title = "Custom domain rewrites",
-      description = "Comma-separated from=to pairs (e.g. reddit.com=rxddit.com, bsky.app=bskx.app)",
-      default = ""
-   )]
-   custom_rules:            String,
-}
+const OUTGOING: u32 = 1;
+const SCHEMES: [&str; 2] = ["https://", "http://"];
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum TwitterMirror {
    #[choice(value = "fixupx.com", label = "fixupx.com")]
    Fixupx,
    #[choice(value = "fxtwitter.com", label = "fxtwitter.com")]
    Fxtwitter,
    #[choice(value = "vxtwitter.com", label = "vxtwitter.com")]
-   VxTwitter,
+   Vxtwitter,
    #[choice(value = "custom", label = "custom")]
    Custom,
 }
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum InstagramMirror {
    #[choice(value = "kkinstagram.com", label = "kkinstagram.com")]
    Kkinstagram,
@@ -111,7 +43,7 @@ enum InstagramMirror {
    Custom,
 }
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum TiktokMirror {
    #[choice(value = "tnktok.com", label = "tnktok.com")]
    Tnktok,
@@ -123,220 +55,169 @@ enum TiktokMirror {
    Custom,
 }
 
-const TWITTER_FALLBACK: &str = "fixupx.com";
-const INSTAGRAM_FALLBACK: &str = "kkinstagram.com";
-const TIKTOK_FALLBACK: &str = "tnktok.com";
-
-fn clean_host(value: &str) -> String {
-   let trimmed = value.trim();
-   let lower = trimmed.to_ascii_lowercase();
-   let start = if lower.starts_with("https://") {
-      8
-   } else if lower.starts_with("http://") {
-      7
-   } else {
-      0
-   };
-   let rest = &trimmed[start..];
-   let cut = rest.find('/').unwrap_or(rest.len());
-   rest[..cut].to_owned()
+#[derive(velacord_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "twitter",
+      title = "X / Twitter",
+      description = "Change links to x.com and twitter.com when you send them",
+      default = true
+   )]
+   twitter:                 bool,
+   #[setting(
+      key = "twitterDomain",
+      title = "X / Twitter mirror",
+      description = "The site the changed link points to. Pick another one when previews stop working",
+      default = TwitterMirror::Fixupx
+   )]
+   twitter_domain:          TwitterMirror,
+   #[setting(
+      key = "customTwitterDomain",
+      title = "Custom X / Twitter domain",
+      description = "Your own site for X links, like fixupx.com. It is used instead of the one picked above",
+      default = ""
+   )]
+   custom_twitter_domain:   String,
+   #[setting(
+      key = "instagram",
+      title = "Instagram",
+      description = "Change links to instagram.com when you send them",
+      default = true
+   )]
+   instagram:               bool,
+   #[setting(
+      key = "instagramDomain",
+      title = "Instagram mirror",
+      description = "The site the changed link points to. Pick another one when previews stop working",
+      default = InstagramMirror::Kkinstagram
+   )]
+   instagram_domain:        InstagramMirror,
+   #[setting(
+      key = "customInstagramDomain",
+      title = "Custom Instagram domain",
+      description = "Your own site for Instagram links. It is used instead of the one picked above",
+      default = ""
+   )]
+   custom_instagram_domain: String,
+   #[setting(
+      key = "tiktok",
+      title = "TikTok",
+      description = "Change links to tiktok.com when you send them",
+      default = true
+   )]
+   tiktok:                  bool,
+   #[setting(
+      key = "tiktokDomain",
+      title = "TikTok mirror",
+      description = "The site the changed link points to. Pick another one when previews stop working",
+      default = TiktokMirror::Tnktok
+   )]
+   tiktok_domain:           TiktokMirror,
+   #[setting(
+      key = "customTiktokDomain",
+      title = "Custom TikTok domain",
+      description = "Your own site for TikTok links. It is used instead of the one picked above",
+      default = ""
+   )]
+   custom_tiktok_domain:    String,
+   #[setting(
+      key = "customRules",
+      title = "Custom domain rewrites",
+      description = "Other sites to change, as old=new with commas between them, like reddit.com=rxddit.com, bsky.app=bskx.app",
+      default = ""
+   )]
+   custom_rules:            String,
 }
 
-struct Host<'a>(&'a str);
-
-impl Host<'_> {
-   fn lower(&self) -> String {
-      self.0.to_ascii_lowercase()
-   }
-
-   fn bare(&self) -> String {
-      let lower = self.lower();
-      lower
-         .strip_prefix("www.")
-         .or_else(|| lower.strip_prefix("m."))
-         .or_else(|| lower.strip_prefix("mobile."))
-         .unwrap_or(&lower)
-         .to_owned()
-   }
-
-   fn strip_prefixes(&self, prefixes: &[&str]) -> Option<(String, String)> {
-      let lower = self.lower();
-      for prefix in prefixes {
-         if let Some(rest) = lower.strip_prefix(prefix) {
-            return Some((rest.to_owned(), (*prefix).to_owned()));
-         }
-      }
-      None
-   }
-
-   fn twitter(&self) -> bool {
-      let lower = self.lower();
-      let bare = lower
-         .strip_prefix("www.")
-         .or_else(|| lower.strip_prefix("mobile."))
-         .unwrap_or(&lower);
-      matches!(bare, "twitter.com" | "x.com")
-   }
-
-   fn instagram(&self) -> bool {
-      let lower = self.lower();
-      let bare = lower
-         .strip_prefix("www.")
-         .or_else(|| lower.strip_prefix("m."))
-         .unwrap_or(&lower);
-      bare == "instagram.com"
-   }
-
-   fn tiktok_prefix(&self) -> Option<String> {
-      self
-         .strip_prefixes(&["www.", "m.", "vm.", "vt."])
-         .filter(|(rest, _)| rest == "tiktok.com")
-         .map(|(_, prefix)| prefix)
-   }
-}
-
-fn pick_domain(custom: &str, preset: &str, fallback: &str) -> String {
-   let cleaned = clean_host(custom);
-   if !cleaned.is_empty() {
-      return cleaned;
-   }
-   if preset == "custom" {
-      fallback.to_owned()
-   } else {
-      preset.to_owned()
-   }
-}
-
-struct Rules(Vec<(String, String)>);
-
-impl Rules {
-   fn parse(raw: &str) -> Self {
-      let mut rules = Vec::new();
-      for part in raw.split(',') {
-         let Some((from, to)) = part.split_once('=') else {
-            continue;
-         };
-         let from = clean_host(from).to_ascii_lowercase();
-         let to = clean_host(to);
-         if !from.is_empty() && !to.is_empty() {
-            rules.push((from, to));
-         }
-      }
-      Self(rules)
-   }
-
-   fn rewrite(&self, host: &Host) -> Option<String> {
-      let lower = host.lower();
-      let bare = host.bare();
-      for (from, to) in &self.0 {
-         if lower == *from || bare == *from {
-            return Some(to.clone());
-         }
-      }
-      None
-   }
-}
-
-fn rewrite_host(host: &Host, options: &Options, rules: &Rules) -> Option<String> {
-   if options.twitter && host.twitter() {
-      return Some(pick_domain(
-         &options.custom_twitter_domain,
-         options.twitter_domain.as_str(),
-         TWITTER_FALLBACK,
-      ));
-   }
-   if options.instagram && host.instagram() {
-      return Some(pick_domain(
-         &options.custom_instagram_domain,
-         options.instagram_domain.as_str(),
-         INSTAGRAM_FALLBACK,
-      ));
-   }
-   if options.tiktok
-      && let Some(prefix) = host.tiktok_prefix()
-   {
-      let target = pick_domain(
-         &options.custom_tiktok_domain,
-         options.tiktok_domain.as_str(),
-         TIKTOK_FALLBACK,
-      );
-      return Some(format!("{prefix}{target}"));
-   }
-   rules.rewrite(host)
-}
-
-fn fix_text(text: &str, options: &Options) -> Option<String> {
-   let rules = Rules::parse(&options.custom_rules);
-   let mut out = String::with_capacity(text.len());
-   let mut rest = text;
-   let mut changed = false;
-   loop {
-      let lower = rest.to_ascii_lowercase();
-      let start = [lower.find("http://"), lower.find("https://")]
-         .into_iter()
-         .flatten()
-         .min();
-      let Some(start) = start else {
-         out.push_str(rest);
-         return if changed { Some(out) } else { None };
-      };
-      out.push_str(&rest[..start]);
-      let bytes = rest.as_bytes();
-      let mut at = start;
-      while at < bytes.len() {
-         let byte = bytes[at];
-         if byte.is_ascii_whitespace() || matches!(byte, b'<' | b'>' | b'(' | b')') {
-            break;
-         }
-         at += 1;
-      }
-      let url = &rest[start..at];
-      let scheme_end = url.find("://").unwrap_or(0) + 3;
-      let host_end = url[scheme_end..]
-         .find(['/', '?', '#', ':'])
-         .map(|offset| scheme_end + offset)
-         .unwrap_or(url.len());
-      let host = &url[scheme_end..host_end];
-      let next = rewrite_host(&Host(host), options, &rules);
-      let new_url = match next {
-         Some(next) => url.replacen(host, &next, 1),
-         None => url.to_owned(),
-      };
-      if new_url != url {
-         changed = true;
-      }
-      out.push_str(&new_url);
-      rest = &rest[at..];
-   }
-}
-
-struct Hooks {
-   _send: SendHook,
+#[derive(Default)]
+struct State {
+   swaps: Vec<Swap>,
+   hook:  Option<SendHook>,
 }
 
 thread_local! {
-   static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
+}
+
+fn scheme_length(text: &str) -> Option<usize> {
+   SCHEMES
+      .iter()
+      .map(|scheme| scheme.len())
+      .find(|length| {
+         text
+            .get(..*length)
+            .is_some_and(|start| SCHEMES.iter().any(|scheme| start.eq_ignore_ascii_case(scheme)))
+      })
+}
+
+fn host_length(address: &str) -> usize {
+   address
+      .find(|letter: char| !letter.is_ascii_alphanumeric() && !matches!(letter, '.' | '-'))
+      .unwrap_or(address.len())
+}
+
+fn leads_to_a_page(after_host: &str) -> bool {
+   after_host
+      .strip_prefix('/')
+      .and_then(|path| path.chars().next())
+      .is_some_and(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '@' | '_'))
+}
+
+fn with_mirrors(text: &str, swaps: &[Swap]) -> String {
+   let mut out = String::with_capacity(text.len() + 16);
+   let mut rest = text;
+   while let Some(at) = rest.find(['h', 'H']) {
+      out.push_str(&rest[..at]);
+      rest = &rest[at..];
+      let Some(scheme) = scheme_length(rest) else {
+         out.push_str(&rest[..1]);
+         rest = &rest[1..];
+         continue;
+      };
+      let (start, address) = rest.split_at(scheme);
+      let (host, after_host) = address.split_at(host_length(address));
+      let mirror = swaps
+         .iter()
+         .filter(|_| leads_to_a_page(after_host))
+         .find_map(|swap| swap.apply(&host.to_ascii_lowercase()));
+      out.push_str(start);
+      out.push_str(mirror.as_deref().unwrap_or(host));
+      rest = after_host;
+   }
+   out.push_str(rest);
+   out
 }
 
 struct FixEmbeds;
 
-#[velacord_sdk::plugin(settings: Options, grants: [messages], description: "Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds", warning: "Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it", version: "1.3.2", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(
+   settings: Options,
+   grants: [http, messages],
+   description: "Changes the X, Instagram and TikTok links you send, and other sites you add, so that they get a working preview",
+   warning: "Changes X, Instagram and TikTok links you send to mirror sites run by others, like fixupx.com. Those sites see the link when Discord loads the preview or someone clicks it",
+   version: "1.3.2",
+   author: "Velacord",
+   enabled: false,
+)]
 impl Plugin for FixEmbeds {
    async fn init() -> Result<(), String> {
-      HOOKS.set(Some(Hooks {
-         _send: hook_send(0),
-      }));
+      STATE.with_borrow_mut(|state| {
+         state.swaps = swaps::from_options(&Options::load());
+         state.hook = Some(hook_send(OUTGOING));
+      });
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
-      if !text.to_ascii_lowercase().contains("http") {
-         return messages_handler::Verdict::Keep;
+   fn send(_tag: u32, text: String, _place: Place) -> Verdict {
+      let changed = STATE.with_borrow(|state| with_mirrors(&text, &state.swaps));
+      if changed == text {
+         Verdict::Keep
+      } else {
+         Verdict::Replace(changed)
       }
-      let options = Options::load();
-      match fix_text(&text, &options) {
-         Some(fixed) => messages_handler::Verdict::Replace(fixed),
-         None => messages_handler::Verdict::Keep,
-      }
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      STATE.with_borrow_mut(|state| state.swaps = swaps::from_options(&options));
    }
 }

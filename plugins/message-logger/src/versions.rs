@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use crate::{
    exports::velacord::plugin::ui_handler::Event,
    velacord::plugin::{
-      host::now,
       json::{
          Kind,
          Value,
@@ -32,12 +31,11 @@ use crate::{
 use super::{
    Entry,
    Hook,
-   InGuild,
-   NAMES,
    Options,
    STATE,
    extras::{
       button,
+      clock,
       node,
       stack,
       text,
@@ -45,8 +43,12 @@ use super::{
       when,
    },
    markup,
+   names::{
+      InGuild,
+      NAMES,
+      resolve_names,
+   },
    redraw_all,
-   resolve_names,
 };
 
 const DISCORD_EPOCH: u64 = 1_420_070_400_000;
@@ -201,7 +203,7 @@ pub async fn open(id: u64) {
          guild: entry.guild,
       };
       for version in &mut versions {
-         version.text = markup::plain(&version.text, &names, now());
+         version.text = markup::plain(&version.text, &names, clock());
       }
    });
    let picked = versions.len() - 1;
@@ -306,7 +308,7 @@ pub fn ui_event(tag: Hook, event: Event) {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::Change;
+   use crate::memory::Change;
 
    const ID: u64 = 1_454_109_000_000_000_000;
 

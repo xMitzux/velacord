@@ -107,7 +107,7 @@ fn parameters(message: &str) -> Vec<Parameter> {
       .collect();
    parameters.push(Parameter {
       name:        EPHEMERAL.to_owned(),
-      description: "Whether the response should only be visible to you".to_owned(),
+      description: "Show the text only to you instead of sending it".to_owned(),
       kind:        ParameterKind::Boolean,
       required:    false,
    });
@@ -170,17 +170,17 @@ fn manage_shape() -> CommandShape {
       })
    };
    CommandShape::Subcommands(vec![
-      leaf("create", "Create a new tag", vec![
-         text("tag-name", "The name of the tag, which becomes its command"),
+      leaf("create", "Save a text as your own command", vec![
+         text("tag-name", "What you type after the slash"),
          text(
             "message",
             "What it sends: {{name}} and {{name=default}} become parameters, \\n a new line",
          ),
       ]),
-      leaf("list", "List all your tags", Vec::new()),
-      leaf("delete", "Remove a tag by name", vec![text(
+      leaf("list", "Show the commands you made", Vec::new()),
+      leaf("delete", "Delete one of your commands", vec![text(
          "tag-name",
-         "The name of the tag",
+         "The command to delete",
       )]),
    ])
 }
@@ -196,13 +196,13 @@ fn option(invocation: &Invocation, name: &str) -> Option<String> {
 
 fn create(state: &mut State, name: String, message: String) -> String {
    if !valid_name(&name) {
-      return "A tag's name is 1 to 32 lowercase letters, digits, `-` or `_`.".to_owned();
+      return "A name can have 1 to 32 characters: small letters, digits, `-` and `_`.".to_owned();
    }
    if name == "tags" || state.tags.iter().any(|tag| tag.name == name) {
-      return format!("A tag with the name **{name}** already exists!");
+      return format!("`/{name}` is already taken. Pick another name or delete the old one first.");
    }
    if message.is_empty() {
-      return "A tag needs a message.".to_owned();
+      return "Write the text for your command into `message`.".to_owned();
    }
    state.tags.push(Saved {
       name: name.clone(),
@@ -210,12 +210,12 @@ fn create(state: &mut State, name: String, message: String) -> String {
    });
    save(&state.tags);
    declare_tags(state);
-   format!("Successfully created the tag **{name}**! Use it with `/{name}`.")
+   format!("Saved. Type `/{name}` to send it.")
 }
 
 fn list(state: &State) -> String {
    if state.tags.is_empty() {
-      return "Woops! There are no tags yet, use `/tags create` to create one!".to_owned();
+      return "You have no commands yet. Make your first one with `/tags create`.".to_owned();
    }
    state
       .tags
@@ -233,18 +233,18 @@ fn delete(state: &mut State, name: &str) -> String {
    let before = state.tags.len();
    state.tags.retain(|tag| tag.name != name);
    if state.tags.len() == before {
-      return format!("A tag with the name **{name}** does not exist!");
+      return format!("You have no command called `/{name}`. `/tags list` shows them all.");
    }
    save(&state.tags);
    declare_tags(state);
-   format!("Successfully deleted the tag **{name}**!")
+   format!("`/{name}` is deleted.")
 }
 
 struct CustomCommands;
 
 #[velacord_sdk::plugin(
    grants: [],
-   description: "Allows you to create custom slash commands / tags",
+   description: "Saves texts you use often and sends them with your own slash commands",
    version: "1.0.1",
    warning: "Saves the commands you create on this PC",
    author: "Velacord",
@@ -254,7 +254,7 @@ impl Plugin for CustomCommands {
       let manage = declare_command(
          MANAGE,
          "tags",
-         "Manage all custom commands",
+         "Make, list and delete your own commands",
          None,
          &manage_shape(),
       )

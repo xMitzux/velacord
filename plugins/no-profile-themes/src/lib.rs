@@ -1,92 +1,147 @@
 use std::cell::RefCell;
 
-use exports::velacord::plugin::rewrite_handler;
+use exports::velacord::plugin::rewrite_handler::Verdict;
 use velacord::plugin::{
    discord::{
+      Endpoint,
       Interceptor,
       Method,
+      Pattern,
+      Request,
       Response,
       Route,
    },
    discord_write::intercept_responses,
+   entities::Body,
    gateway::{
       Filter,
       Payload,
       Subscription,
-      subscribe,
    },
    host::current_user,
    json::Value,
+   log::{
+      Level,
+      write,
+   },
    rewrite::intercept,
 };
-use velacord_sdk::{
-   Api,
-   Event,
-};
+use velacord_sdk::Api;
+
+const FINERY: [&str; 8] = [
+   "avatar_decoration",
+   "avatar_decoration_data",
+   "collectibles",
+   "display_name_styles",
+   "popout_animation_particle_type",
+   "profile_effect",
+   "profile_effect_id",
+   "theme_colors",
+];
+
+const SIGN_IN: [&str; 2] = ["READY", "READY_SUPPLEMENTAL"];
+
+const PEOPLE: [&str; 17] = [
+   "USER_UPDATE",
+   "PRESENCE_UPDATE",
+   "RELATIONSHIP_ADD",
+   "RELATIONSHIP_UPDATE",
+   "CHANNEL_CREATE",
+   "CHANNEL_UPDATE",
+   "CHANNEL_RECIPIENT_ADD",
+   "GUILD_CREATE",
+   "GUILD_MEMBER_ADD",
+   "GUILD_MEMBER_UPDATE",
+   "GUILD_MEMBERS_CHUNK",
+   "GUILD_MEMBER_LIST_UPDATE",
+   "PASSIVE_UPDATE_V2",
+   "THREAD_MEMBERS_UPDATE",
+   "MESSAGE_REACTION_ADD",
+   "TYPING_START",
+   "VOICE_STATE_UPDATE",
+];
+
+const MESSAGES: [&str; 2] = ["MESSAGE_CREATE", "MESSAGE_UPDATE"];
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
+enum Hook {
+   SignIn,
+   People,
+   Message,
+   Answer,
+}
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "keepOwn",
       title = "Keep my own",
-      description = "Leave your own profile theming in place",
+      description = "You still see the decoration on your own profile. Restart Discord after a change",
       default = true
    )]
    keep_own: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
-enum Hook {
-   Rewrite,
-   ReadSelf,
-}
-
-const THEMING: [&str; 5] = [
-   "avatar_decoration_data",
-   "collectibles",
-   "display_name_styles",
-   "theme_colors",
-   "profile_effect",
-];
-
-const EVENTS: [&str; 16] = [
-   Event::Ready.name(),
-   Event::ReadySupplemental.name(),
-   "INITIAL_GUILD",
-   Event::GuildCreate.name(),
-   Event::MessageCreate.name(),
-   Event::MessageUpdate.name(),
-   "GUILD_MEMBER_ADD",
-   "GUILD_MEMBER_UPDATE",
-   "GUILD_MEMBERS_CHUNK",
-   "GUILD_MEMBER_LIST_UPDATE",
-   "PRESENCE_UPDATE",
-   "PRESENCES_REPLACE",
-   "THREAD_MEMBERS_UPDATE",
-   Event::ChannelCreate.name(),
-   Event::RelationshipAdd.name(),
-   Event::RelationshipUpdate.name(),
-];
-
 thread_local! {
-   static SELF: RefCell<Option<u64>> = const { RefCell::new(None) };
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static EVENTS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+   static ANSWERS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
 }
 
-fn strip(json: &Value) {
-   let keep = Options::load()
-      .keep_own
-      .then(|| SELF.with_borrow(|own| *own))
-      .flatten();
-   json.clear_deep(&THEMING.map(str::to_owned), keep);
+fn finery() -> Vec<String> {
+   FINERY.map(str::to_owned).to_vec()
+}
+
+fn user_in(json: &Value, key: &str) -> Option<u64> {
+   json.get(key)?.get("id")?.unsigned()
+}
+
+fn undress(json: &Value, spared: Option<u64>) -> bool {
+   json.clear_deep(&finery(), spared)
+}
+
+fn undress_message(message: &Value, spared: Option<u64>) {
+   if spared.is_none() || user_in(message, "author") != spared {
+      undress(message, spared);
+      return;
+   }
+   for (key, part) in message.entries() {
+      if key != "member" {
+         undress(&part, spared);
+      }
+   }
+}
+
+fn undress_sign_in(event: &Value, spared: Option<u64>) {
+   let Some(me) = spared else {
+      undress(event, None);
+      return;
+   };
+   for (key, part) in event.entries() {
+      if key != "merged_members" {
+         undress(&part, spared);
+         continue;
+      }
+      for member in part.items().iter().flat_map(Value::items) {
+         let own = member.get("user_id").and_then(|user| user.unsigned()) == Some(me);
+         if !own {
+            undress(&member, None);
+         }
+      }
+   }
+}
+
+fn path(prefix: &str) -> Endpoint {
+   Endpoint::Path(Pattern {
+      prefix: prefix.to_owned(),
+      suffix: None,
+   })
 }
 
 struct NoProfileThemes;
 
 #[velacord_sdk::plugin(
-      grants: [rewrite, discord_write],
-   description: "Strips profile themes, effects, avatar decorations, and name styles",
+   grants: [rewrite, discord_write],
+   description: "Shows other people without avatar decorations, profile effects, profile colors, nameplates and styled names",
    version: "0.3.1",
    author: "Velacord",
    enabled: false,
@@ -95,65 +150,82 @@ struct NoProfileThemes;
 )]
 impl Plugin for NoProfileThemes {
    async fn init() -> Result<(), String> {
-      SELF.set(current_user());
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      let mut hooks = Vec::new();
-      for name in EVENTS {
-         let hook = intercept(Hook::Rewrite.into(), name, all)?;
-         hooks.push(hook);
-      }
-      let read_self = subscribe(Hook::ReadSelf.into(), Event::ReadySupplemental.name(), all)?;
-      hooks.push(read_self);
-      HOOKS.set(hooks);
-      let interceptors = vec![
-         intercept_responses(Hook::Rewrite.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Profile.into(),
-         }),
-         intercept_responses(Hook::Rewrite.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Messages.into(),
-         }),
+      let groups: [(Hook, &[&str]); 3] = [
+         (Hook::SignIn, &SIGN_IN),
+         (Hook::People, &PEOPLE),
+         (Hook::Message, &MESSAGES),
       ];
-      INTERCEPTORS.set(interceptors);
+      for (tag, events) in groups {
+         for event in events {
+            let everywhere = Filter {
+               channel: None,
+               guild:   None,
+               author:  None,
+            };
+            match intercept(tag.into(), event, everywhere) {
+               Ok(hook) => EVENTS.with_borrow_mut(|hooks| hooks.push(hook)),
+               Err(err) => {
+                  write(
+                     Level::Info,
+                     &format!("{event} is not cleaned in this Discord version: {}", err.name()),
+                  );
+               },
+            }
+         }
+      }
+      if EVENTS.with_borrow(Vec::is_empty) {
+         return Err("Decorations can't be removed in this Discord version".to_owned());
+      }
+      let answers = [
+         path("/users/"),
+         Api::Messages.into(),
+         Api::Search.into(),
+         Api::Pins.into(),
+      ]
+      .into_iter()
+      .map(|endpoint| {
+         intercept_responses(Hook::Answer.into(), &Route {
+            method: Some(Method::Get),
+            endpoint,
+         })
+      })
+      .collect();
+      ANSWERS.set(answers);
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      let json = payload.json();
-      if payload.event() == Event::Ready.name() {
-         let own = json
-            .get("user")
-            .and_then(|user| user.get("id"))
-            .and_then(|id| id.unsigned());
-         if own.is_some() {
-            SELF.set(own);
-         }
+   fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+      let event = payload.json();
+      let me = if tag == Hook::SignIn {
+         user_in(&event, "user").or_else(current_user)
+      } else {
+         current_user()
+      };
+      let spared = me.filter(|_| Options::load().keep_own);
+      match tag {
+         Hook::SignIn => undress_sign_in(&event, spared),
+         Hook::Message => undress_message(&event, spared),
+         Hook::People | Hook::Answer => {
+            undress(&event, spared);
+         },
       }
-      strip(&json);
-      rewrite_handler::Verdict::Keep
-   }
-
-   async fn gateway_event(tag: Hook, _payload: &Payload) {
-      if tag == Hook::ReadSelf {
-         SELF.set(current_user());
-      }
+      Verdict::Keep
    }
 
    async fn discord_rewrite_response(
       _tag: Hook,
-      _request: velacord::plugin::discord::Request,
+      _request: Request,
       status: u16,
-      body: &velacord::plugin::entities::Body,
+      body: &Body,
    ) -> Option<Response> {
-      if !(200..300).contains(&status) {
+      if status != 200 {
          return None;
       }
-      strip(&body.json()?);
-      None
+      let answer = body.json()?;
+      let spared = current_user().filter(|_| Options::load().keep_own);
+      undress(&answer, spared).then(|| Response {
+         status,
+         body: answer.to_text(),
+      })
    }
 }
