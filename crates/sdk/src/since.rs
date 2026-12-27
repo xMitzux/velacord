@@ -36,7 +36,10 @@ mod tests {
       let saved = note(HOUR, 3 * HOUR);
       assert_eq!(resume(Some(&saved), 3 * HOUR + 20_000), HOUR);
       assert_eq!(resume(Some(&saved), 3 * HOUR + BREAK_MS - 1), HOUR);
-      assert_eq!(resume(Some(&saved), 3 * HOUR + BREAK_MS), 3 * HOUR + BREAK_MS);
+      assert_eq!(
+         resume(Some(&saved), 3 * HOUR + BREAK_MS),
+         3 * HOUR + BREAK_MS
+      );
    }
 
    #[test]

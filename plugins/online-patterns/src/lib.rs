@@ -583,7 +583,7 @@ struct OnlinePatterns;
    min_velacord: "2026.12.22.0400",
    grants: [gateway],
    description: "Shows at which hours your friends are usually online. On a computer, right-click one of their messages and pick Online times. On a phone, open the Online times tab on their profile",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    warning: "Saves on this PC at which times your friends were online, for the last 28 days",
    enabled: false,

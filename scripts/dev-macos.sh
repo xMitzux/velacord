@@ -34,9 +34,7 @@ plugins() {
    node -e 'for (const p of require(process.argv[1])) if (p.name !== "example") console.log(p.name)' \
       "$REPO/web/plugins/index.json" |
       while read -r name; do
-         for file in "$REPO/web/plugins/$name.js" "$REPO/web/plugins/$name.wasm"; do
-            if [ -f "$file" ]; then cp "$file" "$DATA/plugins/"; fi
-         done
+         cp "$REPO/web/plugins/$name.wasm" "$DATA/plugins/"
       done
    echo "Copied plugins to $DATA/plugins"
 }
@@ -76,16 +74,9 @@ case "$cmd" in
       name="${2:?usage: $0 hot <plugin>}"
       tmp=$(mktemp -d)
       (cd "$REPO" && node web/tools/bundle-plugins.ts --out "$tmp" "$name")
-      file="$tmp/$name.js"
-      [ -f "$tmp/$name.wasm" ] && file="$tmp/$name.wasm"
-      api -X PUT --data-binary "@$file" "http://127.0.0.1:4242/plugins/$name"
+      api -X PUT --data-binary "@$tmp/$name.wasm" "http://127.0.0.1:4242/plugins/$name"
       echo
       rm -rf "$tmp"
-      ;;
-   eval)
-      api -X POST -H "Content-Type: text/plain" --data-binary "${2:?usage: $0 eval '<js>'}" \
-         http://127.0.0.1:4242/eval
-      echo
       ;;
    logs)
       api http://127.0.0.1:4242/logs | tail -n "${2:-40}"
@@ -134,7 +125,6 @@ Usage: $0 <command>
   launch [profile]  Relaunch with an existing build (default: dev-fast)
   plugins           Bundle plugins and copy them to Velacord's home
   hot <plugin>      Bundle one plugin and reload it in the running app
-  eval '<js>'       Run JS in the plugin runtime
   logs [n]          Last n runtime log lines (default: 40)
   events [filter]   Gateway events, API requests and native hook hits
   health            GET /health
@@ -151,7 +141,6 @@ loader update never replaces the dylib this script copies in.
 Environment:
   DISCORD_APP       Discord Phoenix.app (default: /Applications/Discord Phoenix.app)
   CARGO_TARGET_DIR  Cargo target directory (default: <repo>/target)
-  ESBUILD           esbuild binary, when it is not on PATH
 HELP
       ;;
    *)

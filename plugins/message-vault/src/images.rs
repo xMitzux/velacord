@@ -91,23 +91,25 @@ pub fn file_name(message: u64, index: usize) -> String {
    format!("{message}-{index}")
 }
 
-const IMAGE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+const IMAGE_KINDS: [(&str, &str); 6] = [
+   ("png", "image/png"),
+   ("jpg", "image/jpeg"),
+   ("jpeg", "image/jpeg"),
+   ("gif", "image/gif"),
+   ("webp", "image/webp"),
+   ("bmp", "image/bmp"),
+];
 
 fn extension(text: &str) -> Option<String> {
    let path = text.split(['?', '#']).next()?;
    let (_, ext) = path.rsplit_once('.')?;
    let ext = ext.to_ascii_lowercase();
-   IMAGE_EXT.contains(&ext.as_str()).then_some(ext)
+   IMAGE_KINDS.iter().any(|(known, _)| *known == ext).then_some(ext)
 }
 
 pub fn guess_kind(url: &str) -> Option<&'static str> {
-   Some(match extension(url)?.as_str() {
-      "png" => "image/png",
-      "jpg" | "jpeg" => "image/jpeg",
-      "gif" => "image/gif",
-      "webp" => "image/webp",
-      _ => "image/bmp",
-   })
+   let ext = extension(url)?;
+   IMAGE_KINDS.iter().find(|(known, _)| *known == ext).map(|(_, kind)| *kind)
 }
 
 pub fn is_image(file: &File) -> bool {
@@ -122,7 +124,7 @@ pub fn shows_as_image(file: &File) -> bool {
       return true;
    }
    let lower = file.name.to_ascii_lowercase();
-   IMAGE_EXT.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+   IMAGE_KINDS.iter().any(|(ext, _)| lower.ends_with(&format!(".{ext}")))
 }
 
 fn host(url: &str) -> Option<String> {

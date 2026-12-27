@@ -3,61 +3,27 @@ use std::{
       AtomicU64,
       Ordering,
    },
-   time::{
-      SystemTime,
-      UNIX_EPOCH,
-   },
+   time::Duration,
 };
 
 use serde::Serialize;
-use serde_json::value::RawValue;
+use serde_json::{
+   json,
+   value::RawValue,
+};
 
-use crate::gateway;
+use crate::{
+   calendar::Moment,
+   gateway,
+   shared::{
+      millis,
+      unix_time,
+   },
+};
 
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-const EPHEMERAL: u32 = 1 << 6;
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Serialize)]
-struct Author<'a> {
-   id:            &'static str,
-   username:      &'a str,
-   global_name:   &'a str,
-   discriminator: &'static str,
-   avatar:        Option<()>,
-   bot:           bool,
-   public_flags:  u32,
-}
-
-#[derive(Serialize)]
-struct LocalMessage<'a> {
-   id:               &'a str,
-   nonce:            &'a str,
-   channel_id:       &'a str,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   guild_id:         Option<&'a str>,
-   content:          &'a str,
-   #[serde(rename = "type")]
-   kind:             u32,
-   flags:            u32,
-   tts:              bool,
-   mention_everyone: bool,
-   mentions:         [(); 0],
-   mention_roles:    [(); 0],
-   attachments:      [(); 0],
-   embeds:           &'a RawValue,
-   components:       [(); 0],
-   pinned:           bool,
-   timestamp:        &'a str,
-   edited_timestamp: Option<()>,
-   author:           Author<'a>,
-}
-
-#[derive(Serialize)]
-struct Deleted<'a> {
-   id:         &'a str,
-   channel_id: &'a str,
-}
+const FIRST_SNOWFLAKE: u64 = 1_420_070_400_000;
+const COUNTED: u64 = 1 << 22;
+const ONLY_YOU_CAN_SEE_THIS: u32 = 1 << 6;
 
 pub struct Options<'a> {
    pub author:   &'a str,
@@ -65,89 +31,136 @@ pub struct Options<'a> {
    pub embeds:   &'a RawValue,
 }
 
-#[must_use]
-pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<String> {
-   let event = gateway::event("MESSAGE_CREATE")?;
-   let now = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .unwrap_or_default();
-   let millis = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-   let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) & 0x3F_FFFF;
-   let id = (millis.saturating_sub(DISCORD_EPOCH_MS) << 22 | sequence).to_string();
-   let timestamp = iso8601(now.as_secs(), now.subsec_millis());
-   let message = LocalMessage {
-      id: &id,
-      nonce: &id,
-      channel_id,
-      guild_id: options.guild_id,
-      content,
-      kind: 0,
-      flags: EPHEMERAL,
-      tts: false,
-      mention_everyone: false,
-      mentions: [],
-      mention_roles: [],
-      attachments: [],
-      embeds: options.embeds,
-      components: [],
-      pinned: false,
-      timestamp: &timestamp,
-      edited_timestamp: None,
-      author: Author {
-         id:            "0",
+#[derive(Serialize)]
+struct Sender<'a> {
+   username:      &'a str,
+   global_name:   &'a str,
+   id:            &'a str,
+   discriminator: &'a str,
+   public_flags:  u32,
+   bot:           bool,
+   avatar:        (),
+}
+
+#[derive(Serialize)]
+struct Posted<'a> {
+   author:           Sender<'a>,
+   channel_id:       &'a str,
+   content:          &'a str,
+   embeds:           &'a RawValue,
+   flags:            u32,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   guild_id:         Option<&'a str>,
+   id:               &'a str,
+   nonce:            &'a str,
+   timestamp:        &'a str,
+   #[serde(rename = "type")]
+   kind:             u8,
+   attachments:      [(); 0],
+   components:       [(); 0],
+   mention_roles:    [(); 0],
+   mentions:         [(); 0],
+   edited_timestamp: (),
+   mention_everyone: bool,
+   pinned:           bool,
+   tts:              bool,
+}
+
+fn posted(
+   id: &str,
+   time: Duration,
+   channel_id: &str,
+   content: &str,
+   options: &Options<'_>,
+) -> serde_json::Result<String> {
+   let second = Moment::at(time.as_secs().try_into().unwrap_or(0)).iso();
+   serde_json::to_string(&Posted {
+      author: Sender {
          username:      options.author,
          global_name:   options.author,
+         id:            "0",
          discriminator: "0000",
-         avatar:        None,
-         bot:           true,
          public_flags:  0,
+         bot:           true,
+         avatar:        (),
       },
-   };
-   let json = serde_json::to_string(&message).expect("a local message serializes");
-   gateway::enqueue(event, json);
-   Some(id)
+      channel_id,
+      content,
+      embeds: options.embeds,
+      flags: ONLY_YOU_CAN_SEE_THIS,
+      guild_id: options.guild_id,
+      id,
+      nonce: id,
+      timestamp: &format!("{second}.{:03}Z", time.subsec_millis()),
+      kind: 0,
+      attachments: [],
+      components: [],
+      mention_roles: [],
+      mentions: [],
+      edited_timestamp: (),
+      mention_everyone: false,
+      pinned: false,
+      tts: false,
+   })
+}
+
+fn send(event: &str, data: String) -> bool {
+   let event = gateway::event(event);
+   event.map(|event| gateway::enqueue(event, data)).is_some()
+}
+
+#[must_use]
+pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<String> {
+   static MADE: AtomicU64 = AtomicU64::new(0);
+   let time = unix_time();
+   let since = millis(time).saturating_sub(FIRST_SNOWFLAKE);
+   let count = MADE.fetch_add(1, Ordering::Relaxed) % COUNTED;
+   let id = (since * COUNTED + count).to_string();
+   let message = posted(&id, time, channel_id, content, options).ok()?;
+   send("MESSAGE_CREATE", message).then_some(id)
 }
 
 #[must_use]
 pub fn update(message: String) -> bool {
-   let Some(event) = gateway::event("MESSAGE_UPDATE") else {
-      return false;
-   };
-   gateway::enqueue(event, message);
-   true
+   send("MESSAGE_UPDATE", message)
 }
 
 #[must_use]
 pub fn delete(channel_id: &str, id: &str) -> bool {
-   let Some(event) = gateway::event("MESSAGE_DELETE") else {
-      return false;
-   };
-   let json = serde_json::to_string(&Deleted { id, channel_id }).expect("a delete serializes");
-   gateway::enqueue(event, json);
-   true
+   let gone = json!({ "channel_id": channel_id, "id": id });
+   send("MESSAGE_DELETE", gone.to_string())
 }
 
-fn iso8601(secs: u64, millis: u32) -> String {
-   let days = secs / 86_400;
-   let rest = secs % 86_400;
-   let shifted = days + 719_468;
-   let era = shifted / 146_097;
-   let day_of_era = shifted % 146_097;
-   let year_of_era =
-      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let month_index = (5 * day_of_year + 2) / 153;
-   let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-   let month = if month_index < 10 {
-      month_index + 3
-   } else {
-      month_index - 9
-   };
-   let year = year_of_era + era * 400 + u64::from(month <= 2);
-   format!(
-      "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-      rest / 3600,
-      rest % 3600 / 60,
-      rest % 60
-   )
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_local_message_looks_like_one_from_discord() {
+      let embeds = RawValue::from_string("[{\"title\":\"T\"}]".to_owned()).unwrap();
+      let mut options = Options {
+         author:   "Velacord",
+         guild_id: Some("7"),
+         embeds:   &embeds,
+      };
+      let time = Duration::from_millis(1_798_351_869_042);
+      let message = |options: &Options<'_>| {
+         let message = posted("5", time, "9", "hi \"you\"", options).unwrap();
+         serde_json::from_str::<serde_json::Value>(&message).unwrap()
+      };
+      let mut expected = json!({
+         "id": "5", "nonce": "5", "channel_id": "9", "guild_id": "7", "content": "hi \"you\"",
+         "type": 0, "flags": 64, "tts": false, "mention_everyone": false, "mentions": [],
+         "mention_roles": [], "attachments": [], "embeds": [{ "title": "T" }], "components": [],
+         "pinned": false, "timestamp": "2026-12-27T06:11:09.042Z", "edited_timestamp": null,
+         "author": {
+            "id": "0", "username": "Velacord", "global_name": "Velacord", "discriminator": "0000",
+            "avatar": null, "bot": true, "public_flags": 0,
+         },
+      });
+      assert_eq!(message(&options), expected);
+      options.guild_id = None;
+      expected.as_object_mut().unwrap().remove("guild_id");
+      assert_eq!(message(&options), expected);
+   }
 }

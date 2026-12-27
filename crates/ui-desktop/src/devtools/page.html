@@ -1,0 +1,59 @@
+<body>
+<header>
+  <b class="brand">Velacord DevTools</b>
+  <nav class="choice" id="panels" aria-label="Panels">
+    <button data-value="console">Console</button>
+    <button data-value="network">Network</button>
+  </nav>
+  <span id="connection" role="status">Connected</span>
+
+  <div class="tools" data-panel="console">
+    <div class="choice" id="levels" role="group" aria-label="Log levels">
+      <button data-value="all">All</button>
+      <button data-value="warn">Warnings</button>
+      <button data-value="error">Errors</button>
+    </div>
+    <input type="search" id="log-filter" placeholder="Filter logs" aria-label="Filter logs">
+    <label><input type="checkbox" id="follow" checked> Follow</label>
+    <button id="log-clear" class="quiet" title="Clear the view">Clear</button>
+    <button id="reload" title="Reload every plugin">Reload plugins</button>
+  </div>
+
+  <div class="tools" data-panel="network">
+    <span id="hint" role="status"></span>
+    <span id="hidden-count"></span>
+    <label title="Hides telemetry (/science, /metrics) and game build polling"><input type="checkbox" id="hide-noise" checked> Hide noise</label>
+    <input type="search" id="net-filter" placeholder="Filter, -term hides" aria-label="Filter requests, a leading minus hides matches">
+    <button id="net-clear" class="quiet" title="Clear the list">Clear</button>
+  </div>
+</header>
+
+<div id="log" data-panel="console" role="log" aria-live="polite"></div>
+
+<main id="network" data-panel="network">
+  <div id="requests">
+    <table>
+      <colgroup><col class="method"><col><col class="status"><col class="took"><col class="size"><col class="time"></colgroup>
+      <thead><tr><th>Method<th>Path<th>Status<th>Duration<th class="right">Size<th class="right">Time</thead>
+      <tbody></tbody>
+    </table>
+    <p id="no-requests">No requests yet. Discord's API requests show up here as Phoenix sends them.</p>
+  </div>
+  <aside id="request" aria-label="Request details" hidden>
+    <h2><span class="tag"></span><strong></strong><button class="quiet" id="request-close">Close</button></h2>
+    <p id="summary"></p>
+    <nav id="parts" aria-label="Request details">
+      <button data-value="headers">Headers</button>
+      <button data-value="payload">Payload</button>
+      <button data-value="response">Response</button>
+    </nav>
+    <article data-part="headers"></article>
+    <article data-part="payload"><button class="quiet copy">Copy</button><div></div></article>
+    <article data-part="response"><button class="quiet copy">Copy</button><div></div></article>
+  </aside>
+</main>
+
+<menu id="menu" hidden>
+  <button data-value="path">Copy path</button>
+  <button data-value="response">Copy response</button>
+</menu>

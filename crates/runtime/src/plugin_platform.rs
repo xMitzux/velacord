@@ -1,3 +1,37 @@
+use std::env::consts::{
+   ARCH,
+   OS,
+};
+
+type Groups = &'static [(&'static str, &'static [&'static str])];
+
+const FAMILIES: Groups = &[
+   ("desktop", &["windows", "linux", "macos"]),
+   ("mobile", &["android", "ios"]),
+];
+
+const CPUS: Groups = &[
+   ("x86", &["x86", "x86_64"]),
+   ("i686", &["x86"]),
+   ("x86_64", &["x86_64"]),
+   ("arm", &["arm", "aarch64"]),
+   ("armv7", &["arm"]),
+   ("arm64", &["aarch64"]),
+   ("aarch64", &["aarch64"]),
+];
+
+fn holds(groups: Groups, name: &str, member: &str) -> Option<bool> {
+   let (_, members) = groups.iter().find(|(group, _)| *group == name)?;
+   Some(members.contains(&member))
+}
+
+fn runs_on(target: &str, os: &str, arch: &str) -> bool {
+   match target.split_once('-') {
+      Some((system, cpu)) => system == os && holds(CPUS, cpu, arch).unwrap_or(false),
+      None => holds(FAMILIES, target, os).unwrap_or(target == os),
+   }
+}
+
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum PluginPlatform {
@@ -9,40 +43,20 @@ pub enum PluginPlatform {
 }
 
 impl PluginPlatform {
-   #[must_use]
-   pub fn supported(&self) -> bool {
-      let (os, arch) = crate::platform().map_or(
-         (std::env::consts::OS, std::env::consts::ARCH),
-         <dyn crate::Platform>::host,
-      );
-      self.matches(os, arch)
+   fn matches(&self, os: &str, arch: &str) -> bool {
+      let targets = match self {
+         Self::All => return true,
+         Self::One(target) => std::slice::from_ref(target),
+         Self::AnyOf(targets) => targets,
+      };
+      targets.iter().any(|target| runs_on(target, os, arch))
    }
 
-   fn matches(&self, os: &str, arch: &str) -> bool {
-      let matches = |target: &str| {
-         let Some((system, cpu)) = target.split_once('-') else {
-            return match target {
-               "mobile" => matches!(os, "android" | "ios"),
-               "desktop" => matches!(os, "windows" | "linux" | "macos"),
-               _ => target == os,
-            };
-         };
-         system == os
-            && match cpu {
-               "x86" => matches!(arch, "x86" | "x86_64"),
-               "arm" => matches!(arch, "arm" | "aarch64"),
-               "arm64" | "aarch64" => arch == "aarch64",
-               "armv7" => arch == "arm",
-               "i686" => arch == "x86",
-               "x86_64" => arch == "x86_64",
-               _ => false,
-            }
-      };
-      match self {
-         Self::All => true,
-         Self::One(target) => matches(target),
-         Self::AnyOf(targets) => targets.iter().any(|target| matches(target)),
-      }
+   #[must_use]
+   pub fn supported(&self) -> bool {
+      let host = crate::platform().map(|platform| platform.host());
+      let (os, arch) = host.unwrap_or((OS, ARCH));
+      self.matches(os, arch)
    }
 
    pub(crate) const fn unrestricted(&self) -> bool {
@@ -55,31 +69,44 @@ mod tests {
    use super::*;
 
    #[test]
-   fn family_os_and_cpu_match_the_client_process() {
-      for (target, os, arch, expected) in [
-         ("mobile", "ios", "aarch64", true),
-         ("desktop", "android", "aarch64", false),
-         ("desktop", "macos", "x86_64", true),
-         ("android", "android", "arm", true),
-         ("linux-x86", "linux", "x86_64", true),
-         ("linux-arm", "linux", "aarch64", true),
-         ("linux-arm64", "linux", "x86_64", false),
-         ("linux-x86_64", "windows", "x86_64", false),
-         ("android-armv7", "android", "aarch64", false),
-         ("linux arm", "linux", "aarch64", false),
-         ("unknown", "windows", "x86_64", false),
+   fn a_target_is_a_family_a_system_or_a_system_with_its_cpu() {
+      let systems = [
+         ("windows", "x86_64"),
+         ("linux", "aarch64"),
+         ("macos", "aarch64"),
+         ("android", "arm"),
+      ];
+      for (target, runs) in [
+         ("desktop", [true, true, true, false]),
+         ("mobile", [false, false, false, true]),
+         ("windows", [true, false, false, false]),
+         ("windows-x86", [true, false, false, false]),
+         ("windows-i686", [false; 4]),
+         ("linux-arm", [false, true, false, false]),
+         ("macos-arm64", [false, false, true, false]),
+         ("android-aarch64", [false; 4]),
+         ("android-armv7", [false, false, false, true]),
+         ("linux-riscv64", [false; 4]),
+         ("desktop-x86_64", [false; 4]),
+         ("Windows", [false; 4]),
+         ("", [false; 4]),
       ] {
-         assert_eq!(
-            PluginPlatform::One(target.into()).matches(os, arch),
-            expected,
-            "{target}"
-         );
+         let found = systems.map(|(os, arch)| PluginPlatform::One(target.into()).matches(os, arch));
+         assert_eq!(found, runs, "{target}");
       }
-      let header = crate::Header::from("// @platform android,linux-x86_64");
-      assert!(header.platform.matches("android", "aarch64"));
-      assert!(header.platform.matches("linux", "x86_64"));
-      assert!(!header.platform.matches("linux", "aarch64"));
-      assert!(crate::Header::from("").platform.supported());
-      assert!(!crate::Header::from("// @platform").platform.supported());
+   }
+
+   #[test]
+   fn a_plugin_without_targets_runs_everywhere() {
+      let of = |targets: &[&str]| {
+         let targets = targets.iter().map(|target| (*target).to_owned());
+         PluginPlatform::AnyOf(targets.collect())
+      };
+      let named = of(&["android", "linux-x86_64"]);
+      assert!(named.matches("android", "aarch64") && named.matches("linux", "x86_64"));
+      assert!(!named.matches("linux", "aarch64") && !named.unrestricted());
+      let everywhere = PluginPlatform::default();
+      assert!(everywhere.supported() && everywhere.unrestricted());
+      assert!(!of(&[]).supported());
    }
 }

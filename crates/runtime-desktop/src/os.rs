@@ -15,14 +15,6 @@ pub trait DesktopOs {
    )]
    fn frame_again() {}
 
-   #[cfg_attr(
-      not(any(x86_desktop, target_os = "macos", windows)),
-      expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
-   )]
-   fn current_thread_id() -> u32;
-
-   fn image_base(image: &Image<'_>) -> usize;
-
    fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
 
    fn system() -> String;
@@ -38,6 +30,7 @@ pub trait DesktopOs {
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
 #[cfg(target_os = "macos")] pub use macos::Macos as Os;
+#[cfg(target_os = "macos")] pub use macos::image_base;
 #[cfg(windows)] pub use windows::FORCE_UPDATE_MESSAGE;
 #[cfg(windows)] pub use windows::Windows as Os;
 
@@ -60,11 +53,6 @@ mod windows {
 
    pub static FORCE_UPDATE_MESSAGE: AtomicU32 = AtomicU32::new(0x0405);
    const GWLP_USERDATA: i32 = -21;
-
-   #[link(name = "kernel32")]
-   unsafe extern "system" {
-      fn GetCurrentThreadId() -> u32;
-   }
 
    #[link(name = "user32")]
    unsafe extern "system" {
@@ -114,14 +102,6 @@ mod windows {
       fn force_redraw(validation_offset: usize) {
          let target = (std::process::id(), validation_offset);
          unsafe { EnumWindows(redraw_zed_window, (&raw const target).addr().cast_signed()) };
-      }
-
-      fn current_thread_id() -> u32 {
-         unsafe { GetCurrentThreadId() }
-      }
-
-      fn image_base(image: &Image<'_>) -> usize {
-         image.pdata.map_or(0, |pdata| pdata.image_base)
       }
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
@@ -368,7 +348,9 @@ mod linux {
          return;
       }
       if !supports_video_tls() {
-         log::warn!("desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback");
+         log::warn!(
+            "desktop video: no GIO TLS backend, HTTPS video keeps downloading before playback"
+         );
          return;
       }
       match unsafe { image.write_code(patch.site, &patch.patched[..patch.len]) } {
@@ -536,10 +518,7 @@ mod linux {
          return primary;
       };
       unsafe { *(ptr as *mut usize) += 1 };
-      DisplayRc {
-         ptr,
-         vtable,
-      }
+      DisplayRc { ptr, vtable }
    }
 
    fn first_display(hook: &PrimaryDisplay, platform: *const u8) -> Option<(usize, usize)> {
@@ -673,19 +652,6 @@ mod linux {
          AGAIN_WANTED.set(true);
       }
 
-      fn current_thread_id() -> u32 {
-         unsafe { libc::gettid() }.cast_unsigned()
-      }
-
-      fn image_base(image: &Image<'_>) -> usize {
-         image
-            .segments
-            .iter()
-            .map(|segment| segment.addr)
-            .min()
-            .map_or(0, |addr| addr & !0xFFF)
-      }
-
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
       }
@@ -771,33 +737,6 @@ mod macos {
          phoenix_ui_desktop::redraw_windows();
       }
 
-      fn current_thread_id() -> u32 {
-         let mut id = 0u64;
-         unsafe { libc::pthread_threadid_np(0, &raw mut id) };
-         #[expect(
-            clippy::cast_possible_truncation,
-            reason = "thread ids count up from boot and stay far below 2^32"
-         )]
-         let id = id as u32;
-         id
-      }
-
-      fn image_base(image: &Image<'_>) -> usize {
-         let Some(inside) = image.segments.first().map(|segment| segment.addr) else {
-            return 0;
-         };
-         let mut info = libc::Dl_info {
-            dli_fname: std::ptr::null(),
-            dli_fbase: std::ptr::null_mut(),
-            dli_sname: std::ptr::null(),
-            dli_saddr: std::ptr::null_mut(),
-         };
-         if unsafe { libc::dladdr(inside as *const libc::c_void, &raw mut info) } == 0 {
-            return 0;
-         }
-         info.dli_fbase.addr()
-      }
-
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
       }
@@ -815,7 +754,9 @@ mod macos {
             )
          } == 0;
          let version = buf.get(..len).filter(|_| ok).map(|bytes| {
-            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned()
+            String::from_utf8_lossy(bytes)
+               .trim_end_matches('\0')
+               .to_owned()
          });
          format!("macOS {}", version.unwrap_or_default())
       }
@@ -837,12 +778,28 @@ mod macos {
       }
    }
 
+   pub fn image_base(image: &Image<'_>) -> usize {
+      let Some(inside) = image.segments.first().map(|segment| segment.addr) else {
+         return 0;
+      };
+      let mut info = libc::Dl_info {
+         dli_fname: std::ptr::null(),
+         dli_fbase: std::ptr::null_mut(),
+         dli_sname: std::ptr::null(),
+         dli_saddr: std::ptr::null_mut(),
+      };
+      if unsafe { libc::dladdr(inside as *const libc::c_void, &raw mut info) } == 0 {
+         return 0;
+      }
+      info.dli_fbase.addr()
+   }
+
    fn redirect_relaunch_helper(image: &Image<'static>) {
       if std::env::var_os("VELACORD").is_none() {
          log::warn!("relaunch: no VELACORD launcher, an update restarts without Velacord");
          return;
       }
-      let header = Macos::image_base(image);
+      let header = image_base(image);
       let mut len: libc::c_ulong = 0;
       let start = unsafe {
          getsectiondata(

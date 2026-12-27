@@ -42,10 +42,11 @@ use plugin_harness::{
 };
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
-                     [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
-                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm> | buttons]\n       \
-                     plugin-harness serve <host:port>\n       plugin-harness live <host:port> <data folder> \
-                     <fake host:port> <client> <canary.wasm>\n       plugin-harness sign-in <data folder>";
+                     [plugin]\n       plugin-harness contract <command>\n       plugin-harness \
+                     probe <host:port> [canary <canary.wasm> | buttons]\n       plugin-harness \
+                     serve <host:port>\n       plugin-harness live <host:port> <data folder> \
+                     <fake host:port> <client> <canary.wasm>\n       plugin-harness sign-in <data \
+                     folder>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
@@ -53,22 +54,23 @@ fn main() -> misstep::Result<ExitCode> {
    match args.as_slice() {
       [contract, command] if contract == "contract" => check(command),
       [probe, shell] if probe == "probe" => live(shell, &Probe::Shapes),
-      [probe, shell, rules] if probe == "probe" && rules == "read-state" => {
-         live(shell, &Probe::ReadState)
-      },
       [probe, shell, buttons] if probe == "probe" && buttons == "buttons" => {
          live(shell, &Probe::Buttons)
       },
-      [probe, shell, plugin, wasm] if probe == "probe" && plugin == "read-all" => {
-         live(shell, &Probe::ReadAll(fs::read(wasm).with_context(|| wasm.clone())?))
-      },
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
-         live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
+         live(
+            shell,
+            &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?),
+         )
       },
       [live, shell, data, fake, client, canary] if live == "live" => {
          let canary = fs::read(canary).with_context(|| canary.clone())?;
          let seed = match env::var("VELACORD_LIVE_SEED") {
-            Ok(seed) => seed.parse::<u64>().context("VELACORD_LIVE_SEED is not a number")?,
+            Ok(seed) => {
+               seed
+                  .parse::<u64>()
+                  .context("VELACORD_LIVE_SEED is not a number")?
+            },
             Err(_) => 1,
          };
          let setup = Live {
@@ -125,8 +127,6 @@ fn check(command: &str) -> misstep::Result<ExitCode> {
 
 enum Probe {
    Shapes,
-   ReadState,
-   ReadAll(Vec<u8>),
    Canary(Vec<u8>),
    Buttons,
 }
@@ -134,11 +134,8 @@ enum Probe {
 fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
    let token = env::var("VELACORD_DEBUG_TOKEN").context("VELACORD_DEBUG_TOKEN is not set")?;
    let token = token.trim();
-   let bot = || env::var("VELACORD_PROBE_BOT").context("VELACORD_PROBE_BOT is not set");
    let report = match probe {
       Probe::Shapes => plugin_harness::probe(shell, token)?,
-      Probe::ReadState => plugin_harness::read_state(shell, token, bot()?.trim())?,
-      Probe::ReadAll(wasm) => plugin_harness::read_all(shell, token, bot()?.trim(), wasm)?,
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
       Probe::Buttons => plugin_harness::buttons(shell, token)?,
    };

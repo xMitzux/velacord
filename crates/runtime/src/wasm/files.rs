@@ -44,7 +44,11 @@ pub fn valid_name(name: &str) -> bool {
    {
       return false;
    }
-   let stem = name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+   let stem = name
+      .split('.')
+      .next()
+      .unwrap_or_default()
+      .to_ascii_lowercase();
    !RESERVED.contains(&stem.as_str())
 }
 
@@ -146,20 +150,21 @@ mod tests {
    };
 
    fn scratch(test: &str) -> PathBuf {
-      let dir = std::env::temp_dir().join(format!(
-         "velacord-files-{test}-{}",
-         std::process::id()
-      ));
+      let dir = std::env::temp_dir().join(format!("velacord-files-{test}-{}", std::process::id()));
       let _ = std::fs::remove_dir_all(&dir);
       dir
    }
 
    #[test]
    fn files_live_next_to_the_plugin_storage() {
-      let storage = PathBuf::from("home").join("storage").join("message-vault.json");
+      let storage = PathBuf::from("home")
+         .join("storage")
+         .join("message-vault.json");
       assert_eq!(
          dir_for(&storage),
-         PathBuf::from("home").join("storage").join("message-vault.files")
+         PathBuf::from("home")
+            .join("storage")
+            .join("message-vault.files")
       );
    }
 
@@ -242,8 +247,14 @@ mod tests {
       for index in 0..2 {
          put_capped(&dir, &format!("part-{index}"), &chunk, 50, 100).unwrap();
       }
-      assert_eq!(put_capped(&dir, "one-more", &chunk, 50, 100), Err(FileError::Full));
-      assert_eq!(put_capped(&dir, "big", &[0u8; 51], 50, 1000), Err(FileError::TooLarge));
+      assert_eq!(
+         put_capped(&dir, "one-more", &chunk, 50, 100),
+         Err(FileError::Full)
+      );
+      assert_eq!(
+         put_capped(&dir, "big", &[0u8; 51], 50, 1000),
+         Err(FileError::TooLarge)
+      );
       put_capped(&dir, "part-0", &chunk, 50, 100).unwrap();
       remove(&dir, "part-0").unwrap();
       put_capped(&dir, "one-more", &chunk, 50, 100).unwrap();

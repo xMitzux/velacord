@@ -14,8 +14,7 @@ use phoenix_sigs::locate::{
    composer::composer_gift,
 };
 
-#[cfg(any(x86_desktop, arm64_desktop))]
-pub mod input;
+#[cfg(any(x86_desktop, arm64_desktop))] pub mod input;
 
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
 static HIDERS: Mutex<usize> = Mutex::new(0);
@@ -129,6 +128,7 @@ pub mod buttons {
    };
 
    use phoenix_hook::image::Image;
+   use phoenix_runtime::wasm::ui;
    use phoenix_sigs::locate::{
       clickable,
       composer,
@@ -157,18 +157,13 @@ pub mod buttons {
          svg_any,
          write_any,
       },
-      js,
       modal,
-   };
-   use phoenix_runtime::wasm::{
-      OWNED,
-      imports,
    };
 
    #[derive(PartialEq, Eq)]
    pub struct Button {
-      pub id:    u64,
-      pub label: String,
+      pub id:         u64,
+      pub label:      String,
       pub tint:       Option<u32>,
       pub background: Option<u32>,
       pub icon:       Option<&'static str>,
@@ -260,8 +255,9 @@ pub mod buttons {
       };
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
-      let emoji =
-         crate::located::get("composer::composer_emoji", || composer::composer_emoji(ix, func));
+      let emoji = crate::located::get("composer::composer_emoji", || {
+         composer::composer_emoji(ix, func)
+      });
       match emoji {
          Ok(Some(emoji)) => install_emoji(image, emoji),
          Ok(None) => {},
@@ -471,7 +467,8 @@ pub mod buttons {
                || (found.inner..found.inner + found.inner_size).contains(&found.tooltip)
             {
                return Err(format!(
-                  "Clickable is {:#x} bytes with a {:#x}-byte Div and the tooltip at +{:#x}, not {div:x?}",
+                  "Clickable is {:#x} bytes with a {:#x}-byte Div and the tooltip at +{:#x}, not \
+                   {div:x?}",
                   found.size, found.inner_size, found.tooltip
                ));
             }
@@ -756,11 +753,7 @@ pub mod buttons {
             .name("velacord-composer".to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
-                  if id & OWNED != 0 {
-                     imports::pressed(id);
-                  } else if let Some(engine) = phoenix_runtime::engine() {
-                     js::ui::press_composer_button(&engine, id);
-                  }
+                  ui::pressed(id);
                }
             });
          tx

@@ -1,121 +1,139 @@
 use std::fmt;
 
-use memchr::memmem;
+use crate::search::Needle;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pattern(&'static str);
 
-const fn hex_digit(byte: u8) -> Option<u8> {
-   match byte {
-      b'0'..=b'9' => Some(byte - b'0'),
-      b'a'..=b'f' => Some(byte - b'a' + 10),
-      b'A'..=b'F' => Some(byte - b'A' + 10),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+   Space,
+   Any,
+   Byte(u8),
+}
+
+const fn digit(letter: u8) -> Option<u32> {
+   (letter as char).to_digit(16)
+}
+
+const fn letter(text: &[u8], at: usize) -> u8 {
+   if at < text.len() { text[at] } else { b' ' }
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "two hex digits fit in a byte")]
+const fn token(text: &[u8], at: usize) -> Option<(Token, usize)> {
+   let (first, second) = (letter(text, at), letter(text, at + 1));
+   match (first, second) {
+      (b' ', _) => return Some((Token::Space, 1)),
+      (b'?', b' ') => return Some((Token::Any, 1)),
+      _ => {},
+   }
+   if letter(text, at + 2) != b' ' {
+      return None;
+   }
+   match (digit(first), digit(second)) {
+      (Some(high), Some(low)) => Some((Token::Byte((high << 4 | low) as u8), 2)),
+      _ if first == b'?' && second == b'?' => Some((Token::Any, 2)),
       _ => None,
    }
 }
 
-const fn valid(source: &str) -> bool {
-   let bytes = source.as_bytes();
-   let mut index = 0;
-   let mut literals = 0;
-   while index < bytes.len() {
-      if bytes[index] == b' ' {
-         index += 1;
-         continue;
-      }
-      let mut end = index;
-      while end < bytes.len() && bytes[end] != b' ' {
-         end += 1;
-      }
-      match end - index {
-         1 if bytes[index] == b'?' => {},
-         2 if bytes[index] == b'?' && bytes[index + 1] == b'?' => {},
-         2 if hex_digit(bytes[index]).is_some() && hex_digit(bytes[index + 1]).is_some() => {
-            literals += 1;
-         },
-         _ => return false,
-      }
-      index = end;
+const fn usable(text: &[u8]) -> bool {
+   let (mut at, mut has_byte) = (0, false);
+   while at < text.len() {
+      let Some((token, len)) = token(text, at) else {
+         return false;
+      };
+      has_byte |= matches!(token, Token::Byte(_));
+      at += len;
    }
-   literals > 0
+   has_byte
 }
 
 impl Pattern {
    #[must_use]
-   pub const fn new(source: &'static str) -> Self {
-      assert!(
-         valid(source),
-         "pattern tokens are two hex digits, `?` or `??`, with at least one literal byte"
-      );
-      Self(source)
+   pub const fn new(text: &'static str) -> Self {
+      assert!(usable(text.as_bytes()), "a pattern is made of hex bytes and `?`, with at least one byte");
+      Self(text)
    }
 
    #[must_use]
-   pub fn leak(source: String) -> Option<Self> {
-      valid(&source).then(|| Self(Box::leak(source.into_boxed_str())))
+   pub fn leak(text: String) -> Option<Self> {
+      usable(text.as_bytes()).then(|| Self(text.leak()))
    }
 
-   fn tokens(self) -> Vec<Option<u8>> {
-      self
-         .0
-         .split_ascii_whitespace()
-         .map(|token| {
-            match token.as_bytes() {
-               [high, low] => Some(hex_digit(*high)? << 4 | hex_digit(*low)?),
-               _ => None,
-            }
-         })
-         .collect()
-   }
-
-   #[must_use]
-   pub fn find_in(self, haystack: &[u8]) -> Vec<usize> {
-      let tokens = self.tokens();
-      let (mut best, mut run) = ((0, 0), (0, 0));
-      for (index, token) in tokens.iter().enumerate() {
-         if token.is_some() {
-            run = if run.1 == 0 {
-               (index, 1)
-            } else {
-               (run.0, run.1 + 1)
-            };
-            if run.1 > best.1 {
-               best = run;
-            }
-         } else {
-            run = (0, 0);
+   fn bytes(self) -> Vec<Option<u8>> {
+      let (text, mut at) = (self.0.as_bytes(), 0);
+      let mut bytes = Vec::new();
+      while at < text.len()
+         && let Some((token, len)) = token(text, at)
+      {
+         match token {
+            Token::Space => {},
+            Token::Any => bytes.push(None),
+            Token::Byte(byte) => bytes.push(Some(byte)),
          }
+         at += len;
       }
+      bytes
+   }
 
-      let (anchor_start, anchor_len) = best;
-      let anchor = tokens[anchor_start..anchor_start + anchor_len]
-         .iter()
-         .flatten()
-         .copied()
-         .collect::<Vec<u8>>();
-
-      memmem::find_iter(haystack, &anchor)
-         .filter_map(|found| {
-            let start = found.checked_sub(anchor_start)?;
-            let window = haystack.get(start..start + tokens.len())?;
-            let hit = tokens
-               .iter()
-               .zip(window)
-               .all(|(token, byte)| token.is_none_or(|want| want == *byte));
-            hit.then_some(start)
+   #[must_use]
+   pub fn find_in(self, code: &[u8]) -> Vec<usize> {
+      let wanted = self.bytes();
+      let (mut at, mut longest) = (0, 0..0);
+      for run in wanted.chunk_by(|left, right| left.is_some() == right.is_some()) {
+         let next = at + run.len();
+         if run[0].is_some() && run.len() > longest.len() {
+            longest = at..next;
+         }
+         at = next;
+      }
+      let known: Vec<u8> = wanted[longest.clone()].iter().copied().flatten().collect();
+      let Some(needle) = Needle::new(&known) else {
+         return Vec::new();
+      };
+      let fits = |start: &usize| {
+         code.get(*start..*start + wanted.len()).is_some_and(|found| {
+            wanted.iter().zip(found).all(|(wanted, found)| wanted.is_none_or(|byte| byte == *found))
          })
+      };
+      needle
+         .everywhere(code)
+         .filter_map(|hit| hit.checked_sub(longest.start))
+         .filter(fits)
          .collect()
    }
 }
 
 impl fmt::Display for Pattern {
-   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-      formatter.write_str(self.0)
+   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+      out.write_str(self.0)
    }
 }
 
-impl fmt::Debug for Pattern {
-   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(formatter, "Pattern({:?})", self.0)
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_hex_bytes_and_question_marks_make_a_pattern() {
+      for good in ["48 8B", "E8 ? ? ? ? 48", "?? 0f", " 0F  05 "] {
+         assert!(Pattern::leak(good.to_owned()).is_some(), "{good}");
+      }
+      for bad in ["", "?", "?? ?", "4", "48 8", "488B", "4G", "48 ???", "?4"] {
+         assert!(Pattern::leak(bad.to_owned()).is_none(), "{bad}");
+      }
+   }
+
+   #[test]
+   fn a_pattern_finds_every_place_it_fits() {
+      const CALL: Pattern = Pattern::new("E8 ? ? 00 00 90");
+      let code = [0xE8, 1, 2, 0, 0, 0x90, 0xE8, 0xE8, 9, 0, 0, 0x90, 0xE8, 1, 0, 0];
+      assert_eq!(CALL.find_in(&code), [0, 6]);
+      assert_eq!(Pattern::new("00 00").find_in(&[0; 4]), [0, 1, 2]);
+      assert_eq!(Pattern::new("? ? 90").find_in(&[0x90, 0x90, 0x90]), [0]);
+      assert_eq!(Pattern::new("90 ?").find_in(&[0x90]), [0; 0]);
+      assert_eq!(CALL.to_string(), "E8 ? ? 00 00 90");
    }
 }

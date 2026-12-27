@@ -104,13 +104,19 @@ fn id_of(value: &Value) -> Option<u64> {
       .or_else(|| value.unsigned())
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let year_of_era = year - era * 400;
-   let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let before = usize::try_from(month - 1).unwrap_or(0);
+   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
 }
 
 fn iso_millis(text: &str) -> Option<u64> {
@@ -253,7 +259,7 @@ struct HideMutedServers;
    settings: Options,
    tags: Hook,
    description: "Hides the servers you muted from your server list",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

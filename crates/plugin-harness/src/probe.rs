@@ -5,10 +5,6 @@ use std::{
       Write as _,
    },
    net::TcpStream,
-   process::{
-      Command,
-      Stdio,
-   },
    thread,
    time::Duration,
 };
@@ -25,7 +21,6 @@ use serde::{
 use crate::discord::{
    self,
    Reply,
-   Seen,
 };
 
 #[derive(Debug, flub::Error)]
@@ -42,8 +37,6 @@ pub enum Error {
    Never { what: &'static str, seconds: u64 },
    #[error("the test server is not set up: {missing}")]
    Fixture { missing: String },
-   #[error("{step} did not finish in {} seconds", SCRIPT.as_secs())]
-   Slow { step: &'static str },
 }
 
 #[derive(Default)]
@@ -72,24 +65,22 @@ struct Health {
 
 #[derive(Deserialize)]
 pub struct Plugin {
-   name:                String,
-   pub enabled:  bool,
-   pub error:    Option<String>,
-   #[serde(default)]
-   settings: Vec<Held>,
-}
-
-#[derive(Deserialize)]
-struct Held {
-   key:   String,
-   value: Option<Chosen>,
+   name:        String,
+   pub enabled: bool,
+   pub error:   Option<String>,
 }
 
 const CROWD: usize = 12;
 
 const WAIT: Duration = Duration::from_secs(40);
 
-pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+pub fn ask(
+   shell: &str,
+   token: &str,
+   method: &str,
+   path: &str,
+   body: &[u8],
+) -> Result<String, Error> {
    let failed = |source| {
       Error::Io {
          path: path.to_owned(),
@@ -215,105 +206,7 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
    Ok(report)
 }
 
-const SERVER: &str = "velacord gif test";
-const CHANNEL: &str = "probe-muted";
-
-const API: &str = "https://discord.com/api/v10";
-
-const SCRIPT: Duration = Duration::from_secs(20);
 pub const SETTLE: Duration = Duration::from_secs(4);
-
-#[derive(Deserialize)]
-struct Fixture {
-   server:  String,
-   channel: String,
-   me:      String,
-}
-
-#[derive(Serialize)]
-struct Mentions<'a> {
-   users: [&'a str; 1],
-}
-
-#[derive(Serialize)]
-struct Ping<'a> {
-   content:          String,
-   allowed_mentions: Mentions<'a>,
-}
-
-#[derive(Deserialize)]
-struct Posted {
-   id: String,
-}
-
-fn bot(
-   token: &str,
-   method: &str,
-   path: &str,
-   body: Option<&str>,
-) -> Result<(String, String), Error> {
-   let failed = |source| {
-      Error::Io {
-         path: "curl".to_owned(),
-         source,
-      }
-   };
-   let mut curl = Command::new("curl");
-   curl.args([
-      "--silent",
-      "--show-error",
-      "--max-time",
-      "20",
-      "--config",
-      "-",
-   ]);
-   curl.args(["--request", method, "--write-out", "\n%{http_code}"]);
-   if let Some(body) = body {
-      curl.args(["--header", "content-type: application/json", "--data", body]);
-   }
-
-   let mut curl = curl
-      .arg(format!("{API}{path}"))
-      .stdin(Stdio::piped())
-      .stdout(Stdio::piped())
-      .spawn()
-      .map_err(failed)?;
-   if let Some(mut config) = curl.stdin.take() {
-      writeln!(config, "header = \"Authorization: Bot {token}\"").map_err(failed)?;
-   }
-   let answer = curl.wait_with_output().map_err(failed)?;
-
-   let answer = String::from_utf8_lossy(&answer.stdout);
-   let (body, status) = answer.rsplit_once('\n').unwrap_or(("", &answer));
-   Ok((status.to_owned(), body.to_owned()))
-}
-
-fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<String, Error> {
-   let run = format!(
-      "globalThis.__probed = undefined; (async () => {{{body}}})().then(done => {{ \
-       globalThis.__probed = String(done); }}, failed => {{ globalThis.__probed = 'ERR ' + \
-       failed; }}); 'started'"
-   );
-   ask(shell, token, "POST", "/eval", run.as_bytes())?;
-   let poll = Duration::from_millis(500);
-   let mut waited = Duration::ZERO;
-   while waited < SCRIPT {
-      thread::sleep(poll);
-      waited += poll;
-      let done = ask(shell, token, "POST", "/eval", b"globalThis.__probed")?;
-      if done != "undefined" {
-         return Ok(done);
-      }
-   }
-   Err(Error::Slow { step })
-}
-
-pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, Error> {
-   muted_ping(shell, token, bot_token, "after the ack", |server| {
-      let acked = format!(r#"{{"type":"ack_guilds","guild_ids":["{server}"]}}"#);
-      ask(shell, token, "POST", "/commands", acked.as_bytes()).map(drop)
-   })
-}
 
 #[derive(Serialize)]
 struct Press {
@@ -324,200 +217,6 @@ struct Press {
 pub struct Set<'a> {
    pub key:   &'a str,
    pub value: Chosen,
-}
-
-pub fn read_all(shell: &str, token: &str, bot_token: &str, wasm: &[u8]) -> Result<Report, Error> {
-   const PLUGIN: &str = "read-all";
-   const SKIPPED: &str = "blacklistedGuildIds";
-   let shape = |path: &str| {
-      Error::Shape {
-         path: path.to_owned(),
-      }
-   };
-   ask(shell, token, "PUT", &format!("/plugins/{PLUGIN}"), wasm)?;
-   let plugins = ask(shell, token, "GET", "/plugins", &[])?;
-   let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;
-   let Some(plugin) = plugins.iter().find(|plugin| plugin.name == PLUGIN) else {
-      return Err(Error::Fixture {
-         missing: format!("no plugin {PLUGIN}"),
-      });
-   };
-   let switch = |turn: &str| {
-      let path = format!("/plugins/{PLUGIN}/{turn}");
-      ask(shell, token, "POST", &path, &[]).map(drop)
-   };
-   if !plugin.enabled {
-      switch("enable")?;
-   }
-   thread::sleep(SETTLE);
-
-   let skipped = plugin
-      .settings
-      .iter()
-      .find_map(|held| {
-         match &held.value {
-            Some(Chosen::Text(ids)) if held.key == SKIPPED => Some(ids.as_str()),
-            _ => None,
-         }
-      })
-      .unwrap_or_default();
-   let setting = format!("/plugins/{PLUGIN}/setting");
-   let skip = |ids: String| {
-      let set = serde_json::to_vec(&Set {
-         key:   SKIPPED,
-         value: Chosen::Text(ids),
-      })
-      .map_err(|_| shape(&setting))?;
-      ask(shell, token, "POST", &setting, &set).map(drop)
-   };
-
-   let buttons = format!("/plugins/{PLUGIN}/buttons");
-   let found = ask(shell, token, "GET", &buttons, &[]).and_then(|slots| {
-      serde_json::from_str::<Vec<MountSlot>>(&slots).map_err(|_| shape(&buttons))
-   });
-   let report = found.and_then(|slots| {
-      if !slots.contains(&MountSlot::ServerList) {
-         return Ok(Report {
-            failures: vec![format!("{PLUGIN} has no button in the server list")],
-            notes:    Vec::new(),
-         });
-      }
-      let press = serde_json::to_vec(&Press {
-         slot: MountSlot::ServerList,
-      })
-      .map_err(|_| shape(&buttons))?;
-      muted_ping(
-         shell,
-         token,
-         bot_token,
-         "after read-all's button",
-         |server| {
-            let guilds = ask(
-               shell,
-               token,
-               "POST",
-               "/commands",
-               br#"{"type":"list_guilds"}"#,
-            )?;
-            let guilds = discord::guild_ids(&guilds).ok_or_else(|| shape("/commands"))?;
-            let others = guilds.iter().map(String::as_str).filter(|id| *id != server);
-            let already = skipped
-               .split(',')
-               .map(str::trim)
-               .filter(|id| !id.is_empty());
-            skip(others.chain(already).collect::<Vec<&str>>().join(","))?;
-            ask(shell, token, "POST", &buttons, &press).map(drop)
-         },
-      )
-   });
-   let restored = skip(skipped.to_owned());
-   if !plugin.enabled {
-      switch("disable")?;
-   }
-   restored?;
-   report
-}
-
-fn muted_ping(
-   shell: &str,
-   token: &str,
-   bot_token: &str,
-   cleared: &'static str,
-   clear: impl Fn(&str) -> Result<(), Error>,
-) -> Result<Report, Error> {
-   let found = script(
-      shell,
-      token,
-      "finding the test server",
-      &format!(
-         r#"const guilds = await phoenix.discord.command("list_guilds");
-            const guild = guilds.find(guild => guild.name === "{SERVER}");
-            if (!guild) return "no server {SERVER}";
-            const channels = await phoenix.discord.command("list_channels", {{guild_id: guild.id}});
-            const channel = channels.find(channel => channel.name === "{CHANNEL}");
-            if (!channel) return "no channel {CHANNEL}";
-            const me = (await phoenix.discord.get("/users/@me")).json().id;
-            return JSON.stringify({{server: guild.id, channel: channel.id, me}});"#
-      ),
-   )?;
-   let fixture =
-      serde_json::from_str::<Fixture>(&found).map_err(|_| Error::Fixture { missing: found })?;
-
-   let command = |request: &str| ask(shell, token, "POST", "/commands", request.as_bytes());
-   let seen = || {
-      thread::sleep(SETTLE);
-      let guilds = command(r#"{"type":"list_guilds"}"#)?;
-      let unread = command(r#"{"type":"list_unread_channels"}"#)?;
-      Seen::of(&guilds, &unread, &fixture.server, &fixture.channel).ok_or_else(|| {
-         Error::Shape {
-            path: "/commands".to_owned(),
-         }
-      })
-   };
-   let ack = || {
-      command(&format!(
-         r#"{{"type":"ack_guilds","guild_ids":["{}"]}}"#,
-         fixture.server
-      ))
-   };
-
-   ack()?;
-   let before = seen()?;
-   let ping = serde_json::to_string(&Ping {
-      content:          format!("<@{}> probe", fixture.me),
-      allowed_mentions: Mentions {
-         users: [&fixture.me],
-      },
-   })
-   .map_err(|_| {
-      Error::Shape {
-         path: "/users/@me".to_owned(),
-      }
-   })?;
-   let messages = format!("/channels/{}/messages", fixture.channel);
-   let (posted, message) = bot(bot_token, "POST", &messages, Some(&ping))?;
-   let pinged = seen()?;
-   let ran = clear(&fixture.server);
-   let acked = seen()?;
-
-   let mut report = Report::default();
-   if let Ok(message) = serde_json::from_str::<Posted>(&message) {
-      let (deleted, _) = bot(
-         bot_token,
-         "DELETE",
-         &format!("{messages}/{}", message.id),
-         None,
-      )?;
-      if deleted != "204" {
-         report
-            .failures
-            .push(format!("the bot left its ping in the channel: {deleted}"));
-      }
-   }
-   ran?;
-   if posted != "200" {
-      report
-         .failures
-         .push(format!("the bot did not post the ping: {posted}"));
-      return Ok(report);
-   }
-   let Some(played) = discord::muted_ping() else {
-      report
-         .failures
-         .push("the harness's Discord could not play a muted ping".to_owned());
-      return Ok(report);
-   };
-   let steps = ["before the ping", "after the ping", cleared];
-   for ((step, real), fake) in steps.into_iter().zip([before, pinged, acked]).zip(played) {
-      if real == fake {
-         report.notes.push(format!("{step}: {real}"));
-      } else {
-         report.failures.push(format!(
-            "{step}: Discord shows {real}, the harness plays {fake}"
-         ));
-      }
-   }
-   Ok(report)
 }
 
 const DRAW: Duration = Duration::from_secs(6);

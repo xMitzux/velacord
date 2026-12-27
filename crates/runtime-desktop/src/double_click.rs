@@ -37,7 +37,6 @@ const RIGHT: u8 = 3;
 const PRESS_WINDOW: Duration = Duration::from_secs(2);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PRESSED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 const HIDE_FOR: Duration = Duration::from_secs(1);
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
@@ -72,20 +71,18 @@ pub fn set_active(active: bool) {
    ACTIVE.store(active, Ordering::Release);
 }
 
-pub fn set_wasm_active(active: bool) {
-   WASM_ACTIVE.store(active, Ordering::Release);
-}
-
 fn active() -> bool {
-   ACTIVE.load(Ordering::Acquire) || WASM_ACTIVE.load(Ordering::Acquire)
+   ACTIVE.load(Ordering::Acquire)
 }
 
-fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
-   if !WASM_ACTIVE.load(Ordering::Acquire) {
+fn item_for(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
+   if !active() {
       return None;
    }
-   let json = crate::rows::json(message)
-      .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+   let json = crate::rows::json(message).map_or_else(
+      || format!("{{\"id\":\"{message}\"}}"),
+      |json| json.to_string(),
+   );
    let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
       Gesture::Reply => "reply",
       Gesture::Edit => "edit",
@@ -263,8 +260,10 @@ unsafe fn row_press(
       if button == LEFT && count >= 1 && phoenix_runtime::wasm_single_taps() {
          let message = data as u64;
          if count == 1 {
-            let json = crate::rows::json(message)
-               .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
+            let json = crate::rows::json(message).map_or_else(
+               || format!("{{\"id\":\"{message}\"}}"),
+               |json| json.to_string(),
+            );
             phoenix_runtime::wasm_single_tap(&json);
          }
          unsafe { modal::stop_propagation(app) };
@@ -275,10 +274,7 @@ unsafe fn row_press(
       }
       let message = data as u64;
       let modifiers = Os::tap_modifiers();
-      let Some(item) = phoenix_runtime::engine()
-         .and_then(|engine| crate::js::ui::double_tap(&engine, message))
-         .or_else(|| wasm_item(message, modifiers))
-      else {
+      let Some(item) = item_for(message, modifiers) else {
          return;
       };
       if item == "reply" && crate::client_commands::reply(message) {

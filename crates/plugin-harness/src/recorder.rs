@@ -60,15 +60,10 @@ use phoenix_runtime::{
       Request,
       Response,
    },
-   permissions::Permissions,
    store::{
       Rows,
       StoreError,
    },
-};
-use rquickjs::{
-   Ctx,
-   Object,
 };
 
 use crate::{
@@ -114,27 +109,17 @@ impl State {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Host {
-   Android,
-   Ios,
    Linux,
    Macos,
    Windows,
 }
 
 impl Host {
-   pub const ALL: [Self; 5] = [
-      Self::Android,
-      Self::Ios,
-      Self::Linux,
-      Self::Macos,
-      Self::Windows,
-   ];
+   pub const ALL: [Self; 3] = [Self::Linux, Self::Macos, Self::Windows];
 
    #[must_use]
    pub const fn names(self) -> (&'static str, &'static str) {
       match self {
-         Self::Android => ("android", "aarch64"),
-         Self::Ios => ("ios", "aarch64"),
          Self::Linux => ("linux", "x86_64"),
          Self::Macos => ("macos", "aarch64"),
          Self::Windows => ("windows", "x86_64"),
@@ -453,34 +438,16 @@ impl Platform for Recorder {
       }
 
       let ok = self.with(|state| state.discord.command(request));
-      ok.map(|ok| format!(r#"{{"ok":{ok}}}"#))
-         .ok_or_else(|| {
-            DiscordError::CommandPending {
-               name: name.to_owned(),
-            }
-         })
+      ok.map(|ok| format!(r#"{{"ok":{ok}}}"#)).ok_or_else(|| {
+         DiscordError::CommandPending {
+            name: name.to_owned(),
+         }
+      })
    }
 
    fn front_account(&self) -> FrontAccount {
       FrontAccount::User(ACCOUNT)
    }
-
-   fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-      Ok(())
-   }
-
-   fn api<'js>(
-      &self,
-      _ctx: &Ctx<'js>,
-      _plugin: &str,
-      _permissions: &Permissions,
-      _api: &Object<'js>,
-      _messages: &Object<'js>,
-   ) -> rquickjs::Result<()> {
-      Ok(())
-   }
-
-   fn unload(&self, _ctx: &Ctx<'_>, _plugin: &str) {}
 
    fn staff(&self, _image: &'static Image<'static>) {}
 
@@ -859,7 +826,10 @@ impl Platform for Recorder {
    }
 
    fn emoji_action_added(&self, action: &WasmEmojiAction) -> Result<(), UiRefusal> {
-      if !self.asked("emoji_action_added", format!("emoji_action_added {action:?}")) {
+      if !self.asked(
+         "emoji_action_added",
+         format!("emoji_action_added {action:?}"),
+      ) {
          return Err(UiRefusal::NotOnThisPlatform);
       }
       self.keep(format!("emoji action {}", action.id));
@@ -867,7 +837,10 @@ impl Platform for Recorder {
    }
 
    fn sticker_action_added(&self, action: &WasmStickerAction) -> Result<(), UiRefusal> {
-      if !self.asked("sticker_action_added", format!("sticker_action_added {action:?}")) {
+      if !self.asked(
+         "sticker_action_added",
+         format!("sticker_action_added {action:?}"),
+      ) {
          return Err(UiRefusal::NotOnThisPlatform);
       }
       self.keep(format!("sticker action {}", action.id));

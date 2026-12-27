@@ -1,357 +1,325 @@
 use proc_macro2::TokenStream;
 use quote::quote;
+use serde_json::to_string;
 use syn::{
+   Attribute,
    Data,
    DeriveInput,
+   Error,
    Fields,
-   LitStr,
+   Ident,
+   Type,
+   ext::IdentExt as _,
 };
 
-#[derive(Default)]
-struct Options {
-   rename:       Option<LitStr>,
-   default:      bool,
+use crate::{
+   names::plain_variants,
+   options::Options,
+};
+
+struct Part<'a> {
+   name:         &'a Ident,
+   ty:           Option<&'a Type>,
+   key:          String,
+   optional:     bool,
    skip_if_none: bool,
 }
 
-impl Options {
-   fn parse(attrs: &[syn::Attribute]) -> syn::Result<Self> {
-      let mut options = Self::default();
-      for attr in attrs.iter().filter(|attr| attr.path().is_ident("json")) {
-         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("rename") {
-               options.rename = Some(meta.value()?.parse()?);
-            } else if meta.path.is_ident("default") {
-               options.default = true;
-            } else if meta.path.is_ident("skip_if_none") {
-               options.skip_if_none = true;
-            } else {
-               return Err(meta.error("expected `rename`, `default` or `skip_if_none`"));
-            }
-            Ok(())
-         })?;
-      }
-      Ok(options)
+impl<'a> Part<'a> {
+   fn read(name: &'a Ident, ty: Option<&'a Type>, attrs: &[Attribute]) -> syn::Result<Self> {
+      let options = Options::read(
+         "json",
+         &["rename", "default", "skip_if_none"],
+         attrs,
+         name.span(),
+      )?;
+      let key = options
+         .text("rename")?
+         .map_or_else(|| name.unraw().to_string(), syn::LitStr::value);
+      Ok(Self {
+         name,
+         ty,
+         key,
+         optional: options.has("default"),
+         skip_if_none: options.has("skip_if_none"),
+      })
    }
 
-   fn key(&self, ident: &syn::Ident) -> String {
-      self
-         .rename
-         .as_ref()
-         .map_or_else(|| ident.to_string(), LitStr::value)
+   fn quoted(&self) -> syn::Result<String> {
+      to_string(&self.key).map_err(|err| Error::new(self.name.span(), err))
    }
 }
 
-enum Shape<'input> {
-   Struct(Vec<(&'input syn::Field, Options)>),
-   Enum(Vec<(&'input syn::Variant, Options)>),
-}
-
-impl<'input> Shape<'input> {
-   fn of(input: &'input DeriveInput) -> syn::Result<Self> {
-      match &input.data {
-         Data::Struct(data) => {
-            let Fields::Named(fields) = &data.fields else {
-               return Err(syn::Error::new_spanned(
-                  &input.ident,
-                  "JSON derives take structs with named fields",
-               ));
-            };
-            fields
-               .named
-               .iter()
-               .map(|field| Ok((field, Options::parse(&field.attrs)?)))
-               .collect::<syn::Result<_>>()
-               .map(Self::Struct)
-         },
-         Data::Enum(data) => {
-            data
-               .variants
-               .iter()
-               .map(|variant| {
-                  if !variant.fields.is_empty() {
-                     return Err(syn::Error::new_spanned(
-                        variant,
-                        "JSON derives take enums of unit variants, written as strings",
-                     ));
-                  }
-                  Ok((variant, Options::parse(&variant.attrs)?))
-               })
-               .collect::<syn::Result<_>>()
-               .map(Self::Enum)
-         },
-         Data::Union(_) => Err(syn::Error::new_spanned(&input.ident, "JSON derives take no unions")),
-      }
+fn parts(input: &DeriveInput) -> syn::Result<Vec<Part<'_>>> {
+   if let Data::Struct(body) = &input.data {
+      let Fields::Named(fields) = &body.fields else {
+         return Err(Error::new_spanned(
+            &input.ident,
+            "JSON needs fields with names",
+         ));
+      };
+      let named = fields
+         .named
+         .iter()
+         .filter_map(|field| Some((field.ident.as_ref()?, field)));
+      return named
+         .map(|(name, field)| Part::read(name, Some(&field.ty), &field.attrs))
+         .collect();
    }
+   let variants = plain_variants(input, "JSON")?;
+   variants
+      .into_iter()
+      .map(|variant| Part::read(&variant.ident, None, &variant.attrs))
+      .collect()
 }
 
-pub fn derive_from_json(input: &DeriveInput) -> syn::Result<TokenStream> {
+fn implement(input: &DeriveInput, name: &TokenStream, body: &TokenStream) -> TokenStream {
    let ty = &input.ident;
-   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-   let body = match Shape::of(input)? {
-      Shape::Struct(fields) => {
-         let keys = fields
-            .iter()
-            .map(|(field, options)| options.key(field.ident.as_ref().expect("named field")))
-            .collect::<Vec<_>>();
-         let reads = fields.iter().map(|(field, options)| {
-            let ident = &field.ident;
-            let ty = &field.ty;
-            if options.default {
-               quote! {
-                  #ident: fields
-                     .next()
-                     .flatten()
-                     .and_then(<#ty as crate::FromJson>::from_json)
-                     .unwrap_or_default()
-               }
-            } else {
-               quote!(#ident: <#ty as crate::FromJson>::from_field(fields.next().flatten())?)
-            }
-         });
-         quote! {
-            let mut fields = value
-               .fields(&[#(#keys.to_owned()),*])
-               .into_iter();
-            Some(Self { #(#reads,)* })
+   let (generics, arguments, bounds) = input.generics.split_for_impl();
+   quote! {
+      impl #generics crate::#name for #ty #arguments #bounds {
+         #body
+      }
+   }
+}
+
+pub fn from_json(input: &DeriveInput) -> syn::Result<TokenStream> {
+   let parts = parts(input)?;
+   let keys = parts.iter().map(|part| &part.key);
+   let names = parts.iter().map(|part| part.name);
+   let body = if matches!(input.data, Data::Struct(_)) {
+      let values = parts.iter().map(|Part { name, ty, optional, .. }| {
+         let field = quote!(fields.next().flatten());
+         if *optional {
+            quote!(#name: #field.and_then(<#ty as crate::FromJson>::from_json).unwrap_or_default())
+         } else {
+            quote!(#name: <#ty as crate::FromJson>::from_field(#field)?)
          }
-      },
-      Shape::Enum(variants) => {
-         let names = variants
-            .iter()
-            .map(|(variant, options)| options.key(&variant.ident));
-         let idents = variants.iter().map(|(variant, _)| &variant.ident);
-         quote! {
-            match value.text()?.as_str() {
-               #(#names => Some(Self::#idents),)*
-               _ => None,
-            }
-         }
-      },
+      });
+      quote! {
+         let mut fields = value.fields(&[#(#keys.to_owned()),*]).into_iter();
+         Some(Self { #(#values),* })
+      }
+   } else {
+      quote! {
+         Some(match value.text()?.as_str() {
+            #(#keys => Self::#names,)*
+            _ => return None,
+         })
+      }
    };
-   Ok(quote! {
-      impl #impl_generics crate::FromJson for #ty #ty_generics #where_clause {
-         fn from_json(value: crate::velacord::plugin::json::Value) -> Option<Self> {
-            #body
-         }
+   Ok(implement(input, &quote!(FromJson), &quote! {
+      fn from_json(value: crate::velacord::plugin::json::Value) -> Option<Self> {
+         #body
       }
-   })
+   }))
 }
 
-pub fn derive_to_json(input: &DeriveInput) -> syn::Result<TokenStream> {
-   let ty = &input.ident;
-   let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-   let body = match Shape::of(input)? {
-      Shape::Struct(fields) => {
-         let writes = fields.iter().map(|(field, options)| {
-            let ident = &field.ident;
-            let key = format!("\"{}\":", options.key(ident.as_ref().expect("named field")));
+pub fn to_json(input: &DeriveInput) -> syn::Result<TokenStream> {
+   let parts = parts(input)?;
+   let keys = parts
+      .iter()
+      .map(Part::quoted)
+      .collect::<syn::Result<Vec<String>>>()?;
+   let names = parts.iter().map(|part| part.name);
+   let body = if matches!(input.data, Data::Struct(_)) {
+      let fields = parts.iter().zip(&keys).map(
+         |(
+            Part {
+               name, skip_if_none, ..
+            },
+            key,
+         )| {
+            let key = format!("{key}:");
             let write = quote! {
-               if !first {
+               if out.len() > start {
                   out.push(',');
                }
-               first = false;
                out.push_str(#key);
-               crate::ToJson::write_json(&self.#ident, out);
+               crate::ToJson::write_json(&self.#name, out);
             };
-            if options.skip_if_none {
-               quote! {
-                  if self.#ident.is_some() {
-                     #write
-                  }
-               }
+            if *skip_if_none {
+               quote!(if self.#name.is_some() { #write })
             } else {
                write
             }
-         });
-         quote! {
-            let mut first = true;
-            out.push('{');
-            #(#writes)*
-            let _ = first;
-            out.push('}');
-         }
-      },
-      Shape::Enum(variants) => {
-         let names = variants
-            .iter()
-            .map(|(variant, options)| format!("\"{}\"", options.key(&variant.ident)));
-         let idents = variants.iter().map(|(variant, _)| &variant.ident);
-         quote! {
-            out.push_str(match self {
-               #(Self::#idents => #names,)*
-            });
-         }
-      },
-   };
-   Ok(quote! {
-      impl #impl_generics crate::ToJson for #ty #ty_generics #where_clause {
-         fn write_json(&self, out: &mut String) {
-            #body
-         }
+         },
+      );
+      quote! {
+         out.push('{');
+         let start = out.len();
+         #(#fields)*
+         out.push('}');
       }
-   })
+   } else {
+      quote! {
+         out.push_str(match self {
+            #(Self::#names => #keys,)*
+         });
+      }
+   };
+   Ok(implement(input, &quote!(ToJson), &quote! {
+      fn write_json(&self, out: &mut String) {
+         #body
+      }
+   }))
 }
 
-#[expect(clippy::too_many_lines, reason = "one template of std impls every plugin gets")]
 pub fn traits() -> TokenStream {
-   let unsigned = [quote!(u8), quote!(u16), quote!(u32), quote!(u64), quote!(usize)];
-   let signed = [quote!(i8), quote!(i16), quote!(i32), quote!(i64), quote!(isize)];
+   let value = quote!(velacord::plugin::json::Value);
+   let map = quote!(::std::collections::BTreeMap<String, T>);
+   let (reading, writing) = (reading(&value, &map), writing(&value, &map));
+   quote! {
+      #reading
+      #writing
+   }
+}
+
+fn reading(value: &TokenStream, map: &TokenStream) -> TokenStream {
+   let simple = [
+      (quote!(#value), quote!(Some(value))),
+      (quote!(String), quote!(value.text())),
+      (quote!(bool), quote!(value.boolean())),
+      (quote!(f64), quote!(value.number())),
+   ];
+   let unsigned = [
+      quote!(u8),
+      quote!(u16),
+      quote!(u32),
+      quote!(u64),
+      quote!(usize),
+   ];
+   let signed = [
+      quote!(i8),
+      quote!(i16),
+      quote!(i32),
+      quote!(i64),
+      quote!(isize),
+   ];
+   let whole = unsigned
+      .map(|ty| (ty, quote!(value.unsigned()?.try_into().ok())))
+      .into_iter();
+   let whole = whole.chain(signed.map(|ty| (ty, quote!(value.integer()?.try_into().ok()))));
+   let (types, reads): (Vec<_>, Vec<_>) = simple.into_iter().chain(whole).unzip();
    quote! {
       trait FromJson: Sized {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self>;
+         fn from_json(value: #value) -> Option<Self>;
 
-         fn from_field(field: Option<velacord::plugin::json::Value>) -> Option<Self> {
-            Self::from_json(field?)
+         fn from_field(field: Option<#value>) -> Option<Self> {
+            field.and_then(Self::from_json)
          }
 
          fn parse(text: &str) -> Option<Self> {
-            Self::from_json(velacord::plugin::json::Value::parse(text)?)
-         }
-      }
-
-      impl FromJson for velacord::plugin::json::Value {
-         fn from_json(value: Self) -> Option<Self> {
-            Some(value)
-         }
-      }
-
-      impl FromJson for String {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-            value.text()
-         }
-      }
-
-      impl FromJson for bool {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-            value.boolean()
-         }
-      }
-
-      impl FromJson for f64 {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-            value.number()
+            #value::parse(text).and_then(Self::from_json)
          }
       }
 
       #(
-         impl FromJson for #unsigned {
-            fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-               value.unsigned()?.try_into().ok()
-            }
-         }
-
-         impl ToJson for #unsigned {
-            fn write_json(&self, out: &mut String) {
-               write_digits(u64::try_from(*self).unwrap_or(u64::MAX), out);
+         impl FromJson for #types {
+            fn from_json(value: #value) -> Option<Self> {
+               #reads
             }
          }
       )*
-
-      #(
-         impl FromJson for #signed {
-            fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-               value.integer()?.try_into().ok()
-            }
-         }
-
-         impl ToJson for #signed {
-            fn write_json(&self, out: &mut String) {
-               let wide = i64::try_from(*self).unwrap_or(i64::MAX);
-               if wide < 0 {
-                  out.push('-');
-               }
-               write_digits(wide.unsigned_abs(), out);
-            }
-         }
-      )*
-
-      fn write_digits(mut number: u64, out: &mut String) {
-         let mut digits = [0u8; 20];
-         let mut at = digits.len();
-         loop {
-            at -= 1;
-            digits[at] = b'0' + (number % 10) as u8;
-            number /= 10;
-            if number == 0 {
-               break;
-            }
-         }
-         for digit in &digits[at..] {
-            out.push(char::from(*digit));
-         }
-      }
 
       impl<T: FromJson> FromJson for Option<T> {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-            if value.kind() == velacord::plugin::json::Kind::Null {
-               return Some(None);
-            }
-            Some(T::from_json(value))
+         fn from_json(value: #value) -> Option<Self> {
+            Some(match value.kind() {
+               velacord::plugin::json::Kind::Null => None,
+               _ => T::from_json(value),
+            })
          }
 
-         fn from_field(field: Option<velacord::plugin::json::Value>) -> Option<Self> {
-            field.map_or(Some(None), Self::from_json)
+         fn from_field(field: Option<#value>) -> Option<Self> {
+            match field {
+               Some(value) => Self::from_json(value),
+               None => Some(None),
+            }
          }
       }
 
       impl<T: FromJson> FromJson for Vec<T> {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
+         fn from_json(value: #value) -> Option<Self> {
             Some(value.items().into_iter().filter_map(T::from_json).collect())
          }
       }
 
-      impl<T: FromJson> FromJson for ::std::collections::BTreeMap<String, T> {
-         fn from_json(value: velacord::plugin::json::Value) -> Option<Self> {
-            Some(
-               value
-                  .entries()
-                  .into_iter()
-                  .filter_map(|(key, value)| Some((key, T::from_json(value)?)))
-                  .collect(),
-            )
+      impl<T: FromJson> FromJson for #map {
+         fn from_json(value: #value) -> Option<Self> {
+            let entries = value.entries().into_iter();
+            Some(entries.filter_map(|(key, value)| T::from_json(value).map(|value| (key, value))).collect())
          }
       }
+   }
+}
 
+fn writing(value: &TokenStream, map: &TokenStream) -> TokenStream {
+   let unsigned = [
+      quote!(u8),
+      quote!(u16),
+      quote!(u32),
+      quote!(u64),
+      quote!(usize),
+   ];
+   let signed = [
+      quote!(i8),
+      quote!(i16),
+      quote!(i32),
+      quote!(i64),
+      quote!(isize),
+   ];
+   quote! {
       trait ToJson {
          fn write_json(&self, out: &mut String);
 
          fn to_json(&self) -> String {
-            let mut out = String::new();
-            self.write_json(&mut out);
-            out
+            let mut text = String::new();
+            self.write_json(&mut text);
+            text
          }
       }
 
-      impl ToJson for str {
-         fn write_json(&self, out: &mut String) {
-            out.push('"');
-            for char in self.chars() {
-               match char {
-                  '"' => out.push_str("\\\""),
-                  '\\' => out.push_str("\\\\"),
-                  '\n' => out.push_str("\\n"),
-                  '\r' => out.push_str("\\r"),
-                  '\t' => out.push_str("\\t"),
-                  '\u{0}'..='\u{1f}' => {
-                     const HEX: &[u8; 16] = b"0123456789abcdef";
-                     let code = char as usize;
-                     out.push_str("\\u00");
-                     out.push(char::from(HEX[code >> 4]));
-                     out.push(char::from(HEX[code & 0xf]));
-                  },
-                  _ => out.push(char),
-               }
+      fn write_whole(number: u64, out: &mut String) {
+         if number > 9 {
+            write_whole(number / 10, out);
+         }
+         out.push(char::from(b'0' + (number % 10) as u8));
+      }
+
+      fn write_row<T>(
+         ends: [char; 2],
+         items: impl Iterator<Item = T>,
+         out: &mut String,
+         write: impl Fn(T, &mut String),
+      ) {
+         out.push(ends[0]);
+         for (at, item) in items.enumerate() {
+            if at > 0 {
+               out.push(',');
             }
-            out.push('"');
+            write(item, out);
          }
+         out.push(ends[1]);
       }
 
-      impl ToJson for String {
-         fn write_json(&self, out: &mut String) {
-            self.as_str().write_json(out);
+      #(
+         impl ToJson for #unsigned {
+            fn write_json(&self, out: &mut String) {
+               write_whole(*self as u64, out);
+            }
          }
-      }
+      )*
+
+      #(
+         impl ToJson for #signed {
+            fn write_json(&self, out: &mut String) {
+               if *self < 0 {
+                  out.push('-');
+               }
+               write_whole(self.unsigned_abs() as u64, out);
+            }
+         }
+      )*
 
       impl ToJson for bool {
          fn write_json(&self, out: &mut String) {
@@ -361,15 +329,44 @@ pub fn traits() -> TokenStream {
 
       impl ToJson for f64 {
          fn write_json(&self, out: &mut String) {
-            if self.is_finite() {
-               out.push_str(&::std::string::ToString::to_string(self));
-            } else {
-               out.push_str("null");
-            }
+            let text = if self.is_finite() { self.to_string() } else { "null".to_owned() };
+            out.push_str(&text);
          }
       }
 
-      impl ToJson for velacord::plugin::json::Value {
+      impl ToJson for str {
+         fn write_json(&self, out: &mut String) {
+            out.push('"');
+            let mut rest = self;
+            while let Some(at) = rest.find(|letter: char| letter < ' ' || letter == '"' || letter == '\\') {
+               let special = rest.as_bytes()[at];
+               out.push_str(&rest[..at]);
+               out.push('\\');
+               match special {
+                  b'\n' => out.push('n'),
+                  b'\r' => out.push('r'),
+                  b'\t' => out.push('t'),
+                  b'"' | b'\\' => out.push(char::from(special)),
+                  _ => {
+                     let low = b"0123456789abcdef"[usize::from(special % 16)];
+                     out.push_str(if special < 16 { "u000" } else { "u001" });
+                     out.push(char::from(low));
+                  },
+               }
+               rest = &rest[at + 1..];
+            }
+            out.push_str(rest);
+            out.push('"');
+         }
+      }
+
+      impl ToJson for String {
+         fn write_json(&self, out: &mut String) {
+            str::write_json(self, out);
+         }
+      }
+
+      impl ToJson for #value {
          fn write_json(&self, out: &mut String) {
             out.push_str(&self.to_text());
          }
@@ -377,29 +374,22 @@ pub fn traits() -> TokenStream {
 
       impl<T: ToJson + ?Sized> ToJson for &T {
          fn write_json(&self, out: &mut String) {
-            (**self).write_json(out);
+            T::write_json(self, out);
          }
       }
 
       impl<T: ToJson> ToJson for Option<T> {
          fn write_json(&self, out: &mut String) {
             match self {
-               Some(value) => value.write_json(out),
                None => out.push_str("null"),
+               Some(value) => value.write_json(out),
             }
          }
       }
 
       impl<T: ToJson> ToJson for [T] {
          fn write_json(&self, out: &mut String) {
-            out.push('[');
-            for (index, item) in self.iter().enumerate() {
-               if index > 0 {
-                  out.push(',');
-               }
-               item.write_json(out);
-            }
-            out.push(']');
+            write_row(['[', ']'], self.iter(), out, T::write_json);
          }
       }
 
@@ -409,18 +399,13 @@ pub fn traits() -> TokenStream {
          }
       }
 
-      impl<T: ToJson> ToJson for ::std::collections::BTreeMap<String, T> {
+      impl<T: ToJson> ToJson for #map {
          fn write_json(&self, out: &mut String) {
-            out.push('{');
-            for (index, (key, value)) in self.iter().enumerate() {
-               if index > 0 {
-                  out.push(',');
-               }
+            write_row(['{', '}'], self.iter(), out, |(key, value), out| {
                key.write_json(out);
                out.push(':');
                value.write_json(out);
-            }
-            out.push('}');
+            });
          }
       }
    }

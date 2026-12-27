@@ -73,17 +73,19 @@ thread_local! {
 }
 
 fn iso_millis(text: &str) -> Option<u64> {
-   let year: i64 = text.get(0..4)?.parse().ok()?;
-   let month: i64 = text.get(5..7)?.parse().ok()?;
-   let day: i64 = text.get(8..10)?.parse().ok()?;
-   let hour: i64 = text.get(11..13)?.parse().ok()?;
-   let minute: i64 = text.get(14..16)?.parse().ok()?;
-   let second: i64 = text.get(17..19)?.parse().ok()?;
+   let (moment, rest) = text.split_at_checked(19)?;
+   let numbers = moment
+      .split(|sign: char| !sign.is_ascii_digit())
+      .map(|digits| digits.parse::<i64>().ok())
+      .collect::<Option<Vec<_>>>()?;
+   let [year, month, day, hour, minute, second] = numbers[..] else {
+      return None;
+   };
    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
       return None;
    }
-   let offset: i64 = match text.get(19..).map(|rest| rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit())) {
-      Some(zone) if zone.len() >= 6 && (zone.starts_with('+') || zone.starts_with('-')) => {
+   let offset: i64 = match rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()) {
+      zone if zone.len() >= 6 && (zone.starts_with('+') || zone.starts_with('-')) => {
          let sign = if zone.starts_with('-') { -1 } else { 1 };
          let hours: i64 = zone.get(1..3)?.parse().ok()?;
          let minutes: i64 = zone.get(4..6)?.parse().ok()?;
@@ -91,13 +93,8 @@ fn iso_millis(text: &str) -> Option<u64> {
       },
       _ => 0,
    };
-   let shift = (14 - month) / 12;
-   let years = year + 4800 - shift;
-   let months = month + 12 * shift - 3;
-   let julian =
-      day + (153 * months + 2) / 5 + 365 * years + years / 4 - years / 100 + years / 400 - 32045;
-   let days = julian - 2_440_588;
-   u64::try_from((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000).ok()
+   let days = clock::day_number(year, usize::try_from(month).ok()?, day);
+   u64::try_from((((days * 24 + hour) * 60 + minute) * 60 + second - offset) * 1000).ok()
 }
 
 fn number(value: &Value, key: &str) -> u64 {
@@ -314,7 +311,7 @@ struct InviteOverview;
 #[velacord_sdk::plugin(
    grants: [discord_read],
    description: "Adds an Invite overview row to the server menu that lists every invite with its uses, creator and expiry",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

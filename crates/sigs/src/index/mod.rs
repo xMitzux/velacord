@@ -11,7 +11,10 @@ use std::{
 
 use phoenix_hook::{
    arm64::Insn,
-   image::Image,
+   image::{
+      FunctionTable,
+      Image,
+   },
    sorted,
 };
 
@@ -94,7 +97,7 @@ impl<'img> Index<'img> {
       if self.isa != Isa::Aarch64 {
          return None;
       }
-      if self.image.function_starts.is_none() {
+      if !self.image.has_function_starts() {
          return self.outlined_elf(target, true);
       }
       let callee = self.function(target)?;
@@ -261,9 +264,7 @@ impl<'img> Index<'img> {
    fn unlisted_calls(&self) -> Vec<u64> {
       const PIECE: usize = 1 << 16;
       if self.isa != Isa::Aarch64
-         || self.image.eh_frame_hdr.is_none()
-         || self.image.function_starts.is_some()
-         || self.image.pdata.is_some()
+         || !matches!(self.image.table, FunctionTable::Unwind(_))
       {
          return Vec::new();
       }
@@ -1155,31 +1156,22 @@ mod share_tests {
       data.extend_from_slice(&5usize.to_le_bytes());
       let mut text = vec![0xC3u8; 0x100];
       text.extend_from_slice(b"hello");
-      Image {
-         path:            "test".to_owned(),
-         format:          Format::Elf,
-         build_id:        None,
-         segments:        vec![
-            Segment {
-               addr:       BASE,
-               bytes:      Cow::Owned(text),
-               executable: true,
-               writable:   false,
-            },
-            Segment {
-               addr:       0x4000,
-               bytes:      Cow::Owned(data),
-               executable: false,
-               writable:   false,
-            },
-         ],
-         eh_frame_hdr:    None,
-         arm_exidx:       None,
-         pdata:           None,
-         pointer_width:   size_of::<usize>(),
-         function_starts: None,
-         data_hits:       phoenix_hook::image::DataHits::default(),
-      }
+      let mut image = Image::new("test", Format::Elf);
+      image.segments = vec![
+         Segment {
+            addr:       BASE,
+            bytes:      Cow::Owned(text),
+            executable: true,
+            writable:   false,
+         },
+         Segment {
+            addr:       0x4000,
+            bytes:      Cow::Owned(data),
+            executable: false,
+            writable:   false,
+         },
+      ];
+      image
    }
 
    #[test]

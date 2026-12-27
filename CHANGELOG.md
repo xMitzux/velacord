@@ -2,6 +2,49 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 39
+
+This update is mostly work on the inside. Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, tell us in #bug-reports.
+
+### A big rewrite
+- **Plugins:** a good part of our plugins came with Sunbird, the project Velacord is built on. We have written 68 of them again from scratch. The other 18 from there had already become our own work bit by bit.
+- **The core:** we also rewrote how Velacord starts, how it runs, installs and updates plugins, the themes, the tray icon, the DevTools page and the Windows launcher.
+- Two big parts of the core still come from Sunbird: the one that finds the right places inside Discord, and the one that puts things into Discord's window. That is written in the README and in the NOTICE file, like before.
+
+### Own plugins written in JavaScript no longer run
+- Velacord only runs plugins as .wasm files now. Every plugin in our catalog already was one, so this only matters if you wrote or installed a .js plugin yourself. Our guide on velacord.dev showed how to write one; it covers Rust only now.
+- Your .js files stay in the plugins folder. Velacord just doesn't start them anymore.
+- The JavaScript console on the DevTools page and the "Edit code" button for such plugins are gone too.
+
+### Fixed along the way
+- **Fix Embeds** changes the links you send now. It was missing the permission it needs for that, so the links went out unchanged. Velacord asks you once to allow it.
+- **Spoiler Mode:** a long message with umlauts, accents or emojis could go out without the spoiler, although it was short enough for Discord.
+- **Message Logger with several accounts:** after you switched accounts, the logs of the first account also ended up in those of the second. Now every account has its own. Everything stays on your PC, like before.
+- **Message Logger:** "Removed" and a file name could be listed again each time the same message changed.
+- **Message Logger:** when you deleted your own messages, some of them disappeared from the chat instead of staying there in red. They stay now.
+- **Message Logger with a long saved history:** with "Keep history across restarts" on, saving could take so long that Velacord stopped the plugin. Saving is much faster now.
+- **Global Badges:** if the list of community badges couldn't be loaded at the start, they were missing until you restarted Discord. Now the plugin tries again by itself and waits a little longer each time. It also loads the list again every 6 hours while Discord is open.
+- **Clear URLs:** one Amazon link with "/ref=" in it was enough, and no link in the whole message was shortened. Now the others are, and the Amazon link loses everything behind the "?". The "/ref=" part itself stays.
+- **Link Destination:** if a link led to an address with a second address at its end, like `/login?next=https://...`, the plugin stopped with "the link can't be checked". It follows such links now.
+- **Slash commands with a list to pick from:** Velacord looked up your choice twice. If the value behind it was also the name of another choice, the plugin got that one. Now it looks once.
+- **When a plugin crashes for good,** Velacord now also ends its sounds and its recording and puts back the volume and the zoom of pictures it had changed.
+- **Installing a plugin:** if its file couldn't be saved, the plugin ran anyway and was gone after the next restart. Now you get the error, and it doesn't start.
+
+### Small changes
+- We also rewrote small parts of 127 more plugins, for example how they work out dates. Nothing should look different there.
+- **Game Activity Toggle** has a new icon: a small handheld console instead of the gamepad. It is still in the panel at the bottom left.
+- **Emoji Style:** the buttons after a change are now called "Restart now" and "Not now".
+- **Permissions Viewer:** the small card says "All permissions" and, for the owner of a server, "Server owner: can do everything here".
+- **Questify:** if there are new quests and finished ones at the same time, the headline is now "Quests: 3 new, 1 to claim".
+- **Fake Nitro:** people without the plugin see a picture of your emoji under the message, and its name as a link in the text. You can now leave the name out: right-click an emoji or a sticker in the picker and click "Show others only the picture". The name stays until you change it.
+- **Fake Nitro** no longer touches emoji names inside code.
+- **Anonymise File Names** also renames files in the first message of a forum post and files you send with a slash command. **Spoiler Mode** also covers the first message of a forum post.
+- **Relationship Notifier:** if a lot disappeared at once, you get five notifications and then one that sums up the rest.
+- **Clear URLs** also cleans links from Twitch, Steam, Etsy, IMDb and Netflix.
+- **Silent Message Toggle** and **Spoiler Mode** need one permission less.
+- **Themes** understand all 148 color names from CSS. Before, it was 51.
+- Pointing at the tray icon on Windows says "Velacord: click to open DevTools".
+
 ## Beta, Update 38
 
 ### Less memory while you use Discord

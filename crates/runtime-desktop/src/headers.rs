@@ -52,7 +52,11 @@ const IMAGE_SCALE: f32 = 0.75;
 const SVG_SCALE: f32 = 0.84;
 
 fn chat_size(size: f32, scale: f32) -> f32 {
-   if size >= ICON_SIZE { size * scale } else { size }
+   if size >= ICON_SIZE {
+      size * scale
+   } else {
+      size
+   }
 }
 const SITES: usize = header::MAX_HEADER_BUILDERS;
 
@@ -464,7 +468,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                }) else {
                   continue;
                };
-               let Some(author) = crate::js::ui::cached_author(message_id) else {
+               let Some(author) = crate::known_message::author(message_id) else {
                   continue;
                };
                let stored = AUTHORS
@@ -558,7 +562,9 @@ fn push_image(image: &ImageFns, node: *mut c_void, size: f32, uri: &str) -> *mut
 
 fn push_leaf(nodes: &Nodes, node: *mut c_void, size: f32, icon: &crate::gpui::Icon) -> *mut c_void {
    match (&nodes.image, icon.uri.as_deref()) {
-      (Some(image), Some(uri)) if !uri.is_empty() => push_image(image, node, chat_size(size, IMAGE_SCALE), uri),
+      (Some(image), Some(uri)) if !uri.is_empty() => {
+         push_image(image, node, chat_size(size, IMAGE_SCALE), uri)
+      },
       _ => push_svg(nodes, node, chat_size(size, SVG_SCALE), icon),
    }
 }
@@ -737,7 +743,10 @@ fn install_badges(image: &Image<'static>, found: Option<header::Badges>, sites: 
       return;
    };
    let _ = BADGES.set((orig, found));
-   log::info!("desktop headers: hooked the tag and role icon @ {:#x}", found.func);
+   log::info!(
+      "desktop headers: hooked the tag and role icon @ {:#x}",
+      found.func
+   );
 }
 
 unsafe extern "C" fn badges_detour(item: *const u8, flag: usize) -> *mut c_void {
@@ -918,13 +927,16 @@ fn append_after(
       if item.pieces.is_empty() {
          vec![item]
       } else {
-         item.pieces
+         item
+            .pieces
             .into_iter()
-            .map(|piece| RenderedAccessory {
-               text: piece.text,
-               color: piece.color,
-               icons: piece.icons,
-               ..RenderedAccessory::default()
+            .map(|piece| {
+               RenderedAccessory {
+                  text: piece.text,
+                  color: piece.color,
+                  icons: piece.icons,
+                  ..RenderedAccessory::default()
+               }
             })
             .collect()
       }
@@ -988,6 +1000,7 @@ pub mod arm64 {
       sret_caller,
    };
 
+   #[cfg(target_os = "macos")] use super::text_fns;
    use super::{
       ChildNodeFn,
       ICON_SIZE,
@@ -1003,8 +1016,6 @@ pub mod arm64 {
       icons_for_message,
       name_tint,
    };
-   #[cfg(target_os = "macos")]
-   use super::text_fns;
 
    type NameProducerFn = unsafe extern "C" fn(
       usize,

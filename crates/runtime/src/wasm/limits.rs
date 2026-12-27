@@ -36,9 +36,7 @@ impl Limits {
    }
 
    pub(crate) fn grow(&mut self, current: usize, desired: usize) -> Growth {
-      let wanted = self
-         .in_use
-         .saturating_add(desired.saturating_sub(current));
+      let wanted = self.in_use.saturating_add(desired.saturating_sub(current));
       if wanted > self.cap {
          let first = !self.refused;
          self.refused = true;
@@ -109,7 +107,10 @@ mod tests {
    fn growth_below_the_cap_is_allowed_and_counted() {
       let mut limits = Limits::new(64 << 20);
       assert!(matches!(limits.grow(0, 1 << 20), Growth::Allowed { .. }));
-      assert!(matches!(limits.grow(1 << 20, 3 << 20), Growth::Allowed { .. }));
+      assert!(matches!(
+         limits.grow(1 << 20, 3 << 20),
+         Growth::Allowed { .. }
+      ));
       assert_eq!(limits.peak(), 3 << 20);
    }
 
@@ -126,7 +127,10 @@ mod tests {
          first:  false,
       });
       assert_eq!(limits.peak(), 6 << 20);
-      assert!(matches!(limits.grow(6 << 20, 8 << 20), Growth::Allowed { .. }));
+      assert!(matches!(
+         limits.grow(6 << 20, 8 << 20),
+         Growth::Allowed { .. }
+      ));
    }
 
    #[test]
@@ -145,10 +149,14 @@ mod tests {
       assert_eq!(limits.grow(1 << 20, 2 << 20), Growth::Allowed {
          report: Some(2 << 20),
       });
-      assert_eq!(limits.grow(2 << 20, 3 << 20), Growth::Allowed { report: None });
+      assert_eq!(limits.grow(2 << 20, 3 << 20), Growth::Allowed {
+         report: None,
+      });
       assert_eq!(limits.grow(3 << 20, 17 << 20), Growth::Allowed {
          report: Some(17 << 20),
       });
-      assert_eq!(limits.grow(17 << 20, 20 << 20), Growth::Allowed { report: None });
+      assert_eq!(limits.grow(17 << 20, 20 << 20), Growth::Allowed {
+         report: None,
+      });
    }
 }

@@ -1,435 +1,342 @@
 use std::{
-   ffi::{
-      OsStr,
-      OsString,
-      c_void,
-   },
+   ffi::OsStr,
    fs,
-   os::windows::ffi::{
-      OsStrExt as _,
-      OsStringExt as _,
-   },
    path::{
       Path,
       PathBuf,
    },
-   ptr,
-   slice,
 };
 
-#[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+use windows_sys::Win32::UI::Shell::{
+   FOLDERID_Desktop,
+   FOLDERID_Programs,
+   FOLDERID_UserPinned,
+};
 
-impl Guid {
-   #[expect(
-      clippy::cast_possible_truncation,
-      reason = "splits the u128 into its fields"
-   )]
-   const fn new(value: u128) -> Self {
-      Self(
-         (value >> 96) as u32,
-         (value >> 80) as u16,
-         (value >> 64) as u16,
-         (value as u64).to_be_bytes(),
-      )
-   }
+use crate::{
+   com::{
+      self,
+      Shortcut,
+   },
+   discord,
+   process::same_path,
+   trouble::Result,
+};
+
+const NAME: &str = "Velacord";
+
+pub struct Places {
+   programs: PathBuf,
+   desktop:  PathBuf,
+   taskbar:  PathBuf,
 }
 
-const FOLDER_PROGRAMS: Guid = Guid::new(0xA77F_5D77_2E2B_44C3_A6A2_ABA6_0105_4A51);
-const FOLDER_DESKTOP: Guid = Guid::new(0xB4BF_CC3A_DB2C_424C_B029_7FE9_9A87_C641);
-const FOLDER_USER_PINNED: Guid = Guid::new(0x9E39_95AB_1F9C_4F13_B827_48B2_4B6C_7174);
-const SHELL_LINK: Guid = Guid::new(0x0002_1401_0000_0000_C000_0000_0000_0046);
-const ISHELL_LINK_W: Guid = Guid::new(0x0002_14F9_0000_0000_C000_0000_0000_0046);
-const IPERSIST_FILE: Guid = Guid::new(0x0000_010B_0000_0000_C000_0000_0000_0046);
-
-const APARTMENT_THREADED: u32 = 2;
-const INPROC_SERVER: u32 = 1;
-const MAX_PATH: u16 = 260;
-
-type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
-
-#[repr(C)]
-struct ShellLink {
-   query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
-   _add_ref:        usize,
-   release:         unsafe extern "system" fn(*mut c_void) -> u32,
-   get_path:
-      unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
-   _ids:            [usize; 3],
-   set_description: SetText,
-   _working_dir:    [usize; 3],
-   set_arguments:   SetText,
-   _hotkey_show:    [usize; 4],
-   get_icon:        unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut i32) -> i32,
-   set_icon:        unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
-   _relative:       [usize; 2],
-   set_path:        SetText,
-}
-
-#[repr(C)]
-struct PersistFile {
-   _unknown: [usize; 5],
-   load:     unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
-   save:     unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
-}
-
-#[link(name = "ole32")]
-unsafe extern "system" {
-   fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
-   fn CoCreateInstance(
-      class: *const Guid,
-      outer: *mut c_void,
-      context: u32,
-      interface: *const Guid,
-      out: *mut *mut c_void,
-   ) -> i32;
-   fn CoTaskMemFree(ptr: *mut c_void);
-}
-
-#[link(name = "shell32")]
-unsafe extern "system" {
-   fn SHGetKnownFolderPath(
-      folder: *const Guid,
-      flags: u32,
-      token: *mut c_void,
-      path: *mut *mut u16,
-   ) -> i32;
-}
-
-struct Com(*mut c_void);
-
-impl Com {
-   fn vtable<T>(&self) -> &T {
-      unsafe { &**self.0.cast::<*const T>() }
-   }
-}
-
-impl Drop for Com {
-   fn drop(&mut self) {
-      unsafe { (self.vtable::<ShellLink>().release)(self.0) };
-   }
-}
-
-fn check(result: i32, call: &str) -> misstep::Result<()> {
-   if result < 0 {
-      misstep::bail!("{call} failed ({result:#x})");
-   }
-   Ok(())
-}
-
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
-   text.as_ref().encode_wide().chain([0]).collect()
-}
-
-fn known_folder(id: &Guid) -> misstep::Result<PathBuf> {
-   let mut raw = ptr::null_mut::<u16>();
-   check(
-      unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &raw mut raw) },
-      "SHGetKnownFolderPath",
-   )?;
-   let path = unsafe {
-      let mut len = 0;
-      while *raw.add(len) != 0 {
-         len += 1;
-      }
-      OsString::from_wide(slice::from_raw_parts(raw, len))
-   };
-   unsafe { CoTaskMemFree(raw.cast()) };
-   Ok(path.into())
-}
-
-fn new_link() -> misstep::Result<(Com, Com)> {
-   let mut raw = ptr::null_mut();
-   check(
-      unsafe {
-         CoCreateInstance(
-            &SHELL_LINK,
-            ptr::null_mut(),
-            INPROC_SERVER,
-            &ISHELL_LINK_W,
-            &raw mut raw,
-         )
-      },
-      "CoCreateInstance",
-   )?;
-   let link = Com(raw);
-   let mut raw = ptr::null_mut();
-   check(
-      unsafe {
-         (link.vtable::<ShellLink>().query_interface)(link.0, &IPERSIST_FILE, &raw mut raw)
-      },
-      "QueryInterface",
-   )?;
-   Ok((link, Com(raw)))
-}
-
-fn create(
-   shortcut: &Path,
-   target: &Path,
-   args: &str,
-   description: &str,
-   icon: &Path,
-) -> misstep::Result<()> {
-   let (link, file) = new_link()?;
-   let shell = link.vtable::<ShellLink>();
-   let (target, args, description, icon) =
-      (wide(target), wide(args), wide(description), wide(icon));
-   unsafe {
-      check((shell.set_path)(link.0, target.as_ptr()), "SetPath")?;
-      check((shell.set_arguments)(link.0, args.as_ptr()), "SetArguments")?;
-      check(
-         (shell.set_description)(link.0, description.as_ptr()),
-         "SetDescription",
-      )?;
-      check(
-         (shell.set_icon)(link.0, icon.as_ptr(), 0),
-         "SetIconLocation",
-      )?;
-   }
-   let shortcut = wide(shortcut);
-   check(
-      unsafe { (file.vtable::<PersistFile>().save)(file.0, shortcut.as_ptr(), 1) },
-      "Save",
-   )
-}
-
-pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
-   let programs = known_folder(&FOLDER_PROGRAMS)?;
-   let desktop = known_folder(&FOLDER_DESKTOP)?;
-   let links = [
-      (programs.join("Velacord.lnk"), "", "Discord with Velacord"),
-      (desktop.join("Velacord.lnk"), "", "Discord with Velacord"),
-      (
-         programs.join("Velacord (access gate only).lnk"),
-         "--no-runtime",
-         "Discord past the access gate, without plugins",
-      ),
-   ];
-   if remove {
-      let client = crate::discord::opener(app).unwrap_or_else(|| app.join("Discord.exe"));
-      init_com()?;
-      for (lnk, ..) in &links {
-         if Shortcut::load(lnk).is_ok_and(|link| same_path(&link.target, launcher)) {
-            fs::remove_file(lnk)?;
-         }
-      }
-      for lnk in discord_links()? {
-         let _ = retarget(&lnk, |path| same_path(path, launcher), &client);
-      }
-      return Ok(());
-   }
-   init_com()?;
-   for (lnk, args, description) in &links {
-      if !lnk.exists() {
-         create(lnk, launcher, args, description, launcher)?;
-      }
-   }
-   Ok(())
-}
-
-pub fn route(app: &Path, launcher: &Path) -> misstep::Result<()> {
-   init_com()?;
-   for lnk in discord_links()? {
-      let _ = retarget(&lnk, |path| crate::discord::is_client(app, path), launcher);
-   }
-   let client = crate::discord::client(app);
-   for lnk in links()? {
-      let repaired = if is_ours(&lnk) {
-         give_own_icon(&lnk, launcher)
-      } else if let Some(client) = &client {
-         repair_icon(&lnk, launcher, client)
-      } else {
-         Ok(())
-      };
-      if let Err(err) = repaired {
-         eprintln!("{}: {err}", lnk.display());
-      }
-   }
-   Ok(())
-}
-
-fn init_com() -> misstep::Result<()> {
-   check(
-      unsafe { CoInitializeEx(ptr::null_mut(), APARTMENT_THREADED) },
-      "CoInitializeEx",
-   )
-}
-
-fn links() -> misstep::Result<Vec<PathBuf>> {
-   let folders = [
-      known_folder(&FOLDER_PROGRAMS)?,
-      known_folder(&FOLDER_DESKTOP)?,
-      known_folder(&FOLDER_USER_PINNED)?.join("TaskBar"),
-   ];
-   Ok(folders
-      .iter()
-      .filter_map(|folder| fs::read_dir(folder).ok())
-      .flatten()
-      .filter_map(Result::ok)
-      .map(|entry| entry.path())
-      .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")))
-      .collect())
-}
-
-fn discord_links() -> misstep::Result<Vec<PathBuf>> {
-   Ok(links()?
-      .into_iter()
-      .filter(|path| !is_ours(path))
-      .collect())
-}
-
-fn is_ours(shortcut: &Path) -> bool {
-   shortcut
-      .file_name()
-      .and_then(OsStr::to_str)
-      .is_some_and(|name| name.starts_with("Velacord"))
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-   left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
-}
-
-struct Shortcut {
-   link:   Com,
-   file:   Com,
-   target: PathBuf,
-   icon:   PathBuf,
-}
-
-impl Shortcut {
-   fn load(path: &Path) -> misstep::Result<Self> {
-      let (link, file) = new_link()?;
-      let shell = link.vtable::<ShellLink>();
-      let path = wide(path);
-      check(
-         unsafe { (file.vtable::<PersistFile>().load)(file.0, path.as_ptr(), 0) },
-         "Load",
-      )?;
-      let mut target = [0u16; MAX_PATH as usize];
-      check(
-         unsafe {
-            (shell.get_path)(
-               link.0,
-               target.as_mut_ptr(),
-               i32::from(MAX_PATH),
-               ptr::null_mut(),
-               0,
-            )
-         },
-         "GetPath",
-      )?;
-      let mut icon = [0u16; MAX_PATH as usize];
-      let mut index = 0;
-      check(
-         unsafe {
-            (shell.get_icon)(
-               link.0,
-               icon.as_mut_ptr(),
-               i32::from(MAX_PATH),
-               &raw mut index,
-            )
-         },
-         "GetIconLocation",
-      )?;
+impl Places {
+   pub fn of_this_user() -> Result<Self> {
+      com::start()?;
       Ok(Self {
-         target: OsString::from_wide(until_nul(&target)).into(),
-         icon: OsString::from_wide(until_nul(&icon)).into(),
-         link,
-         file,
+         programs: com::folder(&FOLDERID_Programs)?,
+         desktop:  com::folder(&FOLDERID_Desktop)?,
+         taskbar:  com::folder(&FOLDERID_UserPinned)?.join("TaskBar"),
       })
    }
 
-   fn set_target(&self, target: &Path) -> misstep::Result<()> {
-      let target = wide(target);
-      check(
-         unsafe { (self.link.vtable::<ShellLink>().set_path)(self.link.0, target.as_ptr()) },
-         "SetPath",
-      )
+   fn own(&self) -> [(PathBuf, &'static str, &'static str); 3] {
+      let whole = "Discord with Velacord";
+      let bare = "Discord past the access gate, without plugins";
+      [
+         (self.programs.join("Velacord.lnk"), "", whole),
+         (self.desktop.join("Velacord.lnk"), "", whole),
+         (
+            self.programs.join("Velacord (access gate only).lnk"),
+            "--no-runtime",
+            bare,
+         ),
+      ]
    }
 
-   fn set_icon(&self, icon: &Path) -> misstep::Result<()> {
-      let icon = wide(icon);
-      check(
-         unsafe { (self.link.vtable::<ShellLink>().set_icon)(self.link.0, icon.as_ptr(), 0) },
-         "SetIconLocation",
-      )
+   fn all(&self) -> Vec<PathBuf> {
+      [&self.programs, &self.desktop, &self.taskbar]
+         .into_iter()
+         .filter_map(|folder| fs::read_dir(folder).ok())
+         .flatten()
+         .filter_map(|entry| Some(entry.ok()?.path()))
+         .filter(|path| {
+            path
+               .extension()
+               .is_some_and(|kind| kind.eq_ignore_ascii_case("lnk"))
+         })
+         .collect()
    }
 
-   fn save(&self) -> misstep::Result<()> {
-      check(
-         unsafe { (self.file.vtable::<PersistFile>().save)(self.file.0, ptr::null(), 1) },
-         "Save",
-      )
+   pub fn add(&self, launcher: &Path) -> Result<()> {
+      self
+         .own()
+         .into_iter()
+         .filter(|(place, ..)| !place.exists())
+         .map(|(place, arguments, description)| {
+            let shortcut = Shortcut::new()?;
+            shortcut.set_target(launcher)?;
+            shortcut.set_arguments(arguments)?;
+            shortcut.set_description(description)?;
+            shortcut.set_icon(launcher)?;
+            shortcut.save(Some(&place))
+         })
+         .fold(Ok(()), Result::and)
+   }
+
+   pub fn route(&self, app: &Path, launcher: &Path) -> Result<()> {
+      let client = discord::client(app);
+      self
+         .all()
+         .iter()
+         .map(|place| {
+            if is_own(place) {
+               refresh(place, launcher)
+            } else {
+               lead_here(place, app, client.as_deref(), launcher)
+            }
+         })
+         .fold(Ok(()), Result::and)
+   }
+
+   pub fn hand_back(&self, app: &Path, launcher: &Path) -> Result<()> {
+      let client = discord::opener(app).unwrap_or_else(|| app.join("Discord.exe"));
+      let own = self.own();
+      self
+         .all()
+         .iter()
+         .filter_map(|place| Some((place, Shortcut::open(place).ok()?)))
+         .filter(|(_, shortcut)| {
+            shortcut
+               .target()
+               .is_ok_and(|target| same_path(&target, launcher))
+         })
+         .map(|(place, shortcut)| {
+            if own.iter().any(|(own, ..)| same_path(own, place)) {
+               drop(shortcut);
+               return Ok(fs::remove_file(place)?);
+            }
+            if is_own(place) {
+               return Ok(());
+            }
+            let icon = shortcut.icon()?;
+            shortcut.set_target(&client)?;
+            if icon.as_os_str().is_empty() || same_path(&icon, launcher) {
+               shortcut.set_icon(&client)?;
+            }
+            shortcut.save(None)
+         })
+         .fold(Ok(()), Result::and)
    }
 }
 
-fn retarget(
-   shortcut: &Path,
-   matches: impl Fn(&Path) -> bool,
-   target: &Path,
-) -> misstep::Result<()> {
-   let shortcut = Shortcut::load(shortcut)?;
-   if !matches(&shortcut.target) {
+fn is_own(place: &Path) -> bool {
+   place
+      .file_name()
+      .and_then(OsStr::to_str)
+      .is_some_and(|name| name.starts_with(NAME))
+}
+
+fn is_gone(icon: &Path) -> bool {
+   !icon.exists() && !icon.to_string_lossy().contains('%')
+}
+
+fn refresh(place: &Path, launcher: &Path) -> Result<()> {
+   let Ok(shortcut) = Shortcut::open(place) else {
       return Ok(());
-   }
-   shortcut.set_target(target)?;
-   if shortcut.icon.as_os_str().is_empty() {
-      shortcut.set_icon(&shortcut.target)?;
-   }
-   shortcut.save()
-}
-
-fn repair_icon(shortcut: &Path, launcher: &Path, icon: &Path) -> misstep::Result<()> {
-   let shortcut = Shortcut::load(shortcut)?;
-   if !same_path(&shortcut.target, launcher)
-      || shortcut.icon.as_os_str().is_empty()
-      || shortcut.icon.exists()
-   {
-      return Ok(());
-   }
-   shortcut.set_icon(icon)?;
-   shortcut.save()
-}
-
-fn give_own_icon(shortcut: &Path, launcher: &Path) -> misstep::Result<()> {
-   let shortcut = Shortcut::load(shortcut)?;
-   let from_discord = shortcut
-      .icon
+   };
+   let icon = shortcut.icon()?;
+   let from_discord = icon
       .parent()
-      .is_some_and(|folder| crate::discord::is_client(folder, &shortcut.icon));
-   if !same_path(&shortcut.target, launcher) || !(from_discord || !shortcut.icon.exists()) {
-      return Ok(());
+      .is_some_and(|folder| discord::is_client(folder, &icon));
+   if same_path(&shortcut.target()?, launcher) && (from_discord || is_gone(&icon)) {
+      shortcut.set_icon(launcher)?;
+      shortcut.save(None)?;
    }
-   shortcut.set_icon(launcher)?;
-   shortcut.save()
+   Ok(())
 }
 
-fn until_nul(units: &[u16]) -> &[u16] {
-   &units[..units.iter().position(|&unit| unit == 0).unwrap_or(units.len())]
+fn lead_here(place: &Path, app: &Path, client: Option<&Path>, launcher: &Path) -> Result<()> {
+   let Ok(shortcut) = Shortcut::open(place) else {
+      return Ok(());
+   };
+   let (target, icon) = (shortcut.target()?, shortcut.icon()?);
+   let starts_discord = discord::is_client(app, &target);
+   if !starts_discord && !same_path(&target, launcher) {
+      return Ok(());
+   }
+   let plain = icon.as_os_str().is_empty();
+   let new_icon = if plain && starts_discord && target.is_file() {
+      Some(target.as_path())
+   } else if plain && starts_discord || !plain && is_gone(&icon) {
+      client
+   } else {
+      None
+   };
+   if starts_discord {
+      shortcut.set_target(launcher)?;
+   }
+   if let Some(icon) = new_icon {
+      shortcut.set_icon(icon)?;
+   }
+   if starts_discord || new_icon.is_some() {
+      shortcut.save(None)?;
+   }
+   Ok(())
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::scratch::Folder;
+
+   struct User {
+      places:   Places,
+      launcher: PathBuf,
+      app:      PathBuf,
+      folder:   Folder,
+   }
+
+   impl User {
+      fn new() -> Self {
+         let _ = com::start();
+         let folder = Folder::new();
+         for name in ["programs", "desktop", "taskbar"] {
+            fs::create_dir_all(folder.at(name)).unwrap();
+         }
+         folder.put(r"app\Discord.exe", "");
+         Self {
+            places: Places {
+               programs: folder.at("programs"),
+               desktop:  folder.at("desktop"),
+               taskbar:  folder.at("taskbar"),
+            },
+            launcher: folder.put(r"home\velacord.exe", ""),
+            app: folder.at("app"),
+            folder,
+         }
+      }
+
+      fn link(&self, place: &str, target: &Path, icon: &str) -> PathBuf {
+         let place = self.folder.at(place);
+         let shortcut = Shortcut::new().unwrap();
+         shortcut.set_target(target).unwrap();
+         if !icon.is_empty() {
+            shortcut.set_icon(Path::new(icon)).unwrap();
+         }
+         shortcut.save(Some(&place)).unwrap();
+         place
+      }
+
+      fn route(&self) {
+         self.places.route(&self.app, &self.launcher).unwrap();
+      }
+
+      fn hand_back(&self) {
+         self.places.hand_back(&self.app, &self.launcher).unwrap();
+      }
+   }
+
+   fn seen(place: &Path) -> (PathBuf, PathBuf) {
+      let shortcut = Shortcut::open(place).unwrap();
+      (shortcut.target().unwrap(), shortcut.icon().unwrap())
+   }
 
    #[test]
-   fn a_velacord_shortcut_gets_the_velacord_icon_and_keeps_a_chosen_one() {
-      init_com().unwrap();
-      let folder = std::env::temp_dir().join(format!("velacord-shortcut-{}", std::process::id()));
-      fs::create_dir_all(&folder).unwrap();
-      let launcher = folder.join("velacord.exe");
-      let chosen = folder.join("my.ico");
-      for file in [&launcher, &chosen] {
-         fs::write(file, b"").unwrap();
+   fn adds_three_shortcuts_and_takes_only_them_away() {
+      let user = User::new();
+      user.places.add(&user.launcher).unwrap();
+      assert_eq!(user.folder.names("programs"), [
+         "Velacord (access gate only).lnk",
+         "Velacord.lnk"
+      ]);
+      assert_eq!(user.folder.names("desktop"), ["Velacord.lnk"]);
+      let place = user.folder.at(r"desktop\Velacord.lnk");
+      assert_eq!(seen(&place), (user.launcher.clone(), user.launcher.clone()));
+
+      let other = user.folder.put(r"other\velacord.exe", "");
+      user.link(r"desktop\Velacord.lnk", &other, "");
+      user.places.add(&user.launcher).unwrap();
+      assert_eq!(seen(&place).0, other);
+      user.folder.put(r"desktop\broken.lnk", "no shortcut");
+      user.folder.put(r"desktop\note.txt", "");
+      user.link(r"taskbar\Velacord.lnk", &user.launcher, "");
+      user.hand_back();
+      assert!(user.folder.names("programs").is_empty());
+      assert_eq!(user.folder.names("desktop"), [
+         "Velacord.lnk",
+         "broken.lnk",
+         "note.txt"
+      ]);
+      assert_eq!(user.folder.names("taskbar"), ["Velacord.lnk"]);
+   }
+
+   #[test]
+   fn discord_shortcuts_lead_here_and_back() {
+      let user = User::new();
+      let client = user.app.join("Discord.exe");
+      let own_icon = user.folder.put("mine.ico", "");
+      let plain = user.link(r"desktop\Discord.lnk", &client, "");
+      let styled = user.link(r"taskbar\Chat.LNK", &client, own_icon.to_str().unwrap());
+      let windows_icon = user.link(
+         r"programs\A.lnk",
+         &client,
+         r"%SystemRoot%\System32\SHELL32.dll",
+      );
+      let stale = user.link(r"programs\B.lnk", &client, r"C:\missing\old.exe");
+      let stranger = user.link(r"desktop\Notes.lnk", &own_icon, "");
+      user.route();
+      for (place, icon) in [
+         (&plain, client.as_path()),
+         (&styled, &own_icon),
+         (
+            &windows_icon,
+            Path::new(r"%SystemRoot%\System32\SHELL32.dll"),
+         ),
+         (&stale, &client),
+      ] {
+         let (target, found) = seen(place);
+         assert_eq!(target, user.launcher, "{}", place.display());
+         assert!(
+            same_path(&found, icon),
+            "{} {}",
+            place.display(),
+            found.display()
+         );
       }
-      let gone = folder.join("phoenix-2.0.1").join("Discord.exe");
-      for (icon, expected) in [(&gone, &launcher), (&chosen, &chosen), (&launcher, &launcher)] {
-         let lnk = folder.join("Velacord.lnk");
-         create(&lnk, &launcher, "", "Discord with Velacord", icon).unwrap();
-         give_own_icon(&lnk, &launcher).unwrap();
-         let found = Shortcut::load(&lnk).unwrap();
-         assert!(same_path(&found.icon, expected), "{}", found.icon.display());
+      assert_eq!(seen(&stranger).0, own_icon);
+
+      let kept = user.link(r"desktop\Mine.lnk", &user.launcher, "");
+      user.route();
+      assert_eq!(seen(&kept), (user.launcher.clone(), PathBuf::new()));
+      user.hand_back();
+      for place in [&plain, &styled, &windows_icon, &stale, &kept] {
+         assert_eq!(seen(place).0, client, "{}", place.display());
       }
-      fs::remove_dir_all(&folder).unwrap();
+      assert_eq!(seen(&kept).1, client);
+      assert_eq!(seen(&styled).1, own_icon);
+   }
+
+   #[test]
+   fn an_own_shortcut_shows_the_own_icon_unless_another_was_picked() {
+      let user = User::new();
+      let picked = user.folder.put("mine.ico", "");
+      let discord = user.app.join("Discord.exe");
+      let gone = r"C:\missing\phoenix-2.0.1\Discord.exe";
+      for (icon, wanted) in [
+         (discord.to_str().unwrap(), &user.launcher),
+         (gone, &user.launcher),
+         ("", &user.launcher),
+         (picked.to_str().unwrap(), &picked),
+      ] {
+         let place = user.link(r"desktop\Velacord.lnk", &user.launcher, icon);
+         user.route();
+         assert!(same_path(&seen(&place).1, wanted), "{icon}");
+      }
+      let other = user.folder.put(r"other\velacord.exe", "");
+      let place = user.link(r"desktop\Velacord.lnk", &other, gone);
+      user.route();
+      assert_eq!(seen(&place), (other, gone.into()));
    }
 }

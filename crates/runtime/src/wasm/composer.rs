@@ -22,11 +22,9 @@ use crate::{
             Keystroke,
          },
       },
-      imports::{
-         next_id,
-         place_here,
-      },
       lock,
+      next_id,
+      places,
       session::Session,
    },
 };
@@ -162,22 +160,12 @@ pub enum Paste {
 }
 
 #[must_use]
-pub fn keys_hooked() -> bool {
-   !lock(&KEYS).is_empty()
-}
-
-#[must_use]
-pub fn pastes_hooked() -> bool {
-   !lock(&PASTES).is_empty()
-}
-
-#[must_use]
 pub fn key(pressed: &Key) -> bool {
    let hooks = lock(&KEYS).clone();
    if hooks.is_empty() {
       return true;
    }
-   let place = place_here();
+   let place = places::here();
    for hook in hooks {
       let Some(session) = hook.session.upgrade() else {
          continue;
@@ -213,7 +201,7 @@ pub fn paste(text: &str) -> Paste {
    if hooks.is_empty() || text.len() > MOST_PASTE_BYTES {
       return Paste::Keep;
    }
-   let place = place_here();
+   let place = places::here();
    let mut current = text.to_owned();
    let mut changed = false;
    for hook in hooks {

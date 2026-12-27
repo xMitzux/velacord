@@ -515,7 +515,7 @@ struct MentionStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts who mentions you and where, with a stats page, a /mentionstats command and a line on their profile",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    warning: "Saves who mentioned you, how often and where on this PC. The text is not saved",
    enabled: false,

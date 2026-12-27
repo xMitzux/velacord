@@ -1967,7 +1967,7 @@ struct Shield;
    grants: [gateway, discord_read, http, messages],
    description: "Looks for warning signs in DMs and servers: disguised programs, macros and hidden programs in documents and ZIPs, IP loggers, scam sites, lookalike links, scam messages and fake invites. It does not scan for known viruses, so keep your own antivirus. Nothing is run or uploaded.",
    warning: "Downloads files from your chats by itself to check them, even in chats you haven't opened. They come from Discord. Also looks up invites at Discord and gets a list of scam sites from phish.sinking.yachts every 12 hours. Your messages, links and files are not sent there",
-   version: "1.1.8",
+   version: "1.1.9",
    author: "Velacord",
 )]
 impl Plugin for Shield {

@@ -396,7 +396,7 @@ struct FollowUser;
    tags: Hook,
    description: "Right-click someone to follow them: when they enter a voice channel you can join, you join it too",
    warning: "While you follow someone, it joins voice channels for you, with your microphone on if you aren't muted. It only takes you out of a call if you were in it with that person or alone. It ends when you press Stop following, switch accounts or close Discord. Saves nothing",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]
@@ -459,17 +459,15 @@ impl Plugin for FollowUser {
             if let Some(updated) = json.get("updated_voice_states") {
                collect(&updated, guild, &mut found);
             }
-            let removed = json
-               .get("removed_voice_states")
-               .map(|list| list.items())
-               .unwrap_or_default();
-            found.extend(removed.iter().filter_map(|user| user.unsigned()).map(|user| {
-               Placed {
-                  user,
-                  guild,
-                  channel: None,
-               }
-            }));
+            if let Some(gone) = json.get("removed_voice_states") {
+               found.extend(gone.items().iter().filter_map(|user| {
+                  Some(Placed {
+                     user: user.unsigned()?,
+                     guild,
+                     channel: None,
+                  })
+               }));
+            }
             for placed in &found {
                learn(placed);
             }

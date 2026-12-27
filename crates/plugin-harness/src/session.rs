@@ -14,7 +14,6 @@ use std::{
 };
 
 use phoenix_runtime::{
-   Code,
    Plugin,
    PluginState,
    wasm::session::settle,
@@ -101,6 +100,10 @@ impl Paths {
    }
 }
 
+pub fn home() -> PathBuf {
+   env::temp_dir().join(format!("velacord-harness-{}", std::process::id()))
+}
+
 pub struct Session {
    name:    String,
    files:   PathBuf,
@@ -121,7 +124,7 @@ impl Session {
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
-      let files = env::temp_dir().join(format!("velacord-harness-{}", std::process::id()));
+      let files = home();
       let home = files.join("velacord");
       let store = files.join("store").join(ACCOUNT.to_string());
       let made = |source| {
@@ -141,13 +144,12 @@ impl Session {
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
-      let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
+      phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
       let bundled = vec![Plugin {
          name: name.to_owned(),
-         code: Code::Wasm(bytes),
+         code: bytes,
       }];
-      phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
-         .map_err(start)?;
+      phoenix_runtime::start_hooked(&RECORDER, image, home, bundled).map_err(start)?;
       let session = Self {
          name: name.to_owned(),
          files,
@@ -192,7 +194,9 @@ impl Session {
       let mut payload = vec![0; 1 << 16];
       let len = unsafe { (self.taken)(payload.as_mut_ptr(), payload.len()) };
       payload.truncate(len);
-      String::from_utf8(payload).ok().filter(|payload| !payload.is_empty())
+      String::from_utf8(payload)
+         .ok()
+         .filter(|payload| !payload.is_empty())
    }
 
    #[must_use]

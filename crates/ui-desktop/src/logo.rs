@@ -75,7 +75,11 @@ pub fn render(size: u32) -> Vec<u32> {
                } else {
                   mix(TILE_TOP, TILE_BOTTOM, ((x + y) / 2.0).clamp(0.0, 1.0))
                };
-               color = [color[0] + sample[0], color[1] + sample[1], color[2] + sample[2]];
+               color = [
+                  color[0] + sample[0],
+                  color[1] + sample[1],
+                  color[2] + sample[2],
+               ];
             }
          }
          if fill <= 0.0 {
@@ -103,7 +107,9 @@ mod tests {
    fn logo_has_a_dark_tile_a_violet_v_and_a_gold_star() {
       let size = 64;
       let pixels = render(size);
-      let at = |x: f32, y: f32| pixels[(y * size as f32) as usize * size as usize + (x * size as f32) as usize];
+      let at = |x: f32, y: f32| {
+         pixels[(y * size as f32) as usize * size as usize + (x * size as f32) as usize]
+      };
       let rgb = |pixel: u32| ((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
       assert_eq!(pixels.len(), (size * size) as usize);
       assert_eq!(pixels[0] >> 24, 0);

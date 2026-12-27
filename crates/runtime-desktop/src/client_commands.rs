@@ -197,7 +197,8 @@ pub fn client_handles() -> Vec<usize> {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub fn alive(arc: usize) -> bool {
-   let Some(header) = phoenix_hook::x86::read_memory(arc, 16).filter(|bytes| bytes.len() == 16) else {
+   let Some(header) = phoenix_hook::x86::read_memory(arc, 16).filter(|bytes| bytes.len() == 16)
+   else {
       return false;
    };
    let strong = header[..8].try_into().map_or(0, usize::from_le_bytes);
@@ -215,7 +216,8 @@ pub fn live_clients() -> Vec<usize> {
 
 pub fn user_in(arc: usize) -> Option<u64> {
    let files = phoenix_runtime::state()?.files_dir();
-   let main = phoenix_runtime::store::main_account(&files).and_then(|main| main.parse::<u64>().ok());
+   let main =
+      phoenix_runtime::store::main_account(&files).and_then(|main| main.parse::<u64>().ok());
    [phoenix_runtime::account::current_user(), main]
       .into_iter()
       .flatten()
@@ -340,7 +342,9 @@ fn ask_user(arc: usize) -> Option<String> {
       id: String,
    }
    let reply = run_on(arc, r#"{"type":"get_state"}"#).ok()?;
-   serde_json::from_str::<Reply>(&reply).ok().map(|reply| reply.ok.user.id)
+   serde_json::from_str::<Reply>(&reply)
+      .ok()
+      .map(|reply| reply.ok.user.id)
 }
 
 unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64) -> *mut u8 {
@@ -356,7 +360,10 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
          #[cfg(any(x86_desktop, target_os = "macos"))]
          if let Some(entity) = crate::composer::active_view() {
             crate::redraw::register(
-               crate::redraw::Target::Composer { client: arc, channel },
+               crate::redraw::Target::Composer {
+                  client: arc,
+                  channel,
+               },
                entity,
             );
          }
@@ -481,16 +488,16 @@ unsafe fn free(ptr: *mut u8, size: usize, align: usize) {
 }
 
 pub fn reply(message: u64) -> bool {
-   let Some((channel, author, own)) = crate::js::ui::message_origin(message) else {
+   let Some(shown) = crate::known_message::shown(message) else {
       return false;
    };
    let args = serde_json::json!({
-      "channel_id": channel.to_string(),
+      "channel_id": shown.channel.to_string(),
       "reply": {
          "message_id": message.to_string(),
-         "author_id": author.to_string(),
-         "should_mention": !own,
-         "show_mention_toggle": !own,
+         "author_id": shown.author.to_string(),
+         "should_mention": !shown.own,
+         "show_mention_toggle": !shown.own,
          "swiped": false,
       },
    });

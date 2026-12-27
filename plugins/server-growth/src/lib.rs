@@ -223,15 +223,10 @@ fn signed(amount: i64) -> String {
 }
 
 fn grouped(n: u64) -> String {
-   let digits = n.to_string();
-   let mut out = String::new();
-   for (index, digit) in digits.chars().enumerate() {
-      if index > 0 && (digits.len() - index).is_multiple_of(3) {
-         out.push(',');
-      }
-      out.push(digit);
+   if n < 1000 {
+      return n.to_string();
    }
-   out
+   format!("{},{:03}", grouped(n / 1000), n % 1000)
 }
 
 fn day_date(day: i64) -> String {
@@ -369,7 +364,7 @@ struct ServerGrowth;
    grants: [discord_read],
    description: "Saves the member count of your servers once a day and shows which ones grow or shrink",
    warning: "Saves the member count of your servers every day on this PC",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: true,
 )]

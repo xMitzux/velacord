@@ -30,14 +30,16 @@ pub struct Delay {
 
 static RECENT: Mutex<VecDeque<Delay>> = Mutex::new(VecDeque::new());
 
-pub(crate) fn note(step:   Step, plugin: &str, took: Duration) {
+pub(crate) fn note(step: Step, plugin: &str, took: Duration) {
    if took < NOTICEABLE {
       return;
    }
    let ms = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
    let at = SystemTime::now()
       .duration_since(UNIX_EPOCH)
-      .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+      .map_or(0, |since| {
+         u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+      });
    let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
    if recent.len() >= KEPT {
       recent.pop_front();

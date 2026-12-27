@@ -1,7 +1,6 @@
 use std::{
    borrow::Cow,
    collections::BTreeSet,
-   fmt,
    iter,
    path::Path,
    str::FromStr,
@@ -266,58 +265,6 @@ impl Drift {
    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Seen {
-   pub unread:   bool,
-   pub mentions: u32,
-   pub listed:   bool,
-}
-
-impl Seen {
-   pub fn of(guilds: &str, unread: &str, server: &str, channel: &str) -> Option<Self> {
-      let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(guilds).ok()?;
-      let unread = serde_json::from_str::<Answer<Vec<Unread>>>(unread).ok()?;
-      let guild = guilds.ok.into_iter().find(|guild| guild.id == server)?;
-      Some(Self {
-         unread:   guild.unread,
-         mentions: guild.mentions,
-         listed:   unread.ok.iter().any(|entry| entry.channel_id == channel),
-      })
-   }
-}
-
-impl fmt::Display for Seen {
-   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-      let Self {
-         unread,
-         mentions,
-         listed,
-      } = self;
-      write!(out, "unread {unread}, {mentions} mentions, listed {listed}")
-   }
-}
-
-pub fn muted_ping() -> Option<[Seen; 3]> {
-   let mut discord = Discord::default();
-   let server = discord.add_server();
-   let channel = discord.add_channel(Some(server));
-   discord.mute_channel(channel);
-   let (server_id, channel_id) = (server.to_string(), channel.to_string());
-
-   let seen = |discord: &mut Discord| {
-      let wrap = |ok: String| format!(r#"{{"ok":{ok}}}"#);
-      let guilds = wrap(discord.command(r#"{"type":"list_guilds"}"#)?);
-      let unread = wrap(discord.command(r#"{"type":"list_unread_channels"}"#)?);
-      Seen::of(&guilds, &unread, &server_id, &channel_id)
-   };
-   let before = seen(&mut discord)?;
-   discord.post(channel, 1);
-   let pinged = seen(&mut discord)?;
-   discord.command(&format!(r#"{{"type":"ack_guilds","guild_ids":["{server}"]}}"#))?;
-   let acked = seen(&mut discord)?;
-   Some([before, pinged, acked])
-}
-
 pub fn first_guild(reply: &str) -> Option<String> {
    guild_ids(reply)?.into_iter().next()
 }
@@ -523,10 +470,14 @@ impl Discord {
       }
       for (users, kind) in [(&self.online, 1), (&self.blocked, 2)] {
          for user in users {
-            rows.push(Row::new(Table::Relationships, cache::key(*user), &cache::Relationship {
-               user_id: user.to_string(),
-               kind,
-            })?);
+            rows.push(Row::new(
+               Table::Relationships,
+               cache::key(*user),
+               &cache::Relationship {
+                  user_id: user.to_string(),
+                  kind,
+               },
+            )?);
          }
       }
       for (id, server) in &self.servers {
@@ -537,14 +488,14 @@ impl Discord {
          })?);
          for (user, member) in &server.members {
             let row = cache::Member {
-               user_id: user.to_string(),
-               nick: member.nick.clone(),
+               user_id:                      user.to_string(),
+               nick:                         member.nick.clone(),
                communication_disabled_until: member.timed_out.clone(),
-               roles: Vec::new(),
-               deaf: false,
-               mute: false,
-               pending: false,
-               flags: 0,
+               roles:                        Vec::new(),
+               deaf:                         false,
+               mute:                         false,
+               pending:                      false,
+               flags:                        0,
             };
             rows.push(Row::new(Table::Members, cache::key_in(*id, *user), &row)?);
          }

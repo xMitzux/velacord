@@ -32,18 +32,15 @@ pub fn display_name(name: &str) -> String {
       .filter(|word| !word.is_empty())
       .map(|word| {
          let lower = word.to_ascii_lowercase();
-         SPECIAL
-            .iter()
-            .find(|(raw, _)| *raw == lower)
-            .map_or_else(
-               || {
-                  let mut chars = lower.chars();
-                  chars.next().map_or_else(String::new, |first| {
-                     first.to_uppercase().chain(chars).collect()
-                  })
-               },
-               |(_, pretty)| (*pretty).to_owned(),
-            )
+         SPECIAL.iter().find(|(raw, _)| *raw == lower).map_or_else(
+            || {
+               let mut chars = lower.chars();
+               chars.next().map_or_else(String::new, |first| {
+                  first.to_uppercase().chain(chars).collect()
+               })
+            },
+            |(_, pretty)| (*pretty).to_owned(),
+         )
       })
       .collect::<Vec<_>>()
       .join(" ")
@@ -64,7 +61,10 @@ mod tests {
       assert_eq!(display_name("dearrow"), "DeArrow");
       assert_eq!(display_name("velacord_plugin"), "Velacord Plugin");
       assert_eq!(display_name("whos-watching"), "Who's Watching");
-      assert_eq!(display_name("auto-dnd-while-playing"), "Auto DND While Playing");
+      assert_eq!(
+         display_name("auto-dnd-while-playing"),
+         "Auto DND While Playing"
+      );
       assert_eq!(display_name("github-repos"), "GitHub Repos");
       assert_eq!(display_name(""), "");
    }

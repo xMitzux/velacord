@@ -1,65 +1,45 @@
-#[must_use]
-pub fn join(mut runs: Vec<Vec<u64>>) -> Vec<u64> {
-   const SERIAL: usize = 1 << 16;
-   const SAMPLES_PER_BUCKET: usize = 64;
-   runs.retain(|run| !run.is_empty());
-   if runs.len() <= 1 {
-      return runs.pop().unwrap_or_default();
-   }
-   let total = runs.iter().map(Vec::len).sum::<usize>();
-   let buckets = std::thread::available_parallelism().map_or(1, usize::from);
-   if total < SERIAL || buckets == 1 {
-      let mut out = runs.concat();
-      out.sort_unstable();
-      return out;
-   }
-   let step = (total / (buckets * SAMPLES_PER_BUCKET)).max(1);
-   let mut sample = runs
-      .iter()
-      .flat_map(|run| run.iter().step_by(step).copied())
-      .collect::<Vec<u64>>();
-   sample.sort_unstable();
-   let splits = (1..buckets)
-      .map(|bucket| sample[bucket * sample.len() / buckets])
-      .collect::<Vec<u64>>();
-   let cuts = runs
-      .iter()
-      .map(|run| {
-         let mut cut = Vec::with_capacity(buckets + 1);
-         cut.push(0);
-         cut.extend(
-            splits
-               .iter()
-               .map(|&split| run.partition_point(|&key| key < split)),
-         );
-         cut.push(run.len());
-         cut
-      })
-      .collect::<Vec<Vec<usize>>>();
+use std::thread;
 
-   let mut out = vec![0; total];
-   std::thread::scope(|scope| {
-      let mut rest = out.as_mut_slice();
-      for bucket in 0..buckets {
-         let len = cuts
-            .iter()
-            .map(|cut| cut[bucket + 1] - cut[bucket])
-            .sum::<usize>();
-         let (slot, tail) = std::mem::take(&mut rest).split_at_mut(len);
-         rest = tail;
-         let (runs, cuts) = (&runs, &cuts);
-         scope.spawn(move || {
-            let mut at = 0;
-            for (run, cut) in runs.iter().zip(cuts) {
-               let part = &run[cut[bucket]..cut[bucket + 1]];
-               slot[at..at + part.len()].copy_from_slice(part);
-               at += part.len();
-            }
-            slot.sort_unstable();
-         });
+use crate::parallel;
+
+const WORTH_SHARING: usize = 1 << 17;
+
+#[must_use]
+pub fn join(lists: Vec<Vec<u64>>) -> Vec<u64> {
+   let longest = lists.iter().max_by_key(|list| list.len());
+   let Some(longest) = longest.filter(|list| !list.is_empty()) else {
+      return Vec::new();
+   };
+   let keys = lists.iter().map(Vec::len).sum();
+   let shares = if keys < WORTH_SHARING { 1 } else { parallel::cores() };
+   let mut joined = vec![0; keys];
+   let mut left: Vec<&[u64]> = lists.iter().map(Vec::as_slice).collect();
+   thread::scope(|scope| {
+      let mut rest = joined.as_mut_slice();
+      for share in 1..shares {
+         let limit = longest[longest.len() * share / shares];
+         let parts: Vec<&[u64]> = left.iter_mut().filter_map(|list| split_below(list, limit)).collect();
+         let Some(room) = rest.split_off_mut(..parts.iter().map(|part| part.len()).sum()) else {
+            break;
+         };
+         scope.spawn(|| fill(room, parts));
       }
+      fill(rest, left);
    });
-   out
+   joined
+}
+
+fn split_below<'k>(list: &mut &'k [u64], limit: u64) -> Option<&'k [u64]> {
+   list.split_off(..list.partition_point(|key| *key < limit))
+}
+
+fn fill(room: &mut [u64], parts: Vec<&[u64]>) {
+   let mut at = 0;
+   for part in parts {
+      room[at..at + part.len()].copy_from_slice(part);
+      at += part.len();
+   }
+   room.sort();
 }
 
 #[cfg(test)]
@@ -67,32 +47,23 @@ mod tests {
    use super::*;
 
    #[test]
-   fn join_matches_concatenating_and_sorting() {
-      let mut state = 0x2545_F491_4F6C_DD1D_u64;
-      let mut key = |range: u64| {
-         state ^= state << 13;
-         state ^= state >> 7;
-         state ^= state << 17;
-         state % range
+   fn joined_lists_hold_every_key_in_order() {
+      let mut dice = 1_u64;
+      let mut roll = |below: u64| {
+         dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+         (dice >> 24) % below
       };
-      for (runs, len, range) in [
-         (18, 20_000, 1 << 40),
-         (2, 300_000, 50),
-         (5, 1, 9),
-         (25, 9_000, 3),
-      ] {
-         let runs = (0..runs)
-            .map(|run| {
-               let mut keys = (0..len * (run % 3))
-                  .map(|_| key(range))
-                  .collect::<Vec<u64>>();
-               keys.sort_unstable();
-               keys
+      for (lists, longest, below) in [(0, 1, 1), (1, 9, 9), (7, 40, 5), (3, 400_000, 1 << 39), (18, 30_000, 11)] {
+         let lists: Vec<Vec<u64>> = (0..lists)
+            .map(|_| {
+               let mut list: Vec<u64> = (0..roll(longest)).map(|_| roll(below)).collect();
+               list.sort_unstable();
+               list
             })
-            .collect::<Vec<Vec<u64>>>();
-         let mut expected = runs.concat();
+            .collect();
+         let mut expected = lists.concat();
          expected.sort_unstable();
-         assert_eq!(join(runs), expected);
+         assert!(join(lists) == expected, "{longest} below {below}");
       }
    }
 }

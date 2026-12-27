@@ -16,22 +16,29 @@ pub fn day(at: u64) -> i64 {
    shifted(at).div_euclid(DAY_MS)
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 pub fn civil(days: i64) -> (i64, usize, i64) {
-   let shifted_days = days + 719_468;
-   let era = shifted_days.div_euclid(146_097);
-   let day_of_era = shifted_days.rem_euclid(146_097);
-   let year_of_era =
-      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let month_index = (5 * day_of_year + 2) / 153;
-   let day_of_month = day_of_year - (153 * month_index + 2) / 5 + 1;
-   let month = if month_index < 10 {
-      month_index + 3
-   } else {
-      month_index - 9
-   };
-   let year = year_of_era + era * 400 + i64::from(month <= 2);
-   (year, usize::try_from(month - 1).unwrap_or(0), day_of_month)
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
+   let mut left = days - new_year(year);
+   let mut month = 0;
+   for length in month_lengths(year) {
+      if left < length {
+         break;
+      }
+      left -= length;
+      month += 1;
+   }
+   (year, month, left + 1)
 }
 
 pub fn date(at: u64) -> String {

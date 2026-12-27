@@ -90,18 +90,18 @@ thread_local! {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push(' '),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         _ => " ".to_owned(),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn load() -> Vec<Gif> {
@@ -366,7 +366,7 @@ struct GifHistory;
    grants: [gateway],
    description: "Remembers the GIFs you send and shows them again with /recentgifs, ready to put back in the message box",
    warning: "Saves links to the last 120 GIFs you send on this PC",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for GifHistory {

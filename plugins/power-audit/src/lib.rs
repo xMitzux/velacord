@@ -96,19 +96,16 @@ fn text_of(cell: Option<&Cell>) -> Option<String> {
    }
 }
 
+fn detail(guild: &Value, key: &str) -> Option<Value> {
+   let inner = guild.get("properties").and_then(|properties| properties.get(key));
+   inner.or_else(|| guild.get(key))
+}
+
 fn power_in(guild_id: u64, guild: &Value, my_roles: &[u64], me: u64) -> Option<Power> {
-   let server = guild
-      .get("properties")
-      .and_then(|properties| properties.get("name"))
-      .or_else(|| guild.get("name"))
+   let server = detail(guild, "name")
       .and_then(|name| name.text())
       .unwrap_or_else(|| "Unknown server".to_owned());
-   let owner_id = guild
-      .get("properties")
-      .and_then(|properties| properties.get("owner_id"))
-      .or_else(|| guild.get("owner_id"))
-      .and_then(|id| number(&id));
-   let owner = owner_id == Some(me);
+   let owner = detail(guild, "owner_id").and_then(|id| number(&id)) == Some(me);
    let mut perms = 0u64;
    let mut from = Vec::new();
    for role in guild.get("roles").map(|roles| roles.items()).unwrap_or_default() {
@@ -326,7 +323,7 @@ struct PowerAudit;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Lists the servers where your account has strong rights, like admin or ban, so you know what a stolen account could do",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for PowerAudit {

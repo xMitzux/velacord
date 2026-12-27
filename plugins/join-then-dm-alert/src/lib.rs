@@ -115,14 +115,19 @@ fn id_of(value: Option<Value>) -> Option<u64> {
    value.and_then(|value| value.unsigned())
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 fn unix_days(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let year_of_era = year - era * 400;
-   let shifted_month = (month + 9) % 12;
-   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let earlier_months = month_lengths(year).into_iter().zip(1..month).map(|(length, _)| length).sum::<i64>();
+   new_year(year) + earlier_months + day - 1
 }
 
 fn iso_ms(text: &str) -> Option<u64> {
@@ -376,7 +381,7 @@ struct JoinThenDmAlert;
    settings: Options,
    description: "Warns you when a stranger messages you right after joining a server you share, a typical scam pattern",
    warning: "Before it warns you, it asks Discord whether that chat already had an earlier message, so old chats stay quiet. Keeps the IDs of people it already warned you about on your PC, so it warns only once",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
 )]
 impl Plugin for JoinThenDmAlert {

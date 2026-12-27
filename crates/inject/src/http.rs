@@ -1,5 +1,4 @@
 use std::{
-   cell::UnsafeCell,
    ffi::c_void,
    fs::File,
    io::{
@@ -7,130 +6,252 @@ use std::{
       BufWriter,
       Write as _,
    },
-   mem::size_of,
    path::Path,
    ptr,
-   slice,
-   sync::{
-      Arc,
-      Condvar,
-      Mutex,
-      PoisonError,
+   sync::mpsc::{
+      self,
+      RecvTimeoutError,
+      SyncSender,
    },
+   thread,
    time::{
       Duration,
       Instant,
    },
 };
 
-use misstep::ResultExt as _;
+use windows_sys::Win32::{
+   Networking::WinHttp::{
+      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+      WINHTTP_FLAG_SECURE,
+      WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+      WINHTTP_QUERY_FLAG_NUMBER,
+      WINHTTP_QUERY_STATUS_CODE,
+      WinHttpCloseHandle,
+      WinHttpConnect,
+      WinHttpOpen,
+      WinHttpOpenRequest,
+      WinHttpQueryHeaders,
+      WinHttpReadData,
+      WinHttpReceiveResponse,
+      WinHttpSendRequest,
+      WinHttpSetOption,
+      WinHttpSetTimeouts,
+   },
+   System::{
+      Diagnostics::Debug::{
+         FORMAT_MESSAGE_FROM_HMODULE,
+         FORMAT_MESSAGE_IGNORE_INSERTS,
+         FormatMessageW,
+      },
+      LibraryLoader::GetModuleHandleW,
+   },
+};
 
-const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-const FLAG_SECURE: u32 = 0x0080_0000;
-const FLAG_ASYNC: u32 = 0x1000_0000;
-const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
-const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
-const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
-const OPTION_CONTEXT_VALUE: u32 = 45;
-const CALLBACK_HEADERS_AVAILABLE: u32 = 0x0002_0000;
-const CALLBACK_READ_COMPLETE: u32 = 0x0008_0000;
-const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
-const CALLBACK_HANDLE_CLOSING: u32 = 0x0000_0800;
-const CALLBACK_ALL_NOTIFICATIONS: u32 = 0xffff_ffff;
-const READ_CHUNK: usize = 64 << 10;
-const TEXT_LIMIT: usize = 4 << 20;
-const DOWNLOAD_LIMIT: usize = 64 << 20;
+use crate::{
+   process::wide,
+   trouble::{
+      Explain as _,
+      Result,
+      Trouble,
+   },
+};
 
-#[link(name = "winhttp")]
-unsafe extern "system" {
-   fn WinHttpOpen(
-      agent: *const u16,
-      access: u32,
-      proxy: *const u16,
-      bypass: *const u16,
-      flags: u32,
-   ) -> *mut c_void;
-   fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
-   fn WinHttpSetTimeouts(
-      handle: *mut c_void,
-      resolve: i32,
-      connect: i32,
-      send: i32,
-      receive: i32,
-   ) -> i32;
-   fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, len: u32) -> i32;
-   fn WinHttpConnect(
-      session: *mut c_void,
-      host: *const u16,
-      port: u16,
-      reserved: u32,
-   ) -> *mut c_void;
-   fn WinHttpOpenRequest(
-      connect: *mut c_void,
-      verb: *const u16,
-      object: *const u16,
-      version: *const u16,
-      referrer: *const u16,
-      accept: *const *const u16,
-      flags: u32,
-   ) -> *mut c_void;
-   fn WinHttpSendRequest(
-      request: *mut c_void,
-      headers: *const u16,
-      headers_len: u32,
-      body: *const c_void,
-      body_len: u32,
-      total_len: u32,
-      context: usize,
-   ) -> i32;
-   fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
-   fn WinHttpQueryHeaders(
-      request: *mut c_void,
-      level: u32,
-      name: *const u16,
-      buffer: *mut c_void,
-      len: *mut u32,
-      index: *mut u32,
-   ) -> i32;
-   fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, len: u32, read: *mut u32) -> i32;
-   fn WinHttpSetStatusCallback(
-      session: *mut c_void,
-      callback: Option<StatusCallback>,
-      flags: u32,
-      reserved: usize,
-   ) -> usize;
+const AT_ONCE: usize = 64 << 10;
+const WAITING: usize = 4;
+const TEXT_AT_MOST: usize = 4 << 20;
+const FILE_AT_MOST: usize = 64 << 20;
+
+type Part = Result<Option<Vec<u8>>>;
+
+pub fn text(url: &str, limit: Duration) -> Result<String> {
+   let mut whole = Vec::new();
+   get(url, limit, TEXT_AT_MOST, |part| {
+      whole.extend_from_slice(part);
+      Ok(())
+   })?;
+   String::from_utf8(whole).map_err(|_| format!("{url}: the answer is not text").into())
 }
 
-#[repr(C)]
-struct AsyncResult {
-   result: usize,
-   error: u32,
+pub fn download(url: &str, to: &Path, limit: Duration) -> Result<()> {
+   let writing = || format!("writing {}", to.display());
+   let mut file = BufWriter::new(File::create(to).explain(writing)?);
+   get(url, limit, FILE_AT_MOST, |part| {
+      file.write_all(part).explain(writing)
+   })?;
+   file.flush().explain(writing)
 }
 
-type StatusCallback = unsafe extern "system" fn(*mut c_void, usize, u32, *mut c_void, u32);
+fn get(
+   url: &str,
+   limit: Duration,
+   at_most: usize,
+   mut take: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+   let until = Instant::now() + limit;
+   let address = Address::read(url)?;
+   let (parts, arriving) = mpsc::sync_channel::<Part>(WAITING);
+   thread::Builder::new()
+      .name("velacord-http".to_owned())
+      .spawn(move || {
+         let last = address.fetch(limit, &parts).map(|()| None);
+         let _ = parts.send(last);
+      })?;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-   fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-   fn FormatMessageW(
-      flags: u32,
-      source: *const c_void,
-      id: u32,
-      language: u32,
-      buffer: *mut u16,
-      size: u32,
-      args: *const c_void,
-   ) -> u32;
+   let mut size = 0;
+   loop {
+      let left = until.saturating_duration_since(Instant::now());
+      let part = match arriving.recv_timeout(left) {
+         Ok(part) if !left.is_zero() => part.explain(|| url.to_owned())?,
+         Err(RecvTimeoutError::Disconnected) => return Err(format!("{url}: it broke off").into()),
+         _ => return Err(format!("{url} took over {} s", limit.as_secs_f32()).into()),
+      };
+      let Some(part) = part else {
+         return Ok(());
+      };
+      size += part.len();
+      if size > at_most {
+         return Err(format!("{url} is larger than {at_most} bytes").into());
+      }
+      take(&part)?;
+   }
+}
+
+struct Address {
+   secure: bool,
+   host:   String,
+   port:   u16,
+   path:   String,
+}
+
+impl Address {
+   fn read(url: &str) -> Result<Self> {
+      let wrong = |what: &str| Trouble::from(format!("{url} {what}"));
+      let (scheme, rest) = url
+         .split_once("://")
+         .ok_or_else(|| wrong("is not an address"))?;
+      let secure = match scheme {
+         "https" => true,
+         "http" => false,
+         _ => return Err(wrong("is not an http(s) address")),
+      };
+      let (place, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+      if place.contains(['?', '#', '@']) {
+         return Err(wrong("has no plain host"));
+      }
+      let (host, after) = match place.strip_prefix('[') {
+         Some(six) => {
+            six.split_once(']')
+               .ok_or_else(|| wrong("has a host without its closing bracket"))?
+         },
+         None => place.split_at(place.find(':').unwrap_or(place.len())),
+      };
+      if host.is_empty() {
+         return Err(wrong("has no host"));
+      }
+      let port = match after.strip_prefix(':') {
+         Some(port) => port.parse().map_err(|_| wrong("has no valid port"))?,
+         None if !after.is_empty() => return Err(wrong("has something behind its host")),
+         None if secure => 443,
+         None => 80,
+      };
+      Ok(Self {
+         secure,
+         host: host.to_owned(),
+         port,
+         path: if path.is_empty() { "/" } else { path }.to_owned(),
+      })
+   }
+
+   fn fetch(&self, limit: Duration, parts: &SyncSender<Part>) -> Result<()> {
+      let session = Handle::new("WinHttpOpen", unsafe {
+         WinHttpOpen(
+            wide("Velacord").as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+         )
+      })?;
+      let wait = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+      done("WinHttpSetTimeouts", unsafe {
+         WinHttpSetTimeouts(session.0, wait, wait, wait, wait)
+      })?;
+      let both_kinds = 1_u32;
+      unsafe {
+         WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+            (&raw const both_kinds).cast(),
+            size_of_val(&both_kinds) as u32,
+         );
+      }
+
+      let host = Handle::new("WinHttpConnect", unsafe {
+         WinHttpConnect(session.0, wide(&self.host).as_ptr(), self.port, 0)
+      })?;
+      let request = Handle::new("WinHttpOpenRequest", unsafe {
+         WinHttpOpenRequest(
+            host.0,
+            wide("GET").as_ptr(),
+            wide(&self.path).as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            if self.secure { WINHTTP_FLAG_SECURE } else { 0 },
+         )
+      })?;
+      done("WinHttpSendRequest", unsafe {
+         WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0)
+      })?;
+      done("WinHttpReceiveResponse", unsafe {
+         WinHttpReceiveResponse(request.0, ptr::null_mut())
+      })?;
+
+      let status = request.status()?;
+      if !(200..300).contains(&status) {
+         return Err(format!("HTTP {status}").into());
+      }
+      loop {
+         let mut part = vec![0; AT_ONCE];
+         let mut read = 0;
+         done("WinHttpReadData", unsafe {
+            WinHttpReadData(
+               request.0,
+               part.as_mut_ptr().cast(),
+               AT_ONCE as u32,
+               &raw mut read,
+            )
+         })?;
+         part.truncate(read as usize);
+         if part.is_empty() || parts.send(Ok(Some(part))).is_err() {
+            return Ok(());
+         }
+      }
+   }
 }
 
 struct Handle(*mut c_void);
 
 impl Handle {
-   fn new(raw: *mut c_void, call: &str) -> misstep::Result<Self> {
-      if raw.is_null() {
-         misstep::bail!("{call}: {}", last_error());
-      }
-      Ok(Self(raw))
+   fn new(step: &str, handle: *mut c_void) -> Result<Self> {
+      done(step, i32::from(!handle.is_null())).map(|()| Self(handle))
+   }
+
+   fn status(&self) -> Result<u32> {
+      let mut status = 0_u32;
+      let mut size = size_of_val(&status) as u32;
+      done("WinHttpQueryHeaders", unsafe {
+         WinHttpQueryHeaders(
+            self.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            (&raw mut status).cast(),
+            &raw mut size,
+            ptr::null_mut(),
+         )
+      })?;
+      Ok(status)
    }
 }
 
@@ -140,426 +261,162 @@ impl Drop for Handle {
    }
 }
 
-fn check(ok: i32, call: &str) -> misstep::Result<()> {
-   if ok == 0 {
-      misstep::bail!("{call}: {}", last_error());
+fn done(step: &str, worked: i32) -> Result<()> {
+   if worked != 0 {
+      return Ok(());
    }
-   Ok(())
+   let err = io::Error::last_os_error();
+   let reason = err
+      .raw_os_error()
+      .and_then(reason_from_winhttp)
+      .unwrap_or_else(|| err.to_string());
+   Err(format!("{step}: {reason}").into())
 }
 
-fn last_error() -> String {
-   const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0200;
-   const FORMAT_MESSAGE_FROM_HMODULE: u32 = 0x0800;
-
-   let err = io::Error::last_os_error();
-   let Some(code) = err.raw_os_error().filter(|code| (12000..13000).contains(code)) else {
-      return err.to_string();
-   };
-   let module = wide("winhttp.dll");
-   let mut text = [0u16; 512];
-   let len = unsafe {
+fn reason_from_winhttp(code: i32) -> Option<String> {
+   if !(12_000..13_000).contains(&code) {
+      return None;
+   }
+   let mut words = [0_u16; 512];
+   let length = unsafe {
       FormatMessageW(
          FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
-         GetModuleHandleW(module.as_ptr()),
+         GetModuleHandleW(wide("winhttp.dll").as_ptr()),
          code.cast_unsigned(),
          0,
-         text.as_mut_ptr(),
-         512,
+         words.as_mut_ptr(),
+         words.len() as u32,
          ptr::null(),
       )
    };
-   text
-      .get(..len as usize)
-      .filter(|words| !words.is_empty())
-      .map_or_else(
-         || err.to_string(),
-         |words| format!("{} (os error {code})", String::from_utf16_lossy(words).trim_end()),
-      )
-}
-
-fn wide(text: &str) -> Vec<u16> {
-   text.encode_utf16().chain([0]).collect()
-}
-
-struct CallbackState {
-   inner: Mutex<CallbackInner>,
-   done: Condvar,
-   buffer: UnsafeCell<Box<[u8]>>,
-}
-
-struct CallbackInner {
-   seen: u32,
-   error: Option<u32>,
-   read: usize,
-}
-
-unsafe impl Sync for CallbackState {}
-
-impl CallbackState {
-   fn new() -> Self {
-      Self {
-         inner: Mutex::new(CallbackInner {
-            seen: 0,
-            error: None,
-            read: 0,
-         }),
-         done: Condvar::new(),
-         buffer: UnsafeCell::new(vec![0; READ_CHUNK].into_boxed_slice()),
-      }
-   }
-
-   fn wait(
-      &self,
-      expected: u32,
-      deadline: Instant,
-      limit: Duration,
-      url: &str,
-      what: &str,
-   ) -> misstep::Result<()> {
-      let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-      while inner.seen & expected == 0 && inner.error.is_none() {
-         let left = deadline.saturating_duration_since(Instant::now());
-         if left.is_zero() {
-            misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
-         }
-         let (next, _) = self
-            .done
-            .wait_timeout(inner, left)
-            .unwrap_or_else(PoisonError::into_inner);
-         inner = next;
-      }
-      inner.seen &= !expected;
-      if let Some(code) = inner.error.take() {
-         misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
-      }
-      drop(inner);
-      if Instant::now() >= deadline {
-         misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
-      }
-      Ok(())
-   }
-}
-
-fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) {
-   let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-   match status {
-      CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
-         if status == CALLBACK_READ_COMPLETE {
-            inner.read = len as usize;
-         }
-         inner.seen |= status;
-      },
-      CALLBACK_REQUEST_ERROR => {
-         let result = unsafe { &*info.cast::<AsyncResult>() };
-         inner.error = Some(result.error);
-      },
-      _ => {},
-   }
-   drop(inner);
-   state.done.notify_all();
-}
-
-unsafe extern "system" fn on_status(
-   _handle: *mut c_void,
-   context: usize,
-   status: u32,
-   info: *mut c_void,
-   len: u32,
-) {
-   if context == 0 {
-      return;
-   }
-   unsafe { Arc::increment_strong_count(context as *const CallbackState) };
-   let state = unsafe { Arc::from_raw(context as *const CallbackState) };
-   note_status(&state, status, info, len);
-   if status == CALLBACK_HANDLE_CLOSING {
-      unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
-   }
-}
-
-struct AsyncGuard {
-   request: *mut c_void,
-   state: Arc<CallbackState>,
-}
-
-impl Drop for AsyncGuard {
-   fn drop(&mut self) {
-      unsafe { WinHttpCloseHandle(self.request) };
-   }
-}
-
-pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
-   let mut body = Vec::new();
-   get(url, limit, TEXT_LIMIT, |chunk| {
-      body.extend_from_slice(chunk);
-      Ok(())
-   })?;
-   Ok(String::from_utf8(body).context("the response is not UTF-8")?)
-}
-
-pub fn download(url: &str, dest: &Path, limit: Duration) -> misstep::Result<()> {
-   let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   get(url, limit, DOWNLOAD_LIMIT, |chunk| {
-      Ok(file.write_all(chunk).context("writing the download")?)
-   })?;
-   Ok(file.flush().context("writing the download")?)
-}
-
-struct Target<'url> {
-   secure: bool,
-   host:   &'url str,
-   port:   u16,
-   path:   &'url str,
-}
-
-impl<'url> Target<'url> {
-   fn parse(url: &'url str) -> misstep::Result<Self> {
-      let (secure, rest) = match url.split_once("://") {
-         Some(("https", rest)) => (true, rest),
-         Some(("http", rest)) => (false, rest),
-         _ => misstep::bail!("{url} is not an http(s) URL"),
-      };
-      let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
-      if authority.is_empty() || authority.contains(['?', '#', '@']) {
-         misstep::bail!("{url} has no plain host");
-      }
-      let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-         let Some(close) = bracketed.find(']') else {
-            misstep::bail!("{url} has an invalid bracketed IPv6 host");
-         };
-         let host = &bracketed[..close];
-         let suffix = &bracketed[close + 1..];
-         let port = if suffix.is_empty() {
-            if secure { 443 } else { 80 }
-         } else if let Some(port) = suffix.strip_prefix(':') {
-            port.parse::<u16>().context("the URL's port")?
-         } else {
-            misstep::bail!("{url} has an invalid authority suffix");
-         };
-         (host, port)
-      } else {
-         match authority.rsplit_once(':') {
-            Some((host, port)) => {
-               if host.contains(':') {
-                  misstep::bail!("{url} has an unbracketed IPv6 host");
-               }
-               (host, port.parse::<u16>().context("the URL's port")?)
-            },
-            None => (authority, if secure { 443 } else { 80 }),
-         }
-      };
-      if host.is_empty() {
-         misstep::bail!("{url} has no host");
-      }
-      Ok(Self {
-         secure,
-         host,
-         port,
-         path,
-      })
-   }
-}
-
-#[expect(clippy::too_many_lines, reason = "one WinHTTP request, opened to closed")]
-fn get(
-   url: &str,
-   limit: Duration,
-   cap: usize,
-   mut sink: impl FnMut(&[u8]) -> misstep::Result<()>,
-) -> misstep::Result<()> {
-   let deadline = Instant::now() + limit;
-   let target = Target::parse(url)?;
-   let agent = wide("Velacord");
-   let session = Handle::new(
-      unsafe {
-         WinHttpOpen(
-            agent.as_ptr(),
-            ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            FLAG_ASYNC,
-         )
-      },
-      "WinHttpOpen",
-   )?;
-   if unsafe { WinHttpSetStatusCallback(session.0, Some(on_status), CALLBACK_ALL_NOTIFICATIONS, 0) }
-      == usize::MAX
-   {
-      misstep::bail!("WinHttpSetStatusCallback: {}", last_error());
-   }
-   check(
-      unsafe { WinHttpSetTimeouts(session.0, 0, 0, 0, 0) },
-      "WinHttpSetTimeouts",
-   )?;
-   let fast_fallback = 1u32;
-   unsafe {
-      WinHttpSetOption(
-         session.0,
-         OPTION_IPV6_FAST_FALLBACK,
-         (&raw const fast_fallback).cast(),
-         4,
-      );
-   }
-   let host = wide(target.host);
-   let connect = Handle::new(
-      unsafe { WinHttpConnect(session.0, host.as_ptr(), target.port, 0) },
-      "WinHttpConnect",
-   )?;
-   let (verb, path) = (wide("GET"), wide(target.path));
-   let raw_request = unsafe {
-      WinHttpOpenRequest(
-         connect.0,
-         verb.as_ptr(),
-         path.as_ptr(),
-         ptr::null(),
-         ptr::null(),
-         ptr::null(),
-         if target.secure { FLAG_SECURE } else { 0 },
-      )
-   };
-   if raw_request.is_null() {
-      misstep::bail!("WinHttpOpenRequest: {}", last_error());
-   }
-   let state = Arc::new(CallbackState::new());
-   let context = Arc::into_raw(Arc::clone(&state)) as usize;
-   let guard = AsyncGuard {
-      request: raw_request,
-      state,
-   };
-   let context_set = unsafe {
-      WinHttpSetOption(
-         guard.request,
-         OPTION_CONTEXT_VALUE,
-         (&raw const context).cast(),
-         u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX),
-      )
-   };
-   if context_set == 0 {
-      unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
-      misstep::bail!("WinHttpSetOption: {}", last_error());
-   }
-   if unsafe {
-      WinHttpSetStatusCallback(guard.request, Some(on_status), CALLBACK_ALL_NOTIFICATIONS, 0)
-   } == usize::MAX
-   {
-      misstep::bail!("WinHttpSetStatusCallback: {}", last_error());
-   }
-   check(
-      unsafe {
-         WinHttpSendRequest(
-            guard.request,
-            ptr::null(),
-            0,
-            ptr::null(),
-            0,
-            0,
-            context,
-         )
-      },
-      "WinHttpSendRequest",
-   )?;
-   guard
-      .state
-      .wait(CALLBACK_SEND_COMPLETE, deadline, limit, url, "WinHttpSendRequest")?;
-   check(
-      unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
-      "WinHttpReceiveResponse",
-   )?;
-   guard.state.wait(CALLBACK_HEADERS_AVAILABLE, deadline, limit, url, "WinHttpReceiveResponse")?;
-
-   let mut status = 0u32;
-   let mut len = 4u32;
-   check(
-      unsafe {
-         WinHttpQueryHeaders(
-            guard.request,
-            QUERY_STATUS_CODE_NUMBER,
-            ptr::null(),
-            (&raw mut status).cast(),
-            &raw mut len,
-            ptr::null_mut(),
-         )
-      },
-      "WinHttpQueryHeaders",
-   )?;
-   if !(200..300).contains(&status) {
-      misstep::bail!("{url}: HTTP {status}");
-   }
-
-   let mut total = 0usize;
-   loop {
-      let state = guard.state.as_ref();
-      let buffer = unsafe { (*state.buffer.get()).as_mut_ptr() };
-      check(
-         unsafe {
-            WinHttpReadData(
-               guard.request,
-               buffer.cast(),
-               u32::try_from(READ_CHUNK).unwrap_or(u32::MAX),
-               ptr::null_mut(),
-            )
-         },
-         "WinHttpReadData",
-      )?;
-      state.wait(CALLBACK_READ_COMPLETE, deadline, limit, url, "WinHttpReadData")?;
-      let read = state
-         .inner
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .read;
-      let chunk = unsafe { slice::from_raw_parts(buffer, read) };
-      if read == 0 {
-         return Ok(());
-      }
-      total = total.saturating_add(read);
-      if total > cap {
-         misstep::bail!("{url} is larger than {cap} bytes");
-      }
-      sink(chunk)?;
-   }
+   let words = String::from_utf16_lossy(&words[..length as usize]);
+   let words = words.trim_end();
+   (!words.is_empty()).then(|| format!("{words} (os error {code})"))
 }
 
 #[cfg(test)]
-mod tests {
-   use super::Target;
+pub mod tests {
+   use std::{
+      io::Read as _,
+      net::TcpListener,
+   };
 
-   #[test]
-   fn parses_the_urls_the_launcher_fetches() {
-      let loader =
-         Target::parse("https://assets.velacord.dev/plugins/phoenix-windows-x86_64.dll").unwrap();
-      assert!(loader.secure);
-      assert_eq!(loader.host, "assets.velacord.dev");
-      assert_eq!(loader.port, 443);
-      assert_eq!(loader.path, "/plugins/phoenix-windows-x86_64.dll");
+   use super::*;
 
-      let local = Target::parse("http://127.0.0.1:8765/version.json").unwrap();
-      assert!(!local.secure);
-      assert_eq!((local.host, local.port), ("127.0.0.1", 8765));
-      assert_eq!(local.path, "/version.json");
-
-      let bare = Target::parse("https://127.0.0.1").unwrap();
-      assert_eq!((bare.host, bare.port, bare.path), ("127.0.0.1", 443, "/"));
-
-      let v6 = Target::parse("https://[::1]:8443/x").unwrap();
-      assert_eq!((v6.host, v6.port), ("::1", 8443));
-
-      let bare_v6 = Target::parse("https://[::1]/version.json").unwrap();
-      assert_eq!((bare_v6.host, bare_v6.port), ("::1", 443));
-      assert_eq!(bare_v6.path, "/version.json");
+   pub fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+      let server = TcpListener::bind("127.0.0.1:0").unwrap();
+      let site = format!("http://{}", server.local_addr().unwrap());
+      thread::spawn(move || {
+         for mut client in server.incoming().map_while(io::Result::ok) {
+            let mut asked = Vec::new();
+            let mut some = [0; 1024];
+            while !asked.ends_with(b"\r\n\r\n") {
+               match client.read(&mut some) {
+                  Ok(read @ 1..) => asked.extend_from_slice(&some[..read]),
+                  _ => break,
+               }
+            }
+            let asked = String::from_utf8_lossy(&asked).into_owned();
+            let path = asked.split(' ').nth(1).unwrap_or_default();
+            let (status, body) = match files.iter().find(|(name, _)| *name == path) {
+               Some((_, body)) => ("200 OK", body.as_slice()),
+               None => ("404 Not Found", &[][..]),
+            };
+            let head = format!(
+               "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+               body.len()
+            );
+            let _ = client
+               .write_all(head.as_bytes())
+               .and_then(|()| client.write_all(body));
+         }
+      });
+      site
    }
 
    #[test]
-   fn refuses_urls_winhttp_cannot_connect_to() {
+   fn reads_the_addresses_the_launcher_asks() {
+      for (url, secure, host, port, path) in [
+         (
+            "https://assets.velacord.dev/plugins/phoenix-windows-x86_64.dll",
+            true,
+            "assets.velacord.dev",
+            443,
+            "/plugins/phoenix-windows-x86_64.dll",
+         ),
+         (
+            "http://127.0.0.1:8765/a?b=c",
+            false,
+            "127.0.0.1",
+            8765,
+            "/a?b=c",
+         ),
+         ("https://localhost", true, "localhost", 443, "/"),
+         ("http://localhost", false, "localhost", 80, "/"),
+         ("https://[::1]:8443/x", true, "::1", 8443, "/x"),
+         ("https://[::1]/x", true, "::1", 443, "/x"),
+      ] {
+         let address = Address::read(url).unwrap();
+         assert_eq!(
+            (address.secure, &*address.host, address.port, &*address.path),
+            (secure, host, port, path),
+            "{url}"
+         );
+      }
       for bad in [
-         "ftp://assets.velacord.dev/version.json",
-         "https:///version.json",
-         "https://assets.velacord.dev?x=1",
-         "https://user@assets.velacord.dev/version.json",
+         "assets.velacord.dev",
+         "ftp://assets.velacord.dev/x",
+         "https:///x",
+         "https://:80/x",
+         "https://a.test?x=1",
+         "https://name@a.test/x",
+         "https://a.test:x/",
+         "https://a.test:70000/",
          "https://[]/x",
-         "https://[::1]junk/x",
+         "https://[::1/x",
+         "https://[::1]x/x",
          "https://2001:db8::1/x",
       ] {
-         assert!(Target::parse(bad).is_err(), "{bad}");
+         assert!(Address::read(bad).is_err(), "{bad}");
       }
+   }
+
+   #[test]
+   fn a_download_arrives_whole_or_not_at_all() {
+      let limit = Duration::from_secs(10);
+      let long = (0..300_000_u32)
+         .flat_map(u32::to_le_bytes)
+         .collect::<Vec<u8>>();
+      let site = serve(vec![
+         ("/long", long.clone()),
+         ("/text", "Grüße".into()),
+         ("/none", Vec::new()),
+         ("/bytes", vec![0xFF, 0xFE]),
+      ]);
+      let to = std::env::temp_dir().join(format!("velacord-http-{}", std::process::id()));
+      download(&format!("{site}/long"), &to, limit).unwrap();
+      assert_eq!(std::fs::read(&to).unwrap(), long);
+      std::fs::remove_file(&to).unwrap();
+
+      assert_eq!(text(&format!("{site}/text"), limit).unwrap(), "Grüße");
+      assert_eq!(text(&format!("{site}/none"), limit).unwrap(), "");
+      assert!(text(&format!("{site}/bytes"), limit).is_err());
+      let missing = text(&format!("{site}/missing"), limit).unwrap_err();
+      assert_eq!(missing.to_string(), format!("{site}/missing: HTTP 404"));
+      let nobody = text("http://127.0.0.1:1/x", limit).unwrap_err();
+      assert!(nobody.to_string().contains("(os error 12029)"), "{nobody}");
+      let url = format!("{site}/long");
+      assert!(get(&url, limit, long.len(), |_| Ok(())).is_ok());
+      assert!(get(&url, limit, long.len() - 1, |_| Ok(())).is_err());
+   }
+
+   #[test]
+   fn a_silent_server_is_left_after_the_time_given() {
+      let server = TcpListener::bind("127.0.0.1:0").unwrap();
+      let url = format!("http://{}/x", server.local_addr().unwrap());
+      let started = Instant::now();
+      let late = text(&url, Duration::from_millis(400)).unwrap_err();
+      assert_eq!(late.to_string(), format!("{url} took over 0.4 s"));
+      assert!(started.elapsed() < Duration::from_secs(3));
    }
 }

@@ -322,7 +322,7 @@ struct ActivityLog;
    grants: [gateway],
    description: "Keeps a log of what your friends played, watched and streamed, from when to when, so you can look it up later with /activitylog",
    warning: "Saves the names and activities of your friends with times on this PC, up to 600 entries",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

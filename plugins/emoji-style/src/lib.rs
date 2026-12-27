@@ -95,16 +95,12 @@ async fn show(style: &str) -> bool {
 }
 
 async fn ask_restart() {
-   let picked = choose(
-      Some("Restart Discord?".to_owned()),
-      Some("Emojis already on screen change after a restart.".to_owned()),
-      vec![row("Restart"), row("Later")],
-   )
-   .await;
-   if picked == Some(0)
-      && let Err(err) = restart()
-   {
-      failed(&err);
+   let title = "Restart Discord?".to_owned();
+   let reason = "Emojis already on screen change after a restart.".to_owned();
+   let answers = ["Restart now", "Not now"].map(row);
+   match choose(Some(title), Some(reason), answers.to_vec()).await {
+      Some(0) => restart().unwrap_or_else(|err| failed(&err)),
+      _ => {},
    }
 }
 
@@ -115,7 +111,7 @@ struct EmojiStyle;
    grants: [],
    description: "Show Discord's emojis in another style, like Apple",
    warning: "Only when you pick Apple, downloads the Apple emoji pictures (about 20 MB) once, straight from jsDelivr (cdn.jsdelivr.net). jsDelivr sees your IP address, Velacord does not. The pictures are saved on this PC. They belong to Apple and are for personal use only. Nothing else is sent",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Velacord",
 )]
 impl Plugin for EmojiStyle {

@@ -262,7 +262,7 @@ struct StatusHistory;
    grants: [gateway],
    description: "Remembers your friends' earlier custom statuses and shows them on their profile and with /statushistory",
    warning: "Saves your friends' custom statuses on this PC",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

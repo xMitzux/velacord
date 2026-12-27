@@ -1,12 +1,6 @@
-use std::cell::{
-   Cell,
-   RefCell,
-};
+use std::cell::RefCell;
 
-use exports::velacord::plugin::{
-   discord_write_handler,
-   messages_handler,
-};
+use exports::velacord::plugin::discord_write_handler::RequestVerdict;
 use velacord::plugin::{
    discord::{
       Interceptor,
@@ -17,108 +11,92 @@ use velacord::plugin::{
    discord_write::intercept_requests,
    entities::{
       Body,
+      EditError,
+      Message,
       MessageFlags,
    },
    log::{
       Level,
       write,
    },
-   messages::{
-      SendHook,
-      hook_send,
-   },
-   types::Place,
+   ui::toast,
 };
 use velacord_sdk::Api;
+
+const NEW_MESSAGE: u32 = 1;
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "always",
       title = "Send every message silently",
-      description = "Nobody gets a notification or a sound, like @silent",
+      description = "Everything you send arrives without a sound or a popup",
       default = false
    )]
    always: bool,
    #[setting(
       key = "prefix",
       title = "Silent prefix",
-      description = "A message starting with this goes out silently, without the prefix. Empty \
-                     turns it off",
+      description = "Start a message with this to send only that one silently. It is taken out before sending. A space at the end counts. Leave it empty if you don't want a prefix",
       default = "!s "
    )]
    prefix: String,
 }
 
 thread_local! {
-   static NEXT_SILENT: Cell<bool> = const { Cell::new(false) };
-   static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
-   static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static INTERCEPTOR: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
 }
 
-struct Toggle;
-
-impl Toggle {
-   fn new() -> Self {
-      Self
+fn without_prefix<'text>(content: &'text str, prefix: &str) -> Option<&'text str> {
+   if prefix.is_empty() {
+      return None;
    }
+   content
+      .strip_prefix(prefix)
+      .filter(|rest| !rest.trim().is_empty())
+}
 
-   fn strip_prefix(&self, options: &Options, text: &str) -> Option<String> {
-      if options.prefix.is_empty() || !text.starts_with(&options.prefix) {
-         return None;
-      }
-      let rest = text[options.prefix.len()..].to_owned();
-      if rest.trim().is_empty() {
-         return None;
-      }
-      NEXT_SILENT.with(|cell| cell.set(true));
-      Some(rest)
+fn silence(message: &Message, options: &Options) -> Result<(), EditError> {
+   let content = message.content().unwrap_or_default();
+   let rest = without_prefix(&content, &options.prefix);
+   if rest.is_none() && !options.always {
+      return Ok(());
    }
-
-   fn silent(&self, options: &Options) -> bool {
-      options.always || NEXT_SILENT.with(|cell| cell.replace(false))
+   message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS)?;
+   match rest {
+      Some(rest) => message.set_content(rest),
+      None => Ok(()),
    }
 }
 
 struct SilentMessageToggle;
 
-#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Sends every message silently, or only the ones that start with your own short prefix, without typing @silent", version: "1.1.1", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(
+   settings: Options,
+   grants: [discord_write, messages],
+   description: "Sends a message without a notification when it starts with your short prefix, or does that for everything you write",
+   version: "1.1.2",
+   author: "Velacord",
+   enabled: false,
+)]
 impl Plugin for SilentMessageToggle {
    async fn init() -> Result<(), String> {
-      let hook = intercept_requests(0, &Route {
+      let interceptor = intercept_requests(NEW_MESSAGE, &Route {
          method:   Some(Method::Post),
          endpoint: Api::Messages.into(),
       });
-      let send = hook_send(0);
-      HOOKS.set(vec![hook]);
-      SEND.set(Some(send));
+      INTERCEPTOR.set(Some(interceptor));
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
-      let toggle = Toggle::new();
+   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
       let options = Options::load();
-      let Some(rest) = toggle.strip_prefix(&options, &text) else {
-         return messages_handler::Verdict::Keep;
-      };
-      messages_handler::Verdict::Replace(rest)
-   }
-
-   fn discord_request(
-      _tag: u32,
-      _request: Request,
-      body: &Body,
-   ) -> discord_write_handler::RequestVerdict {
-      let toggle = Toggle::new();
-      let options = Options::load();
-      if !toggle.silent(&options) {
-         return discord_write_handler::RequestVerdict::Keep;
-      }
       for message in body.messages() {
-         if let Err(err) = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS) {
-            write(Level::Warn, &format!("silent-message-toggle: making a message silent: {err:?}"));
+         if let Err(err) = silence(&message, &options) {
+            write(Level::Warn, &format!("silent-message-toggle: a message was not silenced: {}", err.name()));
+            toast("This message could not be sent silently");
          }
       }
-      discord_write_handler::RequestVerdict::Keep
+      RequestVerdict::Keep
    }
 }

@@ -1,0 +1,195 @@
+use std::{
+   fs,
+   sync::Arc,
+};
+
+use crate::{
+   Chosen,
+   Control,
+   Error,
+   PluginInfo,
+   badge_exit,
+   choices,
+   console,
+   installs,
+   needs_restart,
+   permissions::Permissions,
+   platform,
+   seal,
+   state,
+   wasm::{
+      self,
+      Host,
+   },
+};
+
+const SHORTEST_SECRET: usize = 6;
+
+fn component(name: &str) -> Option<&'static Host> {
+   wasm::host().filter(|host| host.owns(name))
+}
+
+#[must_use]
+pub fn is_installed(name: &str) -> bool {
+   component(name).is_some()
+}
+
+#[must_use]
+pub fn plugin(name: &str) -> Option<PluginInfo> {
+   wasm::host()?.info(name)
+}
+
+#[must_use]
+pub fn plugins() -> Vec<PluginInfo> {
+   let mut all = wasm::host().map(Host::plugins).unwrap_or_default();
+   all.sort_by(|one, other| one.name.cmp(&other.name));
+   all
+}
+
+#[must_use]
+pub fn bundled(name: &str) -> Option<Vec<u8>> {
+   let shipped = wasm::host()?.bundled(name)?;
+   Some(shipped.to_vec())
+}
+
+#[must_use]
+pub fn ships(name: &str) -> bool {
+   wasm::host().is_some_and(|host| host.ships(name))
+}
+
+#[must_use]
+pub fn code_crc(name: &str) -> Option<u32> {
+   component(name)?.code_crc(name)
+}
+
+#[must_use]
+pub fn code_sha256(name: &str) -> Option<String> {
+   component(name)?.code_sha256(name)
+}
+
+#[must_use]
+pub fn installed_crc(name: &str) -> Option<u32> {
+   let folder = state().filter(|_| is_installed(name))?.plugins_dir();
+   match fs::read(folder.join(format!("{name}.wasm"))) {
+      Ok(file) => Some(crc32fast::hash(&file)),
+      Err(_) => code_crc(name),
+   }
+}
+
+#[must_use]
+pub fn memory_peak(name: &str) -> Option<usize> {
+   wasm::host()?.memory_peak(name)
+}
+
+#[must_use]
+pub fn reach(name: &str) -> Option<Arc<Permissions>> {
+   component(name)?.permissions(name)
+}
+
+pub fn component_reach(name: &str, bytes: &[u8]) -> Result<Permissions, Error> {
+   let grants = if seal::is_sealed(bytes) {
+      wasm::grants_of(name, &seal::open(bytes.to_vec()))
+   } else {
+      wasm::grants_of(name, bytes)
+   };
+   grants.map_err(Error::Wasm)
+}
+
+pub(crate) fn hide_secrets() {
+   let settings = plugins().into_iter().flat_map(|plugin| plugin.settings);
+   console::redact(settings.filter_map(|setting| {
+      match setting.control {
+         Control::Secret(secret) if secret.len() >= SHORTEST_SECRET => Some(secret),
+         _ => None,
+      }
+   }));
+}
+
+pub(crate) fn plugins_changed() {
+   hide_secrets();
+   badge_exit::check();
+   if let Some(platform) = platform() {
+      platform.plugins_changed();
+   }
+}
+
+#[derive(Debug, flub::Error)]
+pub enum ToggleError {
+   #[error("plugin not found")]
+   Missing,
+   #[error("Unsupported on this platform")]
+   Unsupported,
+}
+
+pub(crate) fn try_set_enabled(name: &str, on: bool) -> Result<(), ToggleError> {
+   let host = component(name).ok_or(ToggleError::Missing)?;
+   host.set_enabled(name, on)?;
+   choices::save();
+   needs_restart(name);
+   plugins_changed();
+   Ok(())
+}
+
+pub fn set_enabled(name: &str, on: bool) {
+   if let Err(error) = try_set_enabled(name, on) {
+      log::warn!(
+         "{name} was not turned {}: {error}",
+         if on { "on" } else { "off" }
+      );
+   }
+}
+
+pub fn set_setting(name: &str, key: &str, value: Chosen) {
+   needs_restart(name);
+   if let Some(host) = component(name) {
+      host.set_setting(name, key, value);
+      hide_secrets();
+      choices::save();
+   }
+}
+
+pub fn press(name: &str, key: &str) {
+   if let Some(host) = component(name) {
+      host.press(name, key);
+   }
+}
+
+pub fn reload(name: &str) {
+   if let Some(host) = component(name) {
+      host.reload(name);
+   }
+}
+
+pub fn reload_all() {
+   for plugin in plugins() {
+      if plugin.state.is_on() && !newer_on_disk(&plugin.name) {
+         reload(&plugin.name);
+      }
+   }
+}
+
+fn newer_on_disk(name: &str) -> bool {
+   let Some((state, host)) = state().zip(component(name)) else {
+      return false;
+   };
+   let Ok(file) = fs::read(state.plugins_dir().join(format!("{name}.wasm"))) else {
+      return false;
+   };
+   let code = seal::open(file);
+   if host.runs(name, &code) != Some(false) {
+      return false;
+   }
+
+   let _busy = installs::file_lock();
+   let checked = host.check(name, &code).inspect_err(|error| {
+      log::error!("reload {name}: the file on disk does not load: {error}");
+   });
+   let choices = wasm::choices(&state.choices_path(), name);
+   let (Ok(checked), Ok(choices)) = (checked, choices) else {
+      return false;
+   };
+   host.load_checked(name, choices, checked, state.storage_path(name));
+   plugins_changed();
+   log::info!("reload {name}: loaded the changed file from disk");
+   true
+}

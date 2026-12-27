@@ -407,7 +407,7 @@ struct DiscordTime;
    grants: [gateway],
    description: "Shows how long Discord is open each day and which servers and DMs are on screen, counting open time rather than attention",
    warning: "Saves which servers and DMs you spend time in on this PC",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for DiscordTime {

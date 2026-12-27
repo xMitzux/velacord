@@ -50,7 +50,7 @@ use crate::{
             PresenceError,
          },
       },
-      imports::owner,
+      calls::owner,
       session::{
          detach,
          off_thread,
@@ -197,11 +197,7 @@ impl audio::Host for Guest {
 }
 
 impl<T: Send> audio::HostWithStore<T> for HasSelf<Guest> {
-   async fn play(
-      accessor: &Accessor<T, Self>,
-      sound: Sound,
-      volume: u8,
-   ) -> Result<(), AudioError> {
+   async fn play(accessor: &Accessor<T, Self>, sound: Sound, volume: u8) -> Result<(), AudioError> {
       let plugin = owner(accessor);
       if !allowed(&plugin, Permission::Audio) {
          return Err(AudioError::Refused);
@@ -306,7 +302,11 @@ pub fn channel_link(link: &str) -> Option<ChannelLink> {
       [guild, channel, message] => (*guild, *channel, Some(*message)),
       _ => return None,
    };
-   let guild = if guild == "@me" { None } else { Some(id(guild)?) };
+   let guild = if guild == "@me" {
+      None
+   } else {
+      Some(id(guild)?)
+   };
    let message = match message {
       Some(message) => Some(id(message)?),
       None => None,
@@ -334,16 +334,29 @@ const HOME_LINK: &str = "discord://-/channels/@me";
 
 fn home_link(link: &str) -> bool {
    let lower = link.trim().to_ascii_lowercase();
-   let path = lower
-      .strip_prefix("discord://-/")
-      .or_else(|| {
-         let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))?;
-         let (host, path) = rest.split_once('/')?;
-         ["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com", "www.discord.com"]
-            .contains(&host)
-            .then_some(path)
-      });
-   path.is_some_and(|path| path.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/') == "channels/@me")
+   let path = lower.strip_prefix("discord://-/").or_else(|| {
+      let rest = lower
+         .strip_prefix("https://")
+         .or_else(|| lower.strip_prefix("http://"))?;
+      let (host, path) = rest.split_once('/')?;
+      [
+         "discord.com",
+         "discordapp.com",
+         "ptb.discord.com",
+         "canary.discord.com",
+         "www.discord.com",
+      ]
+      .contains(&host)
+      .then_some(path)
+   });
+   path.is_some_and(|path| {
+      path
+         .split(['?', '#'])
+         .next()
+         .unwrap_or_default()
+         .trim_end_matches('/')
+         == "channels/@me"
+   })
 }
 
 fn go_to(plugin: &Shared, app_link: &str) -> Result<(), NavigationError> {
@@ -359,15 +372,13 @@ fn go_to(plugin: &Shared, app_link: &str) -> Result<(), NavigationError> {
          return Err(NavigationError::TooFast);
       }
    }
-   platform
-      .open_in_client(app_link)
-      .map_err(|refusal| {
-         match refusal {
-            NavigationRefusal::NotOnThisPlatform => NavigationError::NotOnThisPlatform,
-            NavigationRefusal::TooFast => NavigationError::TooFast,
-            NavigationRefusal::Failed => NavigationError::Failed,
-         }
-      })
+   platform.open_in_client(app_link).map_err(|refusal| {
+      match refusal {
+         NavigationRefusal::NotOnThisPlatform => NavigationError::NotOnThisPlatform,
+         NavigationRefusal::TooFast => NavigationError::TooFast,
+         NavigationRefusal::Failed => NavigationError::Failed,
+      }
+   })
 }
 
 impl navigation::Host for Guest {
@@ -576,17 +587,32 @@ mod tests {
    fn reads_channel_and_message_links() {
       assert_eq!(
          channel_link("https://discord.com/channels/1/2/3"),
-         Some(ChannelLink { guild: Some(1), channel: 2, message: Some(3) })
+         Some(ChannelLink {
+            guild:   Some(1),
+            channel: 2,
+            message: Some(3),
+         })
       );
       assert_eq!(
          channel_link("https://canary.discord.com/channels/@me/22/"),
-         Some(ChannelLink { guild: None, channel: 22, message: None })
+         Some(ChannelLink {
+            guild:   None,
+            channel: 22,
+            message: None,
+         })
       );
       assert_eq!(
          channel_link("discord://-/channels/5/6?x=1"),
-         Some(ChannelLink { guild: Some(5), channel: 6, message: None })
+         Some(ChannelLink {
+            guild:   Some(5),
+            channel: 6,
+            message: None,
+         })
       );
-      assert_eq!(channel_link("https://discord.com.evil.org/channels/1/2"), None);
+      assert_eq!(
+         channel_link("https://discord.com.evil.org/channels/1/2"),
+         None
+      );
       assert_eq!(channel_link("https://discord.com/channels/1"), None);
       assert_eq!(channel_link("https://discord.com/channels/1/2/3/4"), None);
       assert_eq!(channel_link("https://discord.com/channels/a/2"), None);
@@ -597,9 +623,17 @@ mod tests {
 
    #[test]
    fn app_links_use_me_for_direct_messages() {
-      let dm = ChannelLink { guild: None, channel: 9, message: Some(10) };
+      let dm = ChannelLink {
+         guild:   None,
+         channel: 9,
+         message: Some(10),
+      };
       assert_eq!(dm.app_link(), "discord://-/channels/@me/9/10");
-      let server = ChannelLink { guild: Some(1), channel: 2, message: None };
+      let server = ChannelLink {
+         guild:   Some(1),
+         channel: 2,
+         message: None,
+      };
       assert_eq!(server.app_link(), "discord://-/channels/1/2");
    }
 
@@ -625,10 +659,22 @@ mod tests {
          small_image: None,
          small_text:  None,
          buttons:     vec![
-            ActivityButton { label: "Open".to_owned(), url: "https://example.org".to_owned() },
-            ActivityButton { label: "Bad".to_owned(), url: "javascript:alert(1)".to_owned() },
-            ActivityButton { label: "Two".to_owned(), url: "https://a.b".to_owned() },
-            ActivityButton { label: "Three".to_owned(), url: "https://c.d".to_owned() },
+            ActivityButton {
+               label: "Open".to_owned(),
+               url:   "https://example.org".to_owned(),
+            },
+            ActivityButton {
+               label: "Bad".to_owned(),
+               url:   "javascript:alert(1)".to_owned(),
+            },
+            ActivityButton {
+               label: "Two".to_owned(),
+               url:   "https://a.b".to_owned(),
+            },
+            ActivityButton {
+               label: "Three".to_owned(),
+               url:   "https://c.d".to_owned(),
+            },
          ],
       });
       assert_eq!(json["type"], 2);

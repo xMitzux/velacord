@@ -3,40 +3,23 @@ use std::cell::RefCell;
 use velacord::plugin::{
    entities::Message,
    host::current_user,
+   log::{
+      Level,
+      write,
+   },
    ui::{
       Gesture,
       Mounted,
       TapModifier,
+      UiError,
+      add_double_tap,
       add_double_tap_with_modifier,
    },
 };
 
-#[derive(velacord_sdk::Settings)]
-struct Options {
-   #[setting(
-      key = "reply",
-      title = "Double-tap to reply",
-      description = "Double-tap any message to start replying to it",
-      default = true
-   )]
-   reply:    bool,
-   #[setting(
-      key = "editOwn",
-      title = "Edit own messages",
-      description = "Double-tap your own messages to edit them instead of replying",
-      default = true
-   )]
-   edit_own: bool,
-   #[setting(
-      key = "modifier",
-      title = "Required modifier",
-      description = "Hold this key while double-clicking to reply or edit. Desktop only, Ctrl uses Command on macOS.",
-      default = Modifier::None
-   )]
-   modifier: Modifier,
-}
+const DOUBLE_TAP: u32 = 1;
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum Modifier {
    #[choice(value = "none", label = "None")]
    None,
@@ -46,56 +29,96 @@ enum Modifier {
    Shift,
 }
 
-fn sync_taps(modifier: Modifier) -> Result<(), String> {
-   let required = match modifier {
-      Modifier::None => None,
-      Modifier::Ctrl => Some(TapModifier::Ctrl),
-      Modifier::Shift => Some(TapModifier::Shift),
-   };
-   let taps = add_double_tap_with_modifier(0, required).map_err(|err| err.name().to_owned())?;
-   TAPS.set(Some(taps));
-   Ok(())
+impl Modifier {
+   const fn key(self) -> Option<TapModifier> {
+      match self {
+         Self::None => None,
+         Self::Ctrl => Some(TapModifier::Ctrl),
+         Self::Shift => Some(TapModifier::Shift),
+      }
+   }
+}
+
+#[derive(velacord_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "reply",
+      title = "Double-tap to reply",
+      description = "A double-tap on a message starts a reply to it",
+      default = true
+   )]
+   reply:    bool,
+   #[setting(
+      key = "editOwn",
+      title = "Edit own messages",
+      description = "A double-tap on a message you wrote opens the editor. When off, it starts a reply like on any other message",
+      default = true
+   )]
+   edit_own: bool,
+   #[setting(
+      key = "modifier",
+      title = "Required modifier",
+      description = "Only react while this key is held down during the double-click. Works on computers, and on a Mac Ctrl means Command",
+      default = Modifier::None
+   )]
+   modifier: Modifier,
 }
 
 thread_local! {
-   static TAPS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static LISTENER: RefCell<Option<Mounted>> = const { RefCell::new(None) };
 }
 
-struct Taptap;
+fn listen(modifier: Modifier) -> Result<(), UiError> {
+   LISTENER.set(None);
+   let listener = match modifier.key() {
+      None => add_double_tap(DOUBLE_TAP)?,
+      Some(key) => match add_double_tap_with_modifier(DOUBLE_TAP, Some(key)) {
+         Err(UiError::NotOnThisPlatform) => add_double_tap(DOUBLE_TAP)?,
+         added => added?,
+      },
+   };
+   LISTENER.set(Some(listener));
+   Ok(())
+}
+
+fn wrote_it_myself(message: &Message) -> bool {
+   let author = message.author().and_then(|author| author.id());
+   author.is_some() && author == current_user()
+}
+
+struct TapTap;
 
 #[velacord_sdk::plugin(
    settings: Options,
    grants: [],
-   description: "Double-tap a message to reply, or your own to edit",
-   version: "1.2.0",
+   description: "Double-tap a message to answer it, or one of your own to change it",
+   version: "1.2.1",
    author: "Velacord",
    enabled: false,
 )]
-impl Plugin for Taptap {
+impl Plugin for TapTap {
    async fn init() -> Result<(), String> {
-      sync_taps(Options::load().modifier)
-   }
-
-   async fn setting_changed(key: OptionsKey, options: Options) {
-      if matches!(key, OptionsKey::Modifier)
-         && let Err(err) = sync_taps(options.modifier)
-      {
-         velacord::plugin::log::write(velacord::plugin::log::Level::Error, &err);
-      }
+      listen(Options::load().modifier)
+         .map_err(|err| format!("Double-taps on messages can't be noticed here: {}", err.name()))
    }
 
    fn double_tapped(_tag: u32, message: &Message) -> Option<Gesture> {
       let options = Options::load();
-      let own = current_user().is_some_and(|me| {
-         message
-            .author()
-            .and_then(|author| author.id())
-            .is_some_and(|author| author == me)
-      });
-      if own && options.edit_own {
-         Some(Gesture::Edit)
-      } else {
-         options.reply.then_some(Gesture::Reply)
+      if options.edit_own && wrote_it_myself(message) {
+         return Some(Gesture::Edit);
+      }
+      options.reply.then_some(Gesture::Reply)
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if key != OptionsKey::Modifier {
+         return;
+      }
+      if let Err(err) = listen(options.modifier) {
+         write(
+            Level::Warn,
+            &format!("double-taps stopped after changing the key: {}", err.name()),
+         );
       }
    }
 }

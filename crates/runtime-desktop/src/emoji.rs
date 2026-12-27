@@ -9,16 +9,7 @@ use std::sync::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate;
 
-type CheckFn = unsafe extern "C" fn(
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-) -> u8;
+type CheckFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
 
 const ARGS: usize = 8;
 
@@ -27,7 +18,6 @@ const PREMIUM_LOCKED: u8 = 2;
 const USABLE: u8 = 0xFF;
 
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
-static WASM_UNLOCKED: AtomicBool = AtomicBool::new(false);
 static CHECK: OnceLock<(CheckFn, usize, usize)> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -63,10 +53,6 @@ pub fn unlock(on: bool) {
    UNLOCKED.store(on, Ordering::Release);
 }
 
-pub fn unlock_wasm(on: bool) {
-   WASM_UNLOCKED.store(on, Ordering::Release);
-}
-
 extern "C" fn unavailable_reason(
    a0: usize,
    a1: usize,
@@ -79,8 +65,7 @@ extern "C" fn unavailable_reason(
 ) -> u8 {
    let &(original, slot, intention) = CHECK.wait();
    let reason = unsafe { original(a0, a1, a2, a3, a4, a5, a6, a7) };
-   let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
-   if reason != PREMIUM_LOCKED || !unlocked {
+   if reason != PREMIUM_LOCKED || !UNLOCKED.load(Ordering::Acquire) {
       return reason;
    }
    let context = [a0, a1, a2, a3, a4, a5, a6, a7][slot] as *const u8;

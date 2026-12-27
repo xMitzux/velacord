@@ -353,7 +353,7 @@ struct ChannelLinks;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Adds a /links command that lists the links in the messages Discord has loaded for this channel, newest first, with a count per site",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for ChannelLinks {

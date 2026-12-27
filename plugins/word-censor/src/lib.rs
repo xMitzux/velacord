@@ -218,21 +218,19 @@ fn censor(content: &str) -> Option<String> {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         '\n' => out.push_str("\\n"),
-         '\r' => out.push_str("\\r"),
-         '\t' => out.push_str("\\t"),
-         letter if u32::from(letter) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(letter))),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn mine(message: &Value) -> bool {
@@ -265,7 +263,7 @@ struct WordCensor;
    grants: [rewrite, discord_write],
    settings: Options,
    description: "Covers words you pick with stars in other people's messages, only on your screen",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

@@ -113,7 +113,6 @@ pub fn check() {
       body: Some(reason.body()),
       accent: None,
       duration: None,
-      pressable: false,
       picture: None,
       actions,
    });

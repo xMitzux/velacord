@@ -485,7 +485,7 @@ const ARM64_NOP: u32 = 0xD503_201F;
 
 fn gates(ix: &Index<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> {
    let steps = press.steps();
-   let reach = if ix.image.function_starts.is_none() {
+   let reach = if !ix.image.has_function_starts() {
       2
    } else {
       1

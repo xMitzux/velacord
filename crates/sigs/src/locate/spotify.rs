@@ -113,7 +113,7 @@ pub fn idle_activity(ix: &Index<'_>) -> Found<CodePatch> {
             .filter(|&site| arm64::tests_since_and_shown(ix, site, shown))
             .map(|site| (site, site + 4))
             .collect::<Vec<_>>();
-         if ix.image.function_starts.is_none() {
+         if !ix.image.has_function_starts() {
             sites.extend(arm64::scheduled_since_and_shown(ix, shown));
             sites.sort_unstable();
             sites.dedup();

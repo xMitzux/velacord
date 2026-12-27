@@ -46,24 +46,6 @@ struct Trace {
    end:  End,
 }
 
-fn resolve(base: &str, location: &str) -> String {
-   let location = location.trim();
-   if location.contains("://") {
-      return location.to_owned();
-   }
-   let (scheme, rest) = base.split_once("://").unwrap_or(("https", base));
-   if let Some(path) = location.strip_prefix("//") {
-      return format!("{scheme}://{path}");
-   }
-   let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-   if location.starts_with('/') {
-      return format!("{scheme}://{authority}{location}");
-   }
-   let path = rest[authority.len()..].split(['?', '#']).next().unwrap_or_default();
-   let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-   format!("{scheme}://{authority}{folder}/{location}")
-}
-
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
    headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone())
 }
@@ -95,7 +77,7 @@ async fn follow(start: &str) -> Trace {
       }
       match answer {
          Ok((status, Some(location))) if (300..400).contains(&status) => {
-            url = resolve(&url, &location);
+            url = links::resolve(&url, &location);
             hops.push(url.clone());
          },
          Ok(_) => return Trace { hops, end: End::Arrived },
@@ -174,7 +156,7 @@ struct LinkDestination;
 #[velacord_sdk::plugin(
    grants: [http],
    description: "Adds a Where does this lead message action that follows short links and redirects step by step and shows the final site without opening it",
-   version: "1.0.2",
+   version: "1.0.3",
    min_velacord: "2026.12.15.1700",
    author: "Velacord",
    warning: "After you press Check the links, contacts every site the links lead through. Those sites see your IP address. It stops before known IP loggers, but it can't know all of them",

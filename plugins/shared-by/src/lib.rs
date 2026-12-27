@@ -343,7 +343,7 @@ struct SharedBy;
    grants: [discord_read, navigation],
    description: "Adds a Shared by them row to people's menu that lists the links, files and pictures they posted in the server or chat you have open",
    warning: "Opens the link you click in your browser",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

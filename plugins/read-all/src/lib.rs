@@ -105,9 +105,11 @@ fn look() -> Component {
    })
 }
 
-fn plural(count: usize, word: &str) -> String {
-   let ending = if count == 1 { "" } else { "s" };
-   format!("{count} {word}{ending}")
+fn servers_text(count: usize) -> String {
+   match count {
+      1 => "1 server".to_owned(),
+      _ => format!("{count} servers"),
+   }
 }
 
 struct Ack {
@@ -557,7 +559,7 @@ async fn read_all() -> Result<(), String> {
       if skipped.is_empty() {
          toast("Everything is already read");
       } else {
-         toast(&format!("Nothing to mark as read ({} skipped)", plural(skipped.len(), "server")));
+         toast(&format!("Nothing to mark as read ({} skipped)", servers_text(skipped.len())));
       }
       return Ok(());
    }
@@ -573,9 +575,9 @@ async fn read_all() -> Result<(), String> {
    let suffix = if skipped.is_empty() {
       String::new()
    } else {
-      format!(", {} skipped", plural(skipped.len(), "server"))
+      format!(", {} skipped", servers_text(skipped.len()))
    };
-   toast(&format!("Marked {} as read{suffix}", plural(servers.len(), "server")));
+   toast(&format!("Marked {} as read{suffix}", servers_text(servers.len())));
    Ok(())
 }
 
@@ -587,7 +589,7 @@ struct ReadAll;
    settings: Options,
    description: "Marks every server as read with one click under Home and keeps unread dots in sync with your other devices",
    warning: "Marks all your servers as read on your Discord account when you press the button, so your other devices show them as read too. Saves the IDs of channels you can't open on this PC",
-   version: "2.2.2",
+   version: "2.2.3",
    author: "Velacord",
 )]
 impl Plugin for ReadAll {
@@ -614,15 +616,10 @@ impl Plugin for ReadAll {
          Err(err) => write(Level::Info, &format!("read-all: hidden channels may show dots: {err:?}")),
       }
       let node = Node::create(0, &look())?;
-      match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
-         Err(err) => {
-            write(
-               Level::Info,
-               &format!("read-all: no server list button: {}", err.name()),
-            )
-         },
-      }
+      let mounted = mount(Slot::ServerList.name(), &node)
+         .inspect_err(|err| write(Level::Info, &format!("read-all: the server list took no button: {}", err.name())))
+         .ok();
+      BUTTON.set(mounted);
       Ok(())
    }
 

@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::PoisonError;
 use std::sync::{
    Arc,
    OnceLock,
@@ -14,11 +16,9 @@ use super::{
    BtnVariant,
    Builder,
    ChannelStep,
-   RawDiv,
    RELEASE,
+   RawDiv,
 };
-#[cfg(any(windows, target_os = "linux"))]
-use std::sync::PoisonError;
 #[cfg(any(windows, target_os = "linux"))]
 use super::{
    DiscordStep,
@@ -32,7 +32,15 @@ use super::{
 pub(super) const SERVER_INVITE: &str = "https://velacord.dev";
 
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   root = heading(b, root, if insider() { "Developer" } else { "Troubleshooting" });
+   root = heading(
+      b,
+      root,
+      if insider() {
+         "Developer"
+      } else {
+         "Troubleshooting"
+      },
+   );
    root = b.push_div(root, developer_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
@@ -61,47 +69,47 @@ fn insider() -> bool {
 fn developer_card(b: &Builder) -> RawDiv {
    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
    if insider() {
-   dev_card = b.push_div(
-      dev_card,
-      b.switch_row(
-         "velacord-staff-unlock",
-         "Staff Unlock",
-         Some("Unlock Discord staff-only settings, experiments, and internal developer menus."),
-         phoenix_runtime::staff_enabled(),
-         Action::ToggleStaff,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.switch_row(
-         "velacord-developer-mode",
-         "Developer Mode",
-         Some(
-            "Unlock unsupported options such as installing any Windows Discord build from \
-             manifests. You will not receive support while this is enabled.",
+      dev_card = b.push_div(
+         dev_card,
+         b.switch_row(
+            "velacord-staff-unlock",
+            "Staff Unlock",
+            Some("Unlock Discord staff-only settings, experiments, and internal developer menus."),
+            phoenix_runtime::staff_enabled(),
+            Action::ToggleStaff,
          ),
-         crate::config::load().developer_mode,
-         Action::ToggleDeveloperMode,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
-   dev_card = b.push_div(
-      dev_card,
-      b.action_row(
-         "velacord-open-devtools",
-         "Runtime Console & DevTools",
-         &format!(
-            "Evaluate JavaScript in QuickJS and view live runtime logs ({}).",
-            phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+      );
+      dev_card = b.push_div(dev_card, b.divider());
+      dev_card = b.push_div(
+         dev_card,
+         b.switch_row(
+            "velacord-developer-mode",
+            "Developer Mode",
+            Some(
+               "Unlock unsupported options such as installing any Windows Discord build from \
+                manifests. You will not receive support while this is enabled.",
+            ),
+            crate::config::load().developer_mode,
+            Action::ToggleDeveloperMode,
          ),
-         "Open DevTools",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::OpenDevTools,
-      ),
-   );
-   dev_card = b.push_div(dev_card, b.divider());
+      );
+      dev_card = b.push_div(dev_card, b.divider());
+      dev_card = b.push_div(
+         dev_card,
+         b.action_row(
+            "velacord-open-devtools",
+            "Runtime Console & DevTools",
+            &format!(
+               "See live logs, network requests and plugins ({}).",
+               phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+            ),
+            "Open DevTools",
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            Action::OpenDevTools,
+         ),
+      );
+      dev_card = b.push_div(dev_card, b.divider());
    }
    let (desc, button, action) = if crate::safe_mode::features_off() {
       (
@@ -253,7 +261,10 @@ fn performance_card(b: &Builder) -> RawDiv {
       b.switch_row(
          "velacord-low-memory",
          "Keep memory use low",
-         Some("Hands memory Discord isn't using back to Windows, also while Discord is open or you are in a call. Nothing is lost, Windows brings it back when Discord needs it."),
+         Some(
+            "Hands memory Discord isn't using back to Windows, also while Discord is open or you \
+             are in a call. Nothing is lost, Windows brings it back when Discord needs it.",
+         ),
          config.low_memory,
          Action::SetStartupSetting(|config, on| config.low_memory = on),
       ),
@@ -267,7 +278,8 @@ fn performance_card(b: &Builder) -> RawDiv {
          "velacord-frames-front",
          [
             "Frame rate while you use Discord",
-            "How often Discord draws at most, roughly. Lower saves processor and graphics card time, higher looks smoother when you scroll.",
+            "How often Discord draws at most, roughly. Lower saves processor and graphics card \
+             time, higher looks smoother when you scroll.",
          ],
          config.front_frames,
          &[("No limit", 0), ("60 FPS", 60), ("30 FPS", 30)],
@@ -282,10 +294,16 @@ fn performance_card(b: &Builder) -> RawDiv {
          "velacord-frames-behind",
          [
             "Frame rate while you use another app",
-            "The same while a game or another app is in front. Streams and videos you watch on the side run at this rate too.",
+            "The same while a game or another app is in front. Streams and videos you watch on \
+             the side run at this rate too.",
          ],
          config.behind_frames,
-         &[("Same as above", 0), ("60 FPS", 60), ("30 FPS", 30), ("15 FPS", 15)],
+         &[
+            ("Same as above", 0),
+            ("60 FPS", 60),
+            ("30 FPS", 30),
+            ("15 FPS", 15),
+         ],
       ),
    )
 }
@@ -323,14 +341,18 @@ fn startup_card(b: &Builder) -> RawDiv {
       b.switch_row(
          "velacord-auto-update",
          "Auto-update Velacord",
-         Some("Gets the newest Velacord when the launcher starts Discord. Plugins update on their own, checked every hour. If an update wants more access, it asks you first."),
+         Some(
+            "Gets the newest Velacord when the launcher starts Discord. Plugins update on their \
+             own, checked every hour. If an update wants more access, it asks you first.",
+         ),
          config.auto_update,
          Action::SetStartupSetting(|config, on| config.auto_update = on),
       ),
    );
    let failed = crate::health::snapshot().feature_failures();
    if !failed.is_empty() {
-      let names = crate::health::friendly_list(&failed.iter().map(|patch| patch.name).collect::<Vec<_>>());
+      let names =
+         crate::health::friendly_list(&failed.iter().map(|patch| patch.name).collect::<Vec<_>>());
       start_card = b.push_div(start_card, b.divider());
       start_card = b.push_div(
          start_card,
@@ -364,7 +386,10 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
    card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    #[cfg(any(windows, target_os = "linux"))]
    {
-      if !matches!(crate::channel_gate::gate(), crate::channel_gate::Gate::Staging(_)) {
+      if !matches!(
+         crate::channel_gate::gate(),
+         crate::channel_gate::Gate::Staging(_)
+      ) {
          card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
       }
       if crate::config::load().developer_mode {
@@ -475,8 +500,7 @@ fn channel_prompt(b: &Builder, mut stack: RawDiv, gate: &crate::channel_gate::Ga
       },
       #[cfg(any(windows, target_os = "linux"))]
       Gate::Staging(pin) => {
-         let (line, fraction) =
-            crate::discord_update::describe(&crate::discord_update::state());
+         let (line, fraction) = crate::discord_update::describe(&crate::discord_update::state());
          stack = b.push_div(
             stack,
             b.action_row(

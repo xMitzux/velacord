@@ -419,7 +419,7 @@ struct AvatarHistory;
    grants: [gateway],
    description: "Remembers the avatars people used before and shows them from the Past avatars row when you right-click someone",
    warning: "Saves the user ID and avatar ID of up to 20,000 people you come across on this PC",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for AvatarHistory {

@@ -62,7 +62,6 @@ use crate::{
       v_stack,
       write_any,
    },
-   js,
    mana_theme::{
       color_to_hsla,
       velacord_palette,
@@ -216,7 +215,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          Ok(found) => {
             let _ = SCROLL.set(found);
          },
-         Err(err) => log::warn!("server list: {err}, the wide server bar does not follow the open server"),
+         Err(err) => {
+            log::warn!("server list: {err}, the wide server bar does not follow the open server")
+         },
       }
       match crate::located::RAIL_ENTRIES.get(ix) {
          Ok(found) => {
@@ -295,7 +296,11 @@ pub fn hides_row(rail: *const u8, index: usize) -> bool {
 }
 
 fn shown_index(rail: *const u8, index: usize) -> usize {
-   if hides_row(rail, index) { NO_ENTRY } else { index }
+   if hides_row(rail, index) {
+      NO_ENTRY
+   } else {
+      index
+   }
 }
 
 fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T {
@@ -379,7 +384,9 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    }
    let drawn = crate::arrange::draw_bar(|| unsafe { (heights.render)(out, rail, window, cx) });
    #[cfg(all(windows, x86_desktop))]
-   unsafe { crate::folders::add_bar(drawn, rail, window, cx) };
+   unsafe {
+      crate::folders::add_bar(drawn, rail, window, cx)
+   };
    drawn
 }
 
@@ -393,7 +400,9 @@ pub unsafe fn native_row(
    let original = ORIGINAL.get()?;
    let mut built = MaybeUninit::<RawAnyElement>::uninit();
    let (window, cx) = (window.expose_provenance(), cx.expose_provenance());
-   without_hidden(rail, index, || unsafe { original(built.as_mut_ptr(), rail, index, 0, 0, 0, window, cx) });
+   without_hidden(rail, index, || unsafe {
+      original(built.as_mut_ptr(), rail, index, 0, 0, 0, window, cx)
+   });
    Some(unsafe { built.assume_init() })
 }
 
@@ -427,9 +436,9 @@ impl Cells {
 }
 
 fn new_handle() -> usize {
-   SCROLL
-      .get()
-      .map_or(0, |at| unsafe { std::mem::transmute::<usize, HandleFn>(at.new)() })
+   SCROLL.get().map_or(0, |at| unsafe {
+      std::mem::transmute::<usize, HandleFn>(at.new)()
+   })
 }
 
 fn handle(held: &'static LocalKey<Cell<usize>>) -> usize {
@@ -478,7 +487,8 @@ fn bounds(handle: usize) -> Option<[f32; 4]> {
          .cast::<[f32; 4]>()
          .read_unaligned()
    };
-   (found.iter().all(|value| value.is_finite()) && found[2] > 0.0 && found[3] > 0.0).then_some(found)
+   (found.iter().all(|value| value.is_finite()) && found[2] > 0.0 && found[3] > 0.0)
+      .then_some(found)
 }
 
 fn span(handle: usize, axis: usize) -> Option<[f32; 2]> {
@@ -491,7 +501,10 @@ fn offset(row: usize, axis: usize) -> f32 {
       return 0.0;
    };
    unsafe {
-      let cell = ptr::with_exposed_provenance::<u8>(row).add(at.offset).cast::<*const u8>().read_unaligned();
+      let cell = ptr::with_exposed_provenance::<u8>(row)
+         .add(at.offset)
+         .cast::<*const u8>()
+         .read_unaligned();
       if cell.is_null() {
          return 0.0;
       }
@@ -522,7 +535,11 @@ fn bring(shown: usize, axis: usize, always: bool) {
       return;
    };
    if always || first < start || last > end {
-      scroll_by(row, axis, f32::midpoint(start, end) - f32::midpoint(first, last));
+      scroll_by(
+         row,
+         axis,
+         f32::midpoint(start, end) - f32::midpoint(first, last),
+      );
    }
 }
 
@@ -536,7 +553,11 @@ fn chose(id: u64) {
 fn list_length(cells: Cells) -> f32 {
    if cells.flat() {
       let wide = crate::arrange::window_width();
-      return if searching(wide) { wide - SEARCH_ROOM } else { wide };
+      return if searching(wide) {
+         wide - SEARCH_ROOM
+      } else {
+         wide
+      };
    }
    match (span(handle(&ROW), 1), span(handle(&END), 1)) {
       (Some([top, _]), Some([_, end])) if end - top >= LEAST_LIST => end - top,
@@ -549,7 +570,8 @@ fn searching(wide: f32) -> bool {
 }
 
 fn discord_searches() -> bool {
-   AT_HOME.get() && crate::layout::piece(ScreenPart::Channels).is_none_or(|channels| !channels.hidden)
+   AT_HOME.get()
+      && crate::layout::piece(ScreenPart::Channels).is_none_or(|channels| !channels.hidden)
 }
 
 fn lend(index: usize) -> usize {
@@ -621,8 +643,11 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       MOVED.set(Some(Instant::now()));
    }
    let margin = length * NEAR;
-   let scrolling = fresh && step < margin && MOVED.get().is_some_and(|at| at.elapsed() < STILL_MOVING);
-   let near = span(handle(&ROW), axis).map_or([f32::MIN, f32::MAX], |[start, end]| [start - margin, end + margin]);
+   let scrolling =
+      fresh && step < margin && MOVED.get().is_some_and(|at| at.elapsed() < STILL_MOVING);
+   let near = span(handle(&ROW), axis).map_or([f32::MIN, f32::MAX], |[start, end]| {
+      [start - margin, end + margin]
+   });
    let mut skipped = false;
    let mut at_home = false;
    let mut marks = MARKS.take();
@@ -726,10 +751,16 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       }
    });
    whole = push_div(whole, row);
-   let seen = if cells.flat() { length } else { length - LIST_FOOT };
+   let seen = if cells.flat() {
+      length
+   } else {
+      length - LIST_FOOT
+   };
    if let Some([start, _]) = span(handle(&ROW), axis) {
       let end = start + seen;
-      let spans = unread.iter().filter_map(|&held: &usize| Some((held, span(held, axis)?)));
+      let spans = unread
+         .iter()
+         .filter_map(|&held: &usize| Some((held, span(held, axis)?)));
       let (mut before, mut after) = (None, None);
       for (held, [first, last]) in spans {
          if last <= start {
@@ -806,15 +837,31 @@ fn jump_mark(cells: Cells, side: usize, held: usize, length: f32) -> Option<RawD
       s.length(s.at.size[0], gpui_px(JUMP_WIDE));
       s.length(s.at.size[1], gpui_px(JUMP_TALL));
       s.solid_background(color_to_hsla(palette.accent, None));
-      let [along, across] = if cells.flat() { [JUMP_WIDE, JUMP_TALL] } else { [JUMP_TALL, JUMP_WIDE] };
-      let start = if side == 0 { JUMP_EDGE } else { length - along - JUMP_EDGE };
+      let [along, across] = if cells.flat() {
+         [JUMP_WIDE, JUMP_TALL]
+      } else {
+         [JUMP_TALL, JUMP_WIDE]
+      };
+      let start = if side == 0 {
+         JUMP_EDGE
+      } else {
+         length - along - JUMP_EDGE
+      };
       let middle = (cells.bar - across) / 2.0;
-      let [left, top] = if cells.flat() { [start, middle] } else { [middle, start] };
+      let [left, top] = if cells.flat() {
+         [start, middle]
+      } else {
+         [middle, start]
+      };
       s.length(s.at.inset[3], gpui_px(left));
       s.length(s.at.inset[0], gpui_px(top));
    });
    jump = push_div(jump, small_text("New", WHITE, FONT_PX)?);
-   modal::listen_mouse_down(&mut jump, ptr::with_exposed_provenance_mut(held), &JUMP_VTBL);
+   modal::listen_mouse_down(
+      &mut jump,
+      ptr::with_exposed_provenance_mut(held),
+      &JUMP_VTBL,
+   );
    Some(jump)
 }
 
@@ -835,7 +882,11 @@ fn search_field(cells: Cells) -> Option<RawDiv> {
    );
    field = push_div(
       field,
-      small_text("Find or start a conversation", color_to_hsla(palette.text_muted, None), SEARCH_FONT)?,
+      small_text(
+         "Find or start a conversation",
+         color_to_hsla(palette.text_muted, None),
+         SEARCH_FONT,
+      )?,
    );
    modal::listen_mouse_down(&mut field, ptr::null_mut(), &SEARCH_VTBL);
    Some(field)
@@ -853,8 +904,14 @@ fn tall_cell(
       s.set(s.at.position, RELATIVE);
       s.length(s.at.size[0], gpui_px(cells.bar));
       if index != HOME && !entry.line {
-         s.length(s.at.padding[2], gpui_px(crate::arrange::extra_room().max(0.0)));
-         s.length(s.at.margin[2], gpui_px(crate::arrange::extra_room().min(0.0)));
+         s.length(
+            s.at.padding[2],
+            gpui_px(crate::arrange::extra_room().max(0.0)),
+         );
+         s.length(
+            s.at.margin[2],
+            gpui_px(crate::arrange::extra_room().min(0.0)),
+         );
       }
    });
    push_any(&mut cell, built).then_some(cell)
@@ -864,11 +921,18 @@ fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<RawDiv> {
    let mut cell = raw_div()?;
    style_div(&mut cell, |s| {
       s.float(s.at.flex_shrink, 0.0);
-      let [wide, tall] = if cells.flat() { [long, cells.bar] } else { [cells.bar, long] };
+      let [wide, tall] = if cells.flat() {
+         [long, cells.bar]
+      } else {
+         [cells.bar, long]
+      };
       s.length(s.at.size[0], gpui_px(wide));
       s.length(s.at.size[1], gpui_px(tall));
       if !cells.flat() {
-         s.length(s.at.margin[2], gpui_px(crate::arrange::extra_room().min(0.0)));
+         s.length(
+            s.at.margin[2],
+            gpui_px(crate::arrange::extra_room().min(0.0)),
+         );
       }
    });
    track(&mut cell, cell_handle(index));
@@ -876,11 +940,21 @@ fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<RawDiv> {
 }
 
 fn mark_size(cells: Cells, state: u8) -> Option<f32> {
-   let shares = if cells.flat() { MARK_SHARES } else { TALL_SHARES };
+   let shares = if cells.flat() {
+      MARK_SHARES
+   } else {
+      TALL_SHARES
+   };
    shares
       .get(usize::from(state))
       .filter(|share| **share > 0.0)
-      .map(|share| if cells.flat() { (cells.icon * share).round() } else { cells.icon * share })
+      .map(|share| {
+         if cells.flat() {
+            (cells.icon * share).round()
+         } else {
+            cells.icon * share
+         }
+      })
 }
 
 fn mark_color() -> [f32; 4] {
@@ -893,7 +967,10 @@ fn mark_color() -> [f32; 4] {
       return color;
    }
    let color = color_to_hsla(
-      MARK_TOKENS.iter().find_map(|name| crate::mana_theme::read_token(name)).unwrap_or(text),
+      MARK_TOKENS
+         .iter()
+         .find_map(|name| crate::mana_theme::read_token(name))
+         .unwrap_or(text),
       None,
    );
    KNOWN.set(Some((key, color)));
@@ -901,36 +978,62 @@ fn mark_color() -> [f32; 4] {
 }
 
 fn mark_round(cells: Cells, long: f32) -> f32 {
-   if long < cells.icon { MARK_PX } else { MARK_PX + 1.0 }
+   if long < cells.icon {
+      MARK_PX
+   } else {
+      MARK_PX + 1.0
+   }
 }
 
 fn mark_face(cells: Cells, long: f32) -> Option<RawDiv> {
    let mut mark = raw_div()?;
    style_div(&mut mark, |s| {
       s.set(s.at.position, ABSOLUTE);
-      let [wide, tall] = if cells.flat() { [long, MARK_PX] } else { [2.0 * mark_round(cells, long), long] };
+      let [wide, tall] = if cells.flat() {
+         [long, MARK_PX]
+      } else {
+         [2.0 * mark_round(cells, long), long]
+      };
       s.length(s.at.size[0], gpui_px(wide));
       s.length(s.at.size[1], gpui_px(tall));
-      s.lengths(&s.at.corner_radii, gpui_px(if cells.flat() { MARK_PX / 2.0 } else { mark_round(cells, long) }));
+      s.lengths(
+         &s.at.corner_radii,
+         gpui_px(if cells.flat() {
+            MARK_PX / 2.0
+         } else {
+            mark_round(cells, long)
+         }),
+      );
       s.solid_background(mark_color());
    });
    Some(mark)
 }
 
-fn cell_mark(cells: Cells, index: usize, entry: crate::arrange::Entry, state: u8) -> Option<RawDiv> {
+fn cell_mark(
+   cells: Cells,
+   index: usize,
+   entry: crate::arrange::Entry,
+   state: u8,
+) -> Option<RawDiv> {
    let long = mark_size(cells, state)?;
    let mut mark = mark_face(cells, long)?;
    style_div(&mut mark, |s| {
       if cells.flat() {
          let before = if entry.folder { BESIDE_FOLDER } else { 0.0 };
-         s.length(s.at.inset[3], gpui_px(before + ((cells.cell - long) / 2.0).round()));
+         s.length(
+            s.at.inset[3],
+            gpui_px(before + ((cells.cell - long) / 2.0).round()),
+         );
          s.length(s.at.inset[2], gpui_px(MARK_BOTTOM));
          return;
       }
       let above = if index == HOME { 0.0 } else { ENTRY_PAD };
       let tall = entry.height.unwrap_or(cells.icon);
       s.length(s.at.inset[0], gpui_px(above + (tall - long) / 2.0));
-      s.length(s.at.inset[if cells.place == Edge::Right { 1 } else { 3 }], gpui_px(MARK_PX - 2.0 * mark_round(cells, long)));
+      s.length(
+         s.at.inset[if cells.place == Edge::Right { 1 } else { 3 }],
+         gpui_px(MARK_PX - 2.0 * mark_round(cells, long)),
+      );
    });
    Some(mark)
 }
@@ -954,11 +1057,15 @@ pub fn mark_loose(tile: &mut RawDiv) {
    style_div(&mut mark, |s| {
       let middle = (cells.icon - long) / 2.0;
       let middle = gpui_px(if cells.flat() { middle.round() } else { middle });
-      let beside = gpui_px((cells.icon - cells.bar) / 2.0 + MARK_PX - 2.0 * mark_round(cells, long));
+      let beside =
+         gpui_px((cells.icon - cells.bar) / 2.0 + MARK_PX - 2.0 * mark_round(cells, long));
       match cells.place {
          Edge::Top | Edge::Bottom => {
             s.length(s.at.inset[3], middle);
-            s.length(s.at.inset[2], gpui_px(MARK_BOTTOM - (cells.bar - cells.icon) / 2.0));
+            s.length(
+               s.at.inset[2],
+               gpui_px(MARK_BOTTOM - (cells.bar - cells.icon) / 2.0),
+            );
          },
          Edge::Left => {
             s.length(s.at.inset[0], middle);
@@ -984,13 +1091,19 @@ fn flat_cell(
    let mut holder = raw_div()?;
    style_div(&mut holder, |s| {
       let pad = if index == HOME { 0.0 } else { ENTRY_PAD };
-      s.set(s.at.position, if entry.folder { RELATIVE } else { ABSOLUTE });
+      s.set(
+         s.at.position,
+         if entry.folder { RELATIVE } else { ABSOLUTE },
+      );
       s.length(s.at.inset[3], gpui_px(0.0));
-      s.length(s.at.inset[0], gpui_px(if entry.folder {
-         (cells.bar - (cells.icon + ENTRY_PAD).max(LEAST_FOLDER)) / 2.0 - pad
-      } else {
-         (cells.bar - entry.height.unwrap_or(cells.icon)) / 2.0 - pad
-      }));
+      s.length(
+         s.at.inset[0],
+         gpui_px(if entry.folder {
+            (cells.bar - (cells.icon + ENTRY_PAD).max(LEAST_FOLDER)) / 2.0 - pad
+         } else {
+            (cells.bar - entry.height.unwrap_or(cells.icon)) / 2.0 - pad
+         }),
+      );
       if !entry.folder {
          s.length(s.at.size[0], gpui_px(cells.cell));
       }
@@ -1005,7 +1118,11 @@ fn flat_cell(
       s.float(s.at.flex_shrink, 0.0);
       s.set(s.at.position, RELATIVE);
       s.length(
-         if entry.folder { s.at.min_size[0] } else { s.at.size[0] },
+         if entry.folder {
+            s.at.min_size[0]
+         } else {
+            s.at.size[0]
+         },
          gpui_px(cells.cell),
       );
       s.length(s.at.size[1], gpui_px(cells.bar));
@@ -1022,7 +1139,10 @@ fn flat_line(cells: Cells) -> Option<RawDiv> {
       s.float(s.at.flex_shrink, 0.0);
       s.length(s.at.size[0], gpui_px(LINE_WIDE));
       s.length(s.at.size[1], gpui_px((cells.icon * 0.8).round()));
-      s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui_px((LINE_PX - LINE_WIDE) / 2.0));
+      s.lengths(
+         &[s.at.margin[1], s.at.margin[3]],
+         gpui_px((LINE_PX - LINE_WIDE) / 2.0),
+      );
       s.lengths(&s.at.corner_radii, gpui_px(LINE_WIDE / 2.0));
       s.solid_background(color_to_hsla(velacord_palette().text, Some(0.2)));
    });
@@ -1078,7 +1198,12 @@ fn install_mark(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    if let Some(build) = unsafe {
-      crate::hook_sret::<MarkFn>(image, found.build, mark_detour as *const () as usize, "server list marks")
+      crate::hook_sret::<MarkFn>(
+         image,
+         found.build,
+         mark_detour as *const () as usize,
+         "server list marks",
+      )
    } {
       let _ = MARK_BUILD.set((build, found.state));
    }
@@ -1104,15 +1229,23 @@ extern "C" fn item(
       return entry(out, rail, index, [a3, a4, a5, a6, a7]);
    }
    if index == HOME
-      && let Ok(Some(row)) = panic::catch_unwind(AssertUnwindSafe(|| own_list(rail, [a3, a4, a6, a7])))
+      && let Ok(Some(row)) =
+         panic::catch_unwind(AssertUnwindSafe(|| own_list(rail, [a3, a4, a6, a7])))
    {
       unsafe { ptr::write(out, row) };
       return out;
    }
-   let spare = if index < MOST_FLAT { keep(index, a5) } else { a5 };
-   let count = ENTRIES.get().map_or(0, |at| unsafe { read::<usize>(rail, at.len) });
+   let spare = if index < MOST_FLAT {
+      keep(index, a5)
+   } else {
+      a5
+   };
+   let count = ENTRIES
+      .get()
+      .map_or(0, |at| unsafe { read::<usize>(rail, at.len) });
    if index + 1 == count
-      && let Some(gone) = HELD.with_borrow_mut(|held| (held.len() > count).then(|| held.pop()).flatten())
+      && let Some(gone) =
+         HELD.with_borrow_mut(|held| (held.len() > count).then(|| held.pop()).flatten())
    {
       refilter();
       let mut unused = MaybeUninit::<RawAnyElement>::uninit();
@@ -1133,7 +1266,9 @@ fn entry(
    #[cfg(all(windows, x86_desktop))]
    let returned = crate::folders::draw_row(rail, shown, draw);
    #[cfg(all(windows, x86_desktop))]
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folders::hold_low(rail, shown, returned)));
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      crate::folders::hold_low(rail, shown, returned)
+   }));
    #[cfg(not(all(windows, x86_desktop)))]
    let returned = draw();
    if index == HOME && !returned.is_null() {
@@ -1188,7 +1323,11 @@ fn pill(button: &Button) -> Option<RawDiv> {
       &format!("velacord-server-list-button-{}", button.id),
       color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
    );
-   let label = small_text(&button.label, color_to_hsla(palette.text_muted, None), FONT_PX)?;
+   let label = small_text(
+      &button.label,
+      color_to_hsla(palette.text_muted, None),
+      FONT_PX,
+   )?;
    pill = push_div(pill, label);
    modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
    Some(pill)
@@ -1292,11 +1431,7 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
       .name("velacord-server-list".to_owned())
       .spawn(move || {
          while let Ok(id) = rx.recv() {
-            if id & phoenix_runtime::wasm::OWNED != 0 {
-               phoenix_runtime::wasm_button_pressed(id);
-            } else if let Some(engine) = phoenix_runtime::engine() {
-               js::ui::press_server_list_button(&engine, id);
-            }
+            phoenix_runtime::wasm_button_pressed(id);
          }
       });
    match spawned {

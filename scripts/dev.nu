@@ -8,17 +8,6 @@ def root [] { $env.FILE_PWD | path dirname }
 def target [] { $env.CARGO_TARGET_DIR? | default (root | path join target) }
 def home [] { $env.LOCALAPPDATA | path join DiscordPhoenix velacord }
 
-def esbuild [] {
-   let found = [
-      ($env.ESBUILD? | default "")
-      ($env.APPDATA | path join npm node_modules wrangler node_modules @esbuild win32-x64 esbuild.exe)
-      ($env.APPDATA | path join npm node_modules esbuild esbuild.exe)
-      (which esbuild | get -o 0.path | default "")
-   ] | where {|p| $p != "" and ($p | path exists) }
-   if ($found | is-empty) { error make {msg: "esbuild not found, set $env.ESBUILD"} }
-   $found | first
-}
-
 # Desktop's shell is always on and wants the per-start token it writes beside its plugins.
 def headers [] {
    let file = home | path join debug-shell-token
@@ -58,7 +47,7 @@ def build [profile: string] {
       cp (which as | get 0.path) $tools
    }
    mut path = $env.PATH | prepend $tools
-   # Git's gcc builds QuickJS and SQLite. Newer Git for Windows keeps gcc's libiconv and
+   # Git's gcc builds SQLite. Newer Git for Windows keeps gcc's libiconv and
    # libwinpthread only beside cc1, so gcc.exe fails to start (0xc0000135) without that folder.
    let mingw = 'C:\Program Files\Git\mingw64'
    if (which gcc | is-empty) and ($mingw | path join bin gcc.exe | path exists) {
@@ -80,11 +69,11 @@ def build [profile: string] {
    }
 }
 
-# The bundler runs esbuild, and wasm-opt for wasm plugins, which may sit in the build folder.
+# The bundler runs wasm-opt, which may sit in the build folder.
 def --wrapped bundle [...args: string] {
    let bin = target | path dirname | path join bin
    let path = if ($bin | path exists) { $env.PATH | prepend $bin } else { $env.PATH }
-   with-env {ESBUILD: (esbuild), PATH: $path} { ^node web/tools/bundle-plugins.ts ...$args }
+   with-env {PATH: $path} { ^node web/tools/bundle-plugins.ts ...$args }
 }
 
 def copy-plugins [] {
@@ -93,7 +82,7 @@ def copy-plugins [] {
    mkdir $dir
    open web/plugins/index.json
    | where name != example
-   | each {|p| glob $"web/plugins/($p.name).{js,wasm}" | each {|f| cp -f $f $dir } }
+   | each {|p| cp -f $"web/plugins/($p.name).wasm" $dir }
    | ignore
 }
 
@@ -121,9 +110,6 @@ def "main logs" [] { http get -r -H (headers) $"($SHELL)/logs" }
 # Patch health as reported by the runtime.
 def "main health" [] { http get -H (headers) $"($SHELL)/health" }
 
-# Run JavaScript in the runtime.
-def "main eval" [js: string] { http post -r -H (headers) -t text/plain $"($SHELL)/eval" $js }
-
 # Gateway events, Discord API requests and native hook hits.
 def "main events" [filter?: string] { http get -H (headers) $"($SHELL)/events(matching $filter)" }
 
@@ -133,15 +119,13 @@ def "main clear" [] { http post -H (headers) $"($SHELL)/clear" "" }
 # Bundle one plugin and reload it in the running Phoenix.
 def "main hot-reload" [plugin: string] {
    cd (root)
-   let rust = $"plugins/($plugin)/Cargo.toml" | path exists
-   if not $rust and not ($"plugins/($plugin)/src/index.ts" | path exists) {
+   if not ($"plugins/($plugin)/Cargo.toml" | path exists) {
       error make {msg: $"no plugin named ($plugin)"}
    }
    let tmp = $nu.temp-dir | path join phoenix-hot
-   let file = $tmp | path join (if $rust { $"($plugin).wasm" } else { $"($plugin).js" })
+   let file = $tmp | path join $"($plugin).wasm"
    bundle --out $tmp $plugin
-   let type = if $rust { "application/wasm" } else { "text/javascript; charset=utf-8" }
-   let resp = http put -H (headers) -t $type $"($SHELL)/plugins/($plugin)" (open --raw $file)
+   let resp = http put -H (headers) -t application/wasm $"($SHELL)/plugins/($plugin)" (open --raw $file)
    rm -f $file
    print $"Hot-reloaded ($plugin): ($resp | to json -r)"
 }
@@ -153,10 +137,10 @@ def "main reset" [] {
    print $"Removed ($conf)"
 }
 
-# Host unit tests for the codec, desktop UI and wire crates.
+# Host unit tests for the desktop UI and theme crates.
 def "main test" [] {
    cd (root)
    with-env {CARGO_TARGET_DIR: (target)} {
-      ^cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-mobile -p phoenix-ui-desktop -p phoenix-wire
+      ^cargo +stable-x86_64-pc-windows-gnu test -p phoenix-ui-desktop -p phoenix-themes
    }
 }

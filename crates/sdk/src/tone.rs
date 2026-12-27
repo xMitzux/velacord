@@ -120,7 +120,10 @@ mod tests {
       let bytes = wav(&[0, 1, -1]);
       assert_eq!(&bytes[..4], b"RIFF");
       assert_eq!(&bytes[8..12], b"WAVE");
-      assert_eq!(u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]), 6);
+      assert_eq!(
+         u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+         6
+      );
       assert_eq!(bytes.len(), 50);
    }
 

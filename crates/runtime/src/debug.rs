@@ -1,123 +1,205 @@
-use std::fmt::Write as _;
+use serde_json::json;
 
-use serde::Serialize;
+use crate::{
+   PluginInfo,
+   console::{
+      self,
+      Line,
+   },
+   update::VERSION,
+};
 
 pub const COMMAND: &str = "debug";
 pub const DESCRIPTION: &str = "Send Velacord's recent log and this device's details here";
 
 const FILE: &str = "velacord-debug.txt";
-const BOUNDARY: &str = "velacord-debug-report-boundary";
+const EDGE: &str = "velacord-debug-report-boundary";
 
 pub fn send(channel: &str) {
-   match post(channel) {
-      Ok(()) => crate::toast("Sent the debug report"),
-      Err(err) => {
-         log::error!("/debug: {err}");
-         crate::toast("Could not send the debug report");
-      },
-   }
+   let sent = post(channel).inspect_err(|error| log::error!("/debug: {error}"));
+   crate::toast(match sent {
+      Ok(()) => "Sent the debug report",
+      Err(_) => "Could not send the debug report",
+   });
 }
 
 fn post(channel: &str) -> Result<(), String> {
    let platform = crate::platform().ok_or("no platform")?;
-   let about = platform.about();
-   let plugins = crate::plugins();
-   let on = plugins
-      .iter()
-      .filter(|plugin| plugin.state.is_on())
-      .map(|plugin| plugin.name.as_str())
-      .collect::<Vec<_>>();
-   let failed = plugins
-      .iter()
-      .filter_map(|plugin| plugin.state.error().map(|_| plugin.name.as_str()))
-      .collect::<Vec<_>>();
-
-   let mut summary = format!(
-      "**Velacord debug report**\nVelacord {}",
-      crate::update::VERSION
-   );
-   for (key, value) in &about {
-      let _ = write!(summary, "\n{key}: {value}");
+   let report = Report {
+      about:    platform.about(),
+      plugins:  crate::plugins(),
+      problems: console::problems(),
+      lines:    console::lines(),
+   };
+   let path = format!("/channels/{channel}/messages");
+   let kind = format!("multipart/form-data; boundary={EDGE}");
+   let headers = vec![("Content-Type".to_owned(), kind)];
+   let body = form(&report.message(), &report.file()).into_bytes();
+   match platform.discord("POST", &path, headers, body) {
+      Ok(answer) if answer.is_success() => Ok(()),
+      Ok(answer) => Err(format!("Discord answered {}", answer.status)),
+      Err(error) => Err(error.to_string()),
    }
-   let _ = write!(
-      summary,
-      "\nPlugins on ({} of {}): {}\nErrors logged: {}",
-      on.len(),
-      plugins.len(),
-      if on.is_empty() {
+}
+
+struct Report {
+   about:    Vec<(&'static str, String)>,
+   plugins:  Vec<PluginInfo>,
+   problems: u32,
+   lines:    Vec<Line>,
+}
+
+impl Report {
+   fn named(&self, chosen: impl Fn(&PluginInfo) -> bool) -> Vec<&str> {
+      let chosen = self.plugins.iter().filter(|plugin| chosen(plugin));
+      chosen.map(|plugin| plugin.name.as_str()).collect()
+   }
+
+   fn device(&self) -> impl Iterator<Item = String> {
+      let details = self
+         .about
+         .iter()
+         .map(|(what, value)| format!("{what}: {value}"));
+      std::iter::once(format!("Velacord {VERSION}")).chain(details)
+   }
+
+   fn message(&self) -> String {
+      let on = self.named(|plugin| plugin.state.is_on());
+      let failed = self.named(|plugin| plugin.state.error().is_some());
+      let names = if on.is_empty() {
          "none".to_owned()
       } else {
          on.join(", ")
-      },
-      crate::console::problems()
-   );
-   if !failed.is_empty() {
-      let _ = write!(summary, "\nFailed to load: {}", failed.join(", "));
-   }
-
-   let mut file = format!("Velacord {}\n", crate::update::VERSION);
-   for (key, value) in &about {
-      let _ = writeln!(file, "{key}: {value}");
-   }
-   file.push_str("\nPlugins\n");
-   for plugin in &plugins {
-      let state = match plugin.state.error() {
-         Some(error) => format!("failed: {error}"),
-         None if plugin.state.is_on() => "on".to_owned(),
-         None => "off".to_owned(),
       };
-      let version = plugin.header.version.as_deref().unwrap_or("?");
-      let _ = writeln!(file, "{} {version} ({state})", plugin.name);
-   }
-   file.push_str("\nLog, oldest first\n");
-   for line in crate::console::lines().iter().rev() {
-      let _ = writeln!(file, "{} {:<5} {}", line.time, line.level, line.text);
+      let mut lines = vec!["**Velacord debug report**".to_owned()];
+      lines.extend(self.device());
+      lines.push(format!(
+         "Plugins on ({} of {}): {names}",
+         on.len(),
+         self.plugins.len()
+      ));
+      lines.push(format!("Errors logged: {}", self.problems));
+      if !failed.is_empty() {
+         lines.push(format!("Failed to load: {}", failed.join(", ")));
+      }
+      lines.join("\n")
    }
 
-   let response = platform
-      .discord(
-         "POST",
-         &format!("/channels/{channel}/messages"),
-         vec![(
-            "Content-Type".to_owned(),
-            format!("multipart/form-data; boundary={BOUNDARY}"),
-         )],
-         multipart(&summary, &file)?,
-      )
-      .map_err(|err| err.to_string())?;
-   if (200..300).contains(&response.status) {
-      Ok(())
-   } else {
-      Err(format!("Discord answered {}", response.status))
+   fn file(&self) -> String {
+      let plugins = self.plugins.iter().map(|plugin| {
+         let state = match plugin.state.error() {
+            Some(error) => format!("failed: {error}"),
+            None => if plugin.state.is_on() { "on" } else { "off" }.to_owned(),
+         };
+         let version = plugin.header.version.as_deref().unwrap_or("?");
+         format!("{} {version} ({state})", plugin.name)
+      });
+      let oldest_first = self.lines.iter().rev();
+      let logged =
+         oldest_first.map(|Line { level, time, text }| format!("{time} {level:<5} {text}"));
+      let heading = |name: &str| [String::new(), name.to_owned()];
+      let mut lines = self.device().collect::<Vec<_>>();
+      lines.extend(heading("Plugins").into_iter().chain(plugins));
+      lines.extend(heading("Log, oldest first").into_iter().chain(logged));
+      lines.push(String::new());
+      lines.join("\n")
    }
 }
 
-#[derive(Serialize)]
-struct Payload<'a> {
-   content:     &'a str,
-   attachments: [Attachment; 1],
+fn form(message: &str, file: &str) -> String {
+   let about = json!({ "content": message, "attachments": [{ "id": 0, "filename": FILE }] });
+   let attached = format!("files[0]\"; filename=\"{FILE}");
+   let mut form = String::new();
+   for (name, kind, content) in [
+      (
+         "payload_json",
+         "application/json",
+         about.to_string().as_str(),
+      ),
+      (&attached, "text/plain", file),
+   ] {
+      form += &format!("--{EDGE}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n");
+      form += &format!("Content-Type: {kind}\r\n\r\n{content}\r\n");
+   }
+   form + "--" + EDGE + "--\r\n"
 }
 
-#[derive(Serialize)]
-struct Attachment {
-   id:       u8,
-   filename: &'static str,
-}
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::{
+      Header,
+      PluginState,
+   };
 
-fn multipart(summary: &str, file: &str) -> Result<Vec<u8>, String> {
-   let payload = serde_json::to_string(&Payload {
-      content:     summary,
-      attachments: [Attachment {
-         id:       0,
-         filename: FILE,
-      }],
-   })
-   .map_err(|err| err.to_string())?;
-   Ok(format!(
-      "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: \
-       application/json\r\n\r\n{payload}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; \
-       name=\"files[0]\"; filename=\"{FILE}\"\r\nContent-Type: \
-       text/plain\r\n\r\n{file}\r\n--{BOUNDARY}--\r\n"
-   )
-   .into_bytes())
+   #[test]
+   fn a_report_names_the_device_the_plugins_and_the_log() {
+      let plugin = |name: &str, state| {
+         PluginInfo {
+            name: name.to_owned(),
+            state,
+            installed: true,
+            header: Header::default(),
+            settings: Vec::new(),
+            permissions: Vec::new(),
+         }
+      };
+      let line = |text: &str| {
+         Line {
+            level: log::Level::Warn,
+            time:  "01:02:03".to_owned(),
+            text:  text.to_owned(),
+         }
+      };
+      let mut report = Report {
+         about:    vec![("System", "Windows".to_owned())],
+         plugins:  vec![
+            plugin("a", PluginState::On),
+            plugin("b", PluginState::Off),
+            plugin("c", PluginState::Failed("no".to_owned())),
+         ],
+         problems: 2,
+         lines:    vec![line("new"), line("old")],
+      };
+      report.plugins[0].header.version = Some("1.2".to_owned());
+      let message = format!(
+         "**Velacord debug report**\nVelacord {VERSION}\nSystem: Windows\nPlugins on (2 of 3): a, \
+          c\nErrors logged: 2\nFailed to load: c"
+      );
+      assert_eq!(report.message(), message);
+      let file = format!(
+         "Velacord {VERSION}\nSystem: Windows\n\nPlugins\na 1.2 (on)\nb ? (off)\nc ? (failed: \
+          no)\n\nLog, oldest first\n01:02:03 WARN  old\n01:02:03 WARN  new\n"
+      );
+      assert_eq!(report.file(), file);
+      report.plugins.clear();
+      assert!(
+         report
+            .message()
+            .ends_with("(0 of 0): none\nErrors logged: 2")
+      );
+   }
+
+   #[test]
+   fn the_form_has_two_parts() {
+      let form = form("a \"b\"", "log\n");
+      let parts = form.split(&format!("--{EDGE}")).collect::<Vec<_>>();
+      let [nothing, message, file, end] = parts[..] else {
+         panic!("{form}");
+      };
+      assert_eq!((nothing, end), ("", "--\r\n"));
+      let (head, content) = message.split_once("\r\n\r\n").unwrap();
+      let expected = "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: \
+                      application/json";
+      assert_eq!(head, expected);
+      let content = serde_json::from_str::<serde_json::Value>(content).unwrap();
+      assert_eq!(content["content"], "a \"b\"");
+      assert_eq!(
+         content["attachments"],
+         json!([{ "id": 0, "filename": FILE }])
+      );
+      let expected = "\r\nContent-Disposition: form-data; name=\"files[0]\"; \
+                      filename=\"velacord-debug.txt\"\r\nContent-Type: text/plain\r\n\r\nlog\n\r\n";
+      assert_eq!(file, expected);
+   }
 }

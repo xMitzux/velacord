@@ -3,7 +3,7 @@ use std::{
    collections::HashSet,
 };
 
-use exports::velacord::plugin::ui_handler::Event;
+use exports::velacord::plugin::ui_handler::Event as Click;
 use velacord::plugin::{
    gateway::{
       Filter,
@@ -12,6 +12,7 @@ use velacord::plugin::{
       subscribe,
    },
    host::{
+      current_user,
       defer,
       sleep,
    },
@@ -31,12 +32,29 @@ use velacord::plugin::{
       Component,
       Mounted,
       Node,
+      UiError,
       mount,
    },
 };
-use velacord_sdk::Slot;
+use velacord_sdk::{
+   Event,
+   Slot,
+};
 
-#[derive(Clone, Copy, velacord_sdk::Choice)]
+const FRIENDS: u32 = 1;
+const SERVERS: u32 = 2;
+const READY: u32 = 3;
+const PRESENCES: u32 = 4;
+const PRESENCE: u32 = 5;
+const RELATIONSHIP: u32 = 6;
+const RECOUNT: u32 = 7;
+
+const PRESENCE_UPDATE: &str = "PRESENCE_UPDATE";
+const FRIEND: i64 = 1;
+const RECOUNT_MS: u32 = 30_000;
+const SAVING_MS: u32 = 3_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum Mode {
    #[choice(value = "friends", label = "Online friends")]
    Friends,
@@ -51,202 +69,248 @@ struct Options {
    #[setting(
       key = "mode",
       title = "Show in server list",
-      description = "Which counts show under Home. Click a count to refresh it",
+      description = "The number under Home: friends who are online, servers you are in, or both. A click on a number counts again",
       default = Mode::Friends
    )]
    mode: Mode,
 }
 
-const FRIENDS: u32 = 1;
-const SERVERS: u32 = 2;
-const FRIEND: i64 = 1;
-const EVENTS: [&str; 6] = [
-   "READY",
-   "READY_SUPPLEMENTAL",
-   "PRESENCES_REPLACE",
-   "PRESENCE_UPDATE",
-   "RELATIONSHIP_ADD",
-   "RELATIONSHIP_REMOVE",
-];
-
-#[derive(Default)]
-struct Known {
-   friends: Option<HashSet<u64>>,
-   online:  HashSet<u64>,
-   seeded:  bool,
+struct Counter {
+   node:     Node,
+   label:    String,
+   _mounted: Mounted,
 }
 
-thread_local! {
-   static KNOWN: RefCell<Known> = RefCell::default();
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static NODES: RefCell<Vec<(u32, Node, Mounted)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn button(label: String) -> Component {
-   Component::Button(Button {
-      label,
-      icon: None,
-      style: ButtonStyle::Secondary,
-      active: false,
-      disabled: false,
-   })
-}
-
-fn id_of(value: Option<Value>) -> Option<u64> {
-   let value = value?;
-   value.unsigned().or_else(|| value.text()?.parse().ok())
-}
-
-fn number_in(cell: Option<&Cell>) -> Option<i64> {
-   match cell? {
-      Cell::Integer(number) => Some(*number),
-      Cell::Text(text) => text.parse().ok(),
-      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.parse().ok(),
-      _ => None,
+impl Counter {
+   fn show(tag: u32, label: String) -> Result<Self, UiError> {
+      let node = Node::create(tag, &face(&label))?;
+      let mounted = mount(Slot::ServerList.name(), &node)?;
+      Ok(Self {
+         node,
+         label,
+         _mounted: mounted,
+      })
    }
-}
 
-async fn rows(query: &str) -> Option<Vec<Vec<Cell>>> {
-   sql(query.to_owned(), Vec::new())
-      .await
-      .inspect_err(|err| write(Level::Warn, &format!("server-list-indicators: {err}")))
-      .ok()
-      .map(|found| found.rows)
-}
-
-async fn load_friends() {
-   if KNOWN.with_borrow(|known| known.friends.is_some()) {
-      return;
-   }
-   let Some(found) = rows("SELECT k, json_extract(CAST(v AS TEXT), '$.type') FROM relationships").await else {
-      return;
-   };
-   let friends = found
-      .iter()
-      .filter(|row| number_in(row.get(1)) == Some(FRIEND))
-      .filter_map(|row| u64::try_from(number_in(row.first())?).ok())
-      .collect();
-   KNOWN.with_borrow_mut(|known| {
-      known.friends.get_or_insert(friends);
-   });
-}
-
-fn read_presence(known: &mut Known, presence: &Value) {
-   let user = id_of(presence.get("user_id")).or_else(|| id_of(presence.get("user")?.get("id")));
-   let (Some(user), Some(status)) = (user, presence.get("status").and_then(|status| status.text())) else {
-      return;
-   };
-   if matches!(status.as_str(), "offline" | "invisible") {
-      known.online.remove(&user);
-   } else {
-      known.online.insert(user);
-   }
-}
-
-fn read_event(known: &mut Known, event: &str, json: &Value) {
-   let is_friend = |relation: &Value| relation.get("type").and_then(|kind| kind.integer()) == Some(FRIEND);
-   match event {
-      "READY" => {
-         known.online.clear();
-         if let Some(list) = json.get("relationships") {
-            let friends = list.items().into_iter().filter(is_friend).filter_map(|one| id_of(one.get("id")));
-            known.friends = Some(friends.collect());
-         }
-      },
-      "READY_SUPPLEMENTAL" => {
-         let friends = json.get("merged_presences").and_then(|merged| merged.get("friends"));
-         for presence in friends.map(|list| list.items()).unwrap_or_default() {
-            read_presence(known, &presence);
-         }
-         known.seeded = true;
-      },
-      "PRESENCES_REPLACE" => {
-         for presence in json.items() {
-            read_presence(known, &presence);
-         }
-         known.seeded = true;
-      },
-      "PRESENCE_UPDATE" => read_presence(known, json),
-      "RELATIONSHIP_ADD" if is_friend(json) => {
-         if let (Some(friends), Some(user)) = (&mut known.friends, id_of(json.get("id"))) {
-            friends.insert(user);
-         }
-      },
-      "RELATIONSHIP_REMOVE" => {
-         if let (Some(friends), Some(user)) = (&mut known.friends, id_of(json.get("id"))) {
-            friends.remove(&user);
-         }
-      },
-      _ => {},
-   }
-}
-
-fn friends_online() -> Option<usize> {
-   KNOWN.with_borrow(|known| {
-      let friends = known.friends.as_ref().filter(|_| known.seeded)?;
-      Some(friends.intersection(&known.online).count())
-   })
-}
-
-async fn servers() -> Option<i64> {
-   number_in(rows("SELECT COUNT(*) FROM guilds").await?.first()?.first())
-}
-
-fn show(tag: u32, label: String) {
-   NODES.with_borrow(|nodes| {
-      if let Some((_, node, _)) = nodes.iter().find(|(known, ..)| *known == tag)
-         && let Err(err) = node.update(&button(label))
-      {
-         write(Level::Warn, &format!("server-list-indicators: {err}"));
+   fn relabel(&mut self, label: String) {
+      if self.label == label {
+         return;
       }
-   });
-}
-
-fn show_friends() {
-   show(FRIENDS, friends_online().map_or_else(|| "? on".to_owned(), |n| format!("{n} on")));
-}
-
-fn wanted() -> Vec<u32> {
-   match Options::load().mode {
-      Mode::Friends => vec![FRIENDS],
-      Mode::Servers => vec![SERVERS],
-      Mode::Both => vec![FRIENDS, SERVERS],
-   }
-}
-
-fn sync_pills() {
-   let wanted = wanted();
-   let shown = NODES.with_borrow(|nodes| nodes.iter().map(|(tag, ..)| *tag).collect::<Vec<_>>());
-   if shown == wanted {
-      return;
-   }
-   NODES.with_borrow_mut(Vec::clear);
-   for tag in wanted {
-      let label = if tag == FRIENDS { "\u{2026} on" } else { "\u{2026} srv" };
-      let made = Node::create(tag, &button(label.to_owned()))
-         .and_then(|node| Ok((mount(Slot::ServerList.name(), &node)?, node)));
-      match made {
-         Ok((mounted, node)) => NODES.with_borrow_mut(|nodes| nodes.push((tag, node, mounted))),
+      match self.node.update(&face(&label)) {
+         Ok(()) => self.label = label,
          Err(err) => {
             write(
-               Level::Info,
-               &format!("server-list-indicators: no server list button: {}", err.name()),
+               Level::Warn,
+               &format!("the number under Home can't change: {}", err.name()),
             );
          },
       }
    }
 }
 
-async fn refresh() {
-   sync_pills();
-   for tag in wanted() {
-      if tag == FRIENDS {
-         load_friends().await;
-         show_friends();
+#[derive(Default)]
+struct State {
+   friends:         HashSet<u64>,
+   online:          HashSet<u64>,
+   presences_known: bool,
+   foreign_login:   bool,
+   servers:         Option<usize>,
+   friend_counter:  Option<Counter>,
+   server_counter:  Option<Counter>,
+   round:           u64,
+   listeners:       Vec<Subscription>,
+}
+
+impl State {
+   fn friends_label(&self) -> String {
+      if self.presences_known {
+         format!("{} on", self.friends.intersection(&self.online).count())
       } else {
-         show(SERVERS, servers().await.map_or_else(|| "? srv".to_owned(), |n| format!("{n} srv")));
+         "? on".to_owned()
       }
    }
+
+   fn servers_label(&self) -> String {
+      self
+         .servers
+         .map_or_else(|| "? srv".to_owned(), |count| format!("{count} srv"))
+   }
+
+   fn relabel(&mut self) {
+      let (friends, servers) = (self.friends_label(), self.servers_label());
+      if let Some(counter) = &mut self.friend_counter {
+         counter.relabel(friends);
+      }
+      if let Some(counter) = &mut self.server_counter {
+         counter.relabel(servers);
+      }
+   }
+
+   fn login(&mut self, friends_online: HashSet<u64>) {
+      if !self.foreign_login {
+         let friends = &self.friends;
+         self.online.retain(|user| !friends.contains(user));
+      }
+      self.online.extend(friends_online);
+      self.presences_known = true;
+      self.relabel();
+   }
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+}
+
+fn face(label: &str) -> Component {
+   Component::Button(Button {
+      label:    label.to_owned(),
+      icon:     None,
+      style:    ButtonStyle::Ghost,
+      active:   false,
+      disabled: false,
+   })
+}
+
+fn place_counters(mode: Mode) -> Result<(), UiError> {
+   STATE.with_borrow_mut(|state| {
+      state.friend_counter = None;
+      state.server_counter = None;
+      if mode != Mode::Servers {
+         state.friend_counter = Some(Counter::show(FRIENDS, state.friends_label())?);
+      }
+      if mode != Mode::Friends {
+         state.server_counter = Some(Counter::show(SERVERS, state.servers_label())?);
+      }
+      state.round += 1;
+      defer(RECOUNT, state.round);
+      Ok(())
+   })
+}
+
+fn number_in(cell: &Cell) -> Option<u64> {
+   match cell {
+      Cell::Integer(number) => u64::try_from(*number).ok(),
+      Cell::Text(text) => text.parse().ok(),
+      Cell::Blob(bytes) => std::str::from_utf8(bytes).ok()?.parse().ok(),
+      Cell::Null | Cell::Real(_) => None,
+   }
+}
+
+async fn first_column(query: &str) -> Option<Vec<u64>> {
+   match sql(query.to_owned(), Vec::new()).await {
+      Ok(found) => {
+         Some(
+            found
+               .rows
+               .iter()
+               .filter_map(|row| number_in(row.first()?))
+               .collect(),
+         )
+      },
+      Err(err) => {
+         write(Level::Warn, &format!("Discord's saved data can't be read: {err}"));
+         None
+      },
+   }
+}
+
+async fn count_friends() {
+   let friends = first_column(
+      "SELECT k FROM relationships WHERE json_extract(CAST(v AS TEXT), '$.type') = 1",
+   )
+   .await;
+   if let Some(friends) = friends {
+      STATE.with_borrow_mut(|state| {
+         state.friends = friends.into_iter().collect();
+         state.relabel();
+      });
+   }
+}
+
+async fn count_servers() {
+   let servers = first_column("SELECT k FROM guilds").await;
+   if let Some(servers) = servers {
+      STATE.with_borrow_mut(|state| {
+         state.servers = Some(servers.len());
+         state.relabel();
+      });
+   }
+}
+
+fn person_in(json: &Value) -> Option<u64> {
+   json
+      .get("user_id")
+      .or_else(|| json.get("user")?.get("id"))
+      .or_else(|| json.get("id"))?
+      .unsigned()
+}
+
+fn is_online(presence: &Value) -> bool {
+   presence
+      .get("status")
+      .and_then(|status| status.text())
+      .is_some_and(|status| status != "offline" && status != "invisible")
+}
+
+fn is_friend(relationship: &Value) -> bool {
+   relationship.get("type").and_then(|kind| kind.integer()) == Some(FRIEND)
+}
+
+fn logged_in(ready: &Value) {
+   let account = ready.get("user").as_ref().and_then(person_in);
+   let front = current_user();
+   let foreign = front.is_some() && account != front;
+   let friends = ready
+      .get("relationships")
+      .filter(|_| !foreign)
+      .map(|relationships| {
+         relationships
+            .items()
+            .iter()
+            .filter(|relationship| is_friend(relationship))
+            .filter_map(person_in)
+            .collect::<HashSet<u64>>()
+      });
+   STATE.with_borrow_mut(|state| {
+      state.foreign_login = foreign;
+      if let Some(friends) = friends {
+         state.friends = friends;
+         state.relabel();
+      }
+   });
+}
+
+fn presences_arrived(supplement: &Value) {
+   let friends = supplement
+      .get("merged_presences")
+      .and_then(|merged| merged.get("friends"));
+   let Some(friends) = friends else {
+      return;
+   };
+   let online = friends
+      .items()
+      .iter()
+      .filter(|presence| is_online(presence))
+      .filter_map(person_in)
+      .collect();
+   STATE.with_borrow_mut(|state| state.login(online));
+}
+
+fn presence_changed(presence: &Value) {
+   let Some(user) = person_in(presence) else {
+      return;
+   };
+   let online = is_online(presence);
+   STATE.with_borrow_mut(|state| {
+      let changed = if online {
+         state.online.insert(user)
+      } else {
+         state.online.remove(&user)
+      };
+      if changed {
+         state.relabel();
+      }
+   });
 }
 
 struct ServerListIndicators;
@@ -255,54 +319,79 @@ struct ServerListIndicators;
    platform: "desktop",
    grants: [gateway],
    settings: Options,
-   description: "Shows how many friends are online and how many servers you are in, under Home in the desktop server list",
-   version: "1.0.2",
+   description: "Shows a small number under Home in the server list: how many friends are online, how many servers you are in, or both (desktop app)",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for ServerListIndicators {
    async fn init() -> Result<(), String> {
-      sync_pills();
-      let all = Filter {
+      count_friends().await;
+      place_counters(Options::load().mode).map_err(|err| {
+         format!(
+            "There is no room under Home in this Discord version: {}",
+            err.name()
+         )
+      })?;
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      let hooks = EVENTS
-         .into_iter()
-         .filter_map(|event| {
-            subscribe(0, event, all)
-               .inspect_err(|err| write(Level::Info, &format!("server-list-indicators: no {event}: {err:?}")))
-               .ok()
-         })
-         .collect();
-      HOOKS.set(hooks);
-      defer(0, 0);
+      let listeners = vec![
+         subscribe(READY, Event::Ready.name(), everywhere)?,
+         subscribe(PRESENCES, Event::ReadySupplemental.name(), everywhere)?,
+         subscribe(PRESENCE, PRESENCE_UPDATE, everywhere)?,
+         subscribe(RELATIONSHIP, Event::RelationshipAdd.name(), everywhere)?,
+         subscribe(RELATIONSHIP, Event::RelationshipUpdate.name(), everywhere)?,
+         subscribe(RELATIONSHIP, Event::RelationshipRemove.name(), everywhere)?,
+      ];
+      STATE.with_borrow_mut(|state| state.listeners = listeners);
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
-      loop {
-         refresh().await;
-         sleep(30_000).await;
+   async fn ui_event(tag: u32, event: Click, _place: Place) {
+      if !matches!(event, Click::Press) {
+         return;
+      }
+      if tag == FRIENDS {
+         count_friends().await;
+      } else {
+         count_servers().await;
       }
    }
 
-   async fn gateway_event(_tag: u32, payload: &Payload) {
-      let before = friends_online();
-      KNOWN.with_borrow_mut(|known| read_event(known, &payload.event(), &payload.json()));
-      if friends_online() != before {
-         show_friends();
+   async fn gateway_event(tag: u32, payload: &Payload) {
+      match tag {
+         READY => logged_in(&payload.json()),
+         PRESENCES => presences_arrived(&payload.json()),
+         PRESENCE if payload.guild().is_none() => presence_changed(&payload.json()),
+         RELATIONSHIP => {
+            sleep(SAVING_MS).await;
+            count_friends().await;
+         },
+         _ => {},
       }
    }
 
-   async fn ui_event(_tag: u32, event: Event, _place: Place) {
-      if matches!(event, Event::Press) {
-         refresh().await;
+   async fn deferred(_tag: u32, round: u64) {
+      while STATE.with_borrow(|state| state.round == round && state.server_counter.is_some()) {
+         count_servers().await;
+         sleep(RECOUNT_MS).await;
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, _options: Options) {
-      refresh().await;
+   async fn account_switched(_user: u64) {
+      count_friends().await;
+      count_servers().await;
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      if let Err(err) = place_counters(options.mode) {
+         write(
+            Level::Warn,
+            &format!("the numbers under Home can't be shown: {}", err.name()),
+         );
+      }
    }
 }

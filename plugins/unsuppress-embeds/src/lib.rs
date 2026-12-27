@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::cell::RefCell;
 
 use velacord::plugin::{
    discord_write::{
@@ -13,6 +10,10 @@ use velacord::plugin::{
       Message,
       MessageFlags,
    },
+   log::{
+      Level,
+      write,
+   },
    types::Icon,
    ui::{
       Action,
@@ -23,58 +24,38 @@ use velacord::plugin::{
    },
 };
 
+const TOGGLE: u32 = 1;
+const FORBIDDEN: u16 = 403;
+
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static PENDING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
-fn can_toggle(message: &Message) -> bool {
-   message.flags().contains(MessageFlags::SUPPRESS_EMBEDS)
-      || !message.embeds().is_empty()
-      || message
-         .snapshots()
-         .iter()
-         .any(|snapshot| !snapshot.embeds().is_empty())
-}
-
-async fn toggle(message: &Message) {
-   let (Some(id), Some(channel)) = (message.id(), message.channel()) else {
-      toast("Message is not available");
-      return;
+async fn toggle(message: &Message) -> Result<&'static str, &'static str> {
+   let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
+      return Err("Could not update embeds");
    };
-   if !PENDING.with_borrow_mut(|pending| pending.insert(id)) {
-      return;
-   }
-
-   let flags = message.flags();
-   let suppressed = flags.contains(MessageFlags::SUPPRESS_EMBEDS);
-   let raw = message.encode_flags(flags ^ MessageFlags::SUPPRESS_EMBEDS);
-   let result = send(Write {
+   let flags = message.flags() ^ MessageFlags::SUPPRESS_EMBEDS;
+   let request = Write {
       method: WriteMethod::Patch,
       path:   format!("/channels/{channel}/messages/{id}"),
-      body:   Some(format!("{{\"flags\":{raw}}}")),
-   })
-   .await;
-   PENDING.with_borrow_mut(|pending| pending.remove(&id));
-
-   match result {
-      Ok(response) if (200..300).contains(&response.status) => {
-         toast(if suppressed {
-            "Embeds unsuppressed"
-         } else {
-            "Embeds suppressed"
-         });
+      body:   Some(format!("{{\"flags\":{}}}", message.encode_flags(flags))),
+   };
+   let status = match send(request).await {
+      Ok(response) => response.status,
+      Err(err) => {
+         write(Level::Warn, &format!("unsuppress-embeds: Discord was not reached: {}", err.name()));
+         return Err("Could not update embeds");
       },
-      Ok(response) if response.status == 403 => {
-         toast("Could not update embeds (missing permission)")
+   };
+   match status {
+      200..=299 if flags.contains(MessageFlags::SUPPRESS_EMBEDS) => Ok("Embeds suppressed"),
+      200..=299 => Ok("Embeds unsuppressed"),
+      FORBIDDEN => Err("Could not update embeds (missing permission)"),
+      other => {
+         write(Level::Warn, &format!("unsuppress-embeds: Discord answered {other}"));
+         Err("Could not update embeds")
       },
-      Ok(response) => {
-         toast(&format!(
-            "Could not update embeds (HTTP {})",
-            response.status
-         ))
-      },
-      Err(err) => toast(&format!("Could not update embeds ({})", err.name())),
    }
 }
 
@@ -82,13 +63,13 @@ struct UnsuppressEmbeds;
 
 #[velacord_sdk::plugin(
    grants: [discord_write],
-   description: "Suppresses or unsuppresses embeds on messages from the message menu",
-   version: "1.0.0",
+   description: "Hides the preview under a link or brings it back, for everyone in the chat, from the message menu",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for UnsuppressEmbeds {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
+      let row = add_message_action(TOGGLE, &MessageAction {
          row:         Choice {
             label:  "Toggle embed suppression".to_owned(),
             icon:   Some(Icon::Mana("Embed".to_owned())),
@@ -96,18 +77,20 @@ impl Plugin for UnsuppressEmbeds {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+         children:    Vec::new(),
+      })?;
+      ROW.set(Some(row));
       Ok(())
    }
 
    fn action_visible(_tag: u32, message: &Message) -> bool {
-      message.id().is_some() && can_toggle(message)
+      message.flags().contains(MessageFlags::SUPPRESS_EMBEDS) || !message.embeds().is_empty()
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      toggle(message).await;
+      match toggle(message).await {
+         Ok(done) => toast(done),
+         Err(reason) => toast(reason),
+      }
    }
 }

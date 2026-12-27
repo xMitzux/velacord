@@ -85,7 +85,7 @@ struct FriendsSince;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Shows on your friends' profiles since when you have been friends, like Friends since 3 March 2021, 4 years",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

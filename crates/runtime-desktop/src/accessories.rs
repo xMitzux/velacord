@@ -13,14 +13,10 @@ use std::{
       },
       mpsc,
    },
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::js::Engine;
 use phoenix_runtime::{
    Decoration,
    Glyph,
@@ -44,7 +40,6 @@ use crate::{
       RawAnyElement,
    },
 };
-
 
 type OptimisticDeleteFn = unsafe extern "C" fn(
    a0: u64,
@@ -103,7 +98,6 @@ pub struct RenderedAccessory {
 pub enum Side {
    #[default]
    Start,
-   Leading,
    End,
 }
 
@@ -122,8 +116,15 @@ impl RenderedAccessory {
          header: false,
          above: false,
          markup: None,
-         pieces: if rendered.pieces.iter().any(|piece| !piece.icons.is_empty()) && rendered.pieces.len() > 1 {
-            rendered.pieces.iter().take(MOST_PIECES).map(Self::piece_of).collect()
+         pieces: if rendered.pieces.iter().any(|piece| !piece.icons.is_empty())
+            && rendered.pieces.len() > 1
+         {
+            rendered
+               .pieces
+               .iter()
+               .take(MOST_PIECES)
+               .map(Self::piece_of)
+               .collect()
          } else {
             Vec::new()
          },
@@ -143,9 +144,12 @@ impl RenderedAccessory {
             Self {
                header: decoration == Decoration::MessageHeader,
                above: decoration == Decoration::MessageContentAbove,
-               markup: matches!(decoration, Decoration::MessageContentMarkup | Decoration::MessageContentAbove)
-                  .then(|| crate::markup::prepare(&rendered.text(), message_id))
-                  .flatten(),
+               markup: matches!(
+                  decoration,
+                  Decoration::MessageContentMarkup | Decoration::MessageContentAbove
+               )
+               .then(|| crate::markup::prepare(&rendered.text(), message_id))
+               .flatten(),
                ..Self::from_wasm(rendered, Side::Start)
             }
          },
@@ -215,7 +219,15 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
       frame_ms: glyph.frame_ms.clamp(16, 10_000),
       color: glyph.color,
       uri: glyph.uri.as_deref().map(std::sync::Arc::from),
-      radius: if glyph.uri.as_deref().is_some_and(|uri| uri.contains("/avatars/")) { AVATAR_CORNER } else { 0 },
+      radius: if glyph
+         .uri
+         .as_deref()
+         .is_some_and(|uri| uri.contains("/avatars/"))
+      {
+         AVATAR_CORNER
+      } else {
+         0
+      },
       tip: glyph.tip.as_deref().map(std::sync::Arc::from),
    })
 }
@@ -224,28 +236,29 @@ fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
 enum CacheEntry {
    Old(Vec<RenderedAccessory>),
    Pending(Vec<RenderedAccessory>),
-   Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
 impl CacheEntry {
    fn shown(&self) -> &[RenderedAccessory] {
       match self {
-         Self::Old(items) | Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+         Self::Old(items) | Self::Pending(items) | Self::Ready(items) => items,
       }
    }
+
    fn into_shown(self) -> Vec<RenderedAccessory> {
       match self {
-         Self::Old(items) | Self::Pending(items) | Self::Partial(items) | Self::Ready(items) => items,
+         Self::Old(items) | Self::Pending(items) | Self::Ready(items) => items,
       }
    }
 }
 
-fn ask_old_again(map: &mut BoundedCache<CacheEntry>, message_id: u64) -> bool {
-   let Some(CacheEntry::Old(shown)) = map.get(message_id) else {
-      return false;
+fn ask(map: &mut BoundedCache<CacheEntry>, message_id: u64) -> bool {
+   let shown = match map.get(message_id) {
+      None => Vec::new(),
+      Some(CacheEntry::Old(shown)) => shown.clone(),
+      Some(CacheEntry::Pending(_) | CacheEntry::Ready(_)) => return false,
    };
-   let shown = shown.clone();
    map.insert(message_id, CacheEntry::Pending(shown));
    true
 }
@@ -267,8 +280,14 @@ const PICK_BLUR_PX: f32 = 10.0;
 
 pub fn set_blurred(message: u64, blurred: bool) {
    let changed = {
-      let mut set = BLURRED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      if blurred { set.insert(message) } else { set.remove(&message) }
+      let mut set = BLURRED
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if blurred {
+         set.insert(message)
+      } else {
+         set.remove(&message)
+      }
    };
    if changed {
       redraw();
@@ -301,12 +320,6 @@ fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
    }
    row.any_element
 }
-static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-pub fn active() -> bool {
-   ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
-}
-
 const MESSAGE_PLACES: [Decoration; 5] = [
    Decoration::MessageContentAbove,
    Decoration::MessageContent,
@@ -315,7 +328,7 @@ const MESSAGE_PLACES: [Decoration; 5] = [
    Decoration::MessageText,
 ];
 
-fn wasm_active() -> bool {
+pub fn active() -> bool {
    MESSAGE_PLACES
       .into_iter()
       .any(phoenix_runtime::wasm_decorates)
@@ -353,222 +366,102 @@ static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 const MAX_CACHE_ENTRIES: usize = 2048;
 
-pub fn set_active_count(count: usize) {
-   ACTIVE_COUNT.store(count, Ordering::Release);
-   if count > 0 {
-      ensure_worker();
-   }
-}
-
-pub fn clear_cache() {
-   SLOW.store(false, Ordering::Relaxed);
-   if let Ok(mut map) = CACHE.write() {
-      map.clear();
-   }
-}
-
-pub fn begin_render(message_id: u64) -> Option<u64> {
-   let mut map = CACHE.write().ok()?;
-   let shown = map.get(message_id).map_or_else(Vec::new, |entry| entry.shown().to_vec());
-   map.insert(message_id, CacheEntry::Pending(shown));
-   map.revision(message_id)
-}
-
-fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
-   let wasm_after = wasm_active();
-   let changed = CACHE.write().is_ok_and(|mut map| {
+fn complete(message_id: u64, mut items: Vec<RenderedAccessory>, revision: u64) -> bool {
+   items.sort_by_key(|item| item.priority);
+   CACHE.write().is_ok_and(|mut map| {
       if !matches!(map.get(message_id), Some(CacheEntry::Pending(_))) {
          return false;
       }
-      let entry = settled(items, wasm_after);
-      let previous = map.replace_at(message_id, revision, entry);
-      previous.is_some_and(|old| Some(&old) != map.get(message_id))
-   });
-   if changed && wasm_after {
-      let _ = ensure_worker().send(message_id);
-   }
-   changed
-}
-
-fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
-   items.sort_by_key(|a| a.priority);
-   if wasm_after { CacheEntry::Partial(items) } else { CacheEntry::Ready(items) }
-}
-
-pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
-   if publish(message_id, items, revision) {
-      redraw();
-   }
-}
-
-pub fn is_current(message_id: u64, revision: u64) -> bool {
-   CACHE
-      .read()
-      .is_ok_and(|map| map.revision(message_id) == Some(revision))
-}
-
-pub fn add_resolved(
-   message_id: u64,
-   item: RenderedAccessory,
-   revision: u64,
-   sync: impl FnOnce() -> Vec<RenderedAccessory>,
-) {
-   let pending = CACHE
-      .read()
-      .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending(_))));
-   let sync = if pending { sync() } else { Vec::new() };
-   let wasm_after = pending && wasm_active();
-   let changed = CACHE.write().is_ok_and(|mut map| {
-      let (mut items, partial) = match map.get(message_id) {
-         Some(CacheEntry::Ready(items)) => (items.clone(), false),
-         Some(CacheEntry::Partial(items)) => (items.clone(), true),
-         Some(CacheEntry::Pending(_)) => (sync, wasm_after),
-         Some(CacheEntry::Old(_)) | None => return false,
-      };
-      items.push(item);
-      map.replace_at(message_id, revision, settled(items, partial))
-         .is_some()
-   });
-   if changed && wasm_after {
-      let _ = ensure_worker().send(message_id);
-   }
-   if changed {
-      redraw();
-   }
-}
-
-fn complete(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
-   CACHE.write().is_ok_and(|mut map| {
-      let items = match map.get(message_id) {
-         Some(CacheEntry::Pending(_)) => items,
-         Some(CacheEntry::Partial(js)) => js.iter().cloned().chain(items).collect(),
-         _ => return false,
-      };
-      let previous = map.replace_at(message_id, revision, settled(items, false));
-      previous.is_some_and(|old| map.get(message_id).is_some_and(|new| old.shown() != new.shown()))
+      let before = map.replace_at(message_id, revision, CacheEntry::Ready(items));
+      before.is_some_and(|before| {
+         map.get(message_id)
+            .is_some_and(|now| now.shown() != before.shown())
+      })
    })
 }
 
 fn ensure_worker() -> &'static mpsc::Sender<u64> {
    WORKER_TX.get_or_init(|| {
       let (tx, rx) = mpsc::channel::<u64>();
-      let _ = std::thread::Builder::new()
-         .name("velacord-msg-acc".to_owned())
-         .spawn(move || {
-            while let Ok(id) = rx.recv() {
-               let mut any_visible = false;
-               for mid in batch(id, &rx) {
-                  if !active() {
-                     break;
-                  }
-                  let Some((revision, partial)) = CACHE.read().ok().and_then(|map| {
-                     let partial = match map.get(mid)? {
-                        CacheEntry::Pending(_) => false,
-                        CacheEntry::Partial(_) => true,
-                        CacheEntry::Old(_) | CacheEntry::Ready(_) => return None,
+      let _ =
+         std::thread::Builder::new()
+            .name("velacord-msg-acc".to_owned())
+            .spawn(move || {
+               while let Ok(id) = rx.recv() {
+                  let mut any_visible = false;
+                  for mid in batch(id, &rx) {
+                     if !active() {
+                        break;
+                     }
+                     let waiting = CACHE.read().ok().and_then(|map| {
+                        let waits = matches!(map.get(mid)?, CacheEntry::Pending(_));
+                        map.revision(mid).filter(|_| waits)
+                     });
+                     let Some(revision) = waiting else {
+                        continue;
                      };
-                     Some((map.revision(mid)?, partial))
-                  }) else {
-                     continue;
-                  };
-                  let mut items = if partial {
-                     Vec::new()
-                  } else {
-                     phoenix_runtime::engine().map_or_default(|engine| {
-                        crate::js::ui::render_accessories(&engine, mid, revision)
-                     })
-                  };
-                  for decoration in MESSAGE_PLACES {
-                     items.extend(
-                        phoenix_runtime::wasm_decorate(decoration, mid)
-                           .iter()
-                           .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
-                     );
+                     let mut items = Vec::new();
+                     for decoration in MESSAGE_PLACES {
+                        items.extend(phoenix_runtime::wasm_decorate(decoration, mid).iter().map(
+                           |rendered| RenderedAccessory::of_message(decoration, rendered, mid),
+                        ));
+                     }
+                     any_visible |= complete(mid, items, revision);
                   }
-                  any_visible |= complete(mid, items, revision);
+                  if any_visible {
+                     redraw();
+                  }
                }
-               if any_visible {
-                  redraw();
-               }
-            }
-         });
+            });
       tx
    })
 }
 
-fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
+fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
    let in_header = crate::headers::has_header(message_id);
-   let cached = || {
-      let items = CACHE
-         .read()
-         .ok()?
-         .get(message_id)?
+   let known = CACHE.read().ok().and_then(|map| {
+      let entry = map.get(message_id)?;
+      let items = entry
          .shown()
          .iter()
-         .filter(|item| !(in_header && item.header))
-         .cloned()
-         .collect::<Vec<_>>();
-      (!items.is_empty()).then_some(items)
-   };
-   let (known, old) = CACHE.read().map_or((false, false), |map| {
-      let entry = map.get(message_id);
-      (entry.is_some(), matches!(entry, Some(CacheEntry::Old(_))))
+         .filter(|item| !(in_header && item.header));
+      Some((
+         items.cloned().collect::<Vec<_>>(),
+         matches!(entry, CacheEntry::Old(_)),
+      ))
    });
-   if old && CACHE.write().is_ok_and(|mut map| ask_old_again(&mut map, message_id)) {
+   let (items, asks) = known.unwrap_or((Vec::new(), true));
+   if asks && CACHE.write().is_ok_and(|mut map| ask(&mut map, message_id)) {
       let _ = ensure_worker().send(message_id);
    }
-   if known {
-      return cached();
-   }
-   let revision = CACHE.write().ok().and_then(|mut map| {
-      if map.contains_key(message_id) {
-         return None;
-      }
-      map.insert(message_id, CacheEntry::Pending(Vec::new()));
-      map.revision(message_id)
-   })?;
-   let Some(items) = render_now(&SLOW, |engine| {
-      crate::js::ui::render_accessories(engine, message_id, revision)
-   }) else {
-      let _ = ensure_worker().send(message_id);
-      return None;
-   };
-   let recolors = items
-      .iter()
-      .any(|item| item.tint.is_some() || item.text_color.is_some());
-   if publish(message_id, items, revision) && recolors {
-      render.redraw_tint();
-   }
-   cached()
+   (!items.is_empty()).then_some(items)
 }
-
-static SLOW: AtomicBool = AtomicBool::new(false);
-
-pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Option<T> {
-   if slow.load(Ordering::Relaxed) {
-      return None;
-   }
-   let engine = phoenix_runtime::try_engine()?;
-   let started = Instant::now();
-   let out = render(&engine);
-   drop(engine);
-   let took = started.elapsed();
-   if took > INLINE_BUDGET && !slow.swap(true, Ordering::Relaxed) {
-      log::warn!("desktop decorations: a render took {took:?}, rendering off the UI thread");
-   }
-   Some(out)
-}
-
-const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
-   CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)).map_or_default(|entry| {
-      entry.shown().iter().filter(|item| item.header).cloned().collect()
-   })
+   CACHE
+      .read()
+      .ok()
+      .as_deref()
+      .and_then(|map| map.get(message_id))
+      .map_or_default(|entry| {
+         entry
+            .shown()
+            .iter()
+            .filter(|item| item.header)
+            .cloned()
+            .collect()
+      })
 }
 
 pub fn cached_tint(message_id: u64) -> Option<u32> {
-   CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
+   CACHE
+      .read()
+      .ok()?
+      .get(message_id)?
+      .shown()
+      .iter()
+      .rev()
+      .find_map(|item| item.tint)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,11 +541,16 @@ struct RenderContext {
 }
 
 impl RenderContext {
-   unsafe fn capture(args: Option<phoenix_sigs::locate::gpui::RenderArgs>, slots: &[usize]) -> Self {
+   unsafe fn capture(
+      args: Option<phoenix_sigs::locate::gpui::RenderArgs>,
+      slots: &[usize],
+   ) -> Self {
       let pointer = |slot| ptr::with_exposed_provenance_mut(slots.get(slot).copied().unwrap_or(0));
       let render = Self {
          window: args.map_or(ptr::null_mut(), |args| pointer(args.window)),
-         app:    args.and_then(|args| args.app).map_or(ptr::null_mut(), pointer),
+         app:    args
+            .and_then(|args| args.app)
+            .map_or(ptr::null_mut(), pointer),
       };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       unsafe {
@@ -660,12 +558,6 @@ impl RenderContext {
          crate::redraw::capture(crate::redraw::Target::Messages, render.window);
       }
       render
-   }
-
-   fn redraw_tint(self) {
-      if !unsafe { crate::modal::request_animation_frame(self.window, self.app) } {
-         redraw();
-      }
    }
 }
 
@@ -796,7 +688,8 @@ unsafe fn with_lines_above(msg: *const c_void, body: *mut c_void) -> *mut c_void
    let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
    let wanted = CACHE.read().is_ok_and(|map| {
-      map.get(message_id).is_some_and(|entry| entry.shown().iter().any(RenderedAccessory::is_above))
+      map.get(message_id)
+         .is_some_and(|entry| entry.shown().iter().any(RenderedAccessory::is_above))
    });
    if message_id == 0 || !wanted {
       return body;
@@ -806,15 +699,20 @@ unsafe fn with_lines_above(msg: *const c_void, body: *mut c_void) -> *mut c_void
 
 #[cfg(x86_desktop)]
 pub fn lines_above(message_id: u64) -> Vec<gpui::Line> {
-   CACHE.read().ok().as_deref().and_then(|map| map.get(message_id)).map_or_default(|entry| {
-      entry
-         .shown()
-         .iter()
-         .filter(|item| item.is_above())
-         .cloned()
-         .map(RenderedAccessory::line)
-         .collect()
-   })
+   CACHE
+      .read()
+      .ok()
+      .as_deref()
+      .and_then(|map| map.get(message_id))
+      .map_or_default(|entry| {
+         entry
+            .shown()
+            .iter()
+            .filter(|item| item.is_above())
+            .cloned()
+            .map(RenderedAccessory::line)
+            .collect()
+      })
 }
 
 #[cfg(x86_desktop)]
@@ -873,10 +771,19 @@ unsafe extern "C" fn render_row_detour(
       return sret;
    };
    let render = unsafe {
-      RenderContext::capture(
-         RENDER_ARGS.get().copied(),
-         &[sret.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6],
-      )
+      RenderContext::capture(RENDER_ARGS.get().copied(), &[
+         sret.addr(),
+         row.addr(),
+         a2,
+         a3,
+         s0,
+         s1,
+         s2,
+         s3,
+         s4,
+         s5,
+         s6,
+      ])
    };
    let message_id = if row.is_null() {
       0
@@ -900,7 +807,21 @@ unsafe extern "C" fn render_row_detour(
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
    let out = unsafe {
-      orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6, #[cfg(not(windows))] f0)
+      orig(
+         sret,
+         row,
+         a2,
+         a3,
+         s0,
+         s1,
+         s2,
+         s3,
+         s4,
+         s5,
+         s6,
+         #[cfg(not(windows))]
+         f0,
+      )
    };
    RENDERING.with(|slot| slot.set(prev));
 
@@ -922,14 +843,17 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
       return;
    }
 
-   let Some(items) = lookup_cached(message_id, render) else {
+   let Some(items) = lookup_cached(message_id) else {
       return;
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
    let in_text = drawn_above(message_id);
    let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header);
-   let header = header.iter().map(RenderedAccessory::piece).collect::<Vec<_>>();
+   let header = header
+      .iter()
+      .map(RenderedAccessory::piece)
+      .collect::<Vec<_>>();
    let lines = rest
       .into_iter()
       .filter(|item| !item.text.is_empty() || !item.pieces.is_empty())
@@ -1009,10 +933,8 @@ unsafe fn hook_delete(
 }
 
 const MAX_DELETES: usize = 2;
-const DETOURS: [OptimisticDeleteFn; MAX_DELETES] = [
-   optimistic_delete_detour::<0>,
-   optimistic_delete_detour::<1>,
-];
+const DETOURS: [OptimisticDeleteFn; MAX_DELETES] =
+   [optimistic_delete_detour::<0>, optimistic_delete_detour::<1>];
 
 const DELETE_ARGS: usize = 9;
 
@@ -1208,7 +1130,10 @@ mod arm64 {
             return None;
          }
          let message = rc.add(at.value);
-         Some((message, message.add(at.message_id).cast::<u64>().read_unaligned()))
+         Some((
+            message,
+            message.add(at.message_id).cast::<u64>().read_unaligned(),
+         ))
       }
    }
 
@@ -1232,10 +1157,20 @@ mod arm64 {
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       let render = unsafe {
-         RenderContext::capture(
-            ROW.get().and_then(|row| row.redraw),
-            &[row.addr(), a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3],
-         )
+         RenderContext::capture(ROW.get().and_then(|row| row.redraw), &[
+            row.addr(),
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            a6,
+            a7,
+            s0,
+            s1,
+            s2,
+            s3,
+         ])
       };
       let (message, id) = if row.is_null() {
          (std::ptr::null(), 0)

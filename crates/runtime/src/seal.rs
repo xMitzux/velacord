@@ -43,7 +43,11 @@ pub fn open(bytes: Vec<u8>) -> Vec<u8> {
    let (head, body) = bytes.split_at(MAGIC.len() + NONCE);
    let mut plain = body.to_vec();
    stream(&head[MAGIC.len()..], &mut plain);
-   if plain.starts_with(b"\0asm") { plain } else { bytes }
+   if plain.starts_with(b"\0asm") {
+      plain
+   } else {
+      bytes
+   }
 }
 
 #[must_use]

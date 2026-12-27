@@ -55,8 +55,10 @@ pub fn hooked() -> bool {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("channel_line::channel_line", || channel_line::channel_line(ix))
-      .and_then(|line| crate::located::BODY_LAYOUT.get(ix).map(|body| (line, body)));
+   let found = crate::located::get("channel_line::channel_line", || {
+      channel_line::channel_line(ix)
+   })
+   .and_then(|line| crate::located::BODY_LAYOUT.get(ix).map(|body| (line, body)));
    let (line, _) = match found {
       Ok(found) => FOUND.get_or_init(|| found),
       Err(err) => {
@@ -77,7 +79,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = NAME.set(unsafe { std::mem::transmute::<usize, NameFn>(orig) });
          #[cfg(any(x86_desktop, target_os = "macos"))]
          redraw::watch(Target::Channels);
-         log::info!("desktop channels: hooked the channel line @ {:#x}", line.func);
+         log::info!(
+            "desktop channels: hooked the channel line @ {:#x}",
+            line.func
+         );
       },
       Err(err) => log::warn!("desktop channels: channel line name hook failed: {err}"),
    }
@@ -162,7 +167,10 @@ unsafe fn beside(
       return false;
    }
    let held = unsafe { arrange::child_nodes(node, body) };
-   if let Some(&(at, _)) = held.iter().find(|&&(_, child)| unsafe { child.read() } == named) {
+   if let Some(&(at, _)) = held
+      .iter()
+      .find(|&&(_, child)| unsafe { child.read() } == named)
+   {
       change(holder, at);
       return true;
    }
@@ -173,11 +181,7 @@ unsafe fn beside(
 }
 
 unsafe fn place(holder: *mut *mut u8, at: usize, body: &BodyLayout, marks: &Marks, id: u64) {
-   for (pieces, at, part) in [
-      (&marks.start, Some(at), 1),
-      (&marks.leading, Some(0), 2),
-      (&marks.end, None, 0),
-   ] {
+   for (pieces, at, part) in [(&marks.start, Some(at), 1), (&marks.end, None, 0)] {
       if pieces.is_empty() {
          continue;
       }
@@ -187,7 +191,10 @@ unsafe fn place(holder: *mut *mut u8, at: usize, body: &BodyLayout, marks: &Mark
          };
          let grown = headers::append_pieces(holder.read().cast(), pieces, ICON, [id, part]);
          holder.write(grown.cast());
-         for (_, child) in arrange::child_nodes(holder.read(), body).into_iter().filter(|&(at, _)| at >= before) {
+         for (_, child) in arrange::child_nodes(holder.read(), body)
+            .into_iter()
+            .filter(|&(at, _)| at >= before)
+         {
             arrange::own_style(child.read(), body, |style| {
                style.length(style.at.font_size, gpui::zoomed(gpui::NAME_PIECE_PX));
             });

@@ -1,144 +1,126 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
-#[cfg(x86_desktop)]
-mod above;
+#[cfg(x86_desktop)] mod above;
 mod accessories;
 mod arrange;
-mod picture;
-#[cfg(all(target_os = "linux", x86_desktop))]
-mod clipboard;
-#[cfg(x86_desktop)]
-mod picture_cache;
 mod audio;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
-#[cfg(x86_desktop)]
-pub mod blur;
+#[cfg(x86_desktop)] pub mod blur;
 mod brand;
-mod picker;
-mod place;
-#[cfg(x86_desktop)] mod image_zoom;
-#[cfg(x86_desktop)] mod volume_boost;
-#[cfg(all(windows, x86_desktop))] mod own_buttons;
-#[cfg(x86_desktop)] mod reaction_faces;
-#[cfg(windows)]
-mod call_check;
 mod builtins;
 mod cache;
 mod call_buttons;
-mod camera;
+#[cfg(windows)] mod call_check;
 mod call_idle;
+mod camera;
+#[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
 mod channel_gate;
 mod channel_line;
 mod channels;
 mod client_commands;
-mod front_account;
+#[cfg(all(target_os = "linux", x86_desktop))] mod clipboard;
 mod commands;
 mod completions;
 mod composer;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod composer_keys;
 mod config;
 mod context_menu;
 mod counts;
-mod design_file;
-mod desk;
-#[cfg(any(x86_desktop, target_os = "macos"))]
-mod composer_keys;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
+mod design_file;
+mod desk;
 mod discord;
 mod discord_pins;
-#[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
-#[cfg(any(windows, target_os = "linux"))] mod discord_update;
+#[cfg(any(windows, target_os = "linux"))]
+mod discord_prompt;
+#[cfg(any(windows, target_os = "linux"))]
+mod discord_update;
 mod discord_version;
-mod edge_scroll;
+#[cfg(x86_desktop)] mod dm_list;
 mod double_click;
+mod edge_scroll;
 mod emoji;
 mod emoji_menu;
 mod emoji_style;
-#[cfg(x86_desktop)]
-mod favorite_media;
+#[cfg(x86_desktop)] mod favorite_media;
 mod fetch;
 mod folder_icons;
-#[cfg(all(windows, x86_desktop))]
-mod folders;
+#[cfg(all(windows, x86_desktop))] mod folders;
 mod forward;
-#[cfg(windows)]
-mod frame_limit;
+#[cfg(windows)] mod frame_limit;
 mod frames;
+mod front_account;
 mod gateway_send;
 mod gif_menu;
-#[cfg(any(x86_desktop, arm64_desktop))]
-mod gif_paste;
+#[cfg(any(x86_desktop, arm64_desktop))] mod gif_paste;
 mod gif_picker;
-#[cfg(windows)]
-mod go_live;
+#[cfg(windows)] mod go_live;
 mod gpui;
+mod gpui_font;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
-mod gpui_font;
-mod web_font;
 mod gpui_theme;
 mod headers;
 mod health;
 mod held_send;
 mod holds;
-mod image_metadata;
+#[cfg(all(windows, x86_desktop))] mod hover_delete;
 mod icons;
-mod js;
-#[cfg(target_os = "macos")]
-mod krisp;
-mod located;
+mod image_metadata;
+mod image_server;
+#[cfg(x86_desktop)] mod image_zoom;
+mod known_message;
+#[cfg(target_os = "macos")] mod krisp;
 mod layout;
 mod layout_edit;
+mod located;
 mod looks;
 pub mod mana_theme;
 mod managed;
 mod markup;
-mod image_server;
-#[cfg(x86_desktop)]
-mod dm_list;
 mod members;
-#[cfg(windows)]
-mod memory;
-#[cfg(x86_desktop)]
-mod mention_colors;
-#[cfg(x86_desktop)]
-mod voice_colors;
+#[cfg(windows)] mod memory;
+#[cfg(x86_desktop)] mod mention_colors;
 mod message;
-#[cfg(x86_desktop)]
-mod message_fade;
-#[cfg(x86_desktop)]
-mod reply_ping;
-#[cfg(all(windows, x86_desktop))]
-mod hover_delete;
-#[cfg(x86_desktop)]
-mod post_bar;
+#[cfg(x86_desktop)] mod message_fade;
 mod modal;
 mod notices;
 mod observers;
 mod onboarding;
 mod os;
+#[cfg(all(windows, x86_desktop))] mod own_buttons;
 mod pending_delete;
+mod picker;
+mod picture;
+#[cfg(x86_desktop)] mod picture_cache;
+mod place;
+#[cfg(x86_desktop)] mod post_bar;
 mod profile_card;
+#[cfg(x86_desktop)] mod reaction_faces;
 mod reactions;
 mod ready;
 mod recovery;
+#[cfg(any(x86_desktop, target_os = "macos"))] mod redraw;
 mod removal;
-#[cfg(any(windows, target_os = "linux"))]
-mod resend;
-#[cfg(any(x86_desktop, target_os = "macos"))]
-mod redraw;
-#[cfg(windows)]
-mod restart;
-mod roles;
+#[cfg(x86_desktop)] mod reply_ping;
+#[cfg(any(windows, target_os = "linux"))] mod resend;
+#[cfg(windows)] mod restart;
 mod rich_presence;
+mod roles;
 mod rows;
 mod safe_mode;
 mod selectable;
+mod sends;
 mod server_list;
 mod server_tooltip;
 mod settings;
+#[cfg(all(windows, x86_desktop))] mod share;
 mod shortcuts;
 mod sidebar;
 mod sound_volume;
@@ -146,34 +128,27 @@ mod spotify;
 mod staff;
 mod sticker;
 mod sticker_icons;
-mod system;
 mod stream;
-mod upscale;
+mod stream_codec;
 mod super_reactions;
+mod system;
 mod text_end;
-#[cfg(target_os = "linux")]
-mod titlebar;
+#[cfg(target_os = "linux")] mod titlebar;
 mod toolbar;
+mod upscale;
 mod user_link;
 mod user_panel;
-#[cfg(windows)]
-#[path = "../../inject/src/channel.rs"]
-mod channel;
 #[cfg(windows)]
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
-#[cfg(any(x86_desktop, arm64_desktop))]
-mod voice_join;
-#[cfg(all(windows, x86_desktop))]
-mod voice_request;
-#[cfg(windows)]
-mod voice_unblock;
-#[cfg(windows)]
-mod voice_buffer;
-#[cfg(all(windows, x86_desktop))]
-mod share;
-mod stream_codec;
+#[cfg(windows)] mod voice_buffer;
+#[cfg(x86_desktop)] mod voice_colors;
+#[cfg(any(x86_desktop, arm64_desktop))] mod voice_join;
+#[cfg(all(windows, x86_desktop))] mod voice_request;
+#[cfg(windows)] mod voice_unblock;
+#[cfg(x86_desktop)] mod volume_boost;
+mod web_font;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 
 use std::{
@@ -210,8 +185,8 @@ use phoenix_runtime::{
    LookError,
    MountSlot,
    Notice,
-   PageEvent,
    PageControl,
+   PageEvent,
    PageKind,
    PageNode,
    PageSpec,
@@ -232,10 +207,6 @@ use phoenix_runtime::{
    WasmStickerAction,
    WasmTab,
    account::FrontAccount,
-   lists::{
-      Abilities as ListAbilities,
-      SideList,
-   },
    discord::{
       Authorization,
       DiscordError,
@@ -245,9 +216,9 @@ use phoenix_runtime::{
       Request,
       Response,
    },
-   permissions::{
-      Permission,
-      Permissions,
+   lists::{
+      Abilities as ListAbilities,
+      SideList,
    },
    remote::{
       self,
@@ -260,20 +231,16 @@ use phoenix_runtime::{
    },
 };
 use phoenix_sigs::registry::GatewayRegistry;
-use rquickjs::{
-   Ctx,
-   Object,
-};
 
 use crate::{
    call_idle::Timer,
    composer::buttons,
    counts::Count,
    holds::Hold,
-};
-use crate::os::{
-   DesktopOs,
-   Os,
+   os::{
+      DesktopOs,
+      Os,
+   },
 };
 
 struct Desktop;
@@ -287,17 +254,21 @@ const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60
 fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    let mut root = page.root.clone();
    let mut sections = Vec::with_capacity(3);
-   let main = root.children.last().filter(|_| page.dialog.is_none()).and_then(|last| {
-      match &last.kind {
-         PageKind::Button {
-            label,
-            style: ButtonStyle::Primary,
-            disabled: false,
-            ..
-         } => Some((last.key, label.clone())),
-         _ => None,
-      }
-   });
+   let main = root
+      .children
+      .last()
+      .filter(|_| page.dialog.is_none())
+      .and_then(|last| {
+         match &last.kind {
+            PageKind::Button {
+               label,
+               style: ButtonStyle::Primary,
+               disabled: false,
+               ..
+            } => Some((last.key, label.clone())),
+            _ => None,
+         }
+      });
    if let Some((key, label)) = main {
       root.children.pop();
       sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
@@ -442,9 +413,12 @@ pub(crate) fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
    }
 }
 
-static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
+static PREPARED: Mutex<Option<Image<'static>>> = Mutex::new(None);
 
-#[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
+#[expect(
+   clippy::too_many_lines,
+   reason = "one line per feature, in install order"
+)]
 pub fn prepare(home: &Path) -> Result<(), Error> {
    use health::{
       critical,
@@ -467,9 +441,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          feature("build_expiry", || remove_build_expiry(&image, &ix));
       },
       Some(_) => {},
-      None => log::warn!(
-         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
-      ),
+      None => {
+         log::warn!("launcher.conf exists but cannot be read, leaving build expiry as shipped")
+      },
    }
    #[cfg(windows)]
    feature("installed_build", || ignore_older_builds(&image, &ix));
@@ -552,7 +526,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("emoji_style", || emoji_style::install(&image, &ix));
    feature("composer", || composer::install(&ix));
-   feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("composer_buttons", || {
+      composer::buttons::install(&image, &ix)
+   });
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
@@ -606,7 +582,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("blur", || blur::install(&ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
-   feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
+   feature("call_idle_afk", || {
+      call_idle::install_guild_afk(&image, &ix)
+   });
    feature("sound_volume", || sound_volume::install(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("text_end", || text_end::install(&image, &ix));
@@ -653,7 +631,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    health::log_summary();
    located::save();
    drop(ix);
-   *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
+   image.forget();
+   registry?;
+   *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some(image);
    #[cfg(windows)]
    {
       memory::start();
@@ -672,9 +652,9 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
          remove_build_expiry(&image, &ix);
       },
       Some(_) => {},
-      None => log::warn!(
-         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
-      ),
+      None => {
+         log::warn!("launcher.conf exists but cannot be read, leaving build expiry as shipped")
+      },
    }
    #[cfg(windows)]
    restart::install(&image);
@@ -693,17 +673,17 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .take();
-   if let Some((image, registry)) = prepared {
-      return phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
+   if let Some(image) = prepared {
+      return phoenix_runtime::start_hooked(&Desktop, image, home, bundled);
    }
    let started = (|| {
       let image = phoenix_runtime::target()?;
-      let registry = phoenix_runtime::hook(&image)?;
+      phoenix_runtime::hook(&image)?;
       let ix = located::LazyIndex::new(&image);
       discord::install(&image, &ix);
       gateway_send::install(&image, &ix);
       observers::install(&image, &ix);
-      phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
+      phoenix_runtime::start_hooked(&Desktop, image, home, bundled)
    })();
    if started.is_err() && !health::snapshot().critical_failures().is_empty() {
       recovery::start();
@@ -830,7 +810,10 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
       },
    };
    let Some(never) = image.read(found.tail, found.len).map(<[u8]>::to_vec) else {
-      log::warn!("build expiry: the tail at {:#x} is not mapped, leaving it", found.tail);
+      log::warn!(
+         "build expiry: the tail at {:#x} is not mapped, leaving it",
+         found.tail
+      );
       return;
    };
    match unsafe { image.write_code(found.state, &never) } {
@@ -899,7 +882,13 @@ impl Platform for Desktop {
          return FrontAccount::User(id);
       }
       last_front(&state.home, None)
-         .filter(|id| files.join("store").join(id.to_string()).join("cache.sqlite").is_file())
+         .filter(|id| {
+            files
+               .join("store")
+               .join(id.to_string())
+               .join("cache.sqlite")
+               .is_file()
+         })
          .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
 
@@ -979,16 +968,18 @@ impl Platform for Desktop {
             }
          },
          Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
-         Some(MountSlot::GifPicker) => gif_picker::set_button(
-            buttons::Button {
-               id,
-               label,
-               tint,
-               background,
-               icon: button.icon.as_ref().and_then(icons::path),
-            },
-            button.menu.clone(),
-         ),
+         Some(MountSlot::GifPicker) => {
+            gif_picker::set_button(
+               buttons::Button {
+                  id,
+                  label,
+                  tint,
+                  background,
+                  icon: button.icon.as_ref().and_then(icons::path),
+               },
+               button.menu.clone(),
+            )
+         },
          None => {},
       }
    }
@@ -1157,7 +1148,9 @@ impl Platform for Desktop {
             Hold::StreamCodec(stream_codec::Wanted { first, second })
          },
          Tweak::SharperStreams => Hold::SharperStreams(upscale::Upscaler::AnyCard),
-         Tweak::SharperStreamsNvidia if cfg!(windows) => Hold::SharperStreams(upscale::Upscaler::Nvidia),
+         Tweak::SharperStreamsNvidia if cfg!(windows) => {
+            Hold::SharperStreams(upscale::Upscaler::Nvidia)
+         },
          Tweak::QuickReactions(_)
          | Tweak::SoundVolume(_)
          | Tweak::StreamHeight(_)
@@ -1210,8 +1203,8 @@ impl Platform for Desktop {
 
    fn pickers(&self, picker: Picker, on: bool) {
       match picker {
-         Picker::Emoji => emoji::unlock_wasm(on),
-         Picker::Sticker => sticker::set_wasm(on),
+         Picker::Emoji => emoji::unlock(on),
+         Picker::Sticker => sticker::set_active(on),
       }
    }
 
@@ -1261,7 +1254,6 @@ impl Platform for Desktop {
       volume_boost::set_factor(factor)
    }
 
-
    fn show_picked_areas(&self, shown: bool) {
       picker::set_shown(shown);
    }
@@ -1275,7 +1267,7 @@ impl Platform for Desktop {
    }
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
-      double_click::set_wasm_active(on);
+      double_click::set_active(on);
       Ok(())
    }
 
@@ -1350,9 +1342,8 @@ impl Platform for Desktop {
             })
             .collect(),
       };
-      dm_list::set_plan(plan).map_err(|dm_list::PlanError::TooMany| {
-         phoenix_runtime::lists::RuleError::TooMany
-      })
+      dm_list::set_plan(plan)
+         .map_err(|dm_list::PlanError::TooMany| phoenix_runtime::lists::RuleError::TooMany)
    }
 
    #[cfg(x86_desktop)]
@@ -1409,11 +1400,11 @@ impl Platform for Desktop {
       &self,
       command: &phoenix_runtime::WasmCommand,
    ) -> Result<(), phoenix_runtime::CommandRefusal> {
-      commands::add_wasm(command)
+      commands::add(command)
    }
 
    fn command_removed(&self, id: u64) {
-      commands::remove_wasm(id);
+      commands::remove(id);
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
@@ -1491,15 +1482,27 @@ impl Platform for Desktop {
       Ok(())
    }
 
-   fn edit_layout(&self, pieces: &[phoenix_runtime::ScreenPiece]) -> Result<Option<Vec<phoenix_runtime::ScreenPiece>>, LookError> {
+   fn edit_layout(
+      &self,
+      pieces: &[phoenix_runtime::ScreenPiece],
+   ) -> Result<Option<Vec<phoenix_runtime::ScreenPiece>>, LookError> {
       layout_edit::edit(pieces).map_err(LookError::Failed)
    }
 
-   fn export_design(&self, from: &Path, name: &str, design: &str, pictures: &[String]) -> Result<bool, LookError> {
+   fn export_design(
+      &self,
+      from: &Path,
+      name: &str,
+      design: &str,
+      pictures: &[String],
+   ) -> Result<bool, LookError> {
       design_file::export(from, name, design, pictures).map_err(LookError::Failed)
    }
 
-   fn import_design(&self, into: &Path) -> Result<Option<phoenix_runtime::ImportedDesign>, LookError> {
+   fn import_design(
+      &self,
+      into: &Path,
+   ) -> Result<Option<phoenix_runtime::ImportedDesign>, LookError> {
       design_file::import(into).map_err(LookError::Failed)
    }
 
@@ -1673,11 +1676,10 @@ impl Platform for Desktop {
          log::warn!("navigation: no client path: {err}");
          phoenix_runtime::NavigationRefusal::Failed
       })?;
-      system::open_in_client(&exe, link)
-         .map_err(|err| {
-            log::warn!("navigation: could not hand {link} to the client: {err}");
-            phoenix_runtime::NavigationRefusal::Failed
-         })
+      system::open_in_client(&exe, link).map_err(|err| {
+         log::warn!("navigation: could not hand {link} to the client: {err}");
+         phoenix_runtime::NavigationRefusal::Failed
+      })
    }
 
    #[cfg(windows)]
@@ -1757,30 +1759,6 @@ impl Platform for Desktop {
       rich_presence::keep_first(plugin, on);
    }
 
-   fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-      ctx.store_userdata(js::Desktop::default())
-         .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;
-      Ok(())
-   }
-
-   fn api<'js>(
-      &self,
-      ctx: &Ctx<'js>,
-      plugin: &str,
-      permissions: &Permissions,
-      api: &Object<'js>,
-      messages: &Object<'js>,
-   ) -> rquickjs::Result<()> {
-      if permissions.allows(Permission::Native) {
-         api.set("native", js::native::object(ctx)?)?;
-      }
-      js::ui::desktop_patch_api(ctx, plugin, api, messages)
-   }
-
-   fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
-      js::unload(ctx, plugin);
-   }
-
    fn staff(&self, image: &'static Image<'static>) {
       staff::start(image);
    }
@@ -1823,10 +1801,12 @@ impl Platform for Desktop {
       if let Some(reason) = safe_mode::reason() {
          let body = match reason {
             safe_mode::Reason::Asked => {
-               "You restarted without plugins. Plugins are off for this start. Restart Discord to load them again."
+               "You restarted without plugins. Plugins are off for this start. Restart Discord to \
+                load them again."
             },
             safe_mode::Reason::Unclean => {
-               "Discord crashed twice in a row, so Velacord paused itself and Discord runs as usual. Velacord turns back on by itself with its next update."
+               "Discord crashed twice in a row, so Velacord paused itself and Discord runs as \
+                usual. Velacord turns back on by itself with its next update."
             },
          };
          phoenix_ui_desktop::notify("Velacord safe mode", Some(body));
@@ -1902,19 +1882,18 @@ impl Platform for Desktop {
       picture: Option<phoenix_runtime::BannerPicture<'_>>,
    ) {
       let shown = notices::show(notices::Notice {
-         source:    plugin.to_owned(),
-         title:     plain(title),
-         body:      body.map(plain),
-         accent:    None,
-         duration:  (!sticky).then_some(notices::DURATION),
-         pressable: false,
-         picture:   picture.map(|picture| {
+         source:   plugin.to_owned(),
+         title:    plain(title),
+         body:     body.map(plain),
+         accent:   None,
+         duration: (!sticky).then_some(notices::DURATION),
+         picture:  picture.map(|picture| {
             notices::Picture {
                url:   picture.url.to_owned(),
                round: picture.round,
             }
          }),
-         actions:   Vec::new(),
+         actions:  Vec::new(),
       });
       if shown.is_none() {
          phoenix_ui_desktop::notify(title, body);
@@ -2106,23 +2085,13 @@ impl Platform for Desktop {
                Err(err) => Some(remote::err("409 Conflict", &err)),
             }
          },
-         #[cfg(all(target_os = "macos", debug_assertions))]
-         ("GET", "/ui/screen") => Some(screen()),
-         #[cfg(all(target_os = "macos", debug_assertions))]
-         ("POST", "/ui/input") => Some(input(&request.body)),
          _ => None,
       }
    }
 
    fn routes(&self) -> &'static str {
-      if cfg!(all(target_os = "macos", debug_assertions)) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
-      } else {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
-      }
+      ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+       /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
    }
 
    fn about(&self) -> Vec<(&'static str, String)> {
@@ -2144,7 +2113,10 @@ impl Platform for Desktop {
          )
       };
       let mut info = vec![
-         ("System", format!("{} ({})", Os::system(), std::env::consts::ARCH)),
+         (
+            "System",
+            format!("{} ({})", Os::system(), std::env::consts::ARCH),
+         ),
          (
             "Discord",
             discord_version::installed().unwrap_or_else(|| "unknown".to_owned()),
@@ -2199,10 +2171,7 @@ impl Platform for Desktop {
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
-         PageControl::Card
-         | PageControl::Stat
-         | PageControl::Split
-         | PageControl::ListItem => true,
+         PageControl::Card | PageControl::Stat | PageControl::Split | PageControl::ListItem => true,
       };
       if drawn && modal::hooked() && gpui::supports_push_any() {
          Ok(())
@@ -2321,136 +2290,6 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
    }
 }
 
-#[cfg(all(target_os = "macos", debug_assertions))]
-fn screen() -> remote::Reply {
-   phoenix_ui_desktop::input::screenshot().map_or_else(
-      || remote::err("503 Service Unavailable", "no window to capture"),
-      |png| ("200 OK", "image/png", png),
-   )
-}
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum Input {
-   Click {
-      x:     f64,
-      y:     f64,
-      #[serde(default)]
-      count: u8,
-      #[serde(default)]
-      right: bool,
-   },
-   Scroll {
-      x:  f64,
-      y:  f64,
-      #[serde(default)]
-      dx: i32,
-      dy: i32,
-   },
-   Text {
-      text: String,
-   },
-   Key {
-      key:  KeyName,
-      #[serde(default)]
-      mods: Vec<Modifier>,
-   },
-}
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-#[derive(Clone, Copy, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Modifier {
-   Shift,
-   Control,
-   Option,
-   Command,
-}
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum KeyName {
-   Named(NamedKey),
-   Char(char),
-}
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-#[derive(Clone, Copy, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum NamedKey {
-   Return,
-   Tab,
-   Escape,
-   Backspace,
-   Delete,
-   Left,
-   Right,
-   Down,
-   Up,
-   Home,
-   End,
-   PageUp,
-   PageDown,
-}
-
-#[cfg(all(target_os = "macos", debug_assertions))]
-fn input(body: &[u8]) -> remote::Reply {
-   use phoenix_ui_desktop::input::{
-      Key,
-      modifier,
-   };
-   let Ok(input) = serde_json::from_slice::<Input>(body) else {
-      return remote::err(
-         "400 Bad Request",
-         "expected a click, scroll, text or key input",
-      );
-   };
-   let done = match input {
-      Input::Click { x, y, count, right } => phoenix_ui_desktop::input::click(x, y, count, right),
-      Input::Scroll { x, y, dx, dy } => phoenix_ui_desktop::input::scroll(x, y, dx, dy),
-      Input::Text { text } => phoenix_ui_desktop::input::type_text(&text),
-      Input::Key { key, mods } => {
-         let key = match key {
-            KeyName::Char(char) => Key::Char(char),
-            KeyName::Named(named) => {
-               match named {
-                  NamedKey::Return => Key::Return,
-                  NamedKey::Tab => Key::Tab,
-                  NamedKey::Escape => Key::Escape,
-                  NamedKey::Backspace => Key::Backspace,
-                  NamedKey::Delete => Key::Delete,
-                  NamedKey::Left => Key::Left,
-                  NamedKey::Right => Key::Right,
-                  NamedKey::Down => Key::Down,
-                  NamedKey::Up => Key::Up,
-                  NamedKey::Home => Key::Home,
-                  NamedKey::End => Key::End,
-                  NamedKey::PageUp => Key::PageUp,
-                  NamedKey::PageDown => Key::PageDown,
-               }
-            },
-         };
-         let flags = mods.into_iter().fold(0, |flags, held| {
-            flags
-               | match held {
-                  Modifier::Shift => modifier::SHIFT,
-                  Modifier::Control => modifier::CONTROL,
-                  Modifier::Option => modifier::OPTION,
-                  Modifier::Command => modifier::COMMAND,
-               }
-         });
-         phoenix_ui_desktop::input::press(key, flags)
-      },
-   };
-   if done {
-      remote::ok_json(&Done::Started)
-   } else {
-      remote::err("503 Service Unavailable", "no window to send input to")
-   }
-}
-
 fn start_shell() -> String {
    remote::set_flag(true);
    remote::ensure_started();
@@ -2517,10 +2356,10 @@ impl InstalledUpdate {
    fn ready_for(&self, update: &phoenix_runtime::update::Update) -> bool {
       self.staged.as_ref().is_some_and(|staged| {
          staged.loader == update.loader
-            && update.plugin_crcs.iter().all(|(name, crc)| {
-               staged.plugin_crcs.get(name) == Some(crc)
-                  && staged.wasm.contains(name) == update.wasm.contains(name)
-            })
+            && update
+               .plugin_crcs
+               .iter()
+               .all(|(name, crc)| staged.plugin_crcs.get(name) == Some(crc))
       })
    }
 }
@@ -2547,9 +2386,9 @@ const BADGE_SETTING: &str = "velacordUser";
 const BADGE_ANSWER: &str = "badge-question.asked";
 
 fn badges_on() -> bool {
-   phoenix_runtime::plugins()
-      .iter()
-      .any(|plugin| plugin.name == BADGES && matches!(plugin.state, phoenix_runtime::PluginState::On))
+   phoenix_runtime::plugins().iter().any(|plugin| {
+      plugin.name == BADGES && matches!(plugin.state, phoenix_runtime::PluginState::On)
+   })
 }
 
 fn ask_badge() {
@@ -2582,17 +2421,19 @@ fn choose_badge() -> Option<bool> {
    let picked = phoenix_runtime::platform()?.choose(
       Some("Do you want to show your Velacord badge?"),
       Some(
-         "It is a small icon next to your name. Other people with Velacord can see it and know that \
-          you use Velacord too.\n\n\
-          If you say yes, your Discord ID is saved on velacord.dev. A scrambled form of your IP \
-          address is kept there for one day to stop abuse.\n\n\
-          If you say no, your ID is not saved there.\n\n\
-          You can change this any time in the settings of Global Badges. Turn the badge off and your \
-          ID is deleted right away. If you stop using Velacord, it is deleted after 7 days.\n\n\
-          To show you the badges of others, Global Badges looks up the people on your screen on \
-          velacord.dev. Turn the plugin off if you don't want that.",
+         "It is a small icon next to your name. Other people with Velacord can see it and know \
+          that you use Velacord too.\n\nIf you say yes, your Discord ID is saved on velacord.dev. \
+          A scrambled form of your IP address is kept there for one day to stop abuse.\n\nIf you \
+          say no, your ID is not saved there.\n\nYou can change this any time in the settings of \
+          Global Badges. Turn the badge off and your ID is deleted right away. If you stop using \
+          Velacord, it is deleted after 7 days.\n\nTo show you the badges of others, Global \
+          Badges looks up the people on your screen on velacord.dev. Turn the plugin off if you \
+          don't want that.",
       ),
-      &[ChoiceSpec::new("Show my badge", false), ChoiceSpec::new("No thanks", false)],
+      &[
+         ChoiceSpec::new("Show my badge", false),
+         ChoiceSpec::new("No thanks", false),
+      ],
    );
    picked.ok().map(|answer| answer == Some(0))
 }
@@ -2680,7 +2521,10 @@ fn plain(text: &str) -> String {
    for mark in ["**", "__", "~~", "`"] {
       out = out.replace(mark, "");
    }
-   out.lines().map(plain_italics).collect::<Vec<_>>().join("\n")
+   out.lines()
+      .map(plain_italics)
+      .collect::<Vec<_>>()
+      .join("\n")
 }
 
 fn plain_italics(line: &str) -> String {
@@ -2694,10 +2538,16 @@ fn plain_italics(line: &str) -> String {
       let before = at.checked_sub(1).map(|i| chars[i]);
       let after = chars.get(at + 1).copied();
       match open {
-         None if after.is_some_and(|c| !c.is_whitespace()) && before.is_none_or(|c| !c.is_alphanumeric()) => {
+         None
+            if after.is_some_and(|c| !c.is_whitespace())
+               && before.is_none_or(|c| !c.is_alphanumeric()) =>
+         {
             open = Some(at);
          },
-         Some(start) if before.is_some_and(|c| !c.is_whitespace()) && after.is_none_or(|c| !c.is_alphanumeric()) => {
+         Some(start)
+            if before.is_some_and(|c| !c.is_whitespace())
+               && after.is_none_or(|c| !c.is_alphanumeric()) =>
+         {
             skip[start] = true;
             skip[at] = true;
             open = None;
@@ -2705,12 +2555,19 @@ fn plain_italics(line: &str) -> String {
          _ => {},
       }
    }
-   chars.iter().zip(skip).filter(|(_, gone)| !gone).map(|(ch, _)| *ch).collect()
+   chars
+      .iter()
+      .zip(skip)
+      .filter(|(_, gone)| !gone)
+      .map(|(ch, _)| *ch)
+      .collect()
 }
 
 fn last_front(home: &std::path::Path, seen: Option<u64>) -> Option<u64> {
    static LAST: std::sync::Mutex<Option<Option<u64>>> = std::sync::Mutex::new(None);
-   let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let mut last = LAST
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    let file = home.join("front-account");
    if let Some(id) = seen {
       let _ = std::fs::write(&file, id.to_string());
@@ -2718,14 +2575,18 @@ fn last_front(home: &std::path::Path, seen: Option<u64>) -> Option<u64> {
       return Some(id);
    }
    *last.get_or_insert_with(|| {
-      std::fs::read_to_string(&file).ok().and_then(|text| text.trim().parse().ok())
+      std::fs::read_to_string(&file)
+         .ok()
+         .and_then(|text| text.trim().parse().ok())
    })
 }
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 fn account_of(files: &std::path::Path, channel: u64) -> Option<u64> {
    static KNOWN: std::sync::Mutex<(u64, Option<u64>)> = std::sync::Mutex::new((0, None));
-   let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let mut known = KNOWN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    if known.0 == channel {
       return known.1;
    }
@@ -2740,9 +2601,13 @@ fn account_of(files: &std::path::Path, channel: u64) -> Option<u64> {
          database.is_file().then_some((id, database))
       })
       .filter(|(_, database)| {
-         store::query(database, "SELECT k FROM channels WHERE k LIKE ? LIMIT 1", &key)
-            .ok()
-            .is_some_and(|rows| rows.first("k").is_some())
+         store::query(
+            database,
+            "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+            &key,
+         )
+         .ok()
+         .is_some_and(|rows| rows.first("k").is_some())
       })
       .map(|(id, _)| id)
       .collect::<Vec<_>>();
@@ -2762,16 +2627,23 @@ fn account_of(files: &std::path::Path, channel: u64) -> Option<u64> {
    owner
 }
 
-fn guild_of<'a>(database: impl FnOnce() -> Option<&'a std::path::Path>, channel: u64) -> Option<String> {
+fn guild_of<'a>(
+   database: impl FnOnce() -> Option<&'a std::path::Path>,
+   channel: u64,
+) -> Option<String> {
    const MOST_KNOWN: usize = 256;
    const LOOK_AGAIN: Duration = Duration::from_secs(5);
    static KNOWN: std::sync::Mutex<Vec<(u64, Option<String>)>> = std::sync::Mutex::new(Vec::new());
    static MISSING: std::sync::Mutex<Option<(u64, Instant)>> = std::sync::Mutex::new(None);
-   let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let mut known = KNOWN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    if let Some((_, guild)) = known.iter().find(|(seen, _)| *seen == channel) {
       return guild.clone();
    }
-   let mut missing = MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let mut missing = MISSING
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    if missing.is_some_and(|(seen, at)| seen == channel && at.elapsed() < LOOK_AGAIN) {
       return None;
    }

@@ -82,7 +82,10 @@ impl Pipe {
 
    fn drain(&self) {
       while self.waiting() {
-         if self.receive(Instant::now() + Duration::from_millis(200)).is_none() {
+         if self
+            .receive(Instant::now() + Duration::from_millis(200))
+            .is_none()
+         {
             return;
          }
       }
@@ -281,7 +284,12 @@ impl Shown {
       self
          .wanted
          .keys()
-         .filter(|plugin| !self.links.get(*plugin).is_some_and(|link| link.pipe.alive()))
+         .filter(|plugin| {
+            !self
+               .links
+               .get(*plugin)
+               .is_some_and(|link| link.pipe.alive())
+         })
          .cloned()
          .collect()
    }
@@ -348,7 +356,9 @@ impl Shown {
                },
                Ok(()) => log::info!("rich presence: the activity of {plugin} is alone again"),
                Err(refusal) => {
-                  log::warn!("rich presence: the activity of {plugin} did not follow the game: {refusal:?}");
+                  log::warn!(
+                     "rich presence: the activity of {plugin} did not follow the game: {refusal:?}"
+                  );
                },
             }
          }
@@ -403,7 +413,7 @@ fn keep_shown() {
       }
       pause = if shown.restore() { CHECK } else { SOON };
       if !shown.first.is_empty()
-         && let Some(sessions) = phoenix_runtime::wasm::imports::own_sessions()
+         && let Some(sessions) = phoenix_runtime::wasm::events::own_sessions()
       {
          shown.follow_game(&sessions);
       }
@@ -476,7 +486,9 @@ mod tests {
 
    #[test]
    fn errors_count_as_refused() {
-      assert!(refused(&json!({ "evt": "ERROR", "data": { "code": 4000 } })));
+      assert!(refused(
+         &json!({ "evt": "ERROR", "data": { "code": 4000 } })
+      ));
       assert!(!refused(&json!({ "evt": null, "cmd": "SET_ACTIVITY" })));
    }
 
@@ -560,9 +572,7 @@ mod tests {
          activity:    json!({ "type": 0 }),
       });
       let mine = json!({ "type": 5, "application_id": "7", "session_id": "a" });
-      let game = |created: u64| {
-         json!({ "type": 0, "application_id": "9", "session_id": "a", "created_at": created })
-      };
+      let game = |created: u64| json!({ "type": 0, "application_id": "9", "session_id": "a", "created_at": created });
       assert!(!shown.notice_game(&session(&json!([mine]))));
       assert!(shown.notice_game(&session(&json!([mine, game(1)]))));
       for created in 2..20 {

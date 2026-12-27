@@ -118,7 +118,12 @@ fn page(name: &str) -> Option<PageModalSpec> {
          }),
       });
    }
-   if let Some(desc) = plugin.header.description.as_ref().filter(|desc| !desc.is_empty()) {
+   if let Some(desc) = plugin
+      .header
+      .description
+      .as_ref()
+      .filter(|desc| !desc.is_empty())
+   {
       sections.push(ModalSection::Text {
          title: None,
          text:  desc.clone(),
@@ -187,9 +192,17 @@ const GREEN: u32 = 0x23_A5_5A;
 const BLUE: u32 = 0x58_65_F2;
 const RED: u32 = 0xDA_37_3C;
 
-fn badges(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) -> Vec<(String, Option<u32>)> {
+fn badges(
+   plugin: &phoenix_runtime::PluginInfo,
+   facts: &super::plugins::Facts,
+) -> Vec<(String, Option<u32>)> {
    let mut badges = Vec::new();
-   if let Some(version) = plugin.header.version.as_deref().filter(|version| !version.is_empty()) {
+   if let Some(version) = plugin
+      .header
+      .version
+      .as_deref()
+      .filter(|version| !version.is_empty())
+   {
       badges.push((format!("Version {version}"), None));
    }
    if facts.problem.is_some() {
@@ -219,14 +232,21 @@ fn badges(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) -
 }
 
 fn made_by(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) -> ModalSection {
-   let author = plugin.header.author.as_deref().map(str::trim).filter(|author| !author.is_empty());
+   let author = plugin
+      .header
+      .author
+      .as_deref()
+      .map(str::trim)
+      .filter(|author| !author.is_empty());
    if facts.yours && author.is_none() {
       return ModalSection::Rows {
          title:       Some("Made by".to_owned()),
          description: None,
          rows:        vec![ModalRow {
             title:   "Unknown author".to_owned(),
-            detail:  Some("You added this plugin yourself. It only lives on this computer.".to_owned()),
+            detail:  Some(
+               "You added this plugin yourself. It only lives on this computer.".to_owned(),
+            ),
             avatar:  None,
             buttons: Vec::new(),
          }],
@@ -257,9 +277,9 @@ fn made_by(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) 
          };
          let (id, shown) = (member.id.to_string(), profile.name.clone());
          ModalRow {
-            title: profile.name,
-            detail: Some(detail),
-            avatar: Some(profile.avatar),
+            title:   profile.name,
+            detail:  Some(detail),
+            avatar:  Some(profile.avatar),
             buttons: vec![page_button("Copy user ID", false, move || {
                run(
                   Action::CopyText(id.clone(), format!("Copied {shown}'s user ID")),
@@ -319,16 +339,6 @@ fn page_actions(
    facts: &super::plugins::Facts,
 ) -> Vec<ModalButton> {
    let mut actions = Vec::new();
-   if !phoenix_runtime::runs_wasm(&plugin.name) {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Edit code", false, move || {
-         run(
-            Action::EditPluginCode(owned.clone()),
-            ptr::null_mut(),
-            ptr::null_mut(),
-         );
-      }));
-   }
    if plugin.state.is_on() && plugin.installed {
       let owned = plugin.name.clone();
       actions.push(page_button("Reload", false, move || {
@@ -474,7 +484,11 @@ fn id_list(
             if ids.len() == before {
                phoenix_ui_desktop::toast("That ID is already in the list");
             } else {
-               phoenix_runtime::set_setting(&owner, &key, Chosen::Text(phoenix_runtime::join_ids(&ids)));
+               phoenix_runtime::set_setting(
+                  &owner,
+                  &key,
+                  Chosen::Text(phoenix_runtime::join_ids(&ids)),
+               );
             }
             DRAFTS
                .lock()

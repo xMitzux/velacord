@@ -68,7 +68,11 @@ pub fn settle(local: &Path, current: &Path) -> Result<Settled, String> {
             moved: Vec::new(),
          });
       }
-      return Err(format!("rename {} to {}: {err}", partial.display(), home.display()));
+      return Err(format!(
+         "rename {} to {}: {err}",
+         partial.display(),
+         home.display()
+      ));
    }
    Ok(Settled { home, moved: found })
 }
@@ -92,7 +96,10 @@ pub fn clean_up(home: &Path) -> Vec<String> {
          continue;
       }
       if last_used(&old).is_some_and(|used| used > moved_at) {
-         said.push(format!("kept {}, it was used after the move", old.display()));
+         said.push(format!(
+            "kept {}, it was used after the move",
+            old.display()
+         ));
          kept.push(line.to_owned());
          continue;
       }
@@ -167,7 +174,9 @@ fn is_old_home(dir: &Path) -> bool {
    dir.file_name()
       .is_some_and(|name| name.eq_ignore_ascii_case(OLD_NAME))
       && !dir.join(DEV).exists()
-      && (dir.join(CHOICES).is_file() || dir.join(CONF).is_file() || plugin_files(dir).next().is_some())
+      && (dir.join(CHOICES).is_file()
+         || dir.join(CONF).is_file()
+         || plugin_files(dir).next().is_some())
 }
 
 fn same_dir(left: &Path, right: &Path) -> bool {
@@ -300,12 +309,13 @@ fn add_choices(choices: &mut serde_json::Value, old: &serde_json::Value) {
    let (Some(choices), Some(old)) = (choices.as_object_mut(), old.as_object()) else {
       return;
    };
-   let listed = |map: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<serde_json::Value> {
-      map.get(key)
-         .and_then(|list| list.as_array())
-         .cloned()
-         .unwrap_or_default()
-   };
+   let listed =
+      |map: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<serde_json::Value> {
+         map.get(key)
+            .and_then(|list| list.as_array())
+            .cloned()
+            .unwrap_or_default()
+      };
    let enabled = listed(choices, "enabled");
    let disabled = listed(choices, "disabled");
    for (key, other) in [("enabled", &disabled), ("disabled", &enabled)] {
@@ -317,7 +327,10 @@ fn add_choices(choices: &mut serde_json::Value, old: &serde_json::Value) {
       }
       choices.insert(key.to_owned(), serde_json::Value::Array(list));
    }
-   if let Some(old_settings) = old.get("settings").and_then(|settings| settings.as_object()) {
+   if let Some(old_settings) = old
+      .get("settings")
+      .and_then(|settings| settings.as_object())
+   {
       let settings = choices
          .entry("settings")
          .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -342,16 +355,20 @@ mod tests {
 
    impl Scratch {
       fn new(name: &str) -> Self {
-         let dir = std::env::temp_dir().join(format!(
-            "velacord-data-{name}-{}",
-            std::process::id()
-         ));
+         let dir =
+            std::env::temp_dir().join(format!("velacord-data-{name}-{}", std::process::id()));
          let _ = fs::remove_dir_all(&dir);
          fs::create_dir_all(&dir).unwrap();
          Self(dir)
       }
 
-      fn old(&self, rel: &str, plugins: &[&str], choices: Option<&str>, conf: Option<&str>) -> PathBuf {
+      fn old(
+         &self,
+         rel: &str,
+         plugins: &[&str],
+         choices: Option<&str>,
+         conf: Option<&str>,
+      ) -> PathBuf {
          let dir = self.0.join(rel);
          fs::create_dir_all(dir.join("plugins")).unwrap();
          for name in plugins {
@@ -411,15 +428,27 @@ mod tests {
       let settled = settle(&local.0, &old).unwrap();
       let home = &settled.home;
       assert_eq!(settled.moved, vec![old.clone()]);
-      assert_eq!(fs::read_to_string(home.join(r"plugins\notes.wasm")).unwrap(), r"Discord\phoenix\velacord:notes.wasm");
+      assert_eq!(
+         fs::read_to_string(home.join(r"plugins\notes.wasm")).unwrap(),
+         r"Discord\phoenix\velacord:notes.wasm"
+      );
       assert!(home.join(r"plugins\old.js").is_file());
       assert_eq!(json(&home.join(CHOICES))["settings"]["notes"]["x"], 1);
-      assert_eq!(fs::read_to_string(home.join(CONF)).unwrap(), "onboarded=true\nauto_update=false\n");
-      assert_eq!(fs::read_to_string(home.join(r"storage\notes.files\a.txt")).unwrap(), "a");
+      assert_eq!(
+         fs::read_to_string(home.join(CONF)).unwrap(),
+         "onboarded=true\nauto_update=false\n"
+      );
+      assert_eq!(
+         fs::read_to_string(home.join(r"storage\notes.files\a.txt")).unwrap(),
+         "a"
+      );
       assert!(home.join(r"cache\wasm\notes").is_file());
       assert!(home.join("locators.json").is_file());
       assert!(!home.join(STREAK).exists() && !home.join("last-crash.txt").exists());
-      assert!(old.join(r"plugins\notes.wasm").is_file(), "the old folder stays until the next start");
+      assert!(
+         old.join(r"plugins\notes.wasm").is_file(),
+         "the old folder stays until the next start"
+      );
    }
 
    #[test]
@@ -441,20 +470,33 @@ mod tests {
       let settled = settle(&local.0, &canary).unwrap();
       let home = &settled.home;
       assert_eq!(settled.moved, vec![stable.clone(), canary.clone()]);
-      assert_eq!(fs::read_to_string(home.join(r"plugins\a.wasm")).unwrap(), r"Discord-PhoenixData\velacord:a.wasm");
-      assert!(home.join(r"plugins\b.wasm").is_file() && home.join(r"plugins\canary-only.wasm").is_file());
+      assert_eq!(
+         fs::read_to_string(home.join(r"plugins\a.wasm")).unwrap(),
+         r"Discord-PhoenixData\velacord:a.wasm"
+      );
+      assert!(
+         home.join(r"plugins\b.wasm").is_file() && home.join(r"plugins\canary-only.wasm").is_file()
+      );
       let choices = json(&home.join(CHOICES));
       assert_eq!(choices["disabled"], serde_json::json!(["a"]));
       assert_eq!(choices["enabled"], serde_json::json!(["b", "canary-only"]));
       assert_eq!(choices["settings"]["a"]["from"], "stable");
       assert_eq!(choices["settings"]["canary-only"]["x"], 3);
-      assert_eq!(fs::read_to_string(home.join(CONF)).unwrap(), "onboarded=true\nauto_start=true\n");
+      assert_eq!(
+         fs::read_to_string(home.join(CONF)).unwrap(),
+         "onboarded=true\nauto_start=true\n"
+      );
    }
 
    #[test]
    fn the_old_standalone_folder_is_found_too() {
       let local = Scratch::new("standalone");
-      let old = local.old(r"DiscordPhoenix\velacord", &["x.wasm"], Some(r#"{"enabled":["x"]}"#), None);
+      let old = local.old(
+         r"DiscordPhoenix\velacord",
+         &["x.wasm"],
+         Some(r#"{"enabled":["x"]}"#),
+         None,
+      );
       let current = local.0.join(r"Discord\phoenix\velacord");
       let settled = settle(&local.0, &current).unwrap();
       assert_eq!(settled.moved, vec![old]);
@@ -464,7 +506,12 @@ mod tests {
    #[test]
    fn a_test_install_with_a_dev_folder_is_left_alone() {
       let local = Scratch::new("dev");
-      let dev = local.old(r"DiscordVela-PhoenixData\velacord", &["t.wasm"], Some("{}"), None);
+      let dev = local.old(
+         r"DiscordVela-PhoenixData\velacord",
+         &["t.wasm"],
+         Some("{}"),
+         None,
+      );
       fs::create_dir_all(dev.join(DEV)).unwrap();
       let settled = settle(&local.0, &dev).unwrap();
       assert!(settled.moved.is_empty());
@@ -480,7 +527,10 @@ mod tests {
       fs::remove_file(first.home.join(r"plugins\a.wasm")).unwrap();
       let second = settle(&local.0, &old).unwrap();
       assert!(second.moved.is_empty());
-      assert!(!second.home.join(r"plugins\a.wasm").exists(), "an uninstalled plugin stays gone");
+      assert!(
+         !second.home.join(r"plugins\a.wasm").exists(),
+         "an uninstalled plugin stays gone"
+      );
    }
 
    #[test]
@@ -495,9 +545,12 @@ mod tests {
          .unwrap();
       assert!(settle(&local.0, &old).is_err());
       assert!(!local.0.join(FOLDER).exists());
-      assert!(fs::read_dir(&local.0).unwrap().flatten().all(|entry| {
-         !entry.file_name().to_string_lossy().starts_with(PARTIAL)
-      }));
+      assert!(
+         fs::read_dir(&local.0)
+            .unwrap()
+            .flatten()
+            .all(|entry| { !entry.file_name().to_string_lossy().starts_with(PARTIAL) })
+      );
       drop(locked);
       let settled = settle(&local.0, &old).unwrap();
       assert!(settled.home.join(r"plugins\b.wasm").is_file());
@@ -506,7 +559,12 @@ mod tests {
    #[test]
    fn a_broken_plugin_choice_file_stops_the_move() {
       let local = Scratch::new("badjson");
-      let old = local.old(r"Discord\phoenix\velacord", &["a.wasm"], Some("{not json"), None);
+      let old = local.old(
+         r"Discord\phoenix\velacord",
+         &["a.wasm"],
+         Some("{not json"),
+         None,
+      );
       assert!(settle(&local.0, &old).is_err());
       assert!(!local.0.join(FOLDER).exists());
       assert!(old.join(CHOICES).is_file());
@@ -516,7 +574,12 @@ mod tests {
    fn old_folders_go_after_the_next_start_unless_used_again() {
       let local = Scratch::new("cleanup");
       let stable = local.old(r"Discord\phoenix\velacord", &["a.wasm"], Some("{}"), None);
-      let canary = local.old(r"DiscordCanary\phoenix\velacord", &["b.wasm"], Some("{}"), None);
+      let canary = local.old(
+         r"DiscordCanary\phoenix\velacord",
+         &["b.wasm"],
+         Some("{}"),
+         None,
+      );
       let settled = settle(&local.0, &stable).unwrap();
       fs::write(local.0.join(r"Discord\phoenix\keep.txt"), "discord's own").unwrap();
       touch_later(&canary.join(CHOICES));
@@ -525,7 +588,10 @@ mod tests {
       assert!(local.0.join(r"Discord\phoenix\keep.txt").is_file());
       assert!(canary.is_dir(), "a folder used after the move stays");
       assert!(settled.home.join(MOVED_FROM).is_file());
-      assert!(settled.home.join(r"plugins\a.wasm").is_file() && settled.home.join(r"plugins\b.wasm").is_file());
+      assert!(
+         settled.home.join(r"plugins\a.wasm").is_file()
+            && settled.home.join(r"plugins\b.wasm").is_file()
+      );
    }
 
    #[test]
@@ -547,7 +613,11 @@ mod tests {
       assert_eq!(settled.moved, vec![old.clone()]);
       fs::write(
          settled.home.join(MOVED_FROM),
-         format!("{}\n{}\n", local.0.join(r"Anwendungsdaten\velacord").display(), launcher.display()),
+         format!(
+            "{}\n{}\n",
+            local.0.join(r"Anwendungsdaten\velacord").display(),
+            launcher.display()
+         ),
       )
       .unwrap();
       clean_up(&settled.home);

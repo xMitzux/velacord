@@ -1,19 +1,13 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
+use velacord::plugin::tweaks::{
+   Held,
+   take,
 };
 use velacord_sdk::Tweak;
 
 thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static STAY: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 struct SendAndForget;
@@ -21,25 +15,16 @@ struct SendAndForget;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Stays in the current channel after forwarding a message to one channel or DM (Desktop)",
-   version: "0.2.0",
+   description: "Keeps you in the channel you are reading when you forward a message to one channel or person (Desktop)",
+   version: "0.2.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for SendAndForget {
    async fn init() -> Result<(), String> {
-      match take(Tweak::StayAfterForward.name()) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!(
-                  "the forward dialog is unavailable on this build of Phoenix: {}",
-                  err.name()
-               ),
-            )
-         },
-      }
+      let held = take(Tweak::StayAfterForward.name())
+         .map_err(|err| format!("Discord can't be kept in the channel after a forward: {}", err.name()))?;
+      STAY.set(Some(held));
       Ok(())
    }
 }

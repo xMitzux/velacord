@@ -3,31 +3,29 @@ use std::path::{
    PathBuf,
 };
 
-const BUILD_PREFIX: &str = "phoenix-";
-
-pub fn build_version(name: &str) -> Option<Vec<u32>> {
-   name
-      .strip_prefix(BUILD_PREFIX)?
-      .split('.')
-      .map(|part| part.parse().ok())
-      .collect()
+pub fn build_version(folder: &str) -> Option<Vec<u32>> {
+   let numbers = folder.strip_prefix("phoenix-")?.split('.');
+   numbers.map(|number| number.parse().ok()).collect()
 }
 
 pub fn root(build: &Path) -> Option<&Path> {
-   build_version(build.file_name()?.to_str()?)?;
-   build
-      .parent()
-      .filter(|root| root.join("Update.exe").is_file())
+   let named = build
+      .file_name()
+      .and_then(|folder| build_version(folder.to_str()?));
+   let root = build.parent()?;
+   (named.is_some() && root.join("Update.exe").is_file()).then_some(root)
+}
+
+pub fn moved_data_dir(root: &Path) -> Option<PathBuf> {
+   let mut folder = root.file_name()?.to_os_string();
+   folder.push("-PhoenixData");
+   Some(root.with_file_name(folder))
 }
 
 pub fn data_dir(build: &Path) -> Option<PathBuf> {
    let root = root(build)?;
-   let moved = moved_data_dir(root);
-   Some(moved.filter(|dir| dir.is_dir()).unwrap_or_else(|| root.join("phoenix")))
-}
-
-pub fn moved_data_dir(root: &Path) -> Option<PathBuf> {
-   let mut name = root.file_name()?.to_owned();
-   name.push("-PhoenixData");
-   Some(root.with_file_name(name))
+   match moved_data_dir(root) {
+      Some(moved) if moved.is_dir() => Some(moved),
+      _ => Some(root.join("phoenix")),
+   }
 }

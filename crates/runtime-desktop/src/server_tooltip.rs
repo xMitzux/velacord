@@ -1,5 +1,4 @@
 use std::{
-   collections::HashMap,
    ffi::c_void,
    sync::{
       LazyLock,
@@ -11,12 +10,10 @@ use std::{
          AtomicBool,
          AtomicIsize,
          AtomicU64,
-         AtomicUsize,
          Ordering,
       },
       mpsc,
    },
-   time::Instant,
 };
 
 use phoenix_hook::image::Image;
@@ -57,24 +54,14 @@ enum Entry {
 
 static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
 static GUILD_FIELD: AtomicIsize = AtomicIsize::new(0);
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
-static DRAWN: LazyLock<Mutex<HashMap<u64, Drawn>>> = LazyLock::new(Mutex::default);
-const BURST_GAP_MS: u64 = 100;
-const FADE_MS: u64 = 300;
-const MAX_DRAWN: usize = 64;
-
-#[derive(Clone, Copy)]
-struct Drawn {
-   last:  u64,
-   burst: u64,
-}
 static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 static STARTING: Mutex<()> = Mutex::new(());
 static WARNED: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("server tooltip: GPUI text/push primitives unavailable, skipping");
@@ -107,8 +94,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 fn active() -> bool {
-   ACTIVE.load(Ordering::Acquire) > 0
-      || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ServerTooltip)
+   phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ServerTooltip)
 }
 
 pub fn redecorate(guild: Option<u64>) {
@@ -128,61 +114,11 @@ pub fn redecorate(guild: Option<u64>) {
    }
 }
 
-pub fn set_active_count(count: usize) {
-   ACTIVE.store(count, Ordering::Release);
-   if count > 0 {
-      let _ = worker();
-   }
-}
-
-pub fn generation() -> u64 {
+fn generation() -> u64 {
    GENERATION.load(Ordering::Acquire)
 }
 
-pub fn is_latest(guild: u64) -> bool {
-   let drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
-   let latest = drawn.get(&guild).is_some_and(|mine| {
-      let since = mine.burst + FADE_MS;
-      !drawn
-         .iter()
-         .any(|(&other, at)| other != guild && at.burst > since)
-   });
-   drop(drawn);
-   latest
-}
-
-fn drawn(guild: u64) {
-   let now = now_ms();
-   let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
-   if drawn.len() >= MAX_DRAWN && !drawn.contains_key(&guild) {
-      drawn.retain(|_, at| now.saturating_sub(at.last) <= 60_000);
-      if drawn.len() >= MAX_DRAWN
-         && let Some(oldest) = drawn
-            .iter()
-            .min_by_key(|(_, at)| at.last)
-            .map(|(&id, _)| id)
-      {
-         drawn.remove(&oldest);
-      }
-   }
-   let entry = drawn.entry(guild).or_insert(Drawn {
-      last:  0,
-      burst: now,
-   });
-   if now.saturating_sub(entry.last) > BURST_GAP_MS {
-      entry.burst = now;
-   }
-   entry.last = now;
-   drop(drawn);
-}
-
-fn now_ms() -> u64 {
-   static START: OnceLock<Instant> = OnceLock::new();
-   let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
-   u64::try_from(elapsed).unwrap_or(u64::MAX).max(1)
-}
-
-pub fn clear_cache() {
+fn clear_cache() {
    if let Ok(mut cache) = CACHE.write() {
       GENERATION.fetch_add(1, Ordering::AcqRel);
       cache.clear();
@@ -207,10 +143,6 @@ fn invalidate(guild: u64) {
    }
 }
 
-pub fn set_rendered(guild: u64, rows: Rows, generation: u64) {
-   store(guild, rows, generation, None);
-}
-
 fn fits(line: &str, more: &str, between: &str) -> bool {
    line.chars().count() + between.chars().count() + more.chars().count() <= LINE_CHARS
 }
@@ -219,7 +151,10 @@ fn words(part: &str) -> Vec<String> {
    let mut words: Vec<String> = Vec::new();
    let mut open = false;
    for word in part.split(' ') {
-      match words.last_mut().filter(|held| open && fits(held, word, " ")) {
+      match words
+         .last_mut()
+         .filter(|held| open && fits(held, word, " "))
+      {
          Some(held) => {
             held.push(' ');
             held.push_str(word);
@@ -280,12 +215,10 @@ fn broken(rows: Rows) -> Rows {
       .collect()
 }
 
-fn store(guild: u64, rows: Rows, generation: u64, seen: Option<u64>) {
+fn store(guild: u64, rows: Rows, generation: u64, seen: u64) {
    let rows = broken(rows);
    let changed = CACHE.write().is_ok_and(|mut cache| {
-      if GENERATION.load(Ordering::Acquire) != generation
-         || seen.is_some_and(|seen| cache.revision(guild) != Some(seen))
-      {
+      if GENERATION.load(Ordering::Acquire) != generation || cache.revision(guild) != Some(seen) {
          return false;
       }
       let same = matches!(cache.get(guild), Some(Entry::Ready(old)) if same_rows(old, &rows));
@@ -341,14 +274,18 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
          let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
             continue;
          };
-         let mut rows = phoenix_runtime::engine()
-            .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
-         rows.extend(
+         let rows =
             phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
                .into_iter()
-               .map(|rendered| rendered.pieces.iter().map(RenderedAccessory::piece_of).collect()),
-         );
-         store(guild, rows, generation, Some(seen));
+               .map(|rendered| {
+                  rendered
+                     .pieces
+                     .iter()
+                     .map(RenderedAccessory::piece_of)
+                     .collect()
+               })
+               .collect();
+         store(guild, rows, generation, seen);
       }
    }
 }
@@ -403,12 +340,13 @@ extern "C" fn render(
       return returned;
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe { crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window)
+   };
    let opened = SHOWN.swap(guild, Ordering::AcqRel) != guild;
    if !active() {
       return returned;
    }
-   drawn(guild);
    if let Some(rows) = lookup(guild, opened) {
       let drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
       gpui::with_app(cx, || {
@@ -426,12 +364,19 @@ mod tests {
    fn long_tooltip_lines_break_between_parts() {
       assert_eq!(
          lines("Joined 14 months ago (14 October 2025) · Boost level 2 · 7 boosts"),
-         ["Joined 14 months ago", "(14 October 2025)", "Boost level 2 · 7 boosts"]
+         [
+            "Joined 14 months ago",
+            "(14 October 2025)",
+            "Boost level 2 · 7 boosts"
+         ]
       );
-      assert_eq!(lines("Joined today · 2 boosts"), ["Joined today · 2 boosts"]);
-      assert_eq!(
-         lines("You are SomebodyWithAVeryLongNickname here"),
-         ["You are", "SomebodyWithAVeryLongNickname", "here"]
-      );
+      assert_eq!(lines("Joined today · 2 boosts"), [
+         "Joined today · 2 boosts"
+      ]);
+      assert_eq!(lines("You are SomebodyWithAVeryLongNickname here"), [
+         "You are",
+         "SomebodyWithAVeryLongNickname",
+         "here"
+      ]);
    }
 }

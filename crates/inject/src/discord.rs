@@ -1,616 +1,264 @@
 use std::{
    fs,
-   io,
    path::{
       Path,
       PathBuf,
    },
 };
 
-use misstep::ResultExt as _;
+use crate::{
+   channel,
+   json::Json,
+   process::same_path,
+   version_info,
+};
 
-const CLIENTS: [&str; 4] = [
+const PROGRAMS: [&str; 4] = [
    "Discord.exe",
    "DiscordDevelopment.exe",
    "DiscordCanary.exe",
    "DiscordPTB.exe",
 ];
+const PACKAGING: &str = "discord-packaging.json";
 
-pub fn is_client(app: &Path, path: &Path) -> bool {
-   let named = path.file_name().is_some_and(|name| {
-      CLIENTS.iter().any(|client| name.eq_ignore_ascii_case(client))
-         || client(app)
-            .and_then(|exe| exe.file_name().map(|exe| exe.eq_ignore_ascii_case(name)))
-            .unwrap_or(false)
-   });
-   named
-      && path
-         .parent()
-         .is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case(app.as_os_str()))
+pub fn default_app(local: &Path) -> PathBuf {
+   local.join("DiscordPhoenix").join("app")
 }
 
-const MANUAL: &str = "manual";
-const MANUAL_LABEL: &str = "manual.label";
-
 pub fn client(app: &Path) -> Option<PathBuf> {
-   packaged(app).or_else(|| {
-      CLIENTS
+   let mut best = None;
+   for name in PROGRAMS {
+      let program = app.join(name);
+      if !program.is_file() {
+         continue;
+      }
+      let version = version_info::of(&program);
+      if best.as_ref().is_none_or(|(newest, _)| version >= *newest) {
+         best = Some((version, program));
+      }
+   }
+   packaged(app).or(best.map(|(_, program)| program))
+}
+
+fn packaged(app: &Path) -> Option<PathBuf> {
+   let text = fs::read_to_string(app.join(PACKAGING)).ok()?;
+   let name = Json::new(&text).at(&["runtime_executable"])?.text()?;
+   let plain = Path::new(name).file_name()? == name;
+   Some(app.join(name)).filter(|program| plain && program.is_file())
+}
+
+pub fn phoenix(app: &Path) -> Option<PathBuf> {
+   let has = |name: &str| app.join(name).is_file();
+   if (has("discord_media.exe") || has(PACKAGING)) && !has("Update.exe") {
+      client(app)
+   } else {
+      None
+   }
+}
+
+pub fn is_client(app: &Path, program: &Path) -> bool {
+   let (Some(folder), Some(name)) = (program.parent(), program.file_name()) else {
+      return false;
+   };
+   same_path(folder, app)
+      && (PROGRAMS
          .iter()
-         .map(|name| app.join(name))
-         .filter(|exe| exe.is_file())
-         .max_by_key(|exe| installed(exe))
-   })
+         .any(|known| name.eq_ignore_ascii_case(known))
+         || client(app).is_some_and(|client| same_path(&client, program)))
 }
 
 pub fn opener(app: &Path) -> Option<PathBuf> {
    let client = client(app)?;
-   let stub = saved_path(app).join(client.file_name()?);
-   Some(if stub.is_file() { stub } else { client })
+   let starter = install_folder(app).join(client.file_name()?);
+   Some(if starter.is_file() { starter } else { client })
 }
 
-pub fn phoenix(app: &Path) -> Option<PathBuf> {
-   let marked = app.join("discord_media.exe").is_file()
-      || app.join("discord-packaging.json").is_file();
-   if !marked || app.join("Update.exe").exists() {
-      return None;
-   }
-   client(app)
+pub fn app_in(folder: &Path) -> Option<PathBuf> {
+   [folder.join("app"), folder.to_owned()]
+      .into_iter()
+      .find(|app| phoenix(app).is_some())
+      .or_else(|| newest_build(folder))
 }
 
-pub fn app_in(dir: &Path) -> Option<PathBuf> {
-   let app = dir.join("app");
-   if phoenix(&app).is_some() {
-      Some(app)
-   } else if phoenix(dir).is_some() {
-      Some(dir.to_owned())
-   } else {
-      channel_build(dir)
-   }
-}
-
-fn channel_build(dir: &Path) -> Option<PathBuf> {
-   fs::read_dir(dir)
-      .ok()?
-      .flatten()
-      .filter_map(|entry| {
-         let version = crate::channel::build_version(entry.file_name().to_str()?)?;
-         Some((version, entry.path()))
+fn newest_build(folder: &Path) -> Option<PathBuf> {
+   let mut builds = folders(folder)
+      .filter_map(|app| {
+         let version = channel::build_version(app.file_name()?.to_str()?)?;
+         phoenix(&app).map(|_| (version, app))
       })
-      .filter(|(_, app)| phoenix(app).is_some())
-      .max_by(|a, b| a.0.cmp(&b.0))
-      .map(|(_, app)| app)
+      .collect::<Vec<_>>();
+   builds.sort();
+   builds.pop().map(|(_, app)| app)
 }
 
-pub fn data_dir(local: &Path, app: &Path) -> PathBuf {
-   crate::channel::data_dir(app).unwrap_or_else(|| local.join("DiscordPhoenix"))
-}
-
-pub fn saved_path(app: &Path) -> &Path {
-   crate::channel::root(app).unwrap_or(app)
+fn folders(parent: &Path) -> impl Iterator<Item = PathBuf> {
+   fs::read_dir(parent)
+      .into_iter()
+      .flatten()
+      .filter_map(|entry| Some(entry.ok()?.path()))
 }
 
 pub fn installs(local: &Path) -> Vec<PathBuf> {
-   let mut found: Vec<PathBuf> = app_in(&local.join("DiscordPhoenix")).into_iter().collect();
-   for root in [local.to_owned(), local.join("Programs")] {
-      let Ok(entries) = fs::read_dir(&root) else {
-         continue;
-      };
-      for entry in entries.flatten() {
-         let dir = entry.path();
-         let versioned = fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-               let entry = entry.ok()?;
-               let build = crate::channel::build_version(entry.file_name().to_str()?)?;
-               let app = entry.path();
-               phoenix(&app).map(|_| (build, app))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, app)| app);
-         for app in app_in(&dir).into_iter().chain(versioned) {
-            if !found.contains(&app) {
-               found.push(app);
-            }
+   let own = local.join("DiscordPhoenix");
+   let mut found = Vec::from_iter(app_in(&own));
+   for folder in folders(local).chain(folders(&local.join("Programs"))) {
+      for app in [app_in(&folder), newest_build(&folder)]
+         .into_iter()
+         .flatten()
+      {
+         if !found.contains(&app) {
+            found.push(app);
          }
       }
    }
    found
 }
 
-pub fn version(exe: &Path) -> Option<String> {
-   let parts = installed(exe)?;
-   Some(parts.iter().map(ToString::to_string).collect::<Vec<_>>().join("."))
+pub fn install_folder(app: &Path) -> &Path {
+   channel::root(app).unwrap_or(app)
 }
 
-fn packaged(app: &Path) -> Option<PathBuf> {
-   let json = fs::read_to_string(app.join("discord-packaging.json")).ok()?;
-   let (_, rest) = json.split_once("\"runtime_executable\"")?;
-   let name = rest
-      .trim_start()
-      .strip_prefix(':')?
-      .trim_start()
-      .strip_prefix('"')?;
-   let name = &name[..name.find('"')?];
-   let exe = app.join(name);
-   (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
+pub fn data_dir(local: &Path, app: &Path) -> PathBuf {
+   channel::data_dir(app).unwrap_or_else(|| local.join("DiscordPhoenix"))
 }
 
-pub fn apply(home: &Path, app: &Path) -> misstep::Result<PathBuf> {
-   if let Some(root) = crate::channel::root(app) {
-      return add_to_channel(home, root, app);
-   }
-   swap_staged(home, app)?;
-   Ok(app.to_owned())
+pub fn version(app: &Path) -> Option<Vec<u32>> {
+   version_info::of(&client(app)?)
 }
 
-fn add_to_channel(home: &Path, root: &Path, app: &Path) -> misstep::Result<PathBuf> {
-   let Some((version, staged)) = newest_staged(&home.join("discord")) else {
-      return Ok(app.to_owned());
-   };
-   let newer = client(app)
-      .and_then(|exe| installed(&exe))
-      .is_none_or(|installed| installed < version);
-   let name = version.iter().map(ToString::to_string).collect::<Vec<_>>().join(".");
-   let build = root.join(format!("phoenix-{name}"));
-   if newer && !build.exists() {
-      move_dir(&staged, &build)
-         .with_context(|| format!("Velacord couldn't add Discord {name} next to your Discord"))?;
-   } else {
-      let _ = fs::remove_dir_all(&staged);
-   }
-   Ok(app_in(root).unwrap_or_else(|| app.to_owned()))
-}
-
-fn swap_staged(home: &Path, app: &Path) -> misstep::Result<()> {
-   let dir = home.join("discord");
-   let manual = dir.join(MANUAL);
-   if manual.is_dir() {
-      let old = client(app);
-      swap(&manual, app)?;
-      if let Some(old) = old
-         && client(app).is_some_and(|new| new != old)
-      {
-         let _ = fs::remove_file(old);
-      }
-      let _ = fs::remove_dir_all(&manual);
-      let _ = fs::remove_file(dir.join(MANUAL_LABEL));
-      return Ok(());
-   }
-   let Some((version, staged)) = newest_staged(&dir) else {
-      return Ok(());
-   };
-   let old = client(app);
-   if old
-      .as_ref()
-      .is_none_or(|exe| installed(exe).is_some_and(|installed| installed < version))
-   {
-      swap(&staged, app)?;
-      if let Some(old) = old
-         && client(app).is_some_and(|new| new != old)
-      {
-         let _ = fs::remove_file(old);
-      }
-      let _ = fs::remove_dir_all(&staged);
-      return Ok(());
-   }
-   let _ = fs::remove_dir_all(&staged);
-   Ok(())
-}
-
-fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {
-   fs::read_dir(dir)
-      .ok()?
-      .flatten()
-      .filter(|entry| entry.path().is_dir())
-      .filter_map(|entry| Some((parts(entry.file_name().to_str()?)?, entry.path())))
-      .max_by(|a, b| a.0.cmp(&b.0))
-}
-
-pub fn effective(home: &Path, app: &Path) -> Option<String> {
-   let installed = client(app).and_then(|exe| installed(&exe));
-   if crate::channel::root(app).is_some() {
-      return installed.map(|version| crate::version_info::display(&version));
-   }
-   let dir = home.join("discord");
-   if dir.join(MANUAL).is_dir() {
-      return None;
-   }
-   let staged = newest_staged(&dir).map(|(version, _)| version);
-   let version = match (installed, staged) {
-      (Some(installed), Some(staged)) => installed.max(staged),
-      (installed, staged) => installed.or(staged)?,
-   };
-   Some(crate::version_info::display(&version))
-}
-
-fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
-   let mut files = Vec::new();
-   walk(staged, Path::new(""), &mut files)?;
-   let mut moved = Vec::<(PathBuf, PathBuf, Option<PathBuf>)>::new();
-   let result = files.iter().try_for_each(|rel| -> io::Result<()> {
-      let from = staged.join(rel);
-      let dest = app.join(rel);
-      if let Some(parent) = dest.parent() {
-         fs::create_dir_all(parent)?;
-      }
-      let old = if dest.is_file() {
-         let mut old = dest.clone().into_os_string();
-         old.push(".velacord-old");
-         let old = PathBuf::from(old);
-         let _ = fs::remove_file(&old);
-         fs::rename(&dest, &old)?;
-         Some(old)
-      } else {
-         None
-      };
-      if let Err(err) = move_file(&from, &dest) {
-         if let Some(old) = &old {
-            let _ = fs::rename(old, &dest);
+pub fn title(app: &Path) -> String {
+   let kind = app
+      .ancestors()
+      .filter_map(|folder| folder.file_name()?.to_str())
+      .find_map(|folder| {
+         match folder {
+            "DiscordCanary" => Some("Discord Canary"),
+            "DiscordPTB" => Some("Discord PTB"),
+            "DiscordDevelopment" => Some("Discord Development"),
+            _ => None,
          }
-         return Err(err);
-      }
-      moved.push((from, dest, old));
-      Ok(())
-   });
-   if let Err(err) = result {
-      let mut stuck = Vec::new();
-      for (from, dest, old) in moved.into_iter().rev() {
-         let restored = move_file(&dest, &from)
-            .and_then(|()| old.map_or(Ok(()), |old| fs::rename(old, &dest)));
-         if restored.is_err() {
-            stuck.push(dest.display().to_string());
-         }
-      }
-      if !stuck.is_empty() {
-         misstep::bail!(
-            "Velacord couldn't install the Discord update ({err}) or put these files back, so \
-             reinstall Discord: {}",
-            stuck.join(", ")
-         );
-      }
-      misstep::bail!("Velacord couldn't install the Discord update: {err}");
-   }
-   for old in moved.into_iter().filter_map(|(_, _, old)| old) {
-      let _ = fs::remove_file(old);
-   }
-   Ok(())
-}
-
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-   match fs::rename(from, to) {
-      Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-         copy_file(from, to)?;
-         fs::remove_file(from)
-      },
-      moved => moved,
-   }
-}
-
-fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-   let fresh = beside(to);
-   fs::copy(from, &fresh)
-      .and_then(|_| fs::rename(&fresh, to))
-      .inspect_err(|_| {
-         let _ = fs::remove_file(&fresh);
       })
-}
-
-fn move_dir(from: &Path, to: &Path) -> io::Result<()> {
-   match fs::rename(from, to) {
-      Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-         copy_dir(from, to)?;
-         let _ = fs::remove_dir_all(from);
-         Ok(())
-      },
-      moved => moved,
-   }
-}
-
-fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-   let fresh = beside(to);
-   let _ = fs::remove_dir_all(&fresh);
-   let mut files = Vec::new();
-   walk(from, Path::new(""), &mut files)?;
-   files
-      .iter()
-      .try_for_each(|rel| {
-         let dest = fresh.join(rel);
-         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-         }
-         fs::copy(from.join(rel), dest).map(drop)
-      })
-      .and_then(|()| fs::rename(&fresh, to))
-      .inspect_err(|_| {
-         let _ = fs::remove_dir_all(&fresh);
-      })
-}
-
-fn beside(path: &Path) -> PathBuf {
-   let mut name = path.as_os_str().to_owned();
-   name.push(".velacord-new");
-   PathBuf::from(name)
-}
-
-fn walk(dir: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-   for entry in fs::read_dir(dir.join(rel))? {
-      let entry = entry?;
-      let path = rel.join(entry.file_name());
-      if entry.file_type()?.is_dir() {
-         walk(dir, &path, files)?;
-      } else {
-         files.push(path);
-      }
-   }
-   Ok(())
-}
-
-fn parts(version: &str) -> Option<Vec<u32>> {
-   version.split('.').map(|part| part.parse().ok()).collect()
-}
-
-fn installed(exe: &Path) -> Option<Vec<u32>> {
-   crate::version_info::of(exe)
+      .unwrap_or("Discord");
+   let version = version(app).map_or_else(
+      || "of an unknown version".to_owned(),
+      |version| version_info::display(&version),
+   );
+   format!("{kind} {version}")
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::scratch::Folder;
 
    #[test]
-   fn orders_versions() {
-      assert!(parts("0.1.0.2383") < parts("0.1.0.2498"));
-      assert!(parts("0.1.1.0") > parts("0.1.0.2498"));
-      assert!(parts("2.0.100825") > parts("0.1.0.2498"));
-      assert!(parts("2.0.131072") > parts("2.0.100825"));
-      assert_eq!(parts("0.1.0.2498.partial"), None);
-   }
-
-   #[test]
-   fn finds_phoenix_installs_only() {
-      let local = std::env::temp_dir().join(format!("velacord-installs-{}", std::process::id()));
-      let official = local.join("DiscordPhoenix").join("app");
-      let script = local.join("Programs").join("Discord Phoenix");
-      let squirrel = local.join("DiscordCanary");
-      let electron = squirrel.join("app-1.0.9200");
-      let canary = squirrel.join("phoenix-2.0.101333");
-      let older_canary = squirrel.join("phoenix-2.0.100825");
-      let partial = squirrel.join("phoenix-2.0.101334.partial");
-      let development = local.join("DiscordDevelopment").join("phoenix-2.0.101056");
-      let stable = local.join("Discord").join("phoenix-2.0.100825");
-      let ptb = local
-         .join("Programs")
-         .join("DiscordPTB")
-         .join("phoenix-2.0.101056");
-      for dir in [
-         &official,
-         &script,
-         &electron,
-         &canary,
-         &older_canary,
-         &partial,
-         &development,
-         &stable,
-         &ptb,
-      ] {
-         fs::create_dir_all(dir).unwrap();
-      }
-      for exe in [
-         official.join("Discord.exe"),
-         official.join("discord_media.exe"),
-         script.join("DiscordDevelopment.exe"),
-         script.join("discord-packaging.json"),
-         squirrel.join("DiscordCanary.exe"),
-         squirrel.join("Update.exe"),
-         electron.join("DiscordCanary.exe"),
-         canary.join("DiscordCanary.exe"),
-         canary.join("discord-packaging.json"),
-         older_canary.join("DiscordCanary.exe"),
-         older_canary.join("discord_media.exe"),
-         partial.join("DiscordCanary.exe"),
-         partial.join("discord_media.exe"),
-         development.join("DiscordDevelopment.exe"),
-         development.join("discord_media.exe"),
-         stable.join("Discord.exe"),
-         stable.join("discord_media.exe"),
-         ptb.join("DiscordPTB.exe"),
-         ptb.join("discord_media.exe"),
-      ] {
-         fs::write(exe, "").unwrap();
-      }
-      let mut found = installs(&local);
-      assert_eq!(found.first(), Some(&official));
-      found.sort_unstable();
-      let mut expected = [
-         official,
-         script,
-         canary,
-         development,
-         stable,
-         ptb,
-      ];
-      expected.sort_unstable();
-      assert_eq!(found, expected);
-      assert_eq!(phoenix(&electron), None);
-      assert_eq!(phoenix(&squirrel), None);
-      fs::remove_dir_all(local).unwrap();
-   }
-
-   #[test]
-   fn finds_channel_installs_newest_build() {
-      let local = std::env::temp_dir().join(format!("velacord-channels-{}", std::process::id()));
-      let canary = local.join("DiscordCanary");
-      let (old, new) = (canary.join("phoenix-2.0.101209"), canary.join("phoenix-2.0.101223"));
-      let electron = canary.join("app-1.0.1413");
-      let ptb = local.join("DiscordPTB");
-      for dir in [&old, &new, &electron, &ptb.join("app-1.0.1237")] {
-         fs::create_dir_all(dir).unwrap();
-      }
+   fn lists_every_phoenix_once_and_the_own_folder_first() {
+      let local = Folder::new();
       for file in [
-         canary.join("Update.exe"),
-         old.join("DiscordCanary.exe"),
-         old.join("discord_media.exe"),
-         new.join("DiscordCanary.exe"),
-         new.join("discord_media.exe"),
-         electron.join("DiscordCanary.exe"),
-         ptb.join("Update.exe"),
+         r"DiscordPhoenix\app\Discord.exe",
+         r"DiscordPhoenix\app\discord_media.exe",
+         r"Programs\Discord Phoenix\DiscordDevelopment.exe",
+         r"Programs\Discord Phoenix\discord-packaging.json",
+         r"DiscordCanary\DiscordCanary.exe",
+         r"DiscordCanary\Update.exe",
+         r"DiscordCanary\app-1.0.9200\DiscordCanary.exe",
+         r"DiscordCanary\phoenix-2.0.9999\DiscordCanary.exe",
+         r"DiscordCanary\phoenix-2.0.9999\discord_media.exe",
+         r"DiscordCanary\phoenix-2.0.101333\DiscordCanary.exe",
+         r"DiscordCanary\phoenix-2.0.101333\discord-packaging.json",
+         r"DiscordCanary\phoenix-2.0.101334.partial\DiscordCanary.exe",
+         r"DiscordCanary\phoenix-2.0.101334.partial\discord_media.exe",
+         r"DiscordCanary\phoenix-2.0.101335\DiscordCanary.exe",
+         r"Programs\DiscordPTB\phoenix-2.0.101056\DiscordPTB.exe",
+         r"Programs\DiscordPTB\phoenix-2.0.101056\discord_media.exe",
+         r"Both\app\Discord.exe",
+         r"Both\app\discord_media.exe",
+         r"Both\phoenix-1.0\Discord.exe",
+         r"Both\phoenix-1.0\discord_media.exe",
+         r"Electron\Discord.exe",
       ] {
-         fs::write(file, "").unwrap();
+         local.put(file, "");
       }
-      assert_eq!(installs(&local).first(), Some(&new));
-      assert_eq!(app_in(&canary), Some(new.clone()));
-      assert_eq!(app_in(&new), Some(new.clone()));
-      assert_eq!(crate::channel::root(&new), Some(canary.as_path()));
-      assert_eq!(saved_path(&new), canary);
-      assert_eq!(data_dir(&local, &new), canary.join("phoenix"));
-      let moved = local.join("DiscordCanary-PhoenixData");
-      fs::create_dir_all(&moved).unwrap();
-      assert_eq!(data_dir(&local, &new), moved);
-      assert_eq!(
-         data_dir(&local, &local.join(r"DiscordPhoenix\app")),
-         local.join("DiscordPhoenix")
-      );
-      fs::create_dir_all(canary.join("phoenix-2.0.101300.partial")).unwrap();
-      assert_eq!(app_in(&canary), Some(new));
-      let lone = local.join("phoenix-2.0.1");
-      fs::create_dir_all(&lone).unwrap();
-      fs::write(lone.join("DiscordCanary.exe"), "").unwrap();
-      fs::write(lone.join("discord_media.exe"), "").unwrap();
-      assert_eq!(crate::channel::root(&lone), None);
-      assert_eq!(saved_path(&lone), lone);
-      fs::remove_dir_all(local).unwrap();
+      let mut found = installs(local.path());
+      assert_eq!(found[0], default_app(local.path()));
+      found.sort();
+      let mut wanted = [
+         r"DiscordPhoenix\app",
+         r"Programs\Discord Phoenix",
+         r"DiscordCanary\phoenix-2.0.101333",
+         r"Programs\DiscordPTB\phoenix-2.0.101056",
+         r"Both\app",
+         r"Both\phoenix-1.0",
+      ]
+      .map(|app| local.at(app));
+      wanted.sort();
+      assert_eq!(found, wanted);
+      assert!(installs(&local.at("missing")).is_empty());
+
+      let canary = local.at("DiscordCanary");
+      let build = local.at(r"DiscordCanary\phoenix-2.0.101333");
+      assert_eq!(app_in(&canary), Some(build.clone()));
+      assert_eq!(app_in(&build), Some(build.clone()));
+      assert_eq!(app_in(&local.at("Electron")), None);
+      assert_eq!(install_folder(&build), canary);
+      assert_eq!(opener(&build), Some(canary.join("DiscordCanary.exe")));
+      assert_eq!(title(&build), "Discord Canary of an unknown version");
+      let app = default_app(local.path());
+      assert_eq!(install_folder(&app), app);
+      assert_eq!(opener(&app), Some(app.join("Discord.exe")));
    }
 
    #[test]
-   fn swaps_in_a_staged_build() {
-      let root = std::env::temp_dir().join(format!("velacord-swap-{}", std::process::id()));
-      let (staged, app) = (root.join("staged"), root.join("app"));
-      fs::create_dir_all(staged.join("modules")).unwrap();
-      fs::create_dir_all(&app).unwrap();
-      fs::write(staged.join("Discord.exe"), "new").unwrap();
-      fs::write(staged.join("modules").join("a.dll"), "added").unwrap();
-      fs::write(app.join("Discord.exe"), "old").unwrap();
-      fs::write(app.join("kept.txt"), "kept").unwrap();
-      swap(&staged, &app).unwrap();
-      assert_eq!(client(&app), Some(app.join("Discord.exe")));
-      assert_eq!(fs::read_to_string(app.join("Discord.exe")).unwrap(), "new");
+   fn the_data_folder_follows_the_kind_of_install() {
+      let local = Folder::new();
+      let build = local.at(r"Discord\phoenix-2.0.1");
+      local.put(r"Discord\phoenix-2.0.1\Discord.exe", "");
+      assert_eq!(data_dir(local.path(), &build), local.at("DiscordPhoenix"));
+      local.put(r"Discord\Update.exe", "");
+      assert_eq!(data_dir(local.path(), &build), local.at(r"Discord\phoenix"));
+      local.put(r"Discord-PhoenixData\x", "");
       assert_eq!(
-         fs::read_to_string(app.join("modules").join("a.dll")).unwrap(),
-         "added"
+         data_dir(local.path(), &build),
+         local.at("Discord-PhoenixData")
       );
-      assert_eq!(fs::read_to_string(app.join("kept.txt")).unwrap(), "kept");
-      assert!(!app.join("Discord.exe.velacord-old").exists());
-      fs::remove_dir_all(root).unwrap();
    }
 
    #[test]
-   fn copies_a_staged_build_from_another_drive() {
-      let root = std::env::temp_dir().join(format!("velacord-copy-{}", std::process::id()));
-      let (staged, build) = (root.join("staged"), root.join("phoenix-99.0.0.0"));
-      fs::create_dir_all(staged.join("modules")).unwrap();
-      fs::write(staged.join("Discord.exe"), "new").unwrap();
-      fs::write(staged.join("modules").join("a.dll"), "added").unwrap();
-      copy_dir(&staged, &build).unwrap();
-      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "new");
-      assert_eq!(
-         fs::read_to_string(build.join("modules").join("a.dll")).unwrap(),
-         "added"
-      );
-      fs::write(staged.join("Discord.exe"), "newer").unwrap();
-      copy_file(&staged.join("Discord.exe"), &build.join("Discord.exe")).unwrap();
-      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "newer");
-      assert!(copy_file(&staged.join("missing"), &build.join("Discord.exe")).is_err());
-      assert_eq!(fs::read_to_string(build.join("Discord.exe")).unwrap(), "newer");
-      assert!(!beside(&build).exists());
-      assert_eq!(fs::read_dir(&build).unwrap().count(), 2);
-      fs::remove_dir_all(root).unwrap();
-   }
+   fn takes_the_named_program_or_the_newest() {
+      let app = Folder::new();
+      assert_eq!(client(app.path()), None);
+      let old = app.put("Discord.exe", "no version");
+      assert_eq!(client(app.path()), Some(old.clone()));
+      let same = app.put("DiscordCanary.exe", "no version");
+      assert_eq!(client(app.path()), Some(same));
+      let new = app.put_program("DiscordDevelopment.exe");
+      assert_eq!(client(app.path()), Some(new.clone()));
+      assert!(version(app.path()).is_some());
 
-   #[test]
-   fn adds_a_newer_build_next_to_a_channel_install() {
-      let root = std::env::temp_dir().join(format!("velacord-channel-add-{}", std::process::id()));
-      let (home, channel) = (root.join("home"), root.join("Discord"));
-      let app = channel.join("phoenix-2.0.1");
-      let staged = home.join("discord").join("99.0.0.0");
-      fs::create_dir_all(&app).unwrap();
-      fs::create_dir_all(&staged).unwrap();
-      fs::write(channel.join("Update.exe"), "").unwrap();
-      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-         .join("System32")
-         .join("kernel32.dll");
-      for dir in [&app, &staged] {
-         fs::copy(&stand_in, dir.join("Discord.exe")).unwrap();
-         fs::write(dir.join("discord_media.exe"), "").unwrap();
+      app.put("Special.exe", "");
+      for (text, wanted) in [
+         (
+            r#"{"channel": "x", "runtime_executable": "Special.exe", "version": 1}"#,
+            app.at("Special.exe"),
+         ),
+         (r#"{"runtime_executable": "Missing.exe"}"#, new.clone()),
+         (r#"{"runtime_executable": "..\\Special.exe"}"#, new.clone()),
+         (r#"{"runtime_executable": ""}"#, new.clone()),
+         ("no json", new),
+      ] {
+         app.put(PACKAGING, text);
+         assert_eq!(client(app.path()), Some(wanted), "{text}");
       }
-      let added = apply(&home, &app).unwrap();
-      assert_eq!(added, channel.join("phoenix-99.0.0.0"));
-      assert!(added.join("Discord.exe").is_file());
-      assert!(app.join("Discord.exe").is_file());
-      assert!(!staged.exists());
-      fs::remove_dir_all(root).unwrap();
-   }
 
-   #[test]
-   fn replaces_a_renamed_client() {
-      let root = std::env::temp_dir().join(format!("velacord-rename-{}", std::process::id()));
-      let (home, app) = (root.join("home"), root.join("app"));
-      let staged = home.join("discord").join("99.0.0.0");
-      fs::create_dir_all(&staged).unwrap();
-      fs::create_dir_all(&app).unwrap();
-      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-         .join("System32")
-         .join("kernel32.dll");
-      fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
-      fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
-      apply(&home, &app).unwrap();
-      assert!(!app.join("Discord.exe").exists());
-      assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
-      fs::write(app.join("DiscordPTB.exe"), "").unwrap();
-      fs::write(
-         app.join("discord-packaging.json"),
-         r#"{"channel": "ptb", "runtime_executable": "DiscordPTB.exe", "version": 1}"#,
-      )
-      .unwrap();
-      assert_eq!(client(&app), Some(app.join("DiscordPTB.exe")));
-      fs::write(
-         app.join("discord-packaging.json"),
-         r#"{"runtime_executable": "..\x.exe"}"#,
-      )
-      .unwrap();
-      assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
-      fs::remove_dir_all(root).unwrap();
-   }
-
-   #[test]
-   fn manual_build_bypasses_downgrade_guard() {
-      let root = std::env::temp_dir().join(format!("velacord-manual-{}", std::process::id()));
-      let (home, app) = (root.join("home"), root.join("app"));
-      let staged = home.join("discord").join(MANUAL);
-      fs::create_dir_all(&staged).unwrap();
-      fs::create_dir_all(&app).unwrap();
-      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-         .join("System32")
-         .join("kernel32.dll");
-      fs::copy(&stand_in, app.join("DiscordDevelopment.exe")).unwrap();
-      fs::write(staged.join("DiscordCanary.exe"), "canary-build").unwrap();
-      fs::write(
-         staged.join("discord-packaging.json"),
-         r#"{"channel": "canary", "runtime_executable": "DiscordCanary.exe"}"#,
-      )
-      .unwrap();
-      fs::write(home.join("discord").join(MANUAL_LABEL), "canary 2.0.100809").unwrap();
-
-      apply(&home, &app).unwrap();
-
-      assert!(!app.join("DiscordDevelopment.exe").exists());
-      assert_eq!(client(&app), Some(app.join("DiscordCanary.exe")));
-      assert_eq!(
-         fs::read_to_string(app.join("DiscordCanary.exe")).unwrap(),
-         "canary-build"
-      );
-      assert!(!staged.exists());
-      assert!(!home.join("discord").join(MANUAL_LABEL).exists());
-      fs::remove_dir_all(root).unwrap();
+      app.put(PACKAGING, r#"{"runtime_executable": "Special.exe"}"#);
+      for program in ["special.EXE", "DISCORDptb.exe", "Discord.exe"] {
+         assert!(is_client(app.path(), &app.at(program)), "{program}");
+      }
+      assert!(!is_client(app.path(), &app.at("Other.exe")));
+      assert!(!is_client(app.path(), &app.at(r"sub\Discord.exe")));
+      assert!(!is_client(app.path(), Path::new("")));
+      app.put("Update.exe", "");
+      assert_eq!(phoenix(app.path()), None);
+      assert!(old.is_file());
    }
 }

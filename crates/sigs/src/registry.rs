@@ -348,8 +348,7 @@ fn entry(image: &Image<'_>, slot: usize) -> Option<GatewayEntry> {
    let name = image.read_usize(slot)?;
    let len = image.read_usize(slot + ptr_size)?;
    let handler = image.read_usize(slot + 2 * ptr_size)?;
-   let thumb_code = image.arm_exidx.is_some() && handler & 1 == 1 && image.is_code(handler);
-   if !(1..=MAX_NAME).contains(&len) || !(image.is_function(handler) || thumb_code) {
+   if !(1..=MAX_NAME).contains(&len) || !image.is_function(handler) {
       return None;
    }
    let name = image.read(name, len)?;

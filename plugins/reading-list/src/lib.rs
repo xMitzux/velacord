@@ -87,18 +87,18 @@ thread_local! {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push(' '),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         _ => " ".to_owned(),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn id_of(value: Option<Value>) -> Option<u64> {
@@ -329,7 +329,7 @@ struct ReadingList;
    warning: "Saves the links you add, with the sender's name and the message and channel IDs, on this PC. Opens a saved link in your browser when you press Open. It contacts no site by itself",
    settings: Options,
    description: "Adds Read later to messages with links and keeps them on a reading list you open with /readinglist",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

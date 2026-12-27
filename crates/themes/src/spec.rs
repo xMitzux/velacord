@@ -1,27 +1,60 @@
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+
 use crate::{
-   aliases::build_token_map,
    color::{
+      self,
       Color,
-      parse_number,
    },
-   css::{
-      ThemeMeta,
-      ThemeMode,
-      parse_css,
-      resolve_all_vars,
+   css,
+   palette,
+   params::{
+      self,
+      Param,
+      Picked,
    },
-   manifest::ThemeManifest,
-   params::Picked,
+   variables::{
+      self,
+      Values,
+   },
 };
+
+pub const LOWEST_BACKGROUND: &str = "background-base-lowest";
+pub const RADIUS_SCALE: &str = "--radius-scale";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+   Dark,
+   Light,
+}
+
+impl ThemeMode {
+   pub(crate) fn named(name: &str) -> Option<Self> {
+      [("dark", Self::Dark), ("light", Self::Light)]
+         .into_iter()
+         .find_map(|(known, mode)| name.eq_ignore_ascii_case(known).then_some(mode))
+   }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThemeMeta {
+   pub name:        String,
+   pub description: Option<String>,
+   pub author:      Option<String>,
+   pub version:     Option<String>,
+   pub source:      Option<String>,
+   pub mode:        Option<ThemeMode>,
+   pub params:      Vec<Param>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeSpec {
    pub meta:         ThemeMeta,
-   pub root:         BTreeMap<String, String>,
-   pub dark:         BTreeMap<String, String>,
-   pub light:        BTreeMap<String, String>,
+   pub root:         Values,
+   pub dark:         Values,
+   pub light:        Values,
    pub radius_scale: Option<f32>,
    pub has_shader:   bool,
    pub picked:       Picked,
@@ -34,250 +67,305 @@ pub struct ResolvedPalette {
    pub radius_scale: Option<f32>,
 }
 
-impl ResolvedPalette {
-   #[must_use]
-   #[allow(clippy::missing_const_for_fn)]
-   pub fn is_active(&self) -> bool {
-      !self.tokens.is_empty() || self.radius_scale.is_some()
-   }
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Manifest {
+   name:         String,
+   description:  Option<String>,
+   author:       Option<String>,
+   version:      Option<String>,
+   source:       Option<String>,
+   mode:         Option<ThemeMode>,
+   tokens:       Values,
+   dark_tokens:  Values,
+   light_tokens: Values,
+   radius_scale: Option<f32>,
+   shaders:      BTreeMap<String, String>,
+   params:       Vec<Param>,
+}
 
-   #[must_use]
-   pub fn opaque(&self, backdrop: Color) -> Self {
-      let backdrop = self
-         .tokens
-         .get(LOWEST_BACKGROUND)
-         .copied()
-         .unwrap_or(backdrop)
-         .with_alpha(u8::MAX);
-      let tokens = self
-         .tokens
-         .iter()
-         .map(|(name, &color)| {
-            let laid = if color.a == u8::MAX {
-               color
-            } else {
-               backdrop
-                  .mix(color.with_alpha(u8::MAX), f32::from(color.a) / 255.0)
-                  .with_alpha(u8::MAX)
-            };
-            (name.clone(), laid)
-         })
-         .collect();
+fn sane_radius(scale: f32) -> Option<f32> {
+   (0.0..=2.5).contains(&scale).then_some(scale)
+}
+
+fn radius_scale(values: &Values) -> Option<f32> {
+   let (scale, unit) = color::number(values.get(RADIUS_SCALE)?.trim())?;
+   sane_radius(if unit.starts_with('%') {
+      scale / 100.0
+   } else {
+      scale
+   })
+}
+
+fn as_variables(tokens: Values) -> Values {
+   let name = |token: &str| {
+      let token = token.trim().to_ascii_lowercase();
+      if token.starts_with("--") {
+         token
+      } else {
+         format!("--{token}")
+      }
+   };
+   tokens
+      .into_iter()
+      .map(|(token, value)| (name(&token), value.trim().to_owned()))
+      .collect()
+}
+
+impl From<Manifest> for ThemeSpec {
+   fn from(manifest: Manifest) -> Self {
+      let mut params = Vec::new();
+      params::add(&mut params, manifest.params);
       Self {
-         mode: self.mode,
-         tokens,
-         radius_scale: self.radius_scale,
+         meta:         ThemeMeta {
+            name: manifest.name,
+            description: manifest.description,
+            author: manifest.author,
+            version: manifest.version,
+            source: manifest.source,
+            mode: manifest.mode,
+            params,
+         },
+         root:         as_variables(manifest.tokens),
+         dark:         as_variables(manifest.dark_tokens),
+         light:        as_variables(manifest.light_tokens),
+         radius_scale: manifest.radius_scale.and_then(sane_radius),
+         has_shader:   manifest.shaders.contains_key("background"),
+         picked:       Picked::new(),
       }
    }
-}
-
-pub const LOWEST_BACKGROUND: &str = "background-base-lowest";
-
-fn parse_float(raw: Option<&str>, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
-   let (v, unit) = parse_number(raw?.trim())?;
-   let v = if unit.starts_with('%') { v / 100.0 } else { v };
-   range.contains(&v).then_some(v)
-}
-
-fn extract_radius_scale(vars: &BTreeMap<String, String>) -> Option<f32> {
-   parse_float(vars.get("--radius-scale").map(String::as_str), 0.0..=2.5)
 }
 
 impl ThemeSpec {
    #[must_use]
    pub fn parse_css(css: &str) -> Self {
-      let parsed = parse_css(css);
-      let radius_scale = extract_radius_scale(&parsed.root);
-      Self {
-         meta: parsed.meta,
-         root: parsed.root,
-         dark: parsed.dark,
-         light: parsed.light,
-         radius_scale,
-         has_shader: crate::css::has_background_shader(css),
-         picked: Picked::new(),
+      let mut theme = css::read(css);
+      theme.radius_scale = radius_scale(&theme.root);
+      theme
+   }
+
+   pub fn parse_file(name: &str, text: &str) -> Result<Self, String> {
+      if !name.to_ascii_lowercase().ends_with(".json") {
+         return Ok(Self::parse_css(text));
       }
+      let manifest = serde_json::from_str::<Manifest>(text);
+      manifest
+         .map(Self::from)
+         .map_err(|err| format!("invalid theme json: {err}"))
    }
 
    #[must_use]
-   pub fn with_picked(mut self, picked: Picked) -> Self {
-      self.picked = picked;
-      self
+   pub fn with_picked(self, picked: Picked) -> Self {
+      Self { picked, ..self }
    }
 
    #[must_use]
    pub fn reads_params(&self) -> bool {
-      !self.meta.params.is_empty()
-         && [&self.root, &self.dark, &self.light]
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .any(|value| value.contains("--param-"))
-   }
-
-   pub fn parse_json(json: &str) -> Result<Self, serde_json::Error> {
-      let manifest: ThemeManifest = serde_json::from_str(json)?;
-      Ok(Self::from(manifest))
-   }
-
-   pub fn parse_file(file_name: &str, content: &str) -> Result<Self, String> {
-      if file_name.to_ascii_lowercase().ends_with(".theme.json") {
-         Self::parse_json(content).map_err(|err| format!("invalid theme json: {err}"))
-      } else {
-         Ok(Self::parse_css(content))
-      }
+      let mut values = [&self.root, &self.dark, &self.light]
+         .into_iter()
+         .flat_map(Values::values);
+      !self.meta.params.is_empty() && values.any(|value| value.contains("--param-"))
    }
 
    #[must_use]
-   pub fn merge(&self, overlay: &Self) -> Self {
-      let mut out = self.clone();
-      if !overlay.meta.name.is_empty() && out.meta.name.is_empty() {
-         out.meta.name.clone_from(&overlay.meta.name);
+   pub fn merge(&self, over: &Self) -> Self {
+      let mut both = self.clone();
+      for (values, more) in [
+         (&mut both.root, &over.root),
+         (&mut both.dark, &over.dark),
+         (&mut both.light, &over.light),
+      ] {
+         values.extend(more.clone());
       }
-      if overlay.meta.mode.is_some() {
-         out.meta.mode = overlay.meta.mode;
+      if both.meta.name.is_empty() {
+         both.meta.name.clone_from(&over.meta.name);
       }
-      out.root.extend(
-         overlay
-            .root
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-      );
-      out.dark.extend(
-         overlay
-            .dark
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-      );
-      out.light.extend(
-         overlay
-            .light
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone())),
-      );
-      if overlay.radius_scale.is_some() {
-         out.radius_scale = overlay.radius_scale;
-      }
-      out.has_shader |= overlay.has_shader;
-      out
+      both.meta.mode = over.meta.mode.or(self.meta.mode);
+      both.radius_scale = over.radius_scale.or(self.radius_scale);
+      both.has_shader |= over.has_shader;
+      both
    }
 
    #[must_use]
-   pub fn resolve(&self, base_mode: ThemeMode) -> ResolvedPalette {
-      let mode = self.meta.mode.unwrap_or(base_mode);
-      let mut raw = self.root.clone();
-      let scoped = match mode {
-         ThemeMode::Dark => &self.dark,
-         ThemeMode::Light => &self.light,
-      };
-      raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
-      for param in &self.meta.params {
-         raw.insert(param.var(), param.css(&self.picked));
-      }
-
-      let resolved_vars = resolve_all_vars(&raw);
-      let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
-      let tokens = build_token_map(&resolved_vars, mode);
+   pub fn resolve(&self, seen: ThemeMode) -> ResolvedPalette {
+      let mode = self.meta.mode.unwrap_or(seen);
+      let mut written = self.root.clone();
+      written.extend(match mode {
+         ThemeMode::Dark => self.dark.clone(),
+         ThemeMode::Light => self.light.clone(),
+      });
+      written.extend(
+         self
+            .meta
+            .params
+            .iter()
+            .map(|param| (param.variable(), param.css(&self.picked))),
+      );
+      let values = variables::resolve(&written);
       ResolvedPalette {
          mode,
-         tokens,
-         radius_scale,
+         tokens: palette::tokens(&values, mode),
+         radius_scale: radius_scale(&values).or(self.radius_scale),
       }
    }
 
    #[must_use]
    pub fn is_active(&self) -> bool {
-      self.resolve(ThemeMode::Dark).is_active() || self.resolve(ThemeMode::Light).is_active()
+      [ThemeMode::Dark, ThemeMode::Light]
+         .into_iter()
+         .any(|mode| self.resolve(mode).is_active())
+   }
+}
+
+impl ResolvedPalette {
+   #[must_use]
+   pub fn is_active(&self) -> bool {
+      self.radius_scale.is_some() || !self.tokens.is_empty()
+   }
+
+   #[must_use]
+   pub fn opaque(&self, behind: Color) -> Self {
+      let ground = self
+         .tokens
+         .get(LOWEST_BACKGROUND)
+         .copied()
+         .unwrap_or(behind)
+         .with_alpha(u8::MAX);
+      let mut solid = self.clone();
+      for color in solid.tokens.values_mut() {
+         *color = ground.mix(color.with_alpha(u8::MAX), f32::from(color.a) / 255.0);
+      }
+      solid
    }
 }
 
 #[cfg(test)]
 mod tests {
-   use super::{
-      LOWEST_BACKGROUND,
-      ThemeSpec,
-   };
-   use crate::{
-      Color,
-      ThemeMode,
-      params::Picked,
-   };
+   use serde_json::json;
 
-   #[test]
-   fn finds_a_background_shader_outside_comments() {
-      let shader = ":root { --x: #fff; }\n@shader background {\n fn f() {}\n}";
-      assert!(ThemeSpec::parse_css(shader).has_shader);
-      assert!(ThemeSpec::parse_css("@shader background{}").has_shader);
-      assert!(!ThemeSpec::parse_css("/* @shader background { } */").has_shader);
-      assert!(!ThemeSpec::parse_css("@shader backgrounds {}").has_shader);
-      assert!(!ThemeSpec::parse_css(":root { --x: #fff; }").has_shader);
-      let json = r#"{ "shaders": { "background": "fn f() {}" } }"#;
-      assert!(ThemeSpec::parse_json(json).unwrap().has_shader);
-      let quick = ThemeSpec::parse_css(shader);
-      assert!(ThemeSpec::default().merge(&quick).has_shader);
+   use super::*;
+
+   fn token(theme: &ThemeSpec, mode: ThemeMode, name: &str) -> Color {
+      theme.resolve(mode).tokens[name]
    }
 
    #[test]
-   fn gives_its_params_to_its_css() {
-      let spec = ThemeSpec::parse_css(
-         "/*\n * @name Ink\n * @param ink color #ff0000 Ink\n * @param bold switch on\n */\n:root \
-          { --text-default: var(--param-ink); }",
+   fn dark_and_light_change_the_same_variables() {
+      let theme = ThemeSpec::parse_css(
+         ":root { --base: #cba6f7; --accent: var(--base); --radius-scale: 125%; }
+          .theme-dark { --background-base-low: #191928 !important; }
+          .theme-light { --accent: var(--missing, #8839ef); --radius-scale: 9; }",
       );
-      assert_eq!(spec.meta.name, "Ink");
-      assert_eq!(spec.meta.params.len(), 2);
-      assert!(spec.reads_params());
-      assert_eq!(
-         spec.resolve(ThemeMode::Dark).tokens["text-default"],
-         Color::rgb(0xFF, 0, 0)
+      let (dark, light) = (
+         theme.resolve(ThemeMode::Dark),
+         theme.resolve(ThemeMode::Light),
       );
-      let picked = spec.with_picked(Picked::from([(
-         "ink".to_owned(),
-         serde_json::json!("#00ff00"),
-      )]));
       assert_eq!(
-         picked.resolve(ThemeMode::Light).tokens["text-default"],
-         Color::rgb(0, 0xFF, 0)
+         dark.tokens["background-brand"],
+         Color::rgb(0xCB, 0xA6, 0xF7)
       );
-      let unread =
-         ThemeSpec::parse_css("/* @param ink color #ff0000 */ :root { --text-default: #fff; }");
-      assert!(!unread.reads_params());
-      let json = r##"{ "params": [
-         { "name": "ink", "kind": "color", "default": "#00f" },
-         { "name": "bad name", "kind": "switch", "default": true }
-      ], "tokens": { "text-default": "var(--param-ink)" } }"##;
-      let manifest = ThemeSpec::parse_json(json).unwrap();
-      assert_eq!(manifest.meta.params.len(), 1);
-      assert_eq!(manifest.meta.params[0].label, "ink");
       assert_eq!(
-         manifest.resolve(ThemeMode::Dark).tokens["text-default"],
-         Color::rgb(0, 0, 0xFF)
+         light.tokens["background-brand"],
+         Color::rgb(0x88, 0x39, 0xEF)
+      );
+      assert_eq!(
+         dark.tokens["background-base-low"],
+         Color::rgb(0x19, 0x19, 0x28)
+      );
+      assert!(!light.tokens.contains_key("background-base-low"));
+      assert_eq!(
+         (dark.radius_scale, light.radius_scale),
+         (Some(1.25), Some(1.25))
       );
    }
 
    #[test]
-   fn opaque_lays_translucent_tokens_over_the_lowest_background() {
-      let spec = ThemeSpec::parse_css(
-         ":root { --background-base-lowest: #20406080; --background-surface-high: #ffffff00; \
-          --text-default: #ff0000; }",
-      );
-      let resolved = spec.resolve(ThemeMode::Dark);
-      let opaque = resolved.opaque(Color::rgb(0, 0, 0));
-      assert!(opaque.tokens.values().all(|color| color.a == u8::MAX));
+   fn a_manifest_reads_like_css() {
+      let theme = ThemeSpec::parse_file(
+         "Midnight.THEME.JSON",
+         r##"{ "name": "Midnight", "mode": "light", "radius_scale": 3, "tokens": { " BG-Primary ": "#141825" },
+              "dark_tokens": { "--accent": "red" }, "light_tokens": { "accent": "var(--param-ink)" },
+              "shaders": { "background": "" }, "params": [
+                 { "name": "ink", "kind": "color", "default": "#00f" },
+                 { "name": "bad name", "kind": "switch", "default": true }
+              ] }"##,
+      )
+      .unwrap();
       assert_eq!(
-         opaque.tokens[LOWEST_BACKGROUND],
-         Color::rgb(0x20, 0x40, 0x60)
+         (
+            theme.meta.name.as_str(),
+            theme.radius_scale,
+            theme.has_shader
+         ),
+         ("Midnight", None, true)
+      );
+      assert_eq!((theme.meta.params.len(), theme.reads_params()), (1, true));
+      assert_eq!(
+         token(&theme, ThemeMode::Dark, "background-brand"),
+         Color::rgb(0, 0, 255)
       );
       assert_eq!(
-         opaque.tokens["background-surface-high"],
-         Color::rgb(0x20, 0x40, 0x60)
+         token(&theme, ThemeMode::Dark, "background-base-low"),
+         Color::rgb(0x14, 0x18, 0x25)
       );
-      assert_eq!(opaque.tokens["text-default"], Color::rgb(0xFF, 0, 0));
-      let half = ThemeSpec::parse_css(":root { --background-surface-high: #ffffff80; }")
-         .resolve(ThemeMode::Dark)
-         .opaque(Color::rgb(0, 0, 0));
-      let high = half.tokens["background-surface-high"];
-      assert!(
-         (0x7F..=0x81).contains(&high.r) && high.a == u8::MAX,
-         "{high:?}"
+      let picked = theme.with_picked(Picked::from([("ink".to_owned(), json!("#0f0"))]));
+      assert_eq!(
+         token(&picked, ThemeMode::Dark, "background-brand"),
+         Color::rgb(0, 255, 0)
       );
+      let broken = ThemeSpec::parse_file("a.theme.json", "{").unwrap_err();
+      assert!(broken.starts_with("invalid theme json: EOF"), "{broken}");
+   }
+
+   #[test]
+   fn css_on_top_wins_but_keeps_the_name() {
+      let under =
+         ThemeSpec::parse_css("/* @name Under */ :root { --a: red; --b: red; --radius-scale: 1 }");
+      let over =
+         ThemeSpec::parse_css("/* @name Over\n@mode light */ --b: blue; --radius-scale: 2;");
+      let both = under.merge(&over);
+      assert_eq!(
+         (both.meta.name.as_str(), both.meta.mode, both.radius_scale),
+         ("Under", Some(ThemeMode::Light), Some(2.0))
+      );
+      assert_eq!(
+         (both.root["--a"].as_str(), both.root["--b"].as_str()),
+         ("red", "blue")
+      );
+      assert_eq!(over.merge(&under).meta.mode, Some(ThemeMode::Light));
+      assert_eq!(ThemeSpec::default().merge(&under), under);
+   }
+
+   #[test]
+   fn a_theme_without_colors_is_not_active() {
+      for (css, active) in [
+         ("", false),
+         ("body { color: red }", false),
+         (":root { --radius-scale: 3 }", false),
+         (":root { --radius-scale: 0.5px }", true),
+         (".theme-light { --a: red }", true),
+      ] {
+         assert_eq!(ThemeSpec::parse_css(css).is_active(), active, "{css}");
+      }
+   }
+
+   #[test]
+   fn see_through_colors_land_on_the_lowest_background() {
+      let solid = |css: &str| {
+         ThemeSpec::parse_css(css)
+            .resolve(ThemeMode::Dark)
+            .opaque(Color::rgb(0, 0, 0))
+            .tokens
+      };
+      let tokens = solid(
+         "--background-base-lowest: #20406080; --a: #ffffff00; --b: #ff0000; --c: #ffffff80;",
+      );
+      let ground = Color::rgb(0x20, 0x40, 0x60);
+      assert_eq!(
+         (tokens[LOWEST_BACKGROUND], tokens["a"], tokens["b"]),
+         (ground, ground, Color::rgb(255, 0, 0))
+      );
+      assert_eq!(tokens["c"], Color::rgb(0x90, 0xA0, 0xB0));
+      assert_eq!(solid("--c: #ffffff80;")["c"], Color::rgb(0x80, 0x80, 0x80));
    }
 }

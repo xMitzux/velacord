@@ -150,18 +150,18 @@ thread_local! {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push(' '),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         _ => " ".to_owned(),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn key(user: u64) -> String {
@@ -1095,7 +1095,7 @@ struct DmCategories;
 
 #[velacord_sdk::plugin(
    description: "Sorts your DMs into categories you can collapse. Right-click a DM to add it to a category, right-click a category to rename, color, move or delete it",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    warning: "Saves your categories, with the IDs of the DMs in them, on this PC",
    platform: ["windows-x86_64"],

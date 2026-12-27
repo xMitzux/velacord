@@ -12,15 +12,10 @@ use syn::{
 
 use crate::recorder::Host;
 
-const MOBILE: &str = include_str!("../../runtime-mobile/src/lib.rs");
 const DESKTOP: &str = include_str!("../../runtime-desktop/src/lib.rs");
 
 pub fn of(host: Host) -> Result<BTreeSet<String>, String> {
-   let (source, client) = match host {
-      Host::Android | Host::Ios => (MOBILE, "Mobile"),
-      Host::Linux | Host::Macos | Host::Windows => (DESKTOP, "Desktop"),
-   };
-   let file = syn::parse_file(source).map_err(|err| format!("{client}'s source: {err}"))?;
+   let file = syn::parse_file(DESKTOP).map_err(|err| format!("Desktop's source: {err}"))?;
    let methods = file
       .items
       .iter()
@@ -32,9 +27,9 @@ pub fn of(host: Host) -> Result<BTreeSet<String>, String> {
          let Type::Path(by) = &*block.self_ty else {
             return None;
          };
-         (of.is_ident("Platform") && by.path.is_ident(client)).then_some(&block.items)
+         (of.is_ident("Platform") && by.path.is_ident("Desktop")).then_some(&block.items)
       })
-      .ok_or_else(|| format!("no `impl Platform for {client}` to read {host}'s calls from"))?;
+      .ok_or_else(|| format!("no `impl Platform for Desktop` to read {host}'s calls from"))?;
 
    let mut calls = BTreeSet::new();
    for method in methods {
@@ -60,11 +55,10 @@ fn built(attrs: &[Attribute], host: Host) -> Result<bool, String> {
 
 fn holds(condition: &Meta, host: Host) -> Result<bool, String> {
    let (os, arch) = host.names();
-   let desktop = matches!(host, Host::Linux | Host::Macos | Host::Windows);
    let unread = || "a Platform method's cfg has a condition this does not read".to_owned();
    match condition {
-      Meta::Path(flag) if flag.is_ident("x86_desktop") => Ok(desktop && arch == "x86_64"),
-      Meta::Path(flag) if flag.is_ident("arm64_desktop") => Ok(desktop && arch == "aarch64"),
+      Meta::Path(flag) if flag.is_ident("x86_desktop") => Ok(arch == "x86_64"),
+      Meta::Path(flag) if flag.is_ident("arm64_desktop") => Ok(arch == "aarch64"),
       Meta::Path(flag) if flag.is_ident("windows") => Ok(os == "windows"),
       Meta::Path(flag) if flag.is_ident("unix") => Ok(os != "windows"),
       Meta::NameValue(pair) => {

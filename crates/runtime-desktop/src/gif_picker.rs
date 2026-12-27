@@ -219,7 +219,13 @@ fn cells() -> Vec<(RawDiv, f32)> {
             let labels: Vec<&str> = entry.menu.iter().map(|row| row.label.as_str()).collect();
             let chosen = entry.menu.iter().position(|row| row.on);
             let id = format!("velacord-gif-{}", entry.button.id);
-            gpui::native_select(&id, &labels, chosen, &raw const SELECT_VTBL, entry.button.id)
+            gpui::native_select(
+               &id,
+               &labels,
+               chosen,
+               &raw const SELECT_VTBL,
+               entry.button.id,
+            )
          }?;
          let mut cell = raw_div()?;
          let select = !entry.menu.is_empty();
@@ -230,7 +236,12 @@ fn cells() -> Vec<(RawDiv, f32)> {
                s.length(s.at.size[0], gpui_rems(SELECT_REMS + GAP_REMS));
             }
          });
-         let rems = GAP_REMS + if select { SELECT_REMS } else { buttons::ICON_REMS };
+         let rems = GAP_REMS
+            + if select {
+               SELECT_REMS
+            } else {
+               buttons::ICON_REMS
+            };
          push_any(&mut cell, &mut element).then_some((cell, rems))
       })
       .collect()
@@ -265,7 +276,7 @@ unsafe fn select_changed(
       drop(buttons);
       let _ = std::thread::Builder::new()
          .name("velacord-gif-menu".into())
-         .spawn(move || phoenix_runtime::wasm::imports::menu_toggled(id, tag, true));
+         .spawn(move || phoenix_runtime::wasm::ui::menu_toggled(id, tag, true));
       accessories::invalidate_discord_windows();
    });
 }

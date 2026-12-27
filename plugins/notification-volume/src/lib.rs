@@ -10,33 +10,39 @@ use velacord::plugin::{
       take,
    },
 };
+use velacord_sdk::sound_volume;
+
+thread_local! {
+   static LEVEL: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "volume",
       title = "Volume",
-      description = "How loud notification, call and other app sounds play, from 0 to 100 percent",
+      description = "Loudness of Discord's own sounds in percent. 0 is silent, 100 is Discord's normal volume",
       default = 50.0
    )]
    volume: f64,
 }
 
-thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
-}
-
-fn apply(volume: f64) {
+impl Options {
    #[expect(
       clippy::cast_possible_truncation,
       clippy::cast_sign_loss,
-      reason = "clamped to 0..=100 first"
+      reason = "the number is between 0 and 100"
    )]
-   let percent = volume.round().clamp(0.0, 100.0) as u8;
-   match take(&velacord_sdk::sound_volume(percent)) {
-      Ok(held) => HELD.set(Some(held)),
-      Err(err) => write(Level::Warn, &format!("notification volume: {}", err.name())),
+   fn percent(&self) -> u8 {
+      self.volume.round().clamp(0.0, 100.0) as u8
    }
+}
+
+fn play_at(percent: u8) -> Result<(), String> {
+   let level = take(&sound_volume(percent))
+      .map_err(|err| format!("Discord's sounds can't be changed here: {}", err.name()))?;
+   LEVEL.set(Some(level));
+   Ok(())
 }
 
 struct NotificationVolume;
@@ -45,18 +51,19 @@ struct NotificationVolume;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Plays notification, call and other app sounds quieter",
-   version: "0.1.0",
+   description: "Turns down Discord's own sounds, like new messages and ringing, without touching voices in a call",
+   version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for NotificationVolume {
    async fn init() -> Result<(), String> {
-      apply(Options::load().volume);
-      Ok(())
+      play_at(Options::load().percent())
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      apply(options.volume);
+      if let Err(why) = play_at(options.percent()) {
+         write(Level::Warn, &why);
+      }
    }
 }

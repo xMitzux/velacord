@@ -159,15 +159,6 @@ pub fn set(id: u64, icon: u16, label: String, priority: i32) {
    crate::accessories::invalidate_discord_windows();
 }
 
-pub fn get(id: u64) -> Option<HeaderButton> {
-   BUTTONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .find(|button| button.id == id)
-      .cloned()
-}
-
 pub fn remove(id: u64) {
    BUTTONS
       .write()
@@ -300,11 +291,7 @@ fn worker() -> &'static mpsc::Sender<u64> {
          .name("velacord-header".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               if id & phoenix_runtime::wasm::OWNED != 0 {
-                  phoenix_runtime::wasm_button_pressed(id);
-               } else if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::press_header_button(&engine, id);
-               }
+               phoenix_runtime::wasm_button_pressed(id);
             }
          });
       tx

@@ -42,11 +42,11 @@ use phoenix_sigs::locate::commands::{
    BuiltinCode,
    BuiltinLookup,
    BuiltinRun,
-   Clear,
    BuiltinSections,
    BuiltinTable,
    CHOICE_INTEGER,
    Callee,
+   Clear,
    LOOKUP_ARGS,
    LOOKUP_EXTRA_ARGS,
    OptionLayout,
@@ -58,9 +58,6 @@ use crate::{
    commands::{
       self,
       Entry,
-   },
-   js::commands::{
-      self as js,
       Outcome,
    },
    os::{
@@ -100,7 +97,9 @@ impl ClearDraft {
    fn of(clear: Clear) -> Result<Self, String> {
       match clear {
          Clear::Direct(func) => {
-            Ok(Self::Direct(unsafe { std::mem::transmute::<usize, ClearFn>(func) }))
+            Ok(Self::Direct(unsafe {
+               std::mem::transmute::<usize, ClearFn>(func)
+            }))
          },
          Clear::Handler {
             get,
@@ -109,7 +108,9 @@ impl ClearDraft {
          } => {
             let fits = |at: usize| at.is_multiple_of(WORD) && at / WORD < HANDLER_WORDS;
             if !fits(set_at) || !fits(call_at) {
-               return Err(format!("the draft handler sits at {set_at:#x} and {call_at:#x}"));
+               return Err(format!(
+                  "the draft handler sits at {set_at:#x} and {call_at:#x}"
+               ));
             }
             let func = if get.slot_x8 {
                crate::sret_wrap(get.func).map_err(|err| err.to_string())?
@@ -117,8 +118,8 @@ impl ClearDraft {
                get.func
             };
             Ok(Self::Handler {
-               get: unsafe { std::mem::transmute::<usize, HandlersFn>(func) },
-               set_at: set_at / WORD,
+               get:     unsafe { std::mem::transmute::<usize, HandlersFn>(func) },
+               set_at:  set_at / WORD,
                call_at: call_at / WORD,
             })
          },
@@ -803,9 +804,7 @@ unsafe fn name_listed(state: &State, copy: &Generation, vec: *mut u8) -> bool {
          ours
             .iter()
             .zip(&copy.commands)
-            .all(|(&command, (_, entry))| {
-               unsafe { made(state, command, entry) }
-            })
+            .all(|(&command, (_, entry))| unsafe { made(state, command, entry) })
       },
       Some(_) => false,
    }
@@ -1117,7 +1116,7 @@ fn suggester() -> Option<mpsc::Sender<Ask>> {
             if !asking(&key, &typed) {
                continue;
             }
-            let values = js::suggest(&key.0, &key.1, typed.clone(), channel);
+            let values = commands::suggest(&key.0, &key.1, typed.clone(), channel);
             let mut suggested = SUGGESTED.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(values) = values
                && let Some((asked, kept)) = suggested.get_or_insert_with(HashMap::new).get_mut(&key)
@@ -1200,7 +1199,19 @@ unsafe extern "C" fn matcher_extra(
    if unsafe { take_over(out, state, text, len, intl, intl_vtable) } {
       return out;
    }
-   unsafe { orig(&MATCHER_EXTRA)(out, state, channel, text, len, now, fixed, intl, intl_vtable) }
+   unsafe {
+      orig(&MATCHER_EXTRA)(
+         out,
+         state,
+         channel,
+         text,
+         len,
+         now,
+         fixed,
+         intl,
+         intl_vtable,
+      )
+   }
 }
 
 unsafe fn take_over(
@@ -1457,7 +1468,7 @@ fn start(command: &Entry, arguments: Vec<Argument>, channel: String) -> Done {
          let name = command.name.clone();
          let done = run(&command, arguments, &channel, |done| theirs.answer(done));
          if let Some(text) = done {
-            js::send_late(&name, text, &channel);
+            commands::send_late(&name, text, &channel);
          }
       });
    if let Err(err) = spawned {
@@ -1532,7 +1543,7 @@ fn run(
       answer(Done::Ran(None));
       attach(name, &files, arguments)?
    };
-   let text = sent(name, js::run_now(name, Input::Picked(arguments), channel));
+   let text = sent(name, commands::run(name, Input::Picked(arguments), channel));
    (!answer(Done::Ran(text.clone()))).then_some(text).flatten()
 }
 

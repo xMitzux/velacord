@@ -23,7 +23,7 @@ use crate::{
          self,
          VoiceError,
       },
-      imports::owner,
+      calls::owner,
       media::allowed,
       session::off_thread,
    },
@@ -50,7 +50,10 @@ impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
          return Err(VoiceError::Refused);
       }
       let platform = crate::platform().ok_or(VoiceError::NotOnThisPlatform)?;
-      if !paced(Instant::now(), &mut LAST_JOIN.lock().unwrap_or_else(PoisonError::into_inner)) {
+      if !paced(
+         Instant::now(),
+         &mut LAST_JOIN.lock().unwrap_or_else(PoisonError::into_inner),
+      ) {
          return Err(VoiceError::TooFast);
       }
       off_thread(&plugin, move || {

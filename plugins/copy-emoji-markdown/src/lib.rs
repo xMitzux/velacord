@@ -140,7 +140,7 @@ struct CopyEmojiMarkdown;
    grants: [],
    settings: Options,
    description: "Copies the custom emojis in a message as emoji codes you can paste anywhere",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for CopyEmojiMarkdown {
@@ -153,9 +153,8 @@ impl Plugin for CopyEmojiMarkdown {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+         children:    Vec::new(),
+      })?;
       ACTION.set(Some(action));
       Ok(())
    }

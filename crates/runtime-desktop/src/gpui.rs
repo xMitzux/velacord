@@ -416,14 +416,14 @@ enum CatalogGroup {
 impl Default for UiState {
    fn default() -> Self {
       Self {
-         tab:                 Tab::General,
-         filter:              PluginFilter::All,
-         catalog_filter:      None,
-         catalog_filter_open: false,
+         tab:                                                     Tab::General,
+         filter:                                                  PluginFilter::All,
+         catalog_filter:                                          None,
+         catalog_filter_open:                                     false,
          #[cfg(any(windows, target_os = "linux"))]
-         manifest_open:       false,
+         manifest_open:                                           false,
          #[cfg(windows)]
-         frames_open:         None,
+         frames_open:                                             None,
       }
    }
 }
@@ -469,7 +469,6 @@ enum Action {
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
    TogglePlugin(String),
-   EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
    UninstallPlugin(String),
@@ -673,13 +672,6 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                phoenix_ui_desktop::toast("Couldn't remove that repository. Try again.");
             }
          },
-         Action::EditPluginCode(name) => {
-            let Some(source) = phoenix_runtime::source(&name) else {
-               phoenix_ui_desktop::toast("Couldn't open the code of this plugin");
-               return;
-            };
-            crate::modal::open_code_editor(name, source);
-         },
          Action::OpenInstallUrl => {
             crate::modal::open_install_url();
          },
@@ -732,7 +724,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                   && let Err(err) = platform.restart()
                {
                   log::warn!("velacord settings: restart: {err:?}");
-                  phoenix_ui_desktop::toast("Couldn't restart Discord. Close it and open it again.");
+                  phoenix_ui_desktop::toast(
+                     "Couldn't restart Discord. Close it and open it again.",
+                  );
                }
             });
          },
@@ -789,10 +783,10 @@ fn announce_install(
       Err(err) => {
          log::warn!("velacord settings: install {name}: {err}");
          phoenix_ui_desktop::toast(&words::with_reason(
-                        "Couldn't install the plugin",
-                        &err.to_string(),
-                        "Check the file or link and try again.",
-                     ));
+            "Couldn't install the plugin",
+            &err.to_string(),
+            "Check the file or link and try again.",
+         ));
       },
    }
 }
@@ -827,7 +821,9 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
    });
    #[cfg(x86_desktop)]
    let hover_style = found.as_ref().ok().and_then(|(gpui, layout, _)| {
-      match crate::located::get("gpui::hover_style", || locate::gpui::hover_style(ix, gpui, layout)) {
+      match crate::located::get("gpui::hover_style", || {
+         locate::gpui::hover_style(ix, gpui, layout)
+      }) {
          Ok(hover) => {
             let init = hover
                .default
@@ -872,28 +868,26 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
 
    let symbols = unsafe {
       GpuiSymbols {
-         caller_loc:       caller_loc as *const c_void,
-         div_new:          std::mem::transmute::<usize, DivNewFn>(div_new),
-         div_flex:         std::mem::transmute::<usize, DivMutFn>(div_flex),
-         div_flex_col:     std::mem::transmute::<usize, DivMutFn>(div_flex_col),
-         div_style_mut:    std::mem::transmute::<usize, DivStyleMutFn>(div_style_mut),
-         div_child_div:    std::mem::transmute::<usize, DivChildDivFn>(div_child_div),
+         caller_loc: caller_loc as *const c_void,
+         div_new: std::mem::transmute::<usize, DivNewFn>(div_new),
+         div_flex: std::mem::transmute::<usize, DivMutFn>(div_flex),
+         div_flex_col: std::mem::transmute::<usize, DivMutFn>(div_flex_col),
+         div_style_mut: std::mem::transmute::<usize, DivStyleMutFn>(div_style_mut),
+         div_child_div: std::mem::transmute::<usize, DivChildDivFn>(div_child_div),
          div_child_button: std::mem::transmute::<usize, DivChildBtnFn>(div_child_button),
-         div_into_any:     std::mem::transmute::<usize, DivIntoAnyFn>(div_into_any),
+         div_into_any: std::mem::transmute::<usize, DivIntoAnyFn>(div_into_any),
          div_into_any_raw,
-         div_push_any:     div_push_any
-            .map(|addr| std::mem::transmute::<usize, DivPushAnyFn>(addr)),
-         str_into_any:     str_into_any
-            .map(|addr| std::mem::transmute::<usize, StrIntoAnyFn>(addr)),
-         text_block:       std::mem::transmute::<usize, TextBlockFn>(text_block),
-         switch_new:       std::mem::transmute::<usize, SwitchNewFn>(switch_new),
-         switch_into_div:  std::mem::transmute::<usize, SwitchIntoDivFn>(switch_into_div),
-         button_new:       std::mem::transmute::<usize, ButtonNewFn>(button_new),
-         action_row:       std::mem::transmute::<usize, ActionRowFn>(action_row),
-         alloc_or_oom:     std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
+         div_push_any: div_push_any.map(|addr| std::mem::transmute::<usize, DivPushAnyFn>(addr)),
+         str_into_any: str_into_any.map(|addr| std::mem::transmute::<usize, StrIntoAnyFn>(addr)),
+         text_block: std::mem::transmute::<usize, TextBlockFn>(text_block),
+         switch_new: std::mem::transmute::<usize, SwitchNewFn>(switch_new),
+         switch_into_div: std::mem::transmute::<usize, SwitchIntoDivFn>(switch_into_div),
+         button_new: std::mem::transmute::<usize, ButtonNewFn>(button_new),
+         action_row: std::mem::transmute::<usize, ActionRowFn>(action_row),
+         alloc_or_oom: std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
          #[cfg(x86_desktop)]
          hover_style,
-         layout:           found_layout,
+         layout: found_layout,
       }
    };
    let _ = SYMBOLS.set(symbols);
@@ -913,7 +907,9 @@ fn chain(f: DivMutFn, mut div: RawDiv) -> RawDiv {
 }
 
 pub fn host_alloc(size: usize, align: usize) -> Option<*mut u8> {
-   SYMBOLS.get().map(|sym| unsafe { (sym.alloc_or_oom)(align, size) })
+   SYMBOLS
+      .get()
+      .map(|sym| unsafe { (sym.alloc_or_oom)(align, size) })
 }
 
 pub fn layout() -> Option<&'static GpuiLayout> {
@@ -1504,8 +1500,7 @@ fn unset_refinement() -> Option<&'static [u8]> {
          let mut div = Builder::new(sym).raw_div();
          unsafe {
             let ptr = (sym.div_style_mut)(&raw mut div);
-            (!ptr.is_null())
-               .then(|| std::slice::from_raw_parts(ptr, sym.layout.style.bytes).into())
+            (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, sym.layout.style.bytes).into())
          }
       })
       .as_deref()
@@ -1521,11 +1516,22 @@ pub fn supports_hover_style() -> bool {
 }
 
 #[cfg(x86_desktop)]
-#[expect(clippy::cast_ptr_alignment, reason = "the slot uses unaligned reads and writes")]
+#[expect(
+   clippy::cast_ptr_alignment,
+   reason = "the slot uses unaligned reads and writes"
+)]
 pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
-   let Some(sym) = SYMBOLS.get() else { return false };
-   let Some((slot, init)) = sym.hover_style else { return false };
-   let unset = if init.is_some() { None } else { unset_refinement() };
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   let Some((slot, init)) = sym.hover_style else {
+      return false;
+   };
+   let unset = if init.is_some() {
+      None
+   } else {
+      unset_refinement()
+   };
    if init.is_none() && unset.is_none() || !crate::modal::set_div_id(div, id) {
       return false;
    }
@@ -1548,7 +1554,10 @@ pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
       } else if let Some(unset) = unset {
          std::ptr::copy_nonoverlapping(unset.as_ptr(), hover, unset.len());
       }
-      f(&Style { ptr: hover, at: &sym.layout.style });
+      f(&Style {
+         ptr: hover,
+         at:  &sym.layout.style,
+      });
       slot.write_unaligned(hover);
    }
    true
@@ -1778,7 +1787,11 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
 
 pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
    let rc = alloc_rc_u64(0)?;
-   unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+   unsafe {
+      (&raw mut (*rc).action_id)
+         .cast::<*mut T>()
+         .write(Box::into_raw(capture))
+   };
    Some(rc)
 }
 
@@ -2075,7 +2088,11 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
       },
    };
    if found.size > layout::SCRATCH_CAP || found.option_size > layout::SCRATCH_CAP {
-      log::warn!("desktop gpui: Select is {:#x} bytes, over {:#x}", found.size, layout::SCRATCH_CAP);
+      log::warn!(
+         "desktop gpui: Select is {:#x} bytes, over {:#x}",
+         found.size,
+         layout::SCRATCH_CAP
+      );
       return;
    }
    let symbols = unsafe {
@@ -2086,9 +2103,7 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
          into_any:    std::mem::transmute::<usize, SelectIntoAnyFn>(found.into_any),
          option_new:  std::mem::transmute::<usize, OptionNewFn>(found.option_new),
          option_push: match found.option_push {
-            Push::Call(push) => {
-               OptionPush::Call(std::mem::transmute::<usize, OptionPushFn>(push))
-            },
+            Push::Call(push) => OptionPush::Call(std::mem::transmute::<usize, OptionPushFn>(push)),
             Push::Inline { grow } => {
                OptionPush::Inline(std::mem::transmute::<usize, OptionGrowFn>(grow))
             },
@@ -2252,7 +2267,13 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
    image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
 }
 
-pub fn image_placed(source: &str, left: f32, top: f32, width: f32, height: f32) -> Option<RawAnyElement> {
+pub fn image_placed(
+   source: &str,
+   left: f32,
+   top: f32,
+   width: f32,
+   height: f32,
+) -> Option<RawAnyElement> {
    image_styled(source, |s| {
       s.length(s.at.size[0], gpui_px(width));
       s.length(s.at.size[1], gpui_px(height));
@@ -2492,8 +2513,13 @@ thread_local! {
 
 pub fn now_ms() -> u64 {
    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-   u64::try_from(EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis())
-      .unwrap_or(u64::MAX)
+   u64::try_from(
+      EPOCH
+         .get_or_init(std::time::Instant::now)
+         .elapsed()
+         .as_millis(),
+   )
+   .unwrap_or(u64::MAX)
 }
 
 pub fn take_animation_drawn() -> bool {
@@ -2577,7 +2603,11 @@ pub fn fade(slot: *mut RawAnyElement, alpha: f32, shrink: bool) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   let mut row = if shrink { b.raw_div() } else { b.h_row_gap(gpui_px(0.0), false) };
+   let mut row = if shrink {
+      b.raw_div()
+   } else {
+      b.h_row_gap(gpui_px(0.0), false)
+   };
    let mut original = unsafe { ptr::read(slot) };
    if !b.push_any(&mut row, &mut original) {
       unsafe { ptr::write(slot, original) };
@@ -2743,7 +2773,7 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-   use std::collections::{BTreeMap, BTreeSet};
+   use std::collections::BTreeMap;
 
    use super::matches_query;
 
@@ -2754,7 +2784,6 @@ mod tests {
          loader_crcs: BTreeMap::new(),
          plugins:     vec!["example".to_owned()],
          plugin_crcs: [("example".to_owned(), 42)].into(),
-         wasm:        BTreeSet::new(),
          origins:     BTreeMap::new(),
       };
       let mut installed = crate::InstalledUpdate {
@@ -2764,9 +2793,6 @@ mod tests {
       assert!(!installed.ready_for(&update));
       installed.staged = Some(update.clone());
       assert!(installed.ready_for(&update));
-      update.wasm.insert("example".to_owned());
-      assert!(!installed.ready_for(&update));
-      update.wasm.clear();
       update.plugin_crcs.insert("example".to_owned(), 43);
       assert!(!installed.ready_for(&update));
       update.plugins.clear();

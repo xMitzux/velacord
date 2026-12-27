@@ -54,9 +54,7 @@ fn run() {
 }
 
 fn wanted() -> bool {
-   crate::plugins()
-      .iter()
-      .any(|plugin| plugin.name == PLUGIN && (plugin.state.is_on() || plugin.state.error().is_some()))
+   crate::plugin(PLUGIN).is_some_and(|plugin| plugin.state.is_on())
 }
 
 fn tokens(storage: &Path) -> Option<String> {
@@ -78,10 +76,10 @@ fn leave(id: &str, token: &str) -> bool {
    };
    let sent = crate::fetch::send_within(
       crate::fetch::Request {
-         url: BYE.to_owned(),
-         method: "POST".to_owned(),
-         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-         body: Some(body),
+         url:              BYE.to_owned(),
+         method:           "POST".to_owned(),
+         headers:          vec![("content-type".to_owned(), "application/json".to_owned())],
+         body:             Some(body),
          follow_redirects: false,
       },
       |url| url == BYE,
@@ -108,8 +106,13 @@ mod tests {
 
    #[test]
    fn reads_tokens_from_the_plugin_storage() {
-      let file = std::env::temp_dir().join(format!("velacord-badge-exit-{}.json", std::process::id()));
-      std::fs::write(&file, r#"{"velacordtoken":"1:aa,2:bb","velacordhello":"1:5"}"#).unwrap();
+      let file =
+         std::env::temp_dir().join(format!("velacord-badge-exit-{}.json", std::process::id()));
+      std::fs::write(
+         &file,
+         r#"{"velacordtoken":"1:aa,2:bb","velacordhello":"1:5"}"#,
+      )
+      .unwrap();
       let text = tokens(&file).unwrap();
       assert_eq!(pairs(&text).collect::<Vec<_>>(), [("1", "aa"), ("2", "bb")]);
       std::fs::write(&file, r#"{"velacordtoken":""}"#).unwrap();

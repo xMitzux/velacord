@@ -42,7 +42,6 @@ use crate::{
       text_block,
       v_stack,
    },
-   js,
    mana_theme,
    modal,
 };
@@ -121,8 +120,16 @@ const IMAGE_RADIUS_PX: f32 = 8.0;
 fn height(panel: &Panel) -> f32 {
    let extra =
       |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
-   let text = if panel.subtitle.is_empty() && panel.image.is_none() { TITLE_LINE_PX } else { TEXT_PX };
-   let frame = if panel.subtitle.is_empty() && panel.image.is_none() { COMPACT_FRAME_PX } else { FRAME_PX };
+   let text = if panel.subtitle.is_empty() && panel.image.is_none() {
+      TITLE_LINE_PX
+   } else {
+      TEXT_PX
+   };
+   let frame = if panel.subtitle.is_empty() && panel.image.is_none() {
+      COMPACT_FRAME_PX
+   } else {
+      FRAME_PX
+   };
    let mut px = extra(&panel.subtitle).mul_add(
       SUBTITLE_LINE_PX,
       extra(&panel.title).mul_add(TITLE_LINE_PX, frame + text),
@@ -203,7 +210,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       found.render,
       found.args,
       found.anchor,
-      if found.account_pair { "beside the mic" } else { "in their own row" }
+      if found.account_pair {
+         "beside the mic"
+      } else {
+         "in their own row"
+      }
    );
 }
 
@@ -211,7 +222,10 @@ pub fn is_anchor(id: &[u8]) -> bool {
    ANCHOR.get().is_some_and(|anchor| anchor.as_slice() == id)
 }
 
-#[expect(clippy::too_many_arguments, reason = "the render takes up to eight arguments")]
+#[expect(
+   clippy::too_many_arguments,
+   reason = "the render takes up to eight arguments"
+)]
 unsafe extern "C" fn detour(
    a0: usize,
    a1: usize,
@@ -225,7 +239,10 @@ unsafe extern "C" fn detour(
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let args = [a0, a1, a2, a3, a4, a5, a6, a7];
    crate::front_account::observe(&args);
-   let app = args.get(APP_ARG.load(Ordering::Acquire)).copied().unwrap_or(0);
+   let app = args
+      .get(APP_ARG.load(Ordering::Acquire))
+      .copied()
+      .unwrap_or(0);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
       crate::redraw::capture_known(crate::redraw::Target::Panel, &args);
@@ -317,7 +334,8 @@ unsafe fn above_account(stack: *mut u8, cards: Vec<RawDiv>) {
    unsafe { insert_before_last(stack, cards) };
 }
 
-type SlotFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *mut crate::gpui::RawAnyElement, u8) -> *mut u8;
+type SlotFn =
+   unsafe extern "C" fn(*mut u8, *const u8, usize, *mut crate::gpui::RawAnyElement, u8) -> *mut u8;
 
 const EMPTY_SLOT: u64 = u64::MAX;
 
@@ -334,16 +352,26 @@ fn hook_slot(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, render:
       },
    };
    if let Some(original) = unsafe {
-      crate::hook_call::<SlotFn>(image, found.slot, slot_detour as *const () as usize, "user panel slot")
+      crate::hook_call::<SlotFn>(
+         image,
+         found.slot,
+         slot_detour as *const () as usize,
+         "user panel slot",
+      )
    } {
       let _ = SLOT.set(original);
       if let Some(gate) = found.gate {
          match unsafe { phoenix_sigs::locate::apply_all(image, &[gate], true) } {
             Ok(()) => log::info!("user panel: the voice slot stays open without a call"),
-            Err(err) => log::warn!("user panel: {err}, plugin panels sit above the panel without a call"),
+            Err(err) => {
+               log::warn!("user panel: {err}, plugin panels sit above the panel without a call")
+            },
          }
       }
-      log::info!("user panel: plugin panels sit in the voice slot @ {:#x}", found.slot);
+      log::info!(
+         "user panel: plugin panels sit in the voice slot @ {:#x}",
+         found.slot
+      );
    }
 }
 
@@ -418,9 +446,9 @@ fn playing(panel: &Panel) -> bool {
 }
 
 fn seconds(clock: &str) -> Option<u64> {
-   clock
-      .split(':')
-      .try_fold(0_u64, |total, part| Some(total * 60 + part.trim().parse::<u64>().ok()?))
+   clock.split(':').try_fold(0_u64, |total, part| {
+      Some(total * 60 + part.trim().parse::<u64>().ok()?)
+   })
 }
 
 fn shown_value(panel: &Panel, progress: &Progress) -> f32 {
@@ -445,7 +473,11 @@ fn stamp(panel: &Panel) {
    let mut stamps = STAMPS.lock().unwrap_or_else(PoisonError::into_inner);
    stamps.retain(|(id, ..)| *id != panel.id);
    if let Some(progress) = &panel.progress {
-      stamps.push((panel.id, progress.value.clamp(0.0, 1.0), crate::gpui::now_ms()));
+      stamps.push((
+         panel.id,
+         progress.value.clamp(0.0, 1.0),
+         crate::gpui::now_ms(),
+      ));
    }
 }
 
@@ -550,7 +582,10 @@ fn card(panel: &Panel, px: f32) -> Option<RawDiv> {
    });
    card = push_div(card, heading(panel)?);
    if let Some(progress) = &panel.progress {
-      card = push_div(card, progress_bar(shown_value(panel, progress), progress, line, accent, muted)?);
+      card = push_div(
+         card,
+         progress_bar(shown_value(panel, progress), progress, line, accent, muted)?,
+      );
    }
    if !panel.buttons.is_empty() {
       let mut row = h_row(0.0, true)?;
@@ -640,10 +675,7 @@ fn progress_bar(
    });
    let mut filled = raw_div()?;
    style_div(&mut filled, |s| {
-      s.length(
-         s.at.size[0],
-         crate::gpui::fraction(value),
-      );
+      s.length(s.at.size[0], crate::gpui::fraction(value));
       s.length(s.at.size[1], gpui_px(BAR_PX));
       s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
       s.solid_background(fill);
@@ -677,7 +709,11 @@ fn button_cell(button: &Button, color: [f32; 4], accent: [f32; 4]) -> Option<Raw
    } else {
       [accent[0], accent[1], accent[2], HOVER_ALPHA]
    };
-   crate::gpui::hover_background(&mut cell, &format!("velacord-panel-button-{}", button.id), hover);
+   crate::gpui::hover_background(
+      &mut cell,
+      &format!("velacord-panel-button-{}", button.id),
+      hover,
+   );
    if let Some(mut icon) = button
       .icon
       .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))
@@ -733,11 +769,7 @@ fn press(id: u64) {
          .name("velacord-user-panel".to_owned())
          .spawn(move || {
             while let Ok(id) = rx.recv() {
-               if id & phoenix_runtime::wasm::OWNED != 0 {
-                  phoenix_runtime::wasm_button_pressed(id);
-               } else if let Some(engine) = phoenix_runtime::engine() {
-                  js::ui::press_user_panel_button(&engine, id);
-               }
+               phoenix_runtime::wasm_button_pressed(id);
             }
          });
       tx

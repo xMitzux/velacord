@@ -314,11 +314,7 @@ async fn top_up(channel: u64, before: bool, page: &[Value], wanted: usize) -> Op
       if !(200..300).contains(&response.status) {
          return None;
       }
-      let more = Value::parse(&response.body)?;
-      if more.kind() != Kind::Array {
-         return None;
-      }
-      let items = more.items();
+      let items = Value::parse(&response.body).filter(|answer| answer.kind() == Kind::Array)?.items();
       (first, last) = edge_ids(&items);
       last_len = items.len();
       let more_kept = visible(&items);
@@ -371,7 +367,7 @@ struct ClientSideBlock;
    tags: Hook,
    description: "Hides the messages and typing of a person on your side only, without blocking or ignoring them",
    warning: "Saves the IDs of the people you hide on this PC. Hiding also removes their messages from the copy of chats that Discord keeps on this PC. Their voice, profile, member list entry and reactions stay visible",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

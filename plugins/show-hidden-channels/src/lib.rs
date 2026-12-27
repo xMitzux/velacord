@@ -524,19 +524,19 @@ fn opened_overwrites(overwrites: &[Value], me: u64, kind: u64) -> String {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for char in text.chars() {
-      match char {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         '\n' => out.push_str("\\n"),
-         control if u32::from(control) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(control))),
-         other => out.push(other),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn original_key(me: u64, channel: u64) -> String {
@@ -908,21 +908,38 @@ fn hidden_target(path: &str) -> Option<(u64, String)> {
    Some((channel, tail.trim_end_matches('/').to_owned()))
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+fn civil_from_days(days: i64) -> (i64, usize, i64) {
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
+   let mut left = days - new_year(year);
+   let mut month = 0;
+   for length in month_lengths(year) {
+      if left < length {
+         break;
+      }
+      left -= length;
+      month += 1;
+   }
+   (year, month, left + 1)
+}
+
 fn iso_time(millis: u64) -> String {
    let secs = millis / 1000;
-   let days = secs / 86_400;
    let day_secs = secs % 86_400;
-   let z = days + 719_468;
-   let era = z / 146_097;
-   let doe = z - era * 146_097;
-   let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-   let mp = (5 * doy + 2) / 153;
-   let day = doy - (153 * mp + 2) / 5 + 1;
-   let month = if mp < 10 { mp + 3 } else { mp - 9 };
-   let year = yoe + era * 400 + u64::from(month <= 2);
+   let (year, month, day) = civil_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
    format!(
-      "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00",
+      "{year:04}-{:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000+00:00",
+      month + 1,
       day_secs / 3_600,
       day_secs / 60 % 60,
       day_secs % 60,
@@ -1143,7 +1160,7 @@ struct ShowHiddenChannels;
    min_velacord: "2026.12.25.1905",
    description: "Shows the channels a server hides from you, marked with a lock, a crossed-out eye or in gray. Open one to see which roles and members can always get in",
    warning: "Changes the channel data Discord keeps on this PC so locked channels show, and keeps the original on this PC to undo it. Also remembers there which channels you hid yourself. When you click a locked voice channel, it opens that channel's page instead of joining. The channels are hidden again when you turn the plugin off or remove it. Sometimes asks Discord for a server's channel list again, but changes nothing there",
-   version: "1.3.0",
+   version: "1.3.1",
    author: "Velacord",
    enabled: false,
 )]

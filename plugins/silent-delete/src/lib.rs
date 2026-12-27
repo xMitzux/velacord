@@ -48,21 +48,19 @@ thread_local! {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for character in text.chars() {
-      match character {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         '\n' => out.push_str("\\n"),
-         '\r' => out.push_str("\\r"),
-         '\t' => out.push_str("\\t"),
-         control if u32::from(control) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(control))),
-         other => out.push(other),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn own(message: &Message) -> bool {
@@ -108,12 +106,12 @@ struct SilentDelete;
    settings: Options,
    grants: [discord_write],
    description: "Writes over your message before deleting it, so message loggers keep the new text instead of what you wrote",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for SilentDelete {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
+      let row = MessageAction {
          row:         Choice {
             label:  "Write over and delete".to_owned(),
             icon:   Some(Icon::Mana("Trash".to_owned())),
@@ -122,9 +120,8 @@ impl Plugin for SilentDelete {
          priority:    0,
          conditional: true,
          children:    Vec::new(),
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      };
+      ACTION.set(Some(add_message_action(0, &row)?));
       Ok(())
    }
 

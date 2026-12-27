@@ -69,7 +69,7 @@ struct RevealAllSpoilers;
 #[velacord_sdk::plugin(
    grants: [rewrite],
    description: "Reveals every spoiler in a message at once, text and pictures, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for RevealAllSpoilers {
@@ -82,9 +82,8 @@ impl Plugin for RevealAllSpoilers {
          },
          priority:    0,
          conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+         children:    Vec::new(),
+      })?;
       ACTION.set(Some(action));
       Ok(())
    }

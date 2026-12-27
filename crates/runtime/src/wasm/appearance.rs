@@ -19,12 +19,10 @@ use crate::{
          self,
          Theme,
       },
-      imports::{
-         flush,
-         next_id,
-         owner,
-      },
+      calls::owner,
+      next_id,
       session::off_thread,
+      storage::wait_for_saves,
    },
 };
 
@@ -72,9 +70,14 @@ const fn edge_back(edge: crate::Edge) -> appearance::Edge {
    }
 }
 
-fn picture(dir: &Path, picture: appearance::Picture) -> Result<crate::Picture, appearance::LookError> {
+fn picture(
+   dir: &Path,
+   picture: appearance::Picture,
+) -> Result<crate::Picture, appearance::LookError> {
    if !super::files::valid_name(&picture.file) {
-      return Err(appearance::LookError::Failed("that is no picture name".to_owned()));
+      return Err(appearance::LookError::Failed(
+         "that is no picture name".to_owned(),
+      ));
    }
    Ok(crate::Picture {
       file:     dir.join(picture.file),
@@ -97,9 +100,14 @@ fn picture_back(picture: &crate::Picture) -> Option<appearance::Picture> {
    })
 }
 
-fn pieces(dir: &Path, pieces: Vec<appearance::Piece>) -> Result<Vec<crate::ScreenPiece>, appearance::LookError> {
+fn pieces(
+   dir: &Path,
+   pieces: Vec<appearance::Piece>,
+) -> Result<Vec<crate::ScreenPiece>, appearance::LookError> {
    if pieces.len() > MOST_PIECES {
-      return Err(appearance::LookError::Failed("those are too many areas".to_owned()));
+      return Err(appearance::LookError::Failed(
+         "those are too many areas".to_owned(),
+      ));
    }
    pieces
       .into_iter()
@@ -116,23 +124,27 @@ fn pieces(dir: &Path, pieces: Vec<appearance::Piece>) -> Result<Vec<crate::Scree
             },
             place:   match piece.place {
                appearance::Place::Usual => crate::ScreenPlace::Usual,
-               appearance::Place::Docked(dock) => crate::ScreenPlace::Docked(crate::Dock {
-                  edge:   edge(dock.edge),
-                  hold:   match dock.hold {
-                     appearance::Hold::Fill => crate::Hold::Fill,
-                     appearance::Hold::Start => crate::Hold::Start,
-                     appearance::Hold::Center => crate::Hold::Center,
-                     appearance::Hold::End => crate::Hold::End,
-                  },
-                  size:   dock.size,
-                  length: dock.length,
-               }),
-               appearance::Place::Free(spot) => crate::ScreenPlace::Free(crate::Spot {
-                  across: spot.across,
-                  down:   spot.down,
-                  wide:   spot.wide,
-                  tall:   spot.tall,
-               }),
+               appearance::Place::Docked(dock) => {
+                  crate::ScreenPlace::Docked(crate::Dock {
+                     edge:   edge(dock.edge),
+                     hold:   match dock.hold {
+                        appearance::Hold::Fill => crate::Hold::Fill,
+                        appearance::Hold::Start => crate::Hold::Start,
+                        appearance::Hold::Center => crate::Hold::Center,
+                        appearance::Hold::End => crate::Hold::End,
+                     },
+                     size:   dock.size,
+                     length: dock.length,
+                  })
+               },
+               appearance::Place::Free(spot) => {
+                  crate::ScreenPlace::Free(crate::Spot {
+                     across: spot.across,
+                     down:   spot.down,
+                     wide:   spot.wide,
+                     tall:   spot.tall,
+                  })
+               },
             },
             hidden:  piece.hidden,
             round:   piece.round,
@@ -145,39 +157,45 @@ fn pieces(dir: &Path, pieces: Vec<appearance::Piece>) -> Result<Vec<crate::Scree
 fn pieces_back(pieces: Vec<crate::ScreenPiece>) -> Vec<appearance::Piece> {
    pieces
       .into_iter()
-      .map(|piece| appearance::Piece {
-         part:    match piece.part {
-            crate::ScreenPart::Servers => appearance::Part::Servers,
-            crate::ScreenPart::Channels => appearance::Part::Channels,
-            crate::ScreenPart::Chat => appearance::Part::Chat,
-            crate::ScreenPart::Members => appearance::Part::Members,
-            crate::ScreenPart::Panel => appearance::Part::Panel,
-            crate::ScreenPart::TitleBar => appearance::Part::TitleBar,
-            crate::ScreenPart::MessageBox => appearance::Part::MessageBox,
-         },
-         place:   match piece.place {
-            crate::ScreenPlace::Usual => appearance::Place::Usual,
-            crate::ScreenPlace::Docked(dock) => appearance::Place::Docked(appearance::Dock {
-               edge:   edge_back(dock.edge),
-               hold:   match dock.hold {
-                  crate::Hold::Fill => appearance::Hold::Fill,
-                  crate::Hold::Start => appearance::Hold::Start,
-                  crate::Hold::Center => appearance::Hold::Center,
-                  crate::Hold::End => appearance::Hold::End,
+      .map(|piece| {
+         appearance::Piece {
+            part:    match piece.part {
+               crate::ScreenPart::Servers => appearance::Part::Servers,
+               crate::ScreenPart::Channels => appearance::Part::Channels,
+               crate::ScreenPart::Chat => appearance::Part::Chat,
+               crate::ScreenPart::Members => appearance::Part::Members,
+               crate::ScreenPart::Panel => appearance::Part::Panel,
+               crate::ScreenPart::TitleBar => appearance::Part::TitleBar,
+               crate::ScreenPart::MessageBox => appearance::Part::MessageBox,
+            },
+            place:   match piece.place {
+               crate::ScreenPlace::Usual => appearance::Place::Usual,
+               crate::ScreenPlace::Docked(dock) => {
+                  appearance::Place::Docked(appearance::Dock {
+                     edge:   edge_back(dock.edge),
+                     hold:   match dock.hold {
+                        crate::Hold::Fill => appearance::Hold::Fill,
+                        crate::Hold::Start => appearance::Hold::Start,
+                        crate::Hold::Center => appearance::Hold::Center,
+                        crate::Hold::End => appearance::Hold::End,
+                     },
+                     size:   dock.size,
+                     length: dock.length,
+                  })
                },
-               size:   dock.size,
-               length: dock.length,
-            }),
-            crate::ScreenPlace::Free(spot) => appearance::Place::Free(appearance::Spot {
-               across: spot.across,
-               down:   spot.down,
-               wide:   spot.wide,
-               tall:   spot.tall,
-            }),
-         },
-         hidden:  piece.hidden,
-         round:   piece.round,
-         picture: piece.picture.as_ref().and_then(picture_back),
+               crate::ScreenPlace::Free(spot) => {
+                  appearance::Place::Free(appearance::Spot {
+                     across: spot.across,
+                     down:   spot.down,
+                     wide:   spot.wide,
+                     tall:   spot.tall,
+                  })
+               },
+            },
+            hidden:  piece.hidden,
+            round:   piece.round,
+            picture: piece.picture.as_ref().and_then(picture_back),
+         }
       })
       .collect()
 }
@@ -244,7 +262,10 @@ impl appearance::Host for Guest {
    ) -> Result<Resource<Look>, appearance::LookError> {
       use appearance::Side;
       let dir = super::files::dir_for(&self.plugin.storage);
-      let picture = arrangement.picture.map(|shown| picture(&dir, shown)).transpose()?;
+      let picture = arrangement
+         .picture
+         .map(|shown| picture(&dir, shown))
+         .transpose()?;
       self.look(&crate::Look::Arrangement(crate::Arrangement {
          servers_right: arrangement.servers == Side::Right,
          channels_right: arrangement.channels == Side::Right,
@@ -309,20 +330,25 @@ impl appearance::Host for Guest {
 
    fn set_camera_picture(&mut self, file: String) -> Result<Resource<Look>, appearance::LookError> {
       if !super::files::valid_name(&file) {
-         return Err(appearance::LookError::Failed("that is no picture name".to_owned()));
+         return Err(appearance::LookError::Failed(
+            "that is no picture name".to_owned(),
+         ));
       }
       let file = super::files::dir_for(&self.plugin.storage).join(file);
       self.look(&crate::Look::CameraPicture(file))
    }
 
-   fn set_layout(&mut self, list: Vec<appearance::Piece>) -> Result<Resource<Look>, appearance::LookError> {
+   fn set_layout(
+      &mut self,
+      list: Vec<appearance::Piece>,
+   ) -> Result<Resource<Look>, appearance::LookError> {
       let dir = super::files::dir_for(&self.plugin.storage);
       let list = pieces(&dir, list)?;
       self.look(&crate::Look::Layout(list))
    }
 
    fn restart(&mut self) -> Result<(), appearance::LookError> {
-      flush(Duration::from_secs(2));
+      wait_for_saves(Duration::from_secs(2));
       Ok(platform()?.restart()?)
    }
 }
@@ -341,9 +367,11 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
    ) -> Result<Option<Vec<appearance::Piece>>, appearance::LookError> {
       let plugin = owner(accessor);
       let list = pieces(&super::files::dir_for(&plugin.storage), list)?;
-      off_thread(&plugin, move || Ok(platform()?.edit_layout(&list)?.map(pieces_back)))
-         .await
-         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+      off_thread(&plugin, move || {
+         Ok(platform()?.edit_layout(&list)?.map(pieces_back))
+      })
+      .await
+      .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }
 
    async fn export_design(
@@ -353,16 +381,22 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
       pictures: Vec<String>,
    ) -> Result<bool, appearance::LookError> {
       if design.len() > MOST_DESIGN || pictures.len() > MOST_PIECES {
-         return Err(appearance::LookError::Failed("that design is too big".to_owned()));
+         return Err(appearance::LookError::Failed(
+            "that design is too big".to_owned(),
+         ));
       }
       if !pictures.iter().all(|name| super::files::valid_name(name)) {
-         return Err(appearance::LookError::Failed("that is no picture name".to_owned()));
+         return Err(appearance::LookError::Failed(
+            "that is no picture name".to_owned(),
+         ));
       }
       let plugin = owner(accessor);
       let dir = super::files::dir_for(&plugin.storage);
-      off_thread(&plugin, move || Ok(platform()?.export_design(&dir, &name, &design, &pictures)?))
-         .await
-         .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
+      off_thread(&plugin, move || {
+         Ok(platform()?.export_design(&dir, &name, &design, &pictures)?)
+      })
+      .await
+      .ok_or_else(|| appearance::LookError::Failed("no thread".to_owned()))?
    }
 
    async fn import_design(
@@ -371,9 +405,11 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
       let plugin = owner(accessor);
       let dir = super::files::dir_for(&plugin.storage);
       off_thread(&plugin, move || {
-         Ok(platform()?.import_design(&dir)?.map(|found| appearance::ImportedDesign {
-            design:   found.design,
-            pictures: found.pictures,
+         Ok(platform()?.import_design(&dir)?.map(|found| {
+            appearance::ImportedDesign {
+               design:   found.design,
+               pictures: found.pictures,
+            }
          }))
       })
       .await
@@ -442,9 +478,16 @@ impl<T: Send> appearance::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-fn emoji_dir(files: &std::path::Path, style: &str) -> Result<std::path::PathBuf, appearance::LookError> {
+fn emoji_dir(
+   files: &std::path::Path,
+   style: &str,
+) -> Result<std::path::PathBuf, appearance::LookError> {
    match style {
       "apple" => Ok(files.join("emoji").join(style)),
-      _ => Err(appearance::LookError::Failed(format!("{style} is not an emoji style Velacord knows."))),
+      _ => {
+         Err(appearance::LookError::Failed(format!(
+            "{style} is not an emoji style Velacord knows."
+         )))
+      },
    }
 }

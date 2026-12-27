@@ -14,7 +14,10 @@ static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
 
 pub fn hold_wasm(id: u64, shortcut: Shortcut) {
    hold(&shortcut);
-   WASM.lock().unwrap_or_else(PoisonError::into_inner).push((id, shortcut));
+   WASM
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push((id, shortcut));
 }
 
 pub fn release_wasm(id: u64) {
@@ -72,11 +75,15 @@ fn take_legacy(shortcut: phoenix_ui_desktop::Shortcut) -> bool {
    }
    let key = [shortcut.key.to_ascii_lowercase()];
    std::str::from_utf8(&key).is_ok_and(|key| {
-      take(key, Modifiers {
-         ctrl: shortcut.ctrl,
-         shift: shortcut.shift,
-         alt: shortcut.alt,
-      }, false)
+      take(
+         key,
+         Modifiers {
+            ctrl:  shortcut.ctrl,
+            shift: shortcut.shift,
+            alt:   shortcut.alt,
+         },
+         false,
+      )
    })
 }
 
@@ -109,9 +116,6 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
          .name("velacord-shortcuts".to_owned())
          .spawn(move || {
             while let Ok(shortcut) = rx.recv() {
-               if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::run_shortcut(&engine, &shortcut);
-               }
                let ids = WASM
                   .lock()
                   .unwrap_or_else(PoisonError::into_inner)

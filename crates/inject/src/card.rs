@@ -139,7 +139,17 @@ unsafe extern "system" {
    ) -> isize;
    fn CreateCompatibleDC(hdc: isize) -> isize;
    fn CreateCompatibleBitmap(hdc: isize, width: i32, height: i32) -> isize;
-   fn BitBlt(dst: isize, x: i32, y: i32, cx: i32, cy: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+   fn BitBlt(
+      dst: isize,
+      x: i32,
+      y: i32,
+      cx: i32,
+      cy: i32,
+      src: isize,
+      sx: i32,
+      sy: i32,
+      rop: u32,
+   ) -> i32;
    fn DeleteDC(hdc: isize) -> i32;
 }
 
@@ -173,7 +183,11 @@ fn blend(inner: (u8, u8, u8), outer: (u8, u8, u8), at: i32, steps: i32) -> u32 {
       let (start, end) = (i32::from(from), i32::from(to));
       u8::try_from(start + (end - start) * at / steps.max(1)).unwrap_or(to)
    };
-   rgb(mix(inner.0, outer.0), mix(inner.1, outer.1), mix(inner.2, outer.2))
+   rgb(
+      mix(inner.0, outer.0),
+      mix(inner.1, outer.1),
+      mix(inner.2, outer.2),
+   )
 }
 
 fn text_size(text: &str) -> i32 {
@@ -190,12 +204,15 @@ fn text_at(hdc: isize, text: &str, rect: &mut Rect, format: u32) {
    unsafe { DrawTextW(hdc, wide.as_ptr(), count, rect, format | DT_NOPREFIX) };
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "pixel math on a fixed window size")]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "pixel math on a fixed window size"
+)]
 fn paint_into(hdc: isize, size: Rect, text: &str) {
    let width = size.right - size.left;
    let height = size.bottom - size.top;
-   let inner = (0x2b, 0x2d, 0x31);
-   let outer = (0x0b, 0x0c, 0x0e);
+   let inner = (0x2B, 0x2D, 0x31);
+   let outer = (0x0B, 0x0C, 0x0E);
    let base = Gdi(unsafe { CreateSolidBrush(rgb(outer.0, outer.1, outer.2)) });
    unsafe {
       FillRect(hdc, &raw const size, base.0);
@@ -211,16 +228,39 @@ fn paint_into(hdc: isize, size: Rect, text: &str) {
          let radius = (reach * f64::from(STEPS - step) / f64::from(STEPS)).round() as i32;
          let fill = Gdi(CreateSolidBrush(blend(inner, outer, STEPS - step, STEPS)));
          let brush = SelectObject(hdc, fill.0);
-         Ellipse(hdc, center_x - radius, center_y - radius, center_x + radius, center_y + radius);
+         Ellipse(
+            hdc,
+            center_x - radius,
+            center_y - radius,
+            center_x + radius,
+            center_y + radius,
+         );
          SelectObject(hdc, brush);
       }
       SelectObject(hdc, pen);
    }
    let shown = if text.is_empty() { " " } else { text };
    let face_name = wide("Segoe UI");
-   let face = Gdi(unsafe { CreateFontW(-text_size(shown), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face_name.as_ptr()) });
+   let face = Gdi(unsafe {
+      CreateFontW(
+         -text_size(shown),
+         0,
+         0,
+         0,
+         700,
+         0,
+         0,
+         0,
+         1,
+         0,
+         0,
+         5,
+         0,
+         face_name.as_ptr(),
+      )
+   });
    let previous = unsafe { SelectObject(hdc, face.0) };
-   unsafe { SetTextColor(hdc, rgb(0xf2, 0xf3, 0xf5)) };
+   unsafe { SetTextColor(hdc, rgb(0xF2, 0xF3, 0xF5)) };
    let format = DT_CENTER | DT_WORDBREAK;
    let mut measure = Rect {
       left:   PADDING,
@@ -276,7 +316,12 @@ fn paint(hwnd: isize) {
    unsafe { EndPaint(hwnd, &raw const paint) };
 }
 
-unsafe extern "system" fn card_proc(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+unsafe extern "system" fn card_proc(
+   hwnd: isize,
+   message: u32,
+   wparam: usize,
+   lparam: isize,
+) -> isize {
    match message {
       WM_PAINT => {
          paint(hwnd);
@@ -313,7 +358,8 @@ fn open() -> Option<isize> {
    if unsafe { RegisterClassExW(&raw const class) } == 0 {
       return None;
    }
-   let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) } + GAP;
+   let left =
+      unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) } + GAP;
    let title = wide("FakeLive");
    let hwnd = unsafe {
       CreateWindowExW(
@@ -347,7 +393,10 @@ pub fn run(text: &str) -> ! {
       std::process::exit(1);
    };
    let mut out = std::io::stdout();
-   if writeln!(out, "{}", hwnd.cast_unsigned()).and_then(|()| out.flush()).is_err() {
+   if writeln!(out, "{}", hwnd.cast_unsigned())
+      .and_then(|()| out.flush())
+      .is_err()
+   {
       std::process::exit(1);
    }
    std::thread::spawn(|| {

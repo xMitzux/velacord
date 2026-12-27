@@ -26,8 +26,6 @@ const CHANNEL_ID: usize = 8;
 const STICKER_ID: usize = 0x18;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static JS: AtomicBool = AtomicBool::new(false);
-static WASM: AtomicBool = AtomicBool::new(false);
 static SEND: OnceLock<SendFn> = OnceLock::new();
 static QUEUE: OnceLock<QueueFn> = OnceLock::new();
 static GATES: OnceLock<Vec<CodePatch>> = OnceLock::new();
@@ -90,17 +88,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 pub fn set_active(active: bool) {
-   JS.store(active, Ordering::Release);
-   apply();
-}
-
-pub fn set_wasm(active: bool) {
-   WASM.store(active, Ordering::Release);
-   apply();
-}
-
-fn apply() {
-   let active = JS.load(Ordering::Acquire) || WASM.load(Ordering::Acquire);
    if ACTIVE.swap(active, Ordering::AcqRel) == active {
       return;
    }
@@ -177,8 +164,6 @@ fn taken(pane: *const u8, sticker: *const u8) -> bool {
             return false;
          };
          phoenix_runtime::wasm_sticker_pick(id, Some(channel))
-            || phoenix_runtime::engine()
-               .is_some_and(|engine| crate::js::ui::pick_sticker(&engine, id, channel))
       })
       .unwrap_or(false)
 }

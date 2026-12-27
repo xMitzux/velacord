@@ -1,4 +1,16 @@
-use phoenix_runtime::Decoration;
+use log::{
+   Level,
+   Log,
+   Metadata,
+   Record,
+};
+use phoenix_runtime::{
+   Decoration,
+   console::{
+      self,
+      Tee,
+   },
+};
 use plugin_harness::{
    App,
    Message,
@@ -81,5 +93,33 @@ scenario!(says_when_google_fails, |app| {
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["Couldn't translate this message right now. Try again later."]);
+   assert_eq!(under(app, 900), [
+      "Couldn't translate this message right now. Try again later."
+   ]);
+});
+
+struct Quiet;
+
+impl Log for Quiet {
+   fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+      true
+   }
+
+   fn flush(&self) {}
+
+   fn log(&self, _record: &Record<'_>) {}
+}
+
+scenario!(a_token_never_reaches_the_log, |app| {
+   let written = |text: &str| {
+      let mut record = Record::builder();
+      let record = record.level(Level::Info);
+      Tee(Quiet).log(&record.args(format_args!("asked with {text}")).build());
+      console::lines()[0].text.clone()
+   };
+   app.setting("kagiToken").text("abc123/xyz");
+   assert_eq!(written("abc123/xyz"), "asked with [redacted]");
+   assert_eq!(written("abc123%2Fxyz"), "asked with [redacted]");
+   app.setting("kagiToken").text("");
+   assert_eq!(written("abc123/xyz"), "asked with abc123/xyz");
 });

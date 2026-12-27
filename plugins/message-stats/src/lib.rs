@@ -533,7 +533,7 @@ struct MessageStats;
 #[velacord_sdk::plugin(
    grants: [gateway],
    description: "Counts the messages you send per day, server, channel and hour, with your longest daily streak, on a stats page and with /messagestats",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
    warning: "Saves how many messages you send per day, hour, server and channel on this PC. The text is not saved",
 )]

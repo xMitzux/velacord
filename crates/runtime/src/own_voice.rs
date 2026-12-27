@@ -52,7 +52,10 @@ mod tests {
    fn follows_only_my_own_voice_state() {
       learn(7, r#"{"user_id":"8","channel_id":"100"}"#);
       assert!(!placed_in(100));
-      learn(7, r#"{"user_id":"7","channel_id":"200","member":{"nick":"x"}}"#);
+      learn(
+         7,
+         r#"{"user_id":"7","channel_id":"200","member":{"nick":"x"}}"#,
+      );
       assert!(placed_in(200));
       learn(7, r#"{"user_id":"7","channel_id":"300"}"#);
       assert!(!placed_in(200));

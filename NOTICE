@@ -6,3 +6,9 @@ copyright (c) the Sunbird contributors, licensed under the European Union
 Public Licence v. 1.2 (EUPL-1.2).
 
 Velacord is licensed under the EUPL-1.2 as well. See LICENSE for the full text.
+
+The files in crates/shadowhook/c come from ShadowHook, copyright (c)
+ByteDance Inc., in the desktop version of the Sunbird contributors
+(https://github.com/sunbird-tools/sunhook), licensed under the MIT License.
+They include xDL (MIT), linux_syscall_support (BSD) and the BSD headers
+queue.h and tree.h. Their licences are in that folder.

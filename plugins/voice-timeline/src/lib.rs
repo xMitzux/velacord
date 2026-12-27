@@ -1535,7 +1535,7 @@ struct VoiceTimeline;
    grants: [gateway],
    description: "Records every voice call you join with detailed timeline events: who joined, left, muted, deafened, streamed, or turned their camera on. Click the chat icon for a full session history, or use the Timeline button in the call panel while in a call to peek at the live timeline.",
    warning: "Saves your last 40 voice calls on this PC: who was there and when they muted, streamed, used their camera or left",
-   version: "1.2.4",
+   version: "1.2.5",
    author: "Velacord",
 )]
 impl Plugin for VoiceTimeline {

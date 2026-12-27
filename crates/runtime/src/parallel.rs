@@ -7,11 +7,7 @@ use std::{
    thread,
 };
 
-pub fn map<T: Sync, R: Send>(
-   items: &[T],
-   threads: usize,
-   work: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
+pub fn map<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
    let next = AtomicUsize::new(0);
    let run = || {
       let mut done = Vec::new();
@@ -34,7 +30,11 @@ pub fn map<T: Sync, R: Send>(
          .collect::<Vec<_>>();
       let mut done = run();
       for helper in helpers {
-         done.extend(helper.join().unwrap_or_else(|cause| panic::resume_unwind(cause)));
+         done.extend(
+            helper
+               .join()
+               .unwrap_or_else(|cause| panic::resume_unwind(cause)),
+         );
       }
       done
    });
@@ -58,13 +58,22 @@ mod tests {
          std::thread::sleep(Duration::from_micros(100 - item));
          item * 2
       });
-      assert_eq!(doubled, items.iter().map(|item| item * 2).collect::<Vec<_>>());
+      assert_eq!(
+         doubled,
+         items.iter().map(|item| item * 2).collect::<Vec<_>>()
+      );
    }
 
    #[test]
    fn the_work_runs_at_the_same_time() {
       let together = Barrier::new(4);
-      assert_eq!(map(&[1, 2, 3, 4], 4, |item| { together.wait(); *item }), [1, 2, 3, 4]);
+      assert_eq!(
+         map(&[1, 2, 3, 4], 4, |item| {
+            together.wait();
+            *item
+         }),
+         [1, 2, 3, 4]
+      );
    }
 
    #[test]

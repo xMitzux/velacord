@@ -51,10 +51,9 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 pub fn encode_base64(bytes: &[u8]) -> String {
    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
    for chunk in bytes.chunks(3) {
-      let joined = chunk
-         .iter()
-         .enumerate()
-         .fold(0u32, |acc, (at, byte)| acc | (u32::from(*byte) << (16 - 8 * at)));
+      let joined = chunk.iter().enumerate().fold(0u32, |acc, (at, byte)| {
+         acc | (u32::from(*byte) << (16 - 8 * at))
+      });
       for at in 0..4 {
          if at <= chunk.len() {
             let index = (joined >> (18 - 6 * at)) & 0x3F;
@@ -161,7 +160,11 @@ pub fn push_fixed64(out: &mut Vec<u8>, number: u64, value: u64) {
 
 fn block(settings: &str) -> Option<Vec<u8>> {
    let bytes = decode_base64(settings)?;
-   Some(bytes_of(&fields(&bytes)?, STATUS_BLOCK).unwrap_or_default().to_vec())
+   Some(
+      bytes_of(&fields(&bytes)?, STATUS_BLOCK)
+         .unwrap_or_default()
+         .to_vec(),
+   )
 }
 
 #[must_use]
@@ -175,7 +178,11 @@ pub fn status_in(settings: &str) -> Option<Option<String>> {
 
 #[must_use]
 pub fn custom_in(settings: &str) -> Option<Vec<u8>> {
-   Some(bytes_of(&fields(&block(settings)?)?, CUSTOM).unwrap_or_default().to_vec())
+   Some(
+      bytes_of(&fields(&block(settings)?)?, CUSTOM)
+         .unwrap_or_default()
+         .to_vec(),
+   )
 }
 
 #[must_use]
@@ -189,7 +196,8 @@ pub fn change(settings: &str, status: &str, custom: Option<&[u8]>, now: u64) -> 
       push_bytes(&mut new, CUSTOM, custom);
    }
    for field in fields(&old)? {
-      let replaced = matches!(field.number, STATUS | ENDS_AT | SET_AT) || (field.number == CUSTOM && custom.is_some());
+      let replaced = matches!(field.number, STATUS | ENDS_AT | SET_AT)
+         || (field.number == CUSTOM && custom.is_some());
       if !replaced {
          new.extend_from_slice(field.whole);
       }
@@ -301,7 +309,10 @@ mod tests {
 
    #[test]
    fn the_wait_comes_from_the_answer() {
-      assert_eq!(retry_after(r#"{"message": "slow down", "retry_after": 1.682, "global": false}"#), 1932);
+      assert_eq!(
+         retry_after(r#"{"message": "slow down", "retry_after": 1.682, "global": false}"#),
+         1932
+      );
       assert_eq!(retry_after(r#"{"retry_after":11}"#), 11_250);
       assert_eq!(retry_after(r#"{"retry_after":900}"#), 60_250);
       assert_eq!(retry_after("nothing here"), 5250);
@@ -310,7 +321,10 @@ mod tests {
    #[test]
    fn base64_goes_both_ways() {
       for text in ["", "a", "ab", "abc", "abcd"] {
-         assert_eq!(decode_base64(&encode_base64(text.as_bytes())).as_deref(), Some(text.as_bytes()));
+         assert_eq!(
+            decode_base64(&encode_base64(text.as_bytes())).as_deref(),
+            Some(text.as_bytes())
+         );
       }
    }
 }

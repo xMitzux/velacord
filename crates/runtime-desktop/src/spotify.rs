@@ -49,10 +49,6 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-pub fn ready(tweak: Tweak) -> bool {
-   PATCHES[tweak.index()].get().is_some()
-}
-
 pub fn acquire(tweak: Tweak) -> bool {
    let Some(patch) = PATCHES[tweak.index()].get() else {
       return false;

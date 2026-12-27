@@ -30,7 +30,12 @@ pub enum SideList {
 }
 
 impl SideList {
-   pub const ALL: [Self; 4] = [Self::Servers, Self::DirectMessages, Self::Channels, Self::Members];
+   pub const ALL: [Self; 4] = [
+      Self::Servers,
+      Self::DirectMessages,
+      Self::Channels,
+      Self::Members,
+   ];
 
    const fn slot(self) -> usize {
       match self {
@@ -166,14 +171,25 @@ fn rebuild(list: SideList) {
    drop(rules);
    pinned.retain(|id| !view.hidden.contains(id));
    view.pinned = pinned.into();
-   view.marks = marks.into_iter().map(|(id, marks)| (id, marks.into())).collect();
+   view.marks = marks
+      .into_iter()
+      .map(|(id, marks)| (id, marks.into()))
+      .collect();
    let flags = &FLAGS[list.slot()];
-   flags.hides.store(!view.hidden.is_empty(), Ordering::Release);
+   flags
+      .hides
+      .store(!view.hidden.is_empty(), Ordering::Release);
    flags.pins.store(!view.pinned.is_empty(), Ordering::Release);
-   flags.marking.store(!view.marks.is_empty(), Ordering::Release);
+   flags
+      .marking
+      .store(!view.marks.is_empty(), Ordering::Release);
    flags.fades.store(!view.faded.is_empty(), Ordering::Release);
-   flags.plains.store(!view.plain.is_empty(), Ordering::Release);
-   *VIEWS[list.slot()].write().unwrap_or_else(PoisonError::into_inner) = view;
+   flags
+      .plains
+      .store(!view.plain.is_empty(), Ordering::Release);
+   *VIEWS[list.slot()]
+      .write()
+      .unwrap_or_else(PoisonError::into_inner) = view;
    if let Some(platform) = crate::platform() {
       platform.list_changed(list);
    }
@@ -379,7 +395,10 @@ mod tests {
       assert!(!faded(SideList::Servers, 41) && faded(SideList::Servers, 42));
       drop_owner(second);
       assert!(!fades(SideList::Servers));
-      assert_eq!(fade(first, SideList::Servers, &vec![1; MOST_FADED + 1]), Err(RuleError::TooMany));
+      assert_eq!(
+         fade(first, SideList::Servers, &vec![1; MOST_FADED + 1]),
+         Err(RuleError::TooMany)
+      );
       drop_owner(first);
    }
 
@@ -391,7 +410,10 @@ mod tests {
       assert!(!faded(SideList::Members, 51));
       hide_buttons(owner, SideList::Members, &[]).unwrap();
       assert!(!plain(SideList::Members, 51));
-      assert_eq!(hide_buttons(owner, SideList::Members, &vec![1; MOST_FADED + 1]), Err(RuleError::TooMany));
+      assert_eq!(
+         hide_buttons(owner, SideList::Members, &vec![1; MOST_FADED + 1]),
+         Err(RuleError::TooMany)
+      );
       drop_owner(owner);
    }
 
@@ -407,9 +429,17 @@ mod tests {
       .unwrap();
       assert_eq!(marks(SideList::Members, 1).unwrap()[0].text, "new");
       assert!(marks(SideList::Members, 2).is_none());
-      assert_eq!(marks(SideList::Members, 3).unwrap()[0].text.chars().count(), MOST_MARK_CHARS);
-      let too_many = (0..=MOST_MARKS as u64).map(|id| (id, mark_of("a"))).collect();
-      assert_eq!(mark(owner, SideList::Members, too_many), Err(RuleError::TooMany));
+      assert_eq!(
+         marks(SideList::Members, 3).unwrap()[0].text.chars().count(),
+         MOST_MARK_CHARS
+      );
+      let too_many = (0..=MOST_MARKS as u64)
+         .map(|id| (id, mark_of("a")))
+         .collect();
+      assert_eq!(
+         mark(owner, SideList::Members, too_many),
+         Err(RuleError::TooMany)
+      );
       drop_owner(owner);
       assert!(!marking(SideList::Members));
    }

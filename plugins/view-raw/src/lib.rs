@@ -7,22 +7,26 @@ use velacord::plugin::{
       Level,
       write,
    },
-   types::Icon,
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Action,
       Align,
       Button,
       ButtonStyle,
-      Card,
       Choice,
       Component,
       MessageAction,
       Mounted,
       Node,
+      Scroll,
       Space,
       Stack,
       Text,
       TextStyle,
+      UiError,
       add_message_action,
       copy,
       open_page,
@@ -30,146 +34,130 @@ use velacord::plugin::{
    },
 };
 
-const VIOLET: u32 = 0x7C5CF6;
-const BLUE: u32 = 0x5B8DEF;
-
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
-   Root,
-   CopyRaw,
+   Row,
+   Page,
+   Part,
+   CopyText,
    CopyJson,
    CopyId,
 }
 
-struct Page {
-   _mounted: Mounted,
-   raw:      Option<String>,
-   json:     String,
-   id:       String,
+struct Source {
+   author: String,
+   text:   String,
+   json:   String,
+   id:     String,
 }
 
-thread_local! {
-   static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-}
-
-fn stack(gap: Space, align: Align) -> Stack {
-   Stack {
-      gap,
-      align,
-      wrap: false,
+impl Source {
+   fn of(message: &Message) -> Self {
+      Self {
+         author: message
+            .author()
+            .and_then(|author| author.username())
+            .unwrap_or_else(|| "unknown".to_owned()),
+         text:   message.content().unwrap_or_default(),
+         json:   message.json().to_pretty_text(),
+         id:     message.id().map(|id| id.to_string()).unwrap_or_default(),
+      }
    }
 }
 
-fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, String> {
-   Node::create(
-      tag,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())
+struct Viewer {
+   _mounted: Mounted,
+   _root:    Node,
+   source:   Source,
 }
 
-fn button(label: &str, tag: Hook) -> Result<Node, String> {
-   Node::create(
-      u32::from(tag),
-      &Component::Button(Button {
+thread_local! {
+   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static VIEWER: RefCell<Option<Viewer>> = const { RefCell::new(None) };
+}
+
+fn column(tag: Hook) -> Result<Node, UiError> {
+   Node::create(tag.into(), &Component::Column(Stack {
+      gap:   Space::Md,
+      align: Align::Stretch,
+      wrap:  false,
+   }))
+}
+
+fn text(value: &str, style: TextStyle) -> Result<Node, UiError> {
+   Node::create(Hook::Part.into(), &Component::Text(Text {
+      value: value.to_owned(),
+      style,
+      color: None,
+   }))
+}
+
+fn copy_buttons(source: &Source) -> Result<Node, UiError> {
+   let row = Node::create(Hook::Part.into(), &Component::Row(Stack {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  true,
+   }))?;
+   let buttons = [
+      (Hook::CopyText, "Copy raw message", &source.text),
+      (Hook::CopyJson, "Copy raw JSON", &source.json),
+      (Hook::CopyId, "Copy message ID", &source.id),
+   ];
+   for (tag, label, copied) in buttons {
+      if copied.is_empty() {
+         continue;
+      }
+      let button = Node::create(tag.into(), &Component::Button(Button {
          label:    label.to_owned(),
          icon:     None,
          style:    ButtonStyle::Secondary,
          active:   false,
          disabled: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())
+      }))?;
+      row.insert(&button, None);
+   }
+   Ok(row)
 }
 
-fn card(title: &str, accent: u32, tag: u32) -> Result<Node, String> {
-   Node::create_card(tag, &Card {
-      title:  Some(title.to_owned()),
-      accent: Some(accent),
-   })
-   .or_else(|_| {
-      let fallback = Node::create(tag, &Component::Column(stack(Space::Sm, Align::Stretch)))
-         .map_err(|err| err.name().to_owned())?;
-      fallback.insert(&text_node(title, TextStyle::Heading, tag)?, None);
-      Ok(fallback)
-   })
+fn contents(source: &Source) -> Result<Node, UiError> {
+   let scroll = Node::create(Hook::Part.into(), &Component::Scroll(Scroll {
+      max_height: None,
+      columns:    1,
+   }))?;
+   let sections = column(Hook::Part)?;
+   if !source.text.is_empty() {
+      sections.insert(&text("Raw message", TextStyle::Heading)?, None);
+      sections.insert(&text(&source.text, TextStyle::Code)?, None);
+   }
+   sections.insert(&text("Raw JSON", TextStyle::Heading)?, None);
+   let json = text(&source.json, TextStyle::Code)?;
+   if let Err(err) = json.set_code_highlight(true) {
+      write(Level::Info, &format!("view-raw: the JSON has no colors: {}", err.name()));
+   }
+   sections.insert(&json, None);
+   scroll.insert(&sections, None);
+   Ok(scroll)
 }
 
-fn show(message: &velacord::plugin::json::Value) -> Result<(), String> {
-   let json = message.to_pretty_text();
-   let raw = message
-      .get("content")
-      .and_then(|value| value.text())
-      .unwrap_or_default()
-      .to_owned();
-   let author = message
-      .get("author")
-      .and_then(|author| author.get("global_name"))
-      .and_then(|name| name.text())
-      .filter(|name| !name.is_empty())
-      .or_else(|| {
-         message
-            .get("author")
-            .and_then(|author| author.get("username"))
-            .and_then(|name| name.text())
-            .filter(|name| !name.is_empty())
-      });
-   let title = match author {
-      Some(author) => format!("View Raw · {author}"),
-      None => "View Raw".to_owned(),
-   };
-   let raw_id = message
-      .get("id")
-      .and_then(|id| id.text())
-      .unwrap_or_default()
-      .to_owned();
-
-   let root = Node::create(
-      u32::from(Hook::Root),
-      &Component::Column(stack(Space::Md, Align::Stretch)),
-   )
-   .map_err(|err| err.name())?;
-
-   let actions = Node::create(
-      100,
-      &Component::Row(Stack {
-         wrap: true,
-         ..stack(Space::Sm, Align::Center)
-      }),
-   )
-   .map_err(|err| err.name())?;
-   if !raw.is_empty() {
-      actions.insert(&button("Copy raw message", Hook::CopyRaw)?, None);
-   }
-   actions.insert(&button("Copy raw JSON", Hook::CopyJson)?, None);
-   actions.insert(&button("Copy message ID", Hook::CopyId)?, None);
-
-   root.insert(&actions, None);
-
-   if !raw.is_empty() {
-      let message_card = card("Raw message", VIOLET, 201)?;
-      message_card.insert(&text_node(&raw, TextStyle::Code, 202)?, None);
-      root.insert(&message_card, None);
-   }
-   let json_card = card("Raw JSON", BLUE, 203)?;
-   let code = text_node(&json, TextStyle::Code, 204)?;
-   code.set_code_highlight(true).map_err(|err| err.name())?;
-   json_card.insert(&code, None);
-   root.insert(&json_card, None);
-
-   let mounted = open_page(&title, &root).map_err(|err| err.name())?;
-   PAGE.set(Some(Page {
+fn open(source: Source) -> Result<Viewer, UiError> {
+   let root = column(Hook::Page)?;
+   root.insert(&copy_buttons(&source)?, None);
+   root.insert(&contents(&source)?, None);
+   let mounted = open_page(&format!("View Raw \u{b7} {}", source.author), &root)?;
+   Ok(Viewer {
       _mounted: mounted,
-      raw: if raw.is_empty() { None } else { Some(raw) },
-      json,
-      id: raw_id,
-   }));
-   Ok(())
+      _root: root,
+      source,
+   })
+}
+
+fn copy_from_viewer(pick: impl Fn(&Source) -> &str, done: &str) {
+   VIEWER.with_borrow(|viewer| {
+      if let Some(viewer) = viewer {
+         copy(pick(&viewer.source));
+         toast(done);
+      }
+   });
 }
 
 struct ViewRaw;
@@ -177,13 +165,13 @@ struct ViewRaw;
 #[velacord_sdk::plugin(
    grants: [],
    tags: Hook,
-   description: "Opens a message's raw text and JSON in a viewer",
-   version: "1.3.0",
+   description: "Shows the text of a message exactly as it was typed, and everything Discord knows about it as JSON",
+   version: "1.3.1",
    author: "Velacord",
 )]
 impl Plugin for ViewRaw {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(u32::from(Hook::Root), &MessageAction {
+      let row = add_message_action(Hook::Row.into(), &MessageAction {
          row:         Choice {
             label:  "View raw".to_owned(),
             icon:   Some(Icon::Mana("AngleBrackets".to_owned())),
@@ -191,53 +179,30 @@ impl Plugin for ViewRaw {
          },
          priority:    0,
          conditional: false,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+         children:    Vec::new(),
+      })?;
+      ROW.set(Some(row));
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: velacord::plugin::types::Place) {
-      if matches!(event, Event::Dismissed) && tag == Hook::Root {
-         PAGE.set(None);
-         return;
+   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+      VIEWER.set(None);
+      match open(Source::of(message)) {
+         Ok(viewer) => VIEWER.set(Some(viewer)),
+         Err(err) => {
+            write(Level::Warn, &format!("view-raw: the page did not open: {}", err.name()));
+            toast("Couldn't open the raw message");
+         },
       }
-      if !matches!(event, Event::Press) {
-         return;
-      }
-      PAGE.with_borrow(|page| {
-         let Some(page) = page.as_ref() else {
-            return;
-         };
-         match tag {
-            Hook::CopyRaw => {
-               if let Some(raw) = &page.raw {
-                  copy(raw);
-                  toast("Copied raw message");
-               }
-            },
-            Hook::CopyJson => {
-               copy(&page.json);
-               toast("Copied raw JSON");
-            },
-            Hook::CopyId => {
-               copy(&page.id);
-               toast("Copied message ID");
-            },
-            Hook::Root => {},
-         }
-      });
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
-      let found = message.json();
-      if found.kind() != velacord::plugin::json::Kind::Object {
-         toast("Message is not cached, nothing to show");
-         return;
-      }
-      if let Err(err) = show(&found) {
-         write(Level::Warn, &format!("view-raw: open page failed: {err}"));
+   async fn ui_event(tag: Hook, event: Event, _place: Place) {
+      match (tag, event) {
+         (Hook::CopyText, Event::Press) => copy_from_viewer(|source| &source.text, "Copied raw message"),
+         (Hook::CopyJson, Event::Press) => copy_from_viewer(|source| &source.json, "Copied raw JSON"),
+         (Hook::CopyId, Event::Press) => copy_from_viewer(|source| &source.id, "Copied message ID"),
+         (Hook::Page, Event::Dismissed) => VIEWER.set(None),
+         _ => {},
       }
    }
 }

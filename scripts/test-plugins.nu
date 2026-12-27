@@ -8,8 +8,6 @@
 # libdiscord commands the tests run with, and the tests run once as every client given. The rest is
 # passed to the test binary, so a module name runs one plugin's tests.
 def main [
-   --android: path # libapp.so, or liblibdiscord_wasm_host.so before 358207
-   --ios: path # PhoenixFatClient
    --linux: path # discord-phoenix
    --macos: path # Discord
    --windows: path # Discord.exe
@@ -17,7 +15,7 @@ def main [
 ] {
    let root = $env.FILE_PWD | path dirname
    cd $root
-   let binaries = { android: $android, ios: $ios, linux: $linux, macos: $macos, windows: $windows }
+   let binaries = { linux: $linux, macos: $macos, windows: $windows }
       | transpose host binary
       | where binary != null
    if ($binaries | is-empty) {
@@ -34,11 +32,8 @@ def main [
    for client in $binaries {
       ^($target | path join release sigscan) $client.binary events
          | save --force ($out | path join events $"($client.host).events")
-      # The command tables are read on desktop builds only.
-      if $client.host in [linux macos windows] {
-         ^($target | path join release sigscan) $client.binary commands
-            | save --force ($out | path join events $"($client.host).commands")
-      }
+      ^($target | path join release sigscan) $client.binary commands
+         | save --force ($out | path join events $"($client.host).commands")
    }
 
    let tested = glob crates/plugin-harness/tests/plugins/*.rs

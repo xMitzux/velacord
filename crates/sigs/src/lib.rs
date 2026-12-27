@@ -4,7 +4,6 @@ use std::ffi::c_void;
 pub mod index;
 #[cfg(desktop_locators)]
 pub mod layout;
-pub mod ios;
 pub mod locate;
 pub mod registry;
 
@@ -34,17 +33,8 @@ pub struct StaffField {
    pub value: usize,
 }
 
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "ios",
-   target_os = "macos",
-   target_os = "linux"
-)))]
-pub const LIBRARIES: &[&str] = &["libapp.so", "liblibdiscord_wasm_host.so", "libstand_in.so"];
 #[cfg(target_os = "linux")]
 pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libstand_in.so"];
-#[cfg(target_os = "ios")]
-pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
 #[cfg(target_os = "macos")]
 pub const LIBRARIES: &[&str] = &["Discord", "Discord Development", "libstand_in.dylib"];
 #[cfg(target_os = "windows")]

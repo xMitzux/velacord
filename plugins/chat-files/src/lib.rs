@@ -201,7 +201,7 @@ struct ChatFiles;
    grants: [gateway, discord_read, navigation],
    settings: Options,
    description: "Adds a /files command that lists the documents, videos and other files shared in the chat you have open",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for ChatFiles {

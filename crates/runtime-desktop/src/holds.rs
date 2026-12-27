@@ -7,7 +7,8 @@ use std::sync::{
    },
 };
 
-#[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
+#[cfg(all(target_os = "linux", x86_desktop))]
+use crate::wheel;
 use crate::{
    avatar_viewer,
    call_buttons,
@@ -78,9 +79,8 @@ pub enum Hold {
 }
 
 struct Held {
-   id:    u64,
-   owner: String,
-   hold:  Hold,
+   id:   u64,
+   hold: Hold,
 }
 
 impl Hold {
@@ -229,29 +229,17 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    {
       return None;
    }
-   holds.push(Held {
-      id,
-      owner: owner.to_owned(),
-      hold,
-   });
+   holds.push(Held { id, hold });
    apply(&holds);
    drop(holds);
    Some(id)
 }
 
 pub fn release(id: u64) {
-   drop_where(|held| held.id == id);
-}
-
-pub fn forget(owner: &str) {
-   drop_where(|held| held.owner == owner);
-}
-
-fn drop_where(gone: impl Fn(&Held) -> bool) {
    let mut holds = HELD.lock().unwrap_or_else(PoisonError::into_inner);
    let mut reactions_gone = false;
    holds.retain(|entry| {
-      if !gone(entry) {
+      if entry.id != id {
          return true;
       }
       match entry.hold {
@@ -311,7 +299,11 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
 
 fn quick_reactions(held: &[Held]) -> Option<u8> {
    held.iter().rev().find_map(|entry| {
-      if let Hold::QuickReactions(count) = entry.hold { Some(count) } else { None }
+      if let Hold::QuickReactions(count) = entry.hold {
+         Some(count)
+      } else {
+         None
+      }
    })
 }
 
@@ -321,13 +313,25 @@ fn newest<T>(held: &[Held], pick: impl Fn(Hold) -> Option<T>) -> Option<T> {
 
 fn apply(held: &[Held]) {
    counts::hide(held.iter().filter_map(|entry| {
-      if let Hold::HiddenCount(count) = entry.hold { Some(count) } else { None }
+      if let Hold::HiddenCount(count) = entry.hold {
+         Some(count)
+      } else {
+         None
+      }
    }));
    call_idle::turn_off(held.iter().filter_map(|entry| {
-      if let Hold::CallIdleOff(timer) = entry.hold { Some(timer) } else { None }
+      if let Hold::CallIdleOff(timer) = entry.hold {
+         Some(timer)
+      } else {
+         None
+      }
    }));
    sound_volume::set(held.iter().filter_map(|entry| {
-      if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
+      if let Hold::SoundVolume(percent) = entry.hold {
+         Some(percent)
+      } else {
+         None
+      }
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
    #[cfg(x86_desktop)]
@@ -348,39 +352,89 @@ fn apply(held: &[Held]) {
       users:           held
          .iter()
          .filter_map(|entry| {
-            if let Hold::ReplyPingFor(user) = entry.hold { Some(user) } else { None }
+            if let Hold::ReplyPingFor(user) = entry.hold {
+               Some(user)
+            } else {
+               None
+            }
          })
          .collect(),
       roles:           held
          .iter()
          .filter_map(|entry| {
-            if let Hold::ReplyPingRole(role) = entry.hold { Some(role) } else { None }
+            if let Hold::ReplyPingRole(role) = entry.hold {
+               Some(role)
+            } else {
+               None
+            }
          })
          .collect(),
    });
    #[cfg(all(windows, x86_desktop))]
-   crate::hover_delete::enable(held.iter().any(|entry| entry.hold == Hold::QuickDeleteButton));
+   crate::hover_delete::enable(
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::QuickDeleteButton),
+   );
    #[cfg(windows)]
    crate::voice_unblock::enable(held.iter().any(|entry| entry.hold == Hold::VoiceUnblock));
    crate::stream_codec::set(newest(held, |hold| {
-      if let Hold::StreamCodec(wanted) = hold { Some(wanted) } else { None }
+      if let Hold::StreamCodec(wanted) = hold {
+         Some(wanted)
+      } else {
+         None
+      }
    }));
    stream::reshape(stream::Shape {
-      height:   newest(held, |hold| if let Hold::StreamHeight(at) = hold { Some(at) } else { None }),
-      rate:     newest(held, |hold| if let Hold::StreamRate(at) = hold { Some(at) } else { None }),
-      kilobits: newest(held, |hold| if let Hold::StreamKilobits(at) = hold { Some(at) } else { None }),
+      height:   newest(held, |hold| {
+         if let Hold::StreamHeight(at) = hold {
+            Some(at)
+         } else {
+            None
+         }
+      }),
+      rate:     newest(held, |hold| {
+         if let Hold::StreamRate(at) = hold {
+            Some(at)
+         } else {
+            None
+         }
+      }),
+      kilobits: newest(held, |hold| {
+         if let Hold::StreamKilobits(at) = hold {
+            Some(at)
+         } else {
+            None
+         }
+      }),
    });
    crate::upscale::set(newest(held, |hold| {
-      if let Hold::SharperStreams(upscaler) = hold { Some(upscaler) } else { None }
+      if let Hold::SharperStreams(upscaler) = hold {
+         Some(upscaler)
+      } else {
+         None
+      }
    }));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
    composer::hide_rows(held.iter().filter_map(|entry| {
-      if let Hold::HiddenRow(row) = entry.hold { Some(row) } else { None }
+      if let Hold::HiddenRow(row) = entry.hold {
+         Some(row)
+      } else {
+         None
+      }
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    views::cover_avatars(held.iter().any(|entry| entry.hold == Hold::CoveredAvatars));
-   image_metadata::enable(held.iter().any(|entry| entry.hold == Hold::StrippedImageMetadata));
-   image_metadata::announce(held.iter().any(|entry| entry.hold == Hold::AnnouncedImageMetadata));
+   image_metadata::enable(
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::StrippedImageMetadata),
+   );
+   image_metadata::announce(
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::AnnouncedImageMetadata),
+   );
 }

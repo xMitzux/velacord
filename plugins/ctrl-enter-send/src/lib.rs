@@ -1,19 +1,13 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
+use velacord::plugin::tweaks::{
+   Held,
+   take,
 };
 use velacord_sdk::Tweak;
 
 thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static ENTER_KEY: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 struct CtrlEnterSend;
@@ -21,22 +15,16 @@ struct CtrlEnterSend;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Enter starts a new line and Ctrl+Enter sends (Desktop)",
-   version: "0.1.0",
+   description: "Makes Enter start a new line, so a message only goes out when you press Ctrl+Enter (Desktop)",
+   version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for CtrlEnterSend {
    async fn init() -> Result<(), String> {
-      match take(Tweak::CtrlEnterSend.name()) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!("Enter still sends here: {}", err.name()),
-            )
-         },
-      }
+      let held = take(Tweak::CtrlEnterSend.name())
+         .map_err(|err| format!("The Enter key can't be changed in this Discord: {}", err.name()))?;
+      ENTER_KEY.set(Some(held));
       Ok(())
    }
 }

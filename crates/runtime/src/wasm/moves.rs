@@ -38,14 +38,20 @@ impl Waiting {
 }
 
 pub fn moved() {
-   WAITING.lock().unwrap_or_else(PoisonError::into_inner).wake();
+   WAITING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .wake();
 }
 
 pub(crate) async fn next(most: Duration) {
    let Some(exec) = exec() else {
       return;
    };
-   let moved = WAITING.lock().unwrap_or_else(PoisonError::into_inner).join();
+   let moved = WAITING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .join();
    if let Either::Left(_) = select(moved, exec.sleep(most)).await {
       let _ = exec.sleep(SETTLE).await;
    }

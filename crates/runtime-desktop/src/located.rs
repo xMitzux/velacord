@@ -18,7 +18,10 @@ use std::{
    thread,
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::image::{
+   FunctionTable,
+   Image,
+};
 use phoenix_runtime::located::{
    rebase,
    save as write_cache,
@@ -794,10 +797,10 @@ fn build(image: &Image<'_>) -> String {
    let size = fs::metadata(&image.path).map_or(0, |file| file.len());
    let build = image.build_id.as_ref().map_or_else(
       || {
-         image
-            .pdata
-            .and_then(|pdata| image.read(pdata.addr, pdata.len))
-            .map_or(0, fnv)
+         match &image.table {
+            FunctionTable::Pdata(pdata) => pdata.bytes(image).map_or(0, fnv),
+            _ => 0,
+         }
       },
       |id| fnv(id.as_bytes()),
    );

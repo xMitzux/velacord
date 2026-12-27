@@ -1,311 +1,389 @@
+#![allow(dead_code, reason = "the library and the launcher each use half of it")]
+
 use std::{
+   collections::VecDeque,
    env,
    fs,
-   path::PathBuf,
+   path::Path,
 };
 
-#[derive(Clone, Copy)]
-#[allow(dead_code, reason = "each build script uses one kind")]
-pub enum Kind {
-   App,
-   Dll,
+const COMPANY: &str = "Velacord";
+const ENGLISH: u32 = 0x0409;
+const UNICODE: u32 = 0x04B0;
+
+pub struct Details<'a> {
+   library:     bool,
+   file:        &'a str,
+   description: &'a str,
+   manifest:    Option<&'a str>,
+   icon:        Option<&'a [u8]>,
 }
 
-const RT_ICON: u16 = 3;
-const RT_GROUP_ICON: u16 = 14;
-const RT_VERSION: u16 = 16;
-const RT_MANIFEST: u16 = 24;
-
-struct Resource {
-   kind: u16,
-   id:   u16,
-   data: Vec<u8>,
-}
-
-impl Resource {
-   const fn new(kind: u16, id: u16, data: Vec<u8>) -> Self {
-      Self { kind, id, data }
-   }
-}
-
-pub fn embed(
-   kind: Kind,
-   file_name: &str,
-   description: &str,
-   manifest: Option<&str>,
-   icon: Option<&[u8]>,
-) {
-   println!("cargo:rerun-if-changed=build.rs");
-   println!("cargo:rerun-if-changed=../loader/winres.rs");
-   if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-      return;
-   }
-   let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
-   let mut parts = [0u16; 4];
-   for (part, text) in parts.iter_mut().zip(version.split('.')) {
-      *part = text.parse().unwrap_or(0);
-   }
-   let version = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
-   let info = version_info(kind, parts, &[
-      ("CompanyName", "Velacord"),
-      ("FileDescription", description),
-      ("FileVersion", &version),
-      ("OriginalFilename", file_name),
-      ("ProductName", "Velacord"),
-      ("ProductVersion", &version),
-   ]);
-
-   let mut resources = icon.map(icons).unwrap_or_default();
-   resources.push(Resource::new(RT_VERSION, 1, info));
-   if let Some(manifest) = manifest {
-      resources.push(Resource::new(RT_MANIFEST, 1, manifest.as_bytes().to_vec()));
-   }
-
-   let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-   let link = match kind {
-      Kind::App => "cargo:rustc-link-arg-bins",
-      Kind::Dll => "cargo:rustc-link-arg-cdylib",
-   };
-   let path = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-      let path = out.join("resources.res");
-      fs::write(&path, res(&resources)).expect("writing resources.res");
-      path
-   } else {
-      let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets CARGO_CFG_TARGET_ARCH");
-      let path = out.join("resources.o");
-      fs::write(&path, coff(&arch, &resources)).expect("writing resources.o");
-      path
-   };
-   println!("{link}={}", path.display());
-}
-
-fn icons(ico: &[u8]) -> Vec<Resource> {
-   const HEADER: usize = 6;
-   const ENTRY: usize = 16;
-   const SHARED: usize = 12;
-   let u32_at = |at: usize| {
-      let bytes = ico[at..at + 4].try_into().expect("four bytes");
-      usize::try_from(u32::from_le_bytes(bytes)).expect("an icon under 4 GiB")
-   };
-   let count = u16::from_le_bytes([ico[4], ico[5]]);
-   let mut group = ico[..HEADER].to_vec();
-   let mut resources = Vec::new();
-   for id in 1..=count {
-      let entry = HEADER + usize::from(id - 1) * ENTRY;
-      let (size, at) = (u32_at(entry + 8), u32_at(entry + SHARED));
-      group.extend_from_slice(&ico[entry..entry + SHARED]);
-      group.extend(id.to_le_bytes());
-      resources.push(Resource::new(RT_ICON, id, ico[at..at + size].to_vec()));
-   }
-   resources.push(Resource::new(RT_GROUP_ICON, 1, group));
-   resources
-}
-
-fn res(resources: &[Resource]) -> Vec<u8> {
-   let mut res: Vec<u8> = [0u32, 32, 0xFFFF, 0xFFFF]
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect();
-   res.resize(32, 0);
-   for found in resources {
-      resource(&mut res, found);
-   }
-   res
-}
-
-fn coff(arch: &str, resources: &[Resource]) -> Vec<u8> {
-   const HEADER: usize = 20;
-   const SECTION: usize = 40;
-   const DIRECTORY: usize = 16;
-   const ENTRY: usize = 8;
-   const DATA_ENTRY: usize = 16;
-   const SUBDIRECTORY: u32 = 0x8000_0000;
-   const CHARACTERISTICS: u32 = 0x4000_0040;
-   const STATIC: u8 = 3;
-   let (machine, rva_relocation): (u16, u16) = match arch {
-      "x86_64" => (0x8664, 3),
-      "aarch64" => (0xAA64, 2),
-      "x86" => (0x014C, 7),
-      other => panic!("no COFF machine for {other}"),
-   };
-
-   let count = resources.len();
-   let directory = |entries: usize| DIRECTORY + entries * ENTRY;
-   let kinds = resources
-      .chunk_by(|left, right| left.kind == right.kind)
-      .collect::<Vec<_>>();
-   let names_at = directory(kinds.len());
-   let languages_at = names_at + kinds.iter().map(|kind| directory(kind.len())).sum::<usize>();
-   let entries_at = languages_at + count * directory(1);
-   let mut data_at = entries_at + count * DATA_ENTRY;
-   let mut section = Vec::new();
-   let header = |section: &mut Vec<u8>, entries: u16| {
-      section.extend([0u8; 12]);
-      section.extend(0u16.to_le_bytes());
-      section.extend(entries.to_le_bytes());
-   };
-   let u32_at = |at: usize| u32::try_from(at).expect("a resource section under 4 GiB");
-   let entries = |count: usize| u16::try_from(count).expect("a few resources");
-
-   header(&mut section, entries(kinds.len()));
-   let mut name_at = names_at;
-   for kind in &kinds {
-      section.extend(u32::from(kind[0].kind).to_le_bytes());
-      section.extend((u32_at(name_at) | SUBDIRECTORY).to_le_bytes());
-      name_at += directory(kind.len());
-   }
-   let mut language_at = languages_at;
-   for kind in &kinds {
-      header(&mut section, entries(kind.len()));
-      for found in *kind {
-         section.extend(u32::from(found.id).to_le_bytes());
-         section.extend((u32_at(language_at) | SUBDIRECTORY).to_le_bytes());
-         language_at += directory(1);
+impl<'a> Details<'a> {
+   pub const fn library(file: &'a str, description: &'a str) -> Self {
+      Self {
+         library: true,
+         file,
+         description,
+         manifest: None,
+         icon: None,
       }
    }
-   for index in 0..count {
-      header(&mut section, 1);
-      section.extend(0x0409u32.to_le_bytes());
-      section.extend(u32_at(entries_at + index * DATA_ENTRY).to_le_bytes());
-   }
-   let mut relocations = Vec::new();
-   for Resource { data, .. } in resources {
-      relocations.push(u32_at(section.len()));
-      section.extend(u32_at(data_at).to_le_bytes());
-      section.extend(u32_at(data.len()).to_le_bytes());
-      section.extend([0u8; 8]);
-      data_at = (data_at + data.len()).next_multiple_of(8);
-   }
-   for Resource { data, .. } in resources {
-      section.extend_from_slice(data);
-      section.resize(section.len().next_multiple_of(8), 0);
+
+   pub const fn program(file: &'a str, description: &'a str) -> Self {
+      Self {
+         library: false,
+         file,
+         description,
+         manifest: None,
+         icon: None,
+      }
    }
 
-   let raw_at = HEADER + SECTION;
-   let relocations_at = raw_at + section.len();
-   let symbols_at = relocations_at + relocations.len() * 10;
-   let mut out = Vec::new();
-   out.extend(machine.to_le_bytes());
-   out.extend(1u16.to_le_bytes());
-   out.extend(0u32.to_le_bytes());
-   out.extend(u32_at(symbols_at).to_le_bytes());
-   out.extend(1u32.to_le_bytes());
-   out.extend(0u16.to_le_bytes());
-   out.extend(0u16.to_le_bytes());
-
-   out.extend(*b".rsrc\0\0\0");
-   out.extend(0u32.to_le_bytes());
-   out.extend(0u32.to_le_bytes());
-   out.extend(u32_at(section.len()).to_le_bytes());
-   out.extend(u32_at(raw_at).to_le_bytes());
-   out.extend(u32_at(relocations_at).to_le_bytes());
-   out.extend(0u32.to_le_bytes());
-   out.extend(
-      u16::try_from(relocations.len())
-         .expect("a few relocations")
-         .to_le_bytes(),
-   );
-   out.extend(0u16.to_le_bytes());
-   out.extend(CHARACTERISTICS.to_le_bytes());
-
-   out.extend(section);
-   for at in relocations {
-      out.extend(at.to_le_bytes());
-      out.extend(0u32.to_le_bytes());
-      out.extend(rva_relocation.to_le_bytes());
+   pub const fn manifest(mut self, xml: &'a str) -> Self {
+      self.manifest = Some(xml);
+      self
    }
-   out.extend(*b".rsrc\0\0\0");
-   out.extend(0u32.to_le_bytes());
-   out.extend(1i16.to_le_bytes());
-   out.extend(0u16.to_le_bytes());
-   out.extend([STATIC, 0]);
-   out.extend(4u32.to_le_bytes());
-   out
-}
 
-fn pad(bytes: &mut Vec<u8>) {
-   bytes.resize(bytes.len().next_multiple_of(4), 0);
-}
-
-fn resource(res: &mut Vec<u8>, Resource { kind, id, data }: &Resource) {
-   let size = u32::try_from(data.len()).expect("a resource under 4 GiB");
-   let header = [
-      size,
-      32,
-      0xFFFF | u32::from(*kind) << 16,
-      0xFFFF | u32::from(*id) << 16,
-      0,
-      0x0409_0030,
-      0,
-      0,
-   ];
-   res.extend(header.iter().flat_map(|word| word.to_le_bytes()));
-   res.extend_from_slice(data);
-   pad(res);
-}
-
-fn utf16(text: &str) -> Vec<u8> {
-   text
-      .encode_utf16()
-      .chain([0])
-      .flat_map(u16::to_le_bytes)
-      .collect()
-}
-
-fn node(key: &str, value_len: usize, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
-   let value_len = u16::try_from(value_len).expect("a short value");
-   let mut out: Vec<u8> = [0, value_len, u16::from(text)]
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect();
-   out.extend(utf16(key));
-   pad(&mut out);
-   out.extend_from_slice(value);
-   for child in children {
-      pad(&mut out);
-      out.extend_from_slice(child);
+   pub const fn icon(mut self, ico: &'a [u8]) -> Self {
+      self.icon = Some(ico);
+      self
    }
-   let len = u16::try_from(out.len()).expect("a block under 64 KiB");
-   out[..2].copy_from_slice(&len.to_le_bytes());
-   out
+
+   pub fn embed(&self) {
+      for source in ["build.rs", "../loader/winres.rs"] {
+         println!("cargo:rerun-if-changed={source}");
+      }
+      if given("CARGO_CFG_TARGET_OS") != "windows" {
+         return;
+      }
+      let entries = self.entries(&given("CARGO_PKG_VERSION"));
+      let (name, bytes) = if given("CARGO_CFG_TARGET_ENV") == "msvc" {
+         ("resources.res", resource_script(&entries))
+      } else {
+         (
+            "resources.o",
+            object_file(&given("CARGO_CFG_TARGET_ARCH"), &entries),
+         )
+      };
+      let path = Path::new(&given("OUT_DIR")).join(name);
+      fs::write(&path, bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+      let target = if self.library { "cdylib" } else { "bins" };
+      println!("cargo:rustc-link-arg-{target}={}", path.display());
+   }
+
+   pub fn entries(&self, version: &str) -> Vec<Entry> {
+      let mut entries = self.icon.map(icon_entries).unwrap_or_default();
+      entries.push(Entry {
+         kind:  Kind::Version,
+         id:    1,
+         bytes: self.version(version),
+      });
+      if let Some(xml) = self.manifest {
+         entries.push(Entry {
+            kind:  Kind::Manifest,
+            id:    1,
+            bytes: xml.into(),
+         });
+      }
+      entries
+   }
+
+   fn version(&self, version: &str) -> Vec<u8> {
+      let mut numbers = version
+         .split('.')
+         .map(|part| part.parse::<u16>().unwrap_or(0));
+      let numbers: [u16; 4] = std::array::from_fn(|_| numbers.next().unwrap_or(0));
+      let dotted = numbers.map(|number| number.to_string()).join(".");
+      let [major, minor, patch, build] = numbers;
+
+      let mut fixed = Bytes::default();
+      fixed.long(0xFEEF_04BD).long(0x0001_0000);
+      for _ in ["file", "product"] {
+         fixed.word(minor).word(major).word(build).word(patch);
+      }
+      fixed.long(0x3F).long(0).long(0x0004_0004);
+      fixed
+         .long(if self.library { 2 } else { 1 })
+         .long(0)
+         .long(0)
+         .long(0);
+
+      let mut translation = Bytes::default();
+      translation.long(UNICODE << 16 | ENGLISH);
+
+      let mut out = Bytes::default();
+      out.block("VS_VERSION_INFO", Value::Binary(&fixed.0), |out| {
+         out.block("StringFileInfo", Value::Nothing, |out| {
+            out.block(
+               &format!("{ENGLISH:04X}{UNICODE:04X}"),
+               Value::Nothing,
+               |out| {
+                  for (key, text) in [
+                     ("CompanyName", COMPANY),
+                     ("FileDescription", self.description),
+                     ("FileVersion", &dotted),
+                     ("OriginalFilename", self.file),
+                     ("ProductName", COMPANY),
+                     ("ProductVersion", &dotted),
+                  ] {
+                     out.block(key, Value::Text(text), |_| {});
+                  }
+               },
+            );
+         });
+         out.block("VarFileInfo", Value::Nothing, |out| {
+            out.block("Translation", Value::Binary(&translation.0), |_| {});
+         });
+      });
+      out.0
+   }
 }
 
-fn version_info(kind: Kind, parts: [u16; 4], strings: &[(&str, &str)]) -> Vec<u8> {
-   let high = u32::from(parts[0]) << 16 | u32::from(parts[1]);
-   let low = u32::from(parts[2]) << 16 | u32::from(parts[3]);
-   let file_type = match kind {
-      Kind::App => 1,
-      Kind::Dll => 2,
-   };
-   let fixed: Vec<u8> = [
-      0xFEEF_04BD,
-      0x0001_0000,
-      high,
-      low,
-      high,
-      low,
-      0x3F,
-      0,
-      0x0004_0004,
-      file_type,
-      0,
-      0,
-      0,
-   ]
-   .iter()
-   .flat_map(|word: &u32| word.to_le_bytes())
-   .collect();
-   let strings: Vec<_> = strings
-      .iter()
-      .map(|(key, value)| {
-         let value = utf16(value);
-         node(key, value.len() / 2, true, &value, &[])
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+   Icon      = 3,
+   IconGroup = 14,
+   Version   = 16,
+   Manifest  = 24,
+}
+
+pub struct Entry {
+   kind:  Kind,
+   id:    u16,
+   bytes: Vec<u8>,
+}
+
+fn given(variable: &str) -> String {
+   env::var(variable).unwrap_or_else(|err| panic!("{variable}: {err}"))
+}
+
+fn long(count: usize) -> u32 {
+   u32::try_from(count).expect("resources stay under 4 GiB")
+}
+
+fn word(count: usize) -> u16 {
+   u16::try_from(count).expect("resource blocks stay under 64 KiB")
+}
+
+enum Value<'a> {
+   Nothing,
+   Text(&'a str),
+   Binary(&'a [u8]),
+}
+
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+   fn word(&mut self, value: u16) -> &mut Self {
+      self.raw(&value.to_le_bytes())
+   }
+
+   fn long(&mut self, value: u32) -> &mut Self {
+      self.raw(&value.to_le_bytes())
+   }
+
+   fn raw(&mut self, bytes: &[u8]) -> &mut Self {
+      self.0.extend_from_slice(bytes);
+      self
+   }
+
+   fn wide(&mut self, text: &str) -> &mut Self {
+      for unit in text.encode_utf16() {
+         self.word(unit);
+      }
+      self.word(0)
+   }
+
+   fn align(&mut self, to: usize) -> &mut Self {
+      self.0.resize(self.0.len().next_multiple_of(to), 0);
+      self
+   }
+
+   fn at(&self) -> usize {
+      self.0.len()
+   }
+
+   fn patch(&mut self, at: usize, bytes: &[u8]) {
+      self.0[at..at + bytes.len()].copy_from_slice(bytes);
+   }
+
+   fn block(&mut self, key: &str, value: Value<'_>, inside: impl FnOnce(&mut Self)) {
+      self.align(4);
+      let start = self.at();
+      let (units, text) = match value {
+         Value::Nothing => (0, true),
+         Value::Text(text) => (text.encode_utf16().count() + 1, true),
+         Value::Binary(bytes) => (bytes.len(), false),
+      };
+      self
+         .word(0)
+         .word(word(units))
+         .word(u16::from(text))
+         .wide(key)
+         .align(4);
+      match value {
+         Value::Nothing => {},
+         Value::Text(text) => {
+            self.wide(text);
+         },
+         Value::Binary(bytes) => {
+            self.raw(bytes);
+         },
+      }
+      inside(self);
+      let length = word(self.at() - start);
+      self.patch(start, &length.to_le_bytes());
+   }
+}
+
+fn icon_entries(ico: &[u8]) -> Vec<Entry> {
+   let (head, rest) = ico.split_at(6);
+   let count = u16::from_le_bytes([head[4], head[5]]);
+   let mut group = Bytes(head.to_vec());
+   let mut entries: Vec<Entry> = (1..=count)
+      .zip(rest.chunks_exact(16))
+      .map(|(id, listed)| {
+         let number = |at: usize| {
+            listed[at..at + 4]
+               .iter()
+               .rev()
+               .fold(0, |sum, byte| sum << 8 | usize::from(*byte))
+         };
+         let (size, offset) = (number(8), number(12));
+         group.raw(&listed[..12]).word(id);
+         Entry {
+            kind: Kind::Icon,
+            id,
+            bytes: ico[offset..offset + size].to_vec(),
+         }
       })
       .collect();
-   let table = node("040904B0", 0, true, &[], &strings);
-   let translation = node("Translation", 4, false, &[0x09, 0x04, 0xB0, 0x04], &[]);
-   node("VS_VERSION_INFO", fixed.len(), false, &fixed, &[
-      node("StringFileInfo", 0, true, &[], &[table]),
-      node("VarFileInfo", 0, true, &[], &[translation]),
-   ])
+   entries.push(Entry {
+      kind:  Kind::IconGroup,
+      id:    1,
+      bytes: group.0,
+   });
+   entries
+}
+
+pub fn resource_script(entries: &[Entry]) -> Vec<u8> {
+   const HEADER: u32 = 32;
+   const MOVEABLE_PURE: u32 = 0x30;
+   let numbered = |number: u16| u32::from(number) << 16 | 0xFFFF;
+   let mut out = Bytes::default();
+   out.long(0)
+      .long(HEADER)
+      .long(numbered(0))
+      .long(numbered(0))
+      .raw(&[0; 16]);
+   for entry in entries {
+      out.long(long(entry.bytes.len())).long(HEADER);
+      out.long(numbered(entry.kind as u16))
+         .long(numbered(entry.id));
+      out.long(0)
+         .long(ENGLISH << 16 | MOVEABLE_PURE)
+         .long(0)
+         .long(0);
+      out.raw(&entry.bytes).align(4);
+   }
+   out.0
+}
+
+enum Node<'a> {
+   Folder(Vec<(u32, Node<'a>)>),
+   File(&'a [u8]),
+}
+
+fn tree(entries: &[Entry]) -> Node<'_> {
+   Node::Folder(
+      entries
+         .chunk_by(|left, right| left.kind == right.kind)
+         .map(|same| {
+            let ids = same
+               .iter()
+               .map(|entry| {
+                  let language = Node::Folder(vec![(ENGLISH, Node::File(&entry.bytes))]);
+                  (u32::from(entry.id), language)
+               })
+               .collect();
+            (same[0].kind as u32, Node::Folder(ids))
+         })
+         .collect(),
+   )
+}
+
+fn section(root: Node<'_>) -> (Vec<u8>, Vec<usize>) {
+   const FOLDER: u32 = 1 << 31;
+   let mut out = Bytes::default();
+   let mut files = Vec::new();
+   let mut waiting = VecDeque::from([(None, root)]);
+   while let Some((link, node)) = waiting.pop_front() {
+      let here = long(out.at());
+      match node {
+         Node::Folder(children) => {
+            if let Some(link) = link {
+               out.patch(link, &(here | FOLDER).to_le_bytes());
+            }
+            out.raw(&[0; 14]).word(word(children.len()));
+            for (id, child) in children {
+               out.long(id);
+               waiting.push_back((Some(out.at()), child));
+               out.long(0);
+            }
+         },
+         Node::File(bytes) => {
+            if let Some(link) = link {
+               out.patch(link, &here.to_le_bytes());
+            }
+            files.push((out.at(), bytes));
+            out.long(0).long(long(bytes.len())).long(0).long(0);
+         },
+      }
+   }
+   for &(pointer, bytes) in &files {
+      let here = long(out.at());
+      out.patch(pointer, &here.to_le_bytes());
+      out.raw(bytes).align(8);
+   }
+   (
+      out.0,
+      files.into_iter().map(|(pointer, _)| pointer).collect(),
+   )
+}
+
+pub fn object_file(arch: &str, entries: &[Entry]) -> Vec<u8> {
+   const NAME: &[u8; 8] = b".rsrc\0\0\0";
+   const HEADERS: usize = 60;
+   const RELOCATION: usize = 10;
+   const READABLE_DATA: u32 = 0x4000_0040;
+   const STATIC_SYMBOL: u8 = 3;
+   let (machine, image_relative) = match arch {
+      "x86" => (0x014C, 7),
+      "x86_64" => (0x8664, 3),
+      "aarch64" => (0xAA64, 2),
+      other => panic!("resources for {other} are unknown"),
+   };
+   let (body, pointers) = section(tree(entries));
+   let relocations = HEADERS + body.len();
+   let symbols = relocations + pointers.len() * RELOCATION;
+
+   let mut out = Bytes::default();
+   out.word(machine).word(1).long(0);
+   out.long(long(symbols)).long(1).word(0).word(0);
+   out.raw(NAME).long(0).long(0).long(long(body.len()));
+   out.long(long(HEADERS)).long(long(relocations)).long(0);
+   out.word(word(pointers.len())).word(0).long(READABLE_DATA);
+   out.raw(&body);
+   for pointer in pointers {
+      out.long(long(pointer)).long(0).word(image_relative);
+   }
+   out.raw(NAME)
+      .long(0)
+      .word(1)
+      .word(0)
+      .raw(&[STATIC_SYMBOL, 0]);
+   out.long(4);
+   out.0
 }

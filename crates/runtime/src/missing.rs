@@ -21,7 +21,10 @@ pub fn offer() {
 
 fn ask() -> Result<(), String> {
    let state = crate::state().ok_or("Velacord has not started")?;
-   let loaded: BTreeSet<String> = crate::plugins().into_iter().map(|plugin| plugin.name).collect();
+   let loaded: BTreeSet<String> = crate::plugins()
+      .into_iter()
+      .map(|plugin| plugin.name)
+      .collect();
    let declined = names(&state.home.join(DECLINED), None);
    let candidates = names(&state.choices_path(), Some("enabled"));
    let missing = gone(&candidates, &loaded, &declined);
@@ -29,11 +32,17 @@ fn ask() -> Result<(), String> {
       return Ok(());
    }
    let site = crate::update::Site::fetch()?;
-   let missing: Vec<String> = missing.into_iter().filter(|name| site.lists(name)).collect();
+   let missing: Vec<String> = missing
+      .into_iter()
+      .filter(|name| site.lists(name))
+      .collect();
    if missing.is_empty() {
       return Ok(());
    }
-   log::info!("missing plugins: {} are on but not installed", missing.join(", "));
+   log::info!(
+      "missing plugins: {} are on but not installed",
+      missing.join(", ")
+   );
    let platform = crate::platform().ok_or("no platform")?;
    let shown = missing
       .iter()
@@ -80,12 +89,19 @@ fn install(missing: &[String]) -> Result<(), String> {
    if failed.is_empty() {
       crate::toast("Your plugins are back");
    } else {
-      crate::toast(&format!("Couldn't install {} again. Try it in the plugin catalog.", failed.join(", ")));
+      crate::toast(&format!(
+         "Couldn't install {} again. Try it in the plugin catalog.",
+         failed.join(", ")
+      ));
    }
    Ok(())
 }
 
-fn remember_declined(path: &Path, mut declined: Vec<String>, missing: &[String]) -> Result<(), String> {
+fn remember_declined(
+   path: &Path,
+   mut declined: Vec<String>,
+   missing: &[String],
+) -> Result<(), String> {
    for name in missing {
       if !declined.contains(name) {
          declined.push(name.clone());
@@ -106,8 +122,14 @@ fn names(path: &Path, key: Option<&str>) -> Vec<String> {
       Some(key) => value.get(key).cloned().unwrap_or_default(),
       None => value,
    };
-   list.as_array()
-      .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+   list
+      .as_array()
+      .map(|items| {
+         items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+      })
       .unwrap_or_default()
 }
 
@@ -131,7 +153,11 @@ mod tests {
       std::fs::write(&choices, r#"{"enabled":["a","b"],"disabled":["c"]}"#).unwrap();
       assert_eq!(names(&choices, Some("enabled")), ["a", "b"]);
       let declined = dir.join(DECLINED);
-      remember_declined(&declined, vec!["a".to_owned()], &["b".to_owned(), "a".to_owned()]).unwrap();
+      remember_declined(&declined, vec!["a".to_owned()], &[
+         "b".to_owned(),
+         "a".to_owned(),
+      ])
+      .unwrap();
       assert_eq!(names(&declined, None), ["a", "b"]);
       std::fs::remove_dir_all(dir).unwrap();
    }

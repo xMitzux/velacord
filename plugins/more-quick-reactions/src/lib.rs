@@ -9,34 +9,34 @@ use velacord::plugin::{
       Held,
       take,
    },
+   ui::UiError,
 };
+use velacord_sdk::quick_reactions;
+
+const FEWEST: u8 = 1;
+const MOST: u8 = 20;
 
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "count",
       title = "Quick reactions",
-      description = "How many of your most used emojis the message hover bar shows, from 1 to 20",
+      description = "How many emojis you can click right away when you point at a message, from 1 to 20",
       default = 5.0
    )]
    count: f64,
 }
 
 thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static ROW: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
-fn apply(count: f64) {
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_sign_loss,
-      reason = "clamped to 1..=20 first"
-   )]
-   let count = count.round().clamp(1.0, 20.0) as u8;
-   match take(&velacord_sdk::quick_reactions(count)) {
-      Ok(held) => HELD.set(Some(held)),
-      Err(err) => write(Level::Warn, &format!("quick reactions: {}", err.name())),
-   }
+fn apply(options: &Options) -> Result<(), UiError> {
+   let count = (options.count.round() as u8).clamp(FEWEST, MOST);
+   ROW.set(None);
+   let held = take(&quick_reactions(count))?;
+   ROW.set(Some(held));
+   Ok(())
 }
 
 struct MoreQuickReactions;
@@ -45,18 +45,20 @@ struct MoreQuickReactions;
    platform: "desktop",
    settings: Options,
    grants: [],
-   description: "Shows more quick reactions in the message hover bar",
-   version: "0.1.0",
+   description: "Puts up to 20 of your most used emojis into the bar that shows when you point at a message",
+   version: "0.1.1",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for MoreQuickReactions {
    async fn init() -> Result<(), String> {
-      apply(Options::load().count);
-      Ok(())
+      apply(&Options::load())
+         .map_err(|err| format!("The row of quick reactions can't be changed in this Discord: {}", err.name()))
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      apply(options.count);
+      if let Err(err) = apply(&options) {
+         write(Level::Warn, &format!("more-quick-reactions: the new number was not taken: {}", err.name()));
+      }
    }
 }

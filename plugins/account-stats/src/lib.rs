@@ -512,7 +512,7 @@ struct AccountStats;
    grants: [gateway],
    description: "Shows your account's age, servers, friends, requests and DMs, and how they changed over the last 7 and 30 days",
    warning: "Saves one snapshot of these numbers per day on this PC",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
 )]
 impl Plugin for AccountStats {

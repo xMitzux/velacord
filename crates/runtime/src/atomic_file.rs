@@ -1,57 +1,84 @@
 use std::{
    fs::{
       self,
-      OpenOptions,
+      File,
    },
    io::{
       self,
       ErrorKind,
       Write as _,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
+   process,
    sync::atomic::{
       AtomicU64,
       Ordering,
    },
 };
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
+fn draft_beside(path: &Path) -> io::Result<(PathBuf, File)> {
+   static DRAFTS: AtomicU64 = AtomicU64::new(0);
 
-pub fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
-   match fs::read(path) {
-      Ok(old) if old == bytes => return Ok(()),
-      Ok(_) => {},
-      Err(err) if err.kind() == ErrorKind::NotFound => {},
-      Err(err) => return Err(err),
+   let mut options = File::options();
+   options.write(true).create_new(true);
+   #[cfg(unix)]
+   std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+   loop {
+      let number = DRAFTS.fetch_add(1, Ordering::Relaxed);
+      let draft = path.with_file_name(format!(".velacord-{}-{number}.tmp", process::id()));
+      match options.open(&draft) {
+         Err(error) if error.kind() == ErrorKind::AlreadyExists => {},
+         opened => return opened.map(|file| (draft, file)),
+      }
    }
-   replace(path, bytes)
 }
 
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-   if let Some(parent) = path.parent() {
-      fs::create_dir_all(parent)?;
-   }
-   let (tmp, mut file) = loop {
-      let id = NEXT.fetch_add(1, Ordering::Relaxed);
-      let tmp = path.with_file_name(format!(".velacord-{}-{id}.tmp", std::process::id()));
-      let mut options = OpenOptions::new();
-      options.write(true).create_new(true);
-      #[cfg(unix)]
-      {
-         use std::os::unix::fs::OpenOptionsExt as _;
-         options.mode(0o600);
-      }
-      match options.open(&tmp) {
-         Ok(file) => break (tmp, file),
-         Err(err) if err.kind() == ErrorKind::AlreadyExists => {},
-         Err(err) => return Err(err),
-      }
-   };
-   let result = file.write_all(bytes).and_then(|()| file.sync_all());
+   path.parent().map_or(Ok(()), fs::create_dir_all)?;
+   let (draft, mut file) = draft_beside(path)?;
+   let written = file.write_all(bytes).and_then(|()| file.sync_all());
    drop(file);
-   let result = result.and_then(|()| fs::rename(&tmp, path));
-   if result.is_err() {
-      let _ = fs::remove_file(&tmp);
+   let replaced = written.and_then(|()| fs::rename(&draft, path));
+   if replaced.is_err()
+      && let Err(error) = fs::remove_file(&draft)
+   {
+      log::warn!("{}: {error}", draft.display());
    }
-   result
+   replaced
+}
+
+pub fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+   match fs::read(path) {
+      Ok(saved) if saved == bytes => Ok(()),
+      Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+      _ => replace(path, bytes),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_file_is_replaced_whole_and_leaves_nothing_behind() {
+      let folder = std::env::temp_dir().join(format!("velacord-replace-{}", process::id()));
+      let file = folder.join("deep").join("settings.json");
+      for bytes in [b"one".as_slice(), b"two", b"two", b""] {
+         write_if_changed(&file, bytes).unwrap();
+         assert_eq!(fs::read(&file).unwrap(), bytes);
+      }
+      let changed = fs::metadata(&file).unwrap().modified().unwrap();
+      write_if_changed(&file, b"").unwrap();
+      assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), changed);
+      fs::create_dir(folder.join("taken")).unwrap();
+      fs::write(folder.join("taken").join("x"), "x").unwrap();
+      assert!(replace(&folder.join("taken"), b"x").is_err());
+      assert!(write_if_changed(&folder.join("taken"), b"x").is_err());
+      assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+      assert_eq!(fs::read_dir(folder.join("deep")).unwrap().count(), 1);
+      fs::remove_dir_all(folder).unwrap();
+   }
 }

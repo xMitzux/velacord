@@ -1,256 +1,124 @@
-use std::{
-   collections::BTreeMap,
-   fmt,
-};
-
-use rquickjs::{
-   CatchResultExt,
-   Context,
-   Runtime,
-};
+use std::fmt;
 
 use crate::{
+   BadLink,
    Error,
-   fetch,
-   js::SourceError,
+   NotAPlugin,
+   PluginInfo,
+   is_wasm,
 };
 
-const ENTRY_STEMS: [&str; 4] = ["index", "main", "plugin", "bundle"];
-const BUILD_DIRS: [&str; 5] = ["src", "dist", "build", "lib", "out"];
+const COMMON_FILES: [&str; 4] = ["bundle", "index", "main", "plugin"];
+const COMMON_FOLDERS: [&str; 5] = ["build", "dist", "lib", "out", "src"];
+const RAW_GITHUB: &str = "raw.githubusercontent.com";
+
+fn is_one_of(name: &str, known: &[&str]) -> bool {
+   known.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+fn bad_link(url: &str, problem: BadLink) -> Error {
+   let url = url.to_owned();
+   Error::Link { url, problem }
+}
+
+fn unusable(url: &str) -> Error {
+   bad_link(url, BadLink::Unusable)
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Link {
-   File {
-      url:  String,
-      name: String,
-   },
-   Gist {
-      id:     String,
-      anchor: Option<String>,
-   },
+pub struct Link {
+   pub name: String,
+   pub url:  String,
 }
 
-fn bad_url(url: &str) -> Error {
-   Error::PluginUrl {
-      url: url.to_owned(),
-   }
-}
+pub fn parse(link: &str) -> Result<Link, Error> {
+   let address = link
+      .strip_prefix("https://")
+      .ok_or_else(|| unusable(link))?;
+   let address = address.split('#').next().unwrap_or(address);
+   let place = address.split('?').next().unwrap_or(address);
+   let mut steps = place.split('/');
+   let host = steps.next().unwrap_or_default().to_ascii_lowercase();
+   let steps = steps.filter(|step| !step.is_empty()).collect::<Vec<_>>();
 
-pub fn parse(input: &str) -> Result<Link, Error> {
-   let bad = || bad_url(input);
-   let rest = input.strip_prefix("https://").ok_or_else(bad)?;
-   let (rest, anchor) = match rest.split_once('#') {
-      Some((rest, anchor)) => (rest, Some(anchor)),
-      None => (rest, None),
-   };
-   let address = rest.split('?').next().unwrap_or_default();
-   let (host, path) = address.split_once('/').unwrap_or((address, ""));
-   let segments = path
-      .split('/')
-      .filter(|segment| !segment.is_empty())
-      .collect::<Vec<_>>();
-
-   match host.to_ascii_lowercase().as_str() {
-      "github.com" => {
-         let [owner, repo, kind, _reference, file @ ..] = segments.as_slice() else {
-            return Err(Error::PluginGitHubPage {
-               url: input.to_owned(),
-            });
-         };
-         if !matches!(*kind, "blob" | "raw") || file.is_empty() {
-            return Err(Error::PluginGitHubPage {
-               url: input.to_owned(),
-            });
-         }
-         Ok(Link::File {
-            url:  format!(
-               "https://raw.githubusercontent.com/{owner}/{repo}/{}",
-               segments[3..].join("/")
-            ),
-            name: name_of(input, file, Some(repo))?,
-         })
-      },
-      "raw.githubusercontent.com" => {
-         let start = match segments.as_slice() {
-            [_, _, "refs", "heads" | "tags", _, ..] => 5,
-            _ => 3,
-         };
-         let file = segments
-            .get(start..)
-            .filter(|file| !file.is_empty())
-            .ok_or_else(bad)?;
-         Ok(Link::File {
-            url:  format!("https://{rest}"),
-            name: name_of(input, file, segments.get(1).copied())?,
-         })
-      },
-      "gist.github.com" => {
-         let id = match segments.as_slice() {
-            [id] | [_, id, ..] => (*id).to_owned(),
-            [] => return Err(bad()),
-         };
-         Ok(Link::Gist {
-            id,
-            anchor: anchor.map(str::to_owned),
-         })
-      },
-      "gist.githubusercontent.com" => {
-         Ok(Link::File {
-            url:  format!("https://{rest}"),
-            name: name_of(input, &segments[segments.len().saturating_sub(1)..], None)?,
-         })
-      },
-      _ => {
-         Ok(Link::File {
-            url:  format!("https://{rest}"),
-            name: name_of(input, &segments, None)?,
-         })
-      },
-   }
-}
-
-pub fn name_of(url: &str, path: &[&str], repo: Option<&str>) -> Result<String, Error> {
-   let bad = || bad_url(url);
-   let (file, folders) = path.split_last().ok_or_else(bad)?;
-   let stem = match file.rsplit_once('.') {
-      None => *file,
-      Some((stem, extension))
-         if extension.eq_ignore_ascii_case("js") || extension.eq_ignore_ascii_case("wasm") =>
-      {
-         stem
-      },
-      Some((_, "ts" | "tsx" | "mts" | "cts")) => {
-         return Err(Error::PluginTypeScript {
-            name: (*file).to_owned(),
+   let (path, repo) = match (host.as_str(), &steps[..]) {
+      ("github.com", [owner, repo, "blob" | "raw", version, path @ ..]) if !path.is_empty() => {
+         let file = path.join("/");
+         return Ok(Link {
+            name: name_of(link, path, Some(repo))?,
+            url:  format!("https://{RAW_GITHUB}/{owner}/{repo}/{version}/{file}"),
          });
       },
-      Some(_) => return Err(bad()),
-   };
-   let entry = ENTRY_STEMS
-      .iter()
-      .any(|entry| stem.eq_ignore_ascii_case(entry));
-   let named = entry
-      .then(|| {
-         folders
-            .iter()
-            .rev()
-            .find(|folder| {
-               !BUILD_DIRS
-                  .iter()
-                  .any(|dir| folder.eq_ignore_ascii_case(dir))
-            })
-            .copied()
-            .or(repo)
-      })
-      .flatten()
-      .and_then(clean);
-   named.or_else(|| clean(stem)).ok_or_else(bad)
-}
-
-fn clean(name: &str) -> Option<String> {
-   let cleaned = name
-      .chars()
-      .map(|char| {
-         if char.is_ascii_alphanumeric() || char == '-' || char == '_' {
-            char
-         } else {
-            '-'
-         }
-      })
-      .collect::<String>();
-   let cleaned = cleaned.trim_matches('-');
-   (!cleaned.is_empty()).then(|| cleaned.to_owned())
-}
-
-#[derive(serde::Deserialize)]
-struct Gist {
-   files: BTreeMap<String, GistFile>,
-}
-
-#[derive(serde::Deserialize)]
-struct GistFile {
-   filename: String,
-   raw_url:  String,
-}
-
-pub fn gist(url: &str, id: &str, anchor: Option<&str>) -> Result<(String, String), Error> {
-   let body = fetch::get_with(&format!("https://api.github.com/gists/{id}"), vec![
-      (
-         "Accept".to_owned(),
-         "application/vnd.github+json".to_owned(),
-      ),
-      ("User-Agent".to_owned(), "velacord".to_owned()),
-   ])?;
-   let gist = serde_json::from_slice::<Gist>(&body).map_err(|_| bad_url(url))?;
-   let mut scripts = gist
-      .files
-      .into_values()
-      .filter(|file| file.filename.to_ascii_lowercase().ends_with(".js"))
-      .collect::<Vec<_>>();
-   let found = scripts.len();
-   let chosen = match anchor.and_then(|anchor| anchor.strip_prefix("file-")) {
-      Some(anchor) => {
-         scripts.into_iter().find(|file| {
-            clean(&file.filename).is_some_and(|name| name.eq_ignore_ascii_case(anchor))
-         })
+      ("github.com", _) => return Err(bad_link(link, BadLink::GitHubPage)),
+      (RAW_GITHUB, [_, repo, "refs", "heads" | "tags", _, path @ ..] | [_, repo, _, path @ ..]) => {
+         (path, Some(*repo))
       },
-      None if found == 1 => scripts.pop(),
-      None => None,
+      (_, steps) => (steps, None),
    };
-   let Some(chosen) = chosen else {
-      return Err(Error::PluginGist {
-         url: url.to_owned(),
-         found,
-      });
-   };
-   let name = name_of(url, &[chosen.filename.as_str()], None)?;
-   Ok((chosen.raw_url, name))
+   Ok(Link {
+      name: name_of(link, path, repo)?,
+      url:  format!("https://{address}"),
+   })
 }
 
-pub fn check(name: &str, source: &str) -> Result<(), Error> {
-   let head = source.trim_start_matches('\u{FEFF}').trim_start();
-   if head.starts_with('<') {
-      return Err(Error::PluginPage {
-         name: name.to_owned(),
-      });
+pub fn name_of(link: &str, path: &[&str], repo: Option<&str>) -> Result<String, Error> {
+   let (&file, folders) = path.split_last().ok_or_else(|| unusable(link))?;
+   let (stem, ending) = file.rsplit_once('.').ok_or_else(|| unusable(link))?;
+   if !ending.eq_ignore_ascii_case("wasm") {
+      return Err(unusable(link));
    }
-   if head.starts_with(['[', '{']) && serde_json::from_str::<serde::de::IgnoredAny>(head).is_ok() {
-      return Err(Error::PluginData {
-         name: name.to_owned(),
-      });
-   }
-   let Err(error) = parses(source) else {
+   let telling = || {
+      let mut nearest_first = folders.iter().rev().copied();
+      let folder = nearest_first.find(|folder| !is_one_of(folder, &COMMON_FOLDERS));
+      tidy(folder.or(repo)?)
+   };
+   let name = is_one_of(stem, &COMMON_FILES).then(telling).flatten();
+   name.or_else(|| tidy(stem)).ok_or_else(|| unusable(link))
+}
+
+fn tidy(name: &str) -> Option<String> {
+   let fits = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+   let name = name.replace(|ch| !fits(ch), "-");
+   let name = name.trim_matches('-');
+   (!name.is_empty()).then(|| name.to_owned())
+}
+
+pub fn check(name: &str, code: &[u8]) -> Result<(), Error> {
+   if is_wasm(code) {
       return Ok(());
-   };
-   if source.lines().map(str::trim_start).any(module_line) {
-      return Err(Error::PluginModule {
-         name: name.to_owned(),
-      });
    }
-   Err(Error::PluginSyntax {
-      name: name.to_owned(),
-      error,
-   })
+   let start = code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(code);
+   let problem = if start.trim_ascii_start().starts_with(b"<") {
+      NotAPlugin::WebPage
+   } else {
+      NotAPlugin::OtherFile
+   };
+   let name = name.to_owned();
+   Err(Error::NotAPlugin { name, problem })
 }
 
-fn parses(source: &str) -> Result<(), SourceError> {
-   let fail = |err: rquickjs::Error| SourceError::nowhere(err.to_string());
-   let runtime = Runtime::new().map_err(fail)?;
-   let context = Context::full(&runtime).map_err(fail)?;
-   context.with(|ctx| {
-      crate::js::compile(&ctx, source)
-         .map(drop)
-         .catch(&ctx)
-         .map_err(|err| SourceError::caught(&err, source))
-   })
+#[derive(Debug, PartialEq, Eq)]
+pub enum Replaced {
+   Bundled,
+   Installed {
+      from: Option<String>,
+      to:   Option<String>,
+   },
+   Nothing,
 }
 
-fn module_line(line: &str) -> bool {
-   ["import", "export"].iter().any(|keyword| {
-      line
-         .strip_prefix(keyword)
-         .is_some_and(|rest| rest.starts_with([' ', '{', '*', '"', '\'']))
-   })
+impl Replaced {
+   #[must_use]
+   pub fn of(before: Option<&PluginInfo>, to: Option<String>) -> Self {
+      let Some(before) = before else {
+         return Self::Nothing;
+      };
+      if !before.installed {
+         return Self::Bundled;
+      }
+      let from = before.header.version.clone();
+      Self::Installed { from, to }
+   }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,47 +127,18 @@ pub struct Installed {
    pub replaced: Replaced,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Replaced {
-   Nothing,
-   Bundled,
-   Installed {
-      from: Option<String>,
-      to:   Option<String>,
-   },
-}
-
-impl Replaced {
-   #[must_use]
-   pub fn of(previous: Option<&crate::PluginInfo>, to: Option<String>) -> Self {
-      match previous {
-         None => Self::Nothing,
-         Some(previous) if !previous.installed => Self::Bundled,
-         Some(previous) => {
-            Self::Installed {
-               from: previous.header.version.clone(),
-               to,
-            }
-         },
-      }
-   }
-}
-
 impl fmt::Display for Installed {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       let name = &self.name;
-      match &self.replaced {
-         Replaced::Nothing => write!(f, "Installed {name}"),
-         Replaced::Bundled => write!(f, "Installed {name} over the bundled one"),
-         Replaced::Installed {
-            from: Some(from),
-            to: Some(to),
-         } if from != to => write!(f, "Updated {name} {from} → {to}"),
-         Replaced::Installed {
-            from: Some(version),
-            to: Some(_),
-         } => write!(f, "Reinstalled {name} {version}"),
-         Replaced::Installed { .. } => write!(f, "Updated {name}"),
+      let versions = match &self.replaced {
+         Replaced::Nothing => return write!(f, "Installed {name}"),
+         Replaced::Bundled => return write!(f, "Installed {name} over the bundled one"),
+         Replaced::Installed { from, to } => from.as_ref().zip(to.as_ref()),
+      };
+      match versions {
+         Some((from, to)) if from == to => write!(f, "Reinstalled {name} {to}"),
+         Some((from, to)) => write!(f, "Updated {name} {from} → {to}"),
+         None => write!(f, "Updated {name}"),
       }
    }
 }
@@ -308,143 +147,95 @@ impl fmt::Display for Installed {
 mod tests {
    use super::*;
 
-   fn file(input: &str) -> (String, String) {
-      match parse(input) {
-         Ok(Link::File { url, name }) => (url, name),
-         other => panic!("{input}: {other:?}"),
+   fn told(link: &str) -> String {
+      match parse(link) {
+         Ok(Link { name, url }) => format!("{name} {url}"),
+         Err(error) => error.to_string(),
       }
    }
 
    #[test]
-   fn turns_github_pages_into_raw_files() {
-      assert_eq!(
-         file("https://github.com/someone/plugins/blob/main/dist/pin-dms.js?plain=1"),
+   fn links_lead_to_files() {
+      let raw = "https://raw.githubusercontent.com";
+      for (link, expected) in [
          (
-            "https://raw.githubusercontent.com/someone/plugins/main/dist/pin-dms.js".to_owned(),
-            "pin-dms".to_owned()
-         )
-      );
-      assert_eq!(
-         file("https://github.com/someone/plugins/raw/v1/foo.js").0,
-         "https://raw.githubusercontent.com/someone/plugins/v1/foo.js"
-      );
-      assert!(matches!(
-         parse("https://github.com/someone/plugins/tree/main/plugins/foo"),
-         Err(Error::PluginGitHubPage { .. })
-      ));
-      assert!(matches!(
-         parse("https://github.com/someone/plugins"),
-         Err(Error::PluginGitHubPage { .. })
-      ));
-   }
-
-   #[test]
-   fn names_build_entries_by_their_folder() {
-      assert_eq!(
-         file("https://raw.githubusercontent.com/o/r/main/plugins/fix-embeds/dist/index.js").1,
-         "fix-embeds"
-      );
-      assert_eq!(
-         file("https://raw.githubusercontent.com/o/cool-plugin/refs/heads/main/index.js"),
+            "https://GitHub.com/o/plugins/blob/main/dist/pin-dms.wasm?plain=1#L3",
+            format!("pin-dms {raw}/o/plugins/main/dist/pin-dms.wasm"),
+         ),
          (
-            "https://raw.githubusercontent.com/o/cool-plugin/refs/heads/main/index.js".to_owned(),
-            "cool-plugin".to_owned()
-         )
-      );
-      assert_eq!(file("https://example.com/index.js").1, "index");
-      assert_eq!(
-         file("https://example.com/p/My Plugin.min.js").1,
-         "My-Plugin-min"
-      );
-      assert_eq!(file("https://example.com/plugins/translate").1, "translate");
-   }
-
-   #[test]
-   fn keeps_other_links_as_they_are() {
-      assert_eq!(
-         file("https://assets.velacord.dev/plugins/translate.js?v=2#top"),
+            "https://github.com/o/r/raw/v1//foo.WASM",
+            format!("foo {raw}/o/r/v1/foo.WASM"),
+         ),
          (
-            "https://assets.velacord.dev/plugins/translate.js?v=2".to_owned(),
-            "translate".to_owned()
-         )
-      );
-      assert_eq!(
-         file("https://gist.githubusercontent.com/u/abc/raw/def/view-raw.js").1,
-         "view-raw"
-      );
-      assert!(matches!(
-         parse("http://example.com/a.js"),
-         Err(Error::PluginUrl { .. })
-      ));
-      assert!(matches!(
-         parse("https://example.com/a.json"),
-         Err(Error::PluginUrl { .. })
-      ));
+            &format!("{raw}/o/r/main/plugins/fix-embeds/dist/index.wasm"),
+            format!("fix-embeds {raw}/o/r/main/plugins/fix-embeds/dist/index.wasm"),
+         ),
+         (
+            &format!("{raw}/o/cool-plugin/refs/heads/main/index.wasm"),
+            format!("cool-plugin {raw}/o/cool-plugin/refs/heads/main/index.wasm"),
+         ),
+         (
+            "https://a.b/index.wasm",
+            "index https://a.b/index.wasm".to_owned(),
+         ),
+         (
+            "https://a.b/p/My Plugin.min.wasm?v=2#top",
+            "My-Plugin-min https://a.b/p/My Plugin.min.wasm?v=2".to_owned(),
+         ),
+      ] {
+         assert_eq!(told(link), expected);
+      }
    }
 
    #[test]
-   fn reads_gists_and_their_anchors() {
-      assert_eq!(
-         parse("https://gist.github.com/someone/0123abcd#file-my_plugin-js").ok(),
-         Some(Link::Gist {
-            id:     "0123abcd".to_owned(),
-            anchor: Some("file-my_plugin-js".to_owned()),
-         })
-      );
+   fn other_links_are_refused() {
+      for link in [
+         "http://a.b/a.wasm",
+         "https://a.b",
+         "https://a.b/a",
+         "https://a.b/a.js",
+         "https://a.b/---.wasm",
+         "https://raw.githubusercontent.com/o/r/main",
+         "https://raw.githubusercontent.com/o/r/refs/heads/main",
+      ] {
+         assert_eq!(told(link), format!("{link}: {}", BadLink::Unusable));
+      }
+      for page in [
+         "https://github.com/o/r",
+         "https://github.com/o/r/tree/main/plugins/foo",
+      ] {
+         assert_eq!(told(page), format!("{page}: {}", BadLink::GitHubPage));
+      }
    }
 
    #[test]
-   fn refuses_typescript_links_before_downloading() {
-      assert!(matches!(
-         parse("https://github.com/o/r/blob/main/plugins/foo/src/index.ts"),
-         Err(Error::PluginTypeScript { .. })
-      ));
+   fn only_components_are_plugins() {
+      assert!(check("p", b"\0asm\x0d\0\x01\0").is_ok());
+      for (code, expected) in [
+         (&b"\xEF\xBB\xBF <!DOCTYPE html>"[..], NotAPlugin::WebPage),
+         (b"phoenix.log('hi');", NotAPlugin::OtherFile),
+         (b"", NotAPlugin::OtherFile),
+      ] {
+         let Err(Error::NotAPlugin { name, problem }) = check("p", code) else {
+            panic!("{code:?} was taken");
+         };
+         assert_eq!((&*name, problem), ("p", expected));
+      }
    }
 
    #[test]
-   fn accepts_plain_scripts_with_or_without_a_wrapper() {
-      assert!(check("a", "const { gateway } = phoenix;\nphoenix.log('hi');").is_ok());
-      assert!(
-         check(
-            "b",
-            "// @version 1\n\"use strict\";\n(() => { var x = 1; })();"
-         )
-         .is_ok()
-      );
-   }
-
-   #[test]
-   fn says_why_a_source_cannot_run() {
-      let refused = |source| check("p", source).unwrap_err();
-      assert!(matches!(
-         refused("<!DOCTYPE html><html></html>"),
-         Error::PluginPage { .. }
-      ));
-      assert!(matches!(
-         refused("[\n  { \"name\": \"clear-urls\" }\n]"),
-         Error::PluginData { .. }
-      ));
-      assert!(check("c", "{ phoenix.log('a block'); }").is_ok());
-      assert!(matches!(
-         refused("import { x } from \"./x\";\nx();"),
-         Error::PluginModule { .. }
-      ));
-      assert!(matches!(
-         refused("phoenix.log(("),
-         Error::PluginSyntax { .. }
-      ));
-   }
-
-   #[test]
-   fn a_syntax_error_says_where_it_is() {
-      let Err(Error::PluginSyntax { error, .. }) = check("p", "\"use strict\";\nif (true {\n}")
-      else {
-         panic!("the source parsed");
-      };
-      assert_eq!(error.at, crate::js::At::Line {
-         line:   2,
-         column: 10,
-      });
-      assert!(error.message.starts_with("SyntaxError: "), "{error}");
+   fn an_installation_says_what_it_did() {
+      let version = |version: &str| Some(version.to_owned());
+      let updated = |from, to| Replaced::Installed { from, to };
+      for (replaced, expected) in [
+         (Replaced::Nothing, "Installed p"),
+         (Replaced::Bundled, "Installed p over the bundled one"),
+         (updated(version("1"), version("2")), "Updated p 1 → 2"),
+         (updated(version("2"), version("2")), "Reinstalled p 2"),
+         (updated(None, version("2")), "Updated p"),
+      ] {
+         let name = "p".to_owned();
+         assert_eq!(Installed { name, replaced }.to_string(), expected);
+      }
    }
 }

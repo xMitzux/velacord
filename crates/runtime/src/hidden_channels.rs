@@ -46,7 +46,11 @@ fn run() {
       };
       let mut open = 0;
       for (&user, originals) in originals.iter() {
-         let database = state.files_dir().join("store").join(user.to_string()).join("cache.sqlite");
+         let database = state
+            .files_dir()
+            .join("store")
+            .join(user.to_string())
+            .join("cache.sqlite");
          if !database.is_file() {
             continue;
          }
@@ -61,7 +65,10 @@ fn run() {
             open += left.len();
          }
          if !left.is_empty() {
-            log::info!("hidden channels: hiding {} channels the plugin left open", left.len());
+            log::info!(
+               "hidden channels: hiding {} channels the plugin left open",
+               left.len()
+            );
          }
          for original in left {
             crate::gateway::enqueue_for(event, original.to_string(), Some(user));
@@ -124,7 +131,12 @@ fn number(value: Option<&Value>) -> Option<u64> {
 }
 
 fn is_open(channel: &Value, user: u64) -> bool {
-   let text = |field: &str| channel.get(field).and_then(Value::as_str).unwrap_or_default();
+   let text = |field: &str| {
+      channel
+         .get(field)
+         .and_then(Value::as_str)
+         .unwrap_or_default()
+   };
    let opened = |overwrite: &Value| {
       number(overwrite.get("id")) == Some(user)
          && number(overwrite.get("type")) == Some(MEMBER)
@@ -151,8 +163,14 @@ mod tests {
       });
       assert!(is_open(&open, 7));
       assert!(!is_open(&open, 8));
-      assert!(is_open(&serde_json::json!({"id": 5, "name": "🔒 staff"}), 8));
-      assert!(!is_open(&serde_json::json!({"id": 5, "name": "staff", "topic": null}), 7));
+      assert!(is_open(
+         &serde_json::json!({"id": 5, "name": "🔒 staff"}),
+         8
+      ));
+      assert!(!is_open(
+         &serde_json::json!({"id": 5, "name": "staff", "topic": null}),
+         7
+      ));
    }
 
    #[test]

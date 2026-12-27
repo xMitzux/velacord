@@ -1,0 +1,200 @@
+use wasmparser::{
+   BinaryReaderError,
+   ComponentTypeRef,
+   Parser,
+   Payload,
+};
+
+use super::WasmError;
+use crate::{
+   Header,
+   PluginPlatform,
+   permissions::{
+      Permission,
+      Permissions,
+   },
+};
+
+const SECTION: &str = "velacord:manifest";
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(super) struct Manifest {
+   pub(super) platform: PluginPlatform,
+   description:         Option<String>,
+   version:             Option<String>,
+   author:              Option<String>,
+   enabled:             Option<bool>,
+   min_velacord:        Option<String>,
+   restart:             bool,
+}
+
+impl Manifest {
+   fn read(bytes: &[u8]) -> Option<Self> {
+      for part in Parser::new(0).parse_all(bytes) {
+         if let Payload::CustomSection(section) = part.ok()?
+            && section.name() == SECTION
+         {
+            return serde_json::from_slice(section.data()).ok();
+         }
+      }
+      None
+   }
+
+   pub(super) fn checked(name: &str, bytes: &[u8]) -> Result<Self, WasmError> {
+      let manifest = Self::read(bytes).ok_or_else(|| {
+         WasmError::Manifest {
+            name: name.to_owned(),
+         }
+      })?;
+      let min = manifest
+         .min_velacord
+         .as_deref()
+         .filter(|_| manifest.platform.supported());
+      match min {
+         Some(min) if crate::update::outdated(min) => {
+            Err(WasmError::TooOld {
+               name: name.to_owned(),
+               min:  min.to_owned(),
+            })
+         },
+         _ => Ok(manifest),
+      }
+   }
+
+   const fn off_by_default(&self) -> bool {
+      matches!(self.enabled, Some(false))
+   }
+
+   pub(super) fn wanted(&self, chosen: Option<bool>) -> bool {
+      chosen.unwrap_or(!self.off_by_default())
+   }
+
+   pub(super) fn header(self) -> Header {
+      Header {
+         default_off:  self.off_by_default(),
+         platform:     self.platform,
+         description:  self.description,
+         version:      self.version,
+         author:       self.author,
+         min_velacord: self.min_velacord,
+         restart:      self.restart,
+      }
+   }
+}
+
+#[must_use]
+pub fn version_of(bytes: &[u8]) -> Option<String> {
+   Manifest::read(bytes)?.version
+}
+
+pub(crate) fn min_velacord(bytes: &[u8]) -> Option<String> {
+   Manifest::read(bytes)?.min_velacord
+}
+
+pub(super) fn needs(import: &str) -> Option<Option<Permission>> {
+   let interface = import.strip_prefix("velacord:plugin/")?;
+   let (interface, _) = interface.split_once('@').unwrap_or((interface, ""));
+   let permission = match interface {
+      "gateway" | "stores" => Permission::Gateway,
+      "gateway-send" => Permission::GatewaySend,
+      "rewrite" => Permission::Rewrite,
+      "discord" => Permission::DiscordRead,
+      "discord-write" => Permission::DiscordWrite,
+      "messages" | "composer" => Permission::Messages,
+      "http" => Permission::Http,
+      "native" => Permission::Native,
+      "audio" => Permission::Audio,
+      "navigation" => Permission::Navigation,
+      "presence" => Permission::Presence,
+      "voice" => Permission::Voice,
+      "recording" => Permission::Recording,
+      "sharing" => Permission::Sharing,
+      "appearance" | "commands" | "entities" | "host" | "json" | "lifecycle" | "lists" | "log"
+      | "regex" | "settings" | "settings-handler" | "storage" | "system" | "tweaks" | "types"
+      | "ui" => return Some(None),
+      _ => return None,
+   };
+   Some(Some(permission))
+}
+
+pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
+   let imports = own_imports(bytes).map_err(|err| {
+      WasmError::Compile {
+         name:    name.to_owned(),
+         message: err.to_string(),
+      }
+   })?;
+   let needed = imports.into_iter().filter_map(needs).flatten();
+   Ok(Permissions(needed.collect()))
+}
+
+fn own_imports(bytes: &[u8]) -> Result<Vec<&str>, BinaryReaderError> {
+   let mut inside = 0_usize;
+   let mut names = Vec::new();
+   for part in Parser::new(0).parse_all(bytes) {
+      match part? {
+         Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => inside += 1,
+         Payload::End(_) => inside = inside.saturating_sub(1),
+         Payload::ComponentImportSection(imports) if inside == 0 => {
+            for import in imports {
+               let import = import?;
+               if let ComponentTypeRef::Instance(_) = import.ty {
+                  names.push(import.name.name);
+               }
+            }
+         },
+         _ => {},
+      }
+   }
+   Ok(names)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+   use super::*;
+
+   pub(in super::super) fn plugin_with(manifest: &str) -> Vec<u8> {
+      let mut section = vec![u8::try_from(SECTION.len()).unwrap()];
+      section.extend_from_slice(SECTION.as_bytes());
+      section.extend_from_slice(manifest.as_bytes());
+      let mut bytes = b"\0asm\x0d\0\x01\0\0".to_vec();
+      bytes.push(u8::try_from(section.len()).expect("one byte is enough for a test"));
+      bytes.append(&mut section);
+      bytes
+   }
+
+   #[test]
+   fn a_manifest_says_whether_it_starts_by_itself() {
+      let read = |text: &str| Manifest::read(&plugin_with(text)).unwrap();
+      assert!(read("{}").wanted(None));
+      assert!(!read(r#"{"enabled":false}"#).wanted(None));
+      assert!(read(r#"{"enabled":false}"#).wanted(Some(true)));
+      assert!(!read(r#"{"enabled":true}"#).wanted(Some(false)));
+      let header = read(r#"{"version":"1.2.0","restart":true,"enabled":false}"#).header();
+      assert_eq!(header.version.as_deref(), Some("1.2.0"));
+      assert!(header.restart && header.default_off);
+   }
+
+   #[test]
+   fn only_a_readable_manifest_counts() {
+      assert!(Manifest::read(&plugin_with("not json")).is_none());
+      assert!(Manifest::read(b"no wasm at all").is_none());
+      let old = Manifest::checked("a", &plugin_with(r#"{"min-velacord":"9999.1.1"}"#));
+      assert!(matches!(old, Err(WasmError::TooOld { min, .. }) if min == "9999.1.1"));
+      let foreign = plugin_with(r#"{"min-velacord":"9999.1.1","platform":"toaster"}"#);
+      assert!(Manifest::checked("a", &foreign).is_ok());
+   }
+
+   #[test]
+   fn interfaces_need_their_permission_whatever_their_version() {
+      assert_eq!(
+         needs("velacord:plugin/http@0.3.0"),
+         Some(Some(Permission::Http))
+      );
+      assert_eq!(needs("velacord:plugin/http"), Some(Some(Permission::Http)));
+      assert_eq!(needs("velacord:plugin/ui@0.3.0"), Some(None));
+      assert_eq!(needs("velacord:plugin/kitchen@0.3.0"), None);
+      assert_eq!(needs("wasi:http/types@0.2.0"), None);
+   }
+}

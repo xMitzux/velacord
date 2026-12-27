@@ -1,23 +1,14 @@
-pub mod aliases;
 pub mod color;
-pub mod css;
+mod css;
+mod files;
 pub mod import;
-pub mod manifest;
-pub mod mobile;
+mod palette;
 pub mod params;
 pub mod spec;
-pub mod store;
+mod store;
+mod variables;
 
-pub use color::{
-   Color,
-   Hsla,
-   parse_css_color,
-};
-pub use css::{
-   ThemeMeta,
-   ThemeMode,
-};
-pub use manifest::ThemeManifest;
+pub use color::Color;
 pub use params::{
    Param,
    ParamKind,
@@ -25,6 +16,8 @@ pub use params::{
 };
 pub use spec::{
    ResolvedPalette,
+   ThemeMeta,
+   ThemeMode,
    ThemeSpec,
 };
 pub use store::{

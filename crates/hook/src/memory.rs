@@ -1,0 +1,101 @@
+use std::{
+   sync::{
+      Mutex,
+      PoisonError,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
+   },
+};
+
+use crate::{
+   Error,
+   image::Image,
+   process,
+};
+
+const WORD: usize = size_of::<usize>();
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
+   let page = process::page_size();
+   let mut pages: Vec<usize> = writes.iter().map(|(slot, _)| slot - slot % page).collect();
+   pages.sort_unstable();
+   pages.dedup();
+   let mut before = Vec::with_capacity(writes.len());
+
+   let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+   let open = process::Writable::open(&pages, page)?;
+   before.extend(writes.iter().map(|&(slot, value)| {
+      let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
+      slot.swap(value, Ordering::AcqRel)
+   }));
+   drop(open);
+   Ok(before)
+}
+
+impl Image<'static> {
+   pub unsafe fn swap_words(&self, writes: &[(usize, usize)]) -> Result<Vec<usize>, Error> {
+      unsafe { swap_words(writes) }
+   }
+
+   pub unsafe fn write_code(&self, addr: usize, code: &[u8]) -> Result<(), Error> {
+      let end = addr + code.len();
+      let first = addr - addr % WORD;
+      let mut around = Vec::with_capacity(code.len() + 2 * WORD);
+      for word in (first..end).step_by(WORD) {
+         around.extend_from_slice(self.read(word, WORD).ok_or(Error::Unmapped { addr: word })?);
+      }
+      around[addr - first..end - first].copy_from_slice(code);
+
+      let words = around.as_chunks::<WORD>().0.iter().map(|word| usize::from_le_bytes(*word));
+      let writes: Vec<(usize, usize)> = (first..end).step_by(WORD).zip(words).collect();
+      unsafe { self.swap_words(&writes) }?;
+      process::code_changed(addr, code.len());
+      Ok(())
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn read_only_words_are_swapped_and_stay_read_only() {
+      static WORDS: [usize; 1024] = [7; 1024];
+      let slots = [3, 900].map(|at| (&raw const WORDS[at]).addr());
+      let read = || slots.map(|slot| unsafe { (slot as *const usize).read_volatile() });
+      assert_eq!(read(), [7, 7]);
+      assert_eq!(unsafe { swap_words(&[(slots[0], 1), (slots[1], 2)]) }.unwrap(), [7, 7]);
+      assert_eq!(read(), [1, 2]);
+      assert_eq!(unsafe { swap_words(&[(slots[1], 7), (slots[0], 7)]) }.unwrap(), [2, 1]);
+      assert_eq!(read(), [7, 7]);
+      assert_eq!(unsafe { swap_words(&[]) }.unwrap(), []);
+      assert!(unsafe { swap_words(&[(0x10, 1)]) }.is_err(), "nothing is mapped there");
+   }
+
+   #[test]
+   fn new_code_runs_at_once() {
+      #[inline(never)]
+      extern "C" fn answer() -> u32 {
+         std::hint::black_box(1)
+      }
+      let call = std::hint::black_box(answer as extern "C" fn() -> u32);
+      let at = call as usize;
+      let images = unsafe { Image::loaded() };
+      let image = images.iter().find(|image| image.is_code(at)).unwrap();
+      let two: &[u8] = if cfg!(target_arch = "aarch64") {
+         &[0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]
+      } else {
+         &[0xB8, 2, 0, 0, 0, 0xC3]
+      };
+      assert_eq!(call(), 1);
+      let before = image.read(at, two.len()).unwrap().to_vec();
+      unsafe { image.write_code(at, two) }.unwrap();
+      assert_eq!(call(), 2);
+      unsafe { image.write_code(at, &before) }.unwrap();
+      assert_eq!(call(), 1);
+   }
+}

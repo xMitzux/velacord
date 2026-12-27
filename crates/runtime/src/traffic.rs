@@ -1,82 +1,54 @@
 use std::{
    collections::VecDeque,
-   sync::{
-      Mutex,
-      MutexGuard,
-      PoisonError,
-      atomic::{
-         AtomicU64,
-         Ordering,
-      },
-   },
-   time::{
-      Duration,
-      SystemTime,
-      UNIX_EPOCH,
-   },
+   ops::Not,
+   sync::Mutex,
+   time::Duration,
 };
 
 use serde::Serialize;
 
-use crate::remote::{
-   self,
-   Reply,
+use crate::{
+   remote::{
+      self,
+      Reply,
+   },
+   shared::{
+      held,
+      millis,
+      unix_time,
+   },
 };
 
-const MAX_ENTRIES: usize = 256;
-const MAX_BODY: usize = 128 << 10;
-const MAX_TOTAL: usize = 4 << 20;
+const MOST_EXCHANGES: usize = 256;
+const MOST_OF_A_BODY: usize = 128 << 10;
+const MOST_TOGETHER: usize = 4 << 20;
 
-static LOG: Mutex<VecDeque<Exchange>> = Mutex::new(VecDeque::new());
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const SECRET_HEADERS: [&str; 4] = [
+   "authorization",
+   "proxy-authorization",
+   "cookie",
+   "set-cookie",
+];
+const SECRET_PATHS: [&str; 2] = ["/auth/", "/oauth2/"];
+const SECRET_KEYS: [&str; 2] = ["\"token\"", "\"password\""];
+const HIDDEN: &str = "[redacted]";
 
-#[derive(Serialize)]
-struct Exchange {
-   id:               u64,
-   method:           String,
-   path:             String,
-   time:             u64,
-   request:          Body,
-   request_headers:  Vec<Header>,
-   response:         Option<Answer>,
-   response_headers: Option<Vec<Header>>,
-   #[serde(skip_serializing_if = "std::ops::Not::not")]
-   plugin:           bool,
+type Headers = Vec<(String, String)>;
+
+fn shown(headers: &[(String, String)]) -> Headers {
+   let mut shown = headers.to_vec();
+   for (name, value) in &mut shown {
+      if SECRET_HEADERS
+         .iter()
+         .any(|secret| name.eq_ignore_ascii_case(secret))
+      {
+         HIDDEN.clone_into(value);
+      }
+   }
+   shown
 }
 
-const CREDENTIALS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
-const MASKED: &str = "[redacted]";
-
-#[derive(Serialize)]
-struct Header(String, String);
-
-fn headers(pairs: &[(String, String)]) -> Vec<Header> {
-   pairs
-      .iter()
-      .map(|(name, value)| {
-         let credential = CREDENTIALS
-            .iter()
-            .any(|masked| name.eq_ignore_ascii_case(masked));
-         Header(
-            name.clone(),
-            if credential {
-               MASKED.to_owned()
-            } else {
-               value.clone()
-            },
-         )
-      })
-      .collect()
-}
-
-#[derive(Serialize)]
-struct Answer {
-   status: i32,
-   ms:     u64,
-   body:   Body,
-}
-
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Body {
    size:      usize,
    text:      Option<String>,
@@ -84,250 +56,273 @@ struct Body {
 }
 
 impl Body {
-   fn of(path: &str, bytes: &[u8]) -> Self {
-      let kept = &bytes[..bytes.len().min(MAX_BODY)];
-      let text = String::from_utf8_lossy(kept).into_owned();
+   fn new(path: &str, bytes: &[u8]) -> Self {
+      let start = &bytes[..bytes.len().min(MOST_OF_A_BODY)];
+      let text = String::from_utf8_lossy(start);
+      let secret = SECRET_PATHS.iter().any(|secret| path.starts_with(secret))
+         || SECRET_KEYS.iter().any(|key| text.contains(key));
       Self {
          size:      bytes.len(),
-         text:      (!secret(path, &text)).then_some(text),
-         truncated: kept.len() < bytes.len(),
+         text:      secret.not().then(|| text.into_owned()),
+         truncated: start.len() < bytes.len(),
       }
    }
-}
 
-fn secret(path: &str, text: &str) -> bool {
-   path.starts_with("/auth/")
-      || path.starts_with("/oauth2/")
-      || ["\"token\"", "\"password\""]
-         .iter()
-         .any(|key| text.contains(key))
+   fn kept(&self) -> usize {
+      self.text.as_deref().map_or(0, str::len)
+   }
 }
 
 #[derive(Serialize)]
-struct Summary<'a> {
+struct Answer {
+   body:   Body,
+   ms:     u64,
+   status: i32,
+}
+
+#[derive(Serialize)]
+struct Exchange {
+   id:               u64,
+   method:           String,
+   path:             String,
+   #[serde(skip_serializing_if = "<&bool>::not")]
+   plugin:           bool,
+   time:             u64,
+   request:          Body,
+   request_headers:  Headers,
+   response:         Option<Answer>,
+   response_headers: Option<Headers>,
+}
+
+#[derive(Serialize)]
+struct Overview<'a> {
    id:     u64,
    method: &'a str,
    path:   &'a str,
+   #[serde(skip_serializing_if = "<&bool>::not")]
+   plugin: bool,
    time:   u64,
-   status: Option<i32>,
    ms:     Option<u64>,
    size:   Option<usize>,
-   #[serde(skip_serializing_if = "std::ops::Not::not")]
-   plugin: bool,
-}
-
-fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
-   LOG.lock().unwrap_or_else(PoisonError::into_inner)
+   status: Option<i32>,
 }
 
 impl Exchange {
-   fn held(&self) -> usize {
-      let answer = self.response.as_ref().map(|answer| &answer.body);
-      [Some(&self.request), answer]
-         .into_iter()
-         .flatten()
-         .filter_map(|body| body.text.as_ref())
-         .map(String::len)
-         .sum()
+   fn overview(&self) -> Overview<'_> {
+      let answer = self.response.as_ref();
+      Overview {
+         id:     self.id,
+         method: &self.method,
+         path:   &self.path,
+         plugin: self.plugin,
+         time:   self.time,
+         ms:     answer.map(|answer| answer.ms),
+         size:   answer.map(|answer| answer.body.size),
+         status: answer.map(|answer| answer.status),
+      }
+   }
+
+   fn kept(&self) -> usize {
+      let answer = self.response.as_ref();
+      self.request.kept() + answer.map_or(0, |answer| answer.body.kept())
    }
 }
 
-fn trim(log: &mut VecDeque<Exchange>) {
-   let mut total = log.iter().map(Exchange::held).sum::<usize>();
-   while total > MAX_TOTAL && log.len() > 1 {
-      if let Some(oldest) = log.pop_front() {
-         total -= oldest.held();
+#[derive(Default)]
+struct Log {
+   exchanges: VecDeque<Exchange>,
+   last:      u64,
+}
+
+static LOG: Mutex<Log> = Mutex::new(Log {
+   exchanges: VecDeque::new(),
+   last:      0,
+});
+
+impl Log {
+   fn add(
+      &mut self,
+      time: u64,
+      method: &str,
+      path: &str,
+      headers: &[(String, String)],
+      body: &[u8],
+   ) -> u64 {
+      self.last += 1;
+      self.exchanges.push_back(Exchange {
+         id: self.last,
+         method: method.to_owned(),
+         path: path.to_owned(),
+         plugin: false,
+         time,
+         request: Body::new(path, body),
+         request_headers: shown(headers),
+         response: None,
+         response_headers: None,
+      });
+      self.forget_old();
+      self.last
+   }
+
+   fn change(&mut self, id: u64, change: impl FnOnce(&mut Exchange)) {
+      let mut latest_first = self.exchanges.iter_mut().rev();
+      if let Some(exchange) = latest_first.find(|exchange| exchange.id == id) {
+         change(exchange);
+      }
+   }
+
+   fn forget_old(&mut self) {
+      let (mut count, mut bytes) = (0, 0);
+      let mut latest_first = self.exchanges.iter().rev();
+      let too_old = latest_first.position(|exchange| {
+         count += 1;
+         bytes += exchange.kept();
+         count > MOST_EXCHANGES || (bytes > MOST_TOGETHER && count > 1)
+      });
+      if let Some(kept) = too_old {
+         self.exchanges.drain(..self.exchanges.len() - kept);
       }
    }
 }
 
-pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
-   if !remote::enabled() {
-      return None;
-   }
-   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-   let time = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0, |since| {
-         u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-      });
-   let entry = Exchange {
-      id,
-      method: method.to_owned(),
-      path: path.to_owned(),
-      time,
-      request: Body::of(path, body),
-      request_headers: headers(sent),
-      response: None,
-      response_headers: None,
-      plugin: false,
-   };
-   let mut log = log();
-   if log.len() == MAX_ENTRIES {
-      log.pop_front();
-   }
-   log.push_back(entry);
-   trim(&mut log);
-   drop(log);
-   Some(id)
+pub fn start(method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Option<u64> {
+   let time = millis(unix_time());
+   remote::enabled().then(|| held(&LOG).add(time, method, path, headers, body))
 }
 
 pub fn sent_for_plugin(id: u64) {
-   let mut log = log();
-   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id) {
-      entry.plugin = true;
-   }
+   held(&LOG).change(id, |exchange| exchange.plugin = true);
+}
+
+pub fn response_headers(id: u64, headers: &[(String, String)]) {
+   held(&LOG).change(id, |exchange| {
+      exchange.response_headers = Some(shown(headers))
+   });
 }
 
 pub fn finish(id: u64, status: i32, body: &[u8], took: Duration) {
-   let mut log = log();
-   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id) {
-      entry.response = Some(Answer {
+   let mut log = held(&LOG);
+   log.change(id, |exchange| {
+      exchange.response = Some(Answer {
+         body: Body::new(&exchange.path, body),
+         ms: millis(took),
          status,
-         ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-         body: Body::of(&entry.path, body),
       });
-   }
-   trim(&mut log);
-}
-
-pub fn response_headers(id: u64, received: &[(String, String)]) {
-   let mut log = log();
-   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id) {
-      entry.response_headers = Some(headers(received));
-   }
+   });
+   log.forget_old();
 }
 
 pub fn clear() {
-   log().clear();
+   held(&LOG).exchanges.clear();
 }
 
 #[must_use]
 pub fn list() -> Reply {
-   let log = log();
-   remote::ok_json(
-      &log
-         .iter()
-         .rev()
-         .map(|entry| {
-            Summary {
-               id:     entry.id,
-               method: &entry.method,
-               path:   &entry.path,
-               time:   entry.time,
-               status: entry.response.as_ref().map(|answer| answer.status),
-               ms:     entry.response.as_ref().map(|answer| answer.ms),
-               size:   entry.response.as_ref().map(|answer| answer.body.size),
-               plugin: entry.plugin,
-            }
-         })
-         .collect::<Vec<_>>(),
-   )
+   let log = held(&LOG);
+   let latest_first = log.exchanges.iter().rev();
+   remote::ok_json(&latest_first.map(Exchange::overview).collect::<Vec<_>>())
 }
 
 #[must_use]
 pub fn entry(id: &str) -> Reply {
-   let log = log();
-   id.parse::<u64>()
-      .ok()
-      .and_then(|id| log.iter().find(|entry| entry.id == id))
-      .map_or_else(
-         || remote::err("404 Not Found", "no such request in the log"),
-         remote::ok_json,
-      )
+   let log = held(&LOG);
+   let id = id.parse::<u64>().ok();
+   match log
+      .exchanges
+      .iter()
+      .find(|exchange| Some(exchange.id) == id)
+   {
+      Some(exchange) => remote::ok_json(exchange),
+      None => remote::err("404 Not Found", "no such request in the log"),
+   }
 }
 
 #[cfg(test)]
 mod tests {
+   use serde_json::{
+      Value,
+      json,
+   };
+
    use super::*;
    use crate::discord;
 
    const TOKEN: &str = "mfa.not-a-real-token-but-shaped-like-one";
 
-   fn text(reply: &Reply) -> String {
-      String::from_utf8(reply.2.clone()).unwrap()
+   fn pair(name: &str, value: &str) -> (String, String) {
+      (name.to_owned(), value.to_owned())
    }
 
    #[test]
-   fn logs_headers_but_never_credentials() {
+   fn an_exchange_is_logged_without_its_token() {
+      let read = |reply: Reply| {
+         let text = String::from_utf8(reply.2).unwrap();
+         assert!(!text.contains(TOKEN));
+         serde_json::from_str::<Value>(&text).unwrap()
+      };
       remote::set_flag(true);
-      let headers = vec![
-         ("Authorization".to_owned(), TOKEN.to_owned()),
-         ("X-Super-Properties".to_owned(), "props".to_owned()),
+      let sent = [
+         pair("Authorization", TOKEN),
+         pair("X-Super-Properties", "props"),
       ];
       let url = "https://discord.com/api/v9/channels/1/messages?limit=50";
-      let _ = discord::observe_request("GET", url, &headers, b"");
-      let watched = discord::watch_logged("GET", url, &headers, b"{\"q\":1}", None).unwrap();
-      discord::log_response_headers(&watched, &[
-         ("Set-Cookie".to_owned(), TOKEN.to_owned()),
-         ("X-RateLimit-Remaining".to_owned(), "4".to_owned()),
-      ]);
-      let (status, _) = discord::run_response_hooks(watched, 200, b"[{\"id\":\"2\"}]".to_vec());
-      assert_eq!(status, 200);
+      let _ = discord::observe_request("GET", url, &sent, b"");
+      let watched = discord::watch_logged("GET", url, &sent, b"{\"q\":1}", None).unwrap();
+      let received = [
+         pair("Set-Cookie", TOKEN),
+         pair("X-RateLimit-Remaining", "4"),
+      ];
+      discord::log_response_headers(&watched, &received);
+      let body = b"[{\"id\":\"2\"}]".to_vec();
+      assert_eq!(discord::run_response_hooks(watched, 200, body).0, 200);
 
-      let listed = text(&list());
-      assert!(listed.contains("/channels/1/messages?limit=50"), "{listed}");
-      let id = serde_json::from_str::<serde_json::Value>(&listed).unwrap()[0]["id"]
-         .as_u64()
-         .unwrap();
-      let detail = text(&entry(&id.to_string()));
-      let parsed = serde_json::from_str::<serde_json::Value>(&detail).unwrap();
-      assert_eq!(parsed["request"]["text"], "{\"q\":1}");
-      assert_eq!(parsed["response"]["status"], 200);
-      assert_eq!(parsed["response"]["body"]["text"], "[{\"id\":\"2\"}]");
+      let overview = read(list())[0].clone();
+      assert_eq!(overview["path"], "/channels/1/messages?limit=50");
       assert_eq!(
-         parsed["request_headers"],
-         serde_json::json!([["Authorization", MASKED], ["X-Super-Properties", "props"]])
+         (&overview["status"], &overview["size"]),
+         (&json!(200), &json!(12))
       );
-      assert_eq!(
-         parsed["response_headers"],
-         serde_json::json!([["Set-Cookie", MASKED], ["X-RateLimit-Remaining", "4"]])
-      );
-      for reply in [listed, detail] {
-         assert!(!reply.contains(TOKEN));
+      let exchange = read(entry(&overview["id"].to_string()));
+      assert_eq!(exchange["request"]["text"], "{\"q\":1}");
+      assert_eq!(exchange["response"]["body"]["text"], "[{\"id\":\"2\"}]");
+      let expected = json!([["Authorization", HIDDEN], ["X-Super-Properties", "props"]]);
+      assert_eq!(exchange["request_headers"], expected);
+      let expected = json!([["Set-Cookie", HIDDEN], ["X-RateLimit-Remaining", "4"]]);
+      assert_eq!(exchange["response_headers"], expected);
+      assert_eq!(entry("x").0, "404 Not Found");
+   }
+
+   #[test]
+   fn old_exchanges_make_room() {
+      let mut log = Log::default();
+      for _ in 0..MOST_EXCHANGES + 5 {
+         log.add(0, "GET", "/x", &[], b"{}");
       }
-   }
-
-   #[test]
-   fn drops_the_oldest_requests_above_the_total() {
-      let body = vec![b'a'; MAX_BODY];
-      let exchange = |id, body: &[u8]| {
-         Exchange {
-            id,
-            method: "GET".to_owned(),
-            path: "/x".to_owned(),
-            time: 0,
-            request: Body::of("/x", body),
-            request_headers: Vec::new(),
-            response: None,
-            response_headers: None,
-            plugin: false,
-         }
-      };
-      let mut log = (0..40).map(|id| exchange(id, &body)).collect::<VecDeque<_>>();
-      trim(&mut log);
-      assert_eq!(log.len(), MAX_TOTAL / MAX_BODY);
-      assert_eq!(log.back().unwrap().id, 39);
-      let mut few = (0..200).map(|id| exchange(id, b"{}")).collect::<VecDeque<_>>();
-      trim(&mut few);
-      assert_eq!(few.len(), 200);
-   }
-
-   #[test]
-   fn withholds_credential_bodies() {
-      assert!(Body::of("/auth/login", b"{}").text.is_none());
-      assert!(Body::of("/users/@me", b"{\"token\":\"x\"}").text.is_none());
-      assert!(
-         Body::of("/users/@me", b"{\"password\":\"x\"}")
-            .text
-            .is_none()
-      );
+      assert_eq!(log.exchanges.len(), MOST_EXCHANGES);
+      assert_eq!(log.exchanges.front().map(|exchange| exchange.id), Some(6));
+      for _ in 0..40 {
+         log.add(0, "GET", "/x", &[], &[b'a'; MOST_OF_A_BODY]);
+      }
+      assert_eq!(log.exchanges.len(), MOST_TOGETHER / MOST_OF_A_BODY);
       assert_eq!(
-         Body::of("/users/@me", b"{\"id\":\"1\"}").text.as_deref(),
+         log.exchanges.back().map(|exchange| exchange.id),
+         Some(log.last)
+      );
+   }
+
+   #[test]
+   fn bodies_with_credentials_stay_out() {
+      let kept = |path, body: &str| Body::new(path, body.as_bytes()).text;
+      assert_eq!(kept("/auth/login", "{}"), None);
+      assert_eq!(kept("/oauth2/x", "{}"), None);
+      assert_eq!(kept("/users/@me", "{\"token\":\"x\"}"), None);
+      assert_eq!(kept("/users/@me", "{\"password\":\"x\"}"), None);
+      assert_eq!(
+         kept("/users/@me", "{\"id\":\"1\"}").as_deref(),
          Some("{\"id\":\"1\"}")
       );
-      let big = Body::of("/x", &vec![b'a'; MAX_BODY + 1]);
-      assert!(big.truncated);
-      assert_eq!(big.size, MAX_BODY + 1);
+      let long = Body::new("/x", &[b'a'; MOST_OF_A_BODY + 1]);
+      assert!(long.truncated && long.size == MOST_OF_A_BODY + 1);
+      assert_eq!(long.kept(), MOST_OF_A_BODY);
    }
 }

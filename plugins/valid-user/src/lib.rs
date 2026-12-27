@@ -1,16 +1,19 @@
+mod people;
+
 use std::{
-   cell::{
-      OnceCell,
-      RefCell,
-   },
+   cell::RefCell,
    collections::{
-      HashMap,
       HashSet,
       VecDeque,
    },
+   time::Duration,
 };
 
-use exports::velacord::plugin::rewrite_handler;
+use exports::velacord::plugin::rewrite_handler::Verdict;
+use people::{
+   People,
+   nameless_in,
+};
 use velacord::plugin::{
    discord::{
       Interceptor,
@@ -21,12 +24,14 @@ use velacord::plugin::{
       get,
    },
    discord_write::intercept_responses,
-   entities::Body,
+   entities::{
+      Body,
+      Message,
+   },
    gateway::{
       Filter,
       Payload,
       Subscription,
-      subscribe,
    },
    host::{
       current_user,
@@ -39,12 +44,8 @@ use velacord::plugin::{
       write,
    },
    rewrite::{
-      enqueue,
+      enqueue_update,
       intercept,
-   },
-   stores::{
-      Cell,
-      sql,
    },
    tweaks::{
       Held,
@@ -57,351 +58,206 @@ use velacord_sdk::{
    Tweak,
 };
 
-const USERS_MAX: usize = 20_000;
-const MISSES_MAX: usize = 5_000;
-const WAITING_MAX: usize = 2_000;
-const PENDING_MAX: usize = 500;
-const ASK_MAX: usize = 3;
+const MOST_ASKED_PER_MESSAGE: usize = 3;
+const MOST_QUEUED: usize = 50;
+const MOST_WAITING: usize = 200;
+const PAUSE: Duration = Duration::from_millis(1500);
+const SHORTEST_WAIT: f64 = 1.0;
+const USUAL_WAIT: f64 = 30.0;
+const LONGEST_WAIT: f64 = 600.0;
+const TOO_MANY_REQUESTS: u16 = 429;
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
-   MessageCreate,
-   MessageUpdate,
-   MessageDelete,
-   MessageDeleteBulk,
-   Messages,
-   Profile,
-   Lookup,
-}
-
-#[derive(Clone, velacord_sdk::FromJson, velacord_sdk::ToJson)]
-struct User {
-   id:            String,
-   username:      String,
-   global_name:   Option<String>,
-   discriminator: Option<String>,
-   avatar:        Option<String>,
-   #[json(skip_if_none)]
-   bot:           Option<bool>,
-}
-
-#[derive(velacord_sdk::ToJson)]
-struct Update {
-   id:         u64,
-   channel_id: u64,
-   #[json(skip_if_none)]
-   guild_id:   Option<u64>,
-   mentions:   Vec<User>,
+   Arriving,
+   Loading,
+   Ask,
 }
 
 struct Waiting {
-   guild:    Option<u64>,
-   mentions: Vec<User>,
-   given:    usize,
-   unknown:  Vec<u64>,
-   added:    bool,
-}
-
-#[derive(Default)]
-struct Account(OnceCell<Option<u64>>);
-
-impl Account {
-   fn id(&self) -> Option<u64> {
-      *self.0.get_or_init(current_user)
-   }
+   id:      u64,
+   message: Message,
+   missing: Vec<u64>,
 }
 
 #[derive(Default)]
 struct State {
-   users:    HashMap<u64, User>,
-   misses:   HashSet<u64>,
-   waiting:  HashMap<(u64, u64), Waiting>,
-   pending:  HashMap<u64, bool>,
-   batch:    Vec<u64>,
-   fetch:    VecDeque<u64>,
-   fetching: bool,
+   people:        People,
+   unavailable:   HashSet<u64>,
+   queue:         VecDeque<u64>,
+   waiting:       VecDeque<Waiting>,
+   asking:        bool,
+   subscriptions: Vec<Subscription>,
+   interceptor:   Option<Interceptor>,
+   open_profiles: Option<Held>,
 }
 
 thread_local! {
-   static STATE: RefCell<State> = RefCell::new(State::default());
-   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
-   static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn mention_ids(text: &str, out: &mut Vec<u64>) {
-   for part in text.split("<@").skip(1) {
-      let part = part.strip_prefix('!').unwrap_or(part);
-      let digits = part.bytes().take_while(u8::is_ascii_digit).count();
-      if (17..=20).contains(&digits)
-         && part[digits..].starts_with('>')
-         && let Ok(id) = part[..digits].parse()
-         && !out.contains(&id)
-      {
-         out.push(id);
-      }
-   }
+enum Answer {
+   Found(Value),
+   Unavailable,
+   Later(Duration),
+   Failed(String),
 }
 
-fn mention_ids_in(value: Option<Value>, out: &mut Vec<u64>) {
-   if let Some(text) = value.and_then(|value| value.text()) {
-      mention_ids(&text, out);
-   }
-}
-
-fn items(value: Option<Value>) -> Vec<Value> {
-   value.map(|value| value.items()).unwrap_or_default()
-}
-
-fn mentioned(message: &Value, out: &mut Vec<u64>) {
-   mention_ids_in(message.get("content"), out);
-   for embed in items(message.get("embeds")) {
-      mention_ids_in(embed.get("title"), out);
-      mention_ids_in(embed.get("description"), out);
-      mention_ids_in(
-         embed.get("footer").and_then(|footer| footer.get("text")),
-         out,
-      );
-      mention_ids_in(
-         embed.get("author").and_then(|author| author.get("name")),
-         out,
-      );
-      for field in items(embed.get("fields")) {
-         mention_ids_in(field.get("name"), out);
-         mention_ids_in(field.get("value"), out);
-      }
-   }
-   for snapshot in items(message.get("message_snapshots")) {
-      if let Some(inner) = snapshot.get("message") {
-         mentioned(&inner, out);
-      }
-   }
-}
-
-fn flush(
-   channel: u64,
-   message: u64,
-   entry: &mut Waiting,
-   pending: &HashMap<u64, bool>,
-   account: &Account,
-) -> bool {
-   if entry.unknown.iter().any(|unknown| pending.contains_key(unknown)) {
-      return true;
-   }
-   if entry.added {
-      let Some(me) = account.id() else {
-         return true;
-      };
-      entry.added = false;
-      let mentions = entry
-         .mentions
-         .iter()
-         .enumerate()
-         .filter(|&(at, user)| at < entry.given || user.id.parse::<u64>() != Ok(me))
-         .map(|(_, user)| user.clone())
-         .collect();
-      let update = Update {
-         id: message,
-         channel_id: channel,
-         guild_id: entry.guild,
-         mentions,
-      };
-      if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
-         write(Level::Warn, &format!("updating a message: {err:?}"));
-      }
-   }
-   !entry.unknown.is_empty()
-}
-
-fn id_of(value: &Value, key: &str) -> Option<u64> {
-   value.get(key)?.unsigned()
+fn warn(text: &str) {
+   write(Level::Warn, &format!("valid-user: {text}"));
 }
 
 impl State {
-   fn learn(&mut self, value: Option<Value>, account: &Account) -> Option<User> {
-      let user = User::from_json(value?)?;
-      let id = user.id.parse().ok()?;
-      self.settle(id, Some(&user), account);
-      if self.users.len() >= USERS_MAX {
-         self.users.clear();
-      }
-      self.users.insert(id, user.clone());
-      Some(user)
-   }
-
-   fn settle(&mut self, id: u64, user: Option<&User>, account: &Account) {
-      self.pending.remove(&id);
-      let pending = &self.pending;
-      self.waiting.retain(|&(channel, message), entry| {
-         let Some(at) = entry.unknown.iter().position(|unknown| *unknown == id) else {
-            return true;
-         };
-         if let Some(user) = user {
-            entry.unknown.swap_remove(at);
-            entry.mentions.push(user.clone());
-            entry.added = true;
-         }
-         flush(channel, message, entry, pending, account)
-      });
-   }
-
-   fn miss(&mut self, id: u64, account: &Account) {
-      if self.misses.len() >= MISSES_MAX {
-         self.misses.clear();
-      }
-      self.misses.insert(id);
-      self.settle(id, None, account);
-   }
-
-   fn queue(&mut self, id: u64, ask: bool) -> bool {
-      if let Some(may) = self.pending.get_mut(&id) {
-         *may |= ask;
+   fn queue_up(&mut self, person: u64) -> bool {
+      if self.queue.contains(&person) {
          return true;
       }
-      if self.pending.len() >= PENDING_MAX {
+      if self.queue.len() >= MOST_QUEUED {
          return false;
       }
-      if self.batch.is_empty() {
-         defer(Hook::Lookup.into(), 0);
-      }
-      self.batch.push(id);
-      self.pending.insert(id, ask);
+      self.queue.push_back(person);
       true
    }
 
-   fn fill(&mut self, message: &Value, account: &Account) -> (Vec<User>, usize, Vec<u64>) {
-      let mut mentions = items(message.get("mentions"))
-         .into_iter()
-         .filter_map(|value| self.learn(Some(value), account))
-         .collect::<Vec<_>>();
-      let given = mentions.len();
-      let mut ids = Vec::new();
-      mentioned(message, &mut ids);
-      if ids.is_empty() {
-         return (mentions, given, Vec::new());
-      }
-      let Some(me) = account.id() else {
-         return (mentions, given, Vec::new());
+   fn ask_for(&mut self, message: &Message, mut missing: Vec<u64>) {
+      let Some(id) = message.id() else {
+         return;
       };
-      let mut unknown = Vec::new();
-      for id in ids {
-         if me == id || mentions.iter().any(|user| user.id.parse::<u64>() == Ok(id)) {
+      missing.retain(|person| self.queue_up(*person));
+      if missing.is_empty() {
+         return;
+      }
+      match message.detach() {
+         Ok(copy) => {
+            self.waiting.push_back(Waiting {
+               id,
+               message: copy,
+               missing,
+            });
+         },
+         Err(err) => warn(&format!("a message can't be updated later: {}", err.name())),
+      }
+      if self.waiting.len() > MOST_WAITING {
+         self.waiting.pop_front();
+      }
+   }
+
+   fn fill_in(&mut self, message: &Message) {
+      self.people.learn_from(message);
+      if let Some(id) = message.id() {
+         self.waiting.retain(|waiting| waiting.id != id);
+      }
+      let mut nameless = nameless_in(message);
+      let me = current_user();
+      nameless.retain(|person| Some(*person) != me);
+      if nameless.is_empty() {
+         return;
+      }
+      if !self.people.add_names(message, &nameless) {
+         warn("the names could not be added to a message");
+      }
+      nameless.retain(|person| !self.people.knows(*person));
+      let is_from_a_bot = message.author().is_none_or(|author| author.bot());
+      if is_from_a_bot || nameless.len() > MOST_ASKED_PER_MESSAGE {
+         return;
+      }
+      nameless.retain(|person| !self.unavailable.contains(person));
+      self.ask_for(message, nameless);
+   }
+
+   fn finish(&mut self, person: u64) {
+      self.queue.retain(|queued| *queued != person);
+      let is_known = self.people.knows(person);
+      for waiting in &mut self.waiting {
+         if !waiting.missing.contains(&person) {
             continue;
          }
-         if let Some(user) = self.users.get(&id) {
-            mentions.push(user.clone());
-         } else if !self.misses.contains(&id) {
-            unknown.push(id);
+         waiting.missing.retain(|missing| *missing != person);
+         if !is_known {
+            continue;
+         }
+         if !self.people.add_names(&waiting.message, &[person]) {
+            warn("a name could not be added to a message");
+         } else if let Err(err) = enqueue_update(&waiting.message) {
+            warn(&format!("a message was not updated: {}", err.name()));
          }
       }
-      if mentions.len() > given {
-         message.set("mentions", &mentions.as_slice().to_json());
-      }
-      (mentions, given, unknown)
-   }
-
-   fn watch(&mut self, message: &Value, account: &Account) {
-      let (Some(id), Some(channel)) = (id_of(message, "id"), id_of(message, "channel_id")) else {
-         return;
-      };
-      self.learn(message.get("author"), account);
-      if message.get("content").is_none() {
-         return;
-      }
-      if let Some(quoted) = message.get("referenced_message") {
-         self.fill(&quoted, account);
-      }
-      let (mentions, given, unknown) = self.fill(message, account);
-      self.waiting.remove(&(channel, id));
-      let person = !message
-         .get("author")
-         .and_then(|author| author.get("bot"))
-         .and_then(|bot| bot.boolean())
-         .unwrap_or(false)
-         && message.get("webhook_id").is_none();
-      let ask = person && unknown.len() <= ASK_MAX;
-      let unknown = unknown
-         .into_iter()
-         .filter(|unknown| self.queue(*unknown, ask))
-         .collect::<Vec<_>>();
-      if unknown.is_empty() {
-         return;
-      }
-      if self.waiting.len() >= WAITING_MAX {
-         self.waiting.clear();
-      }
-      self.waiting.insert((channel, id), Waiting {
-         guild: id_of(message, "guild_id"),
-         mentions,
-         given,
-         unknown,
-         added: false,
-      });
+      self.waiting.retain(|waiting| !waiting.missing.is_empty());
    }
 }
 
-async fn cached(ids: &[u64]) -> Vec<String> {
-   let marks = vec!["?"; ids.len()].join(",");
-   let query = format!("SELECT CAST(v AS TEXT) FROM users WHERE k IN ({marks})");
-   let keys = ids.iter().map(|id| format!("{id:020}")).collect();
-   match sql(query, keys).await {
-      Ok(rows) => {
-         rows
-            .rows
-            .into_iter()
-            .filter_map(|row| {
-               match row.into_iter().next()? {
-                  Cell::Text(text) => Some(text),
-                  Cell::Blob(bytes) => String::from_utf8(bytes).ok(),
-                  _ => None,
-               }
-            })
-            .collect()
-      },
-      Err(err) => {
-         write(Level::Warn, &format!("reading Phoenix's users: {err}"));
-         Vec::new()
-      },
+fn fill_in(messages: &[Message]) {
+   let must_ask = STATE.with_borrow_mut(|state| {
+      for message in messages {
+         state.fill_in(message);
+      }
+      let must_ask = !state.asking && !state.queue.is_empty();
+      state.asking |= must_ask;
+      must_ask
+   });
+   if must_ask {
+      defer(Hook::Ask.into(), 0);
    }
 }
 
-async fn fetch() {
-   loop {
-      let Some(id) = STATE.with_borrow_mut(|state| {
-         let id = state.fetch.pop_front();
-         state.fetching = id.is_some();
-         id
-      }) else {
-         return;
-      };
-      let path = format!("/users/{id}/profile?with_mutual_guilds=false&with_mutual_friends=false");
-      let (status, body) = match get(path).await {
-         Ok(response) => (response.status, Value::parse(&response.body)),
-         Err(_) => (0, None),
-      };
-      if status == 429 {
-         let after = body
-            .and_then(|body| body.get("retry_after"))
-            .and_then(|after| after.number())
-            .unwrap_or(1.0);
-         STATE.with_borrow_mut(|state| state.fetch.push_front(id));
-         #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to Discord's retry window"
-         )]
-         sleep((after.clamp(0.5, 60.0) * 1000.0) as u32).await;
+fn wait_time(body: &str) -> Duration {
+   let seconds = Value::parse(body)
+      .and_then(|answer| answer.get("retry_after")?.number())
+      .unwrap_or(USUAL_WAIT);
+   Duration::from_secs_f64(seconds.clamp(SHORTEST_WAIT, LONGEST_WAIT))
+}
+
+async fn pause(time: Duration) {
+   sleep(u32::try_from(time.as_millis()).unwrap_or(u32::MAX)).await;
+}
+
+async fn profile_of(person: u64) -> Answer {
+   let path = format!("/users/{person}/profile?with_mutual_guilds=false&with_mutual_friends=false");
+   let response = match get(path).await {
+      Ok(response) => response,
+      Err(err) => return Answer::Failed(err.name().to_owned()),
+   };
+   match response.status {
+      200..300 => {
+         Value::parse(&response.body)
+            .and_then(|profile| profile.get("user"))
+            .map_or_else(|| Answer::Failed("the answer has no user".to_owned()), Answer::Found)
+      },
+      TOO_MANY_REQUESTS => Answer::Later(wait_time(&response.body)),
+      400 | 403 | 404 => Answer::Unavailable,
+      status => Answer::Failed(format!("status {status}")),
+   }
+}
+
+fn next_person() -> Option<u64> {
+   STATE.with_borrow_mut(|state| {
+      let next = state.queue.front().copied();
+      state.asking = next.is_some();
+      next
+   })
+}
+
+async fn ask_discord() {
+   while let Some(person) = next_person() {
+      if STATE.with_borrow(|state| state.people.knows(person)) {
+         STATE.with_borrow_mut(|state| state.finish(person));
          continue;
       }
-      let user = body
-         .filter(|_| status == 200)
-         .and_then(|body| body.get("user"));
-      STATE.with_borrow_mut(|state| {
-         let account = Account::default();
-         if state.learn(user, &account).is_none() {
-            state.miss(id, &account);
-         }
-      });
+      match profile_of(person).await {
+         Answer::Found(profile) => {
+            STATE.with_borrow_mut(|state| state.people.learn(&profile));
+         },
+         Answer::Unavailable => {
+            STATE.with_borrow_mut(|state| state.unavailable.insert(person));
+         },
+         Answer::Later(time) => {
+            pause(time).await;
+            continue;
+         },
+         Answer::Failed(reason) => warn(&format!("a name could not be loaded: {reason}")),
+      }
+      STATE.with_borrow_mut(|state| state.finish(person));
+      pause(PAUSE).await;
    }
 }
 
@@ -409,129 +265,58 @@ struct ValidUser;
 
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
+   description: "Shows the real name of people who are mentioned but would appear as @unknown-user",
    warning: "Asks Discord for the profile of people who are mentioned but not loaded yet, and adds their names to the messages Discord keeps on this PC",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
    tags: Hook,
 )]
 impl Plugin for ValidUser {
    async fn init() -> Result<(), String> {
-      let all = Filter {
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      HOOKS.set(vec![
-         intercept(Hook::MessageCreate.into(), Event::MessageCreate.name(), all)?,
-         intercept(Hook::MessageUpdate.into(), Event::MessageUpdate.name(), all)?,
-         subscribe(Hook::MessageDelete.into(), Event::MessageDelete.name(), all)?,
-         subscribe(
-            Hook::MessageDeleteBulk.into(),
-            Event::MessageDeleteBulk.name(),
-            all,
-         )?,
-      ]);
-      INTERCEPTORS.set(vec![
-         intercept_responses(Hook::Messages.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Messages.into(),
-         }),
-         intercept_responses(Hook::Profile.into(), &Route {
-            method:   Some(Method::Get),
-            endpoint: Api::Profile.into(),
-         }),
-      ]);
-      match take(Tweak::OpenUnloadedUsers.name()) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
+      let subscriptions = vec![
+         intercept(Hook::Arriving.into(), Event::MessageCreate.name(), everywhere)?,
+         intercept(Hook::Arriving.into(), Event::MessageUpdate.name(), everywhere)?,
+      ];
+      let interceptor = intercept_responses(Hook::Loading.into(), &Route {
+         method:   Some(Method::Get),
+         endpoint: Api::Messages.into(),
+      });
+      let open_profiles = take(Tweak::OpenUnloadedUsers.name())
+         .inspect_err(|err| {
             write(
                Level::Info,
-               &format!("mentions of unloaded users stay unclickable: {}", err.name()),
+               &format!("valid-user: names of people Discord hasn't loaded can't be clicked: {}", err.name()),
             );
-         },
-      }
+         })
+         .ok();
+      STATE.with_borrow_mut(|state| {
+         state.subscriptions = subscriptions;
+         state.interceptor = Some(interceptor);
+         state.open_profiles = open_profiles;
+      });
       Ok(())
    }
 
-   fn rewrite(_tag: Hook, payload: &Payload) -> rewrite_handler::Verdict {
-      STATE.with_borrow_mut(|state| state.watch(&payload.json(), &Account::default()));
-      rewrite_handler::Verdict::Keep
+   async fn deferred(_tag: Hook, _id: u64) {
+      ask_discord().await;
    }
 
-   async fn gateway_event(tag: Hook, payload: &Payload) {
-      let json = payload.json();
-      let Some(channel) = id_of(&json, "channel_id") else {
-         return;
-      };
-      let ids = match tag {
-         Hook::MessageDelete => id_of(&json, "id").into_iter().collect(),
-         Hook::MessageDeleteBulk => {
-            items(json.get("ids"))
-               .into_iter()
-               .filter_map(|id| id.unsigned())
-               .collect()
-         },
-         _ => Vec::new(),
-      };
-      STATE.with_borrow_mut(|state| {
-         for id in ids {
-            state.waiting.remove(&(channel, id));
-         }
-      });
+   fn rewrite(_tag: Hook, payload: &Payload) -> Verdict {
+      if let Some(message) = payload.message() {
+         fill_in(&[message]);
+      }
+      Verdict::Keep
    }
 
-   async fn discord_rewrite_response(
-      tag: Hook,
-      _request: Request,
-      status: u16,
-      body: &Body,
-   ) -> Option<Response> {
-      if status != 200 {
-         return None;
+   async fn discord_rewrite_response(_tag: Hook, _request: Request, status: u16, body: &Body) -> Option<Response> {
+      if (200..300).contains(&status) {
+         fill_in(&body.messages());
       }
-      if tag == Hook::Profile {
-         let user = body.json()?.get("user");
-         STATE.with_borrow_mut(|state| state.learn(user, &Account::default()));
-         return None;
-      }
-      let list = body.json()?.items();
-      STATE.with_borrow_mut(|state| {
-         let account = Account::default();
-         for message in &list {
-            state.learn(message.get("author"), &account);
-         }
-         for message in &list {
-            state.watch(message, &account);
-         }
-      });
       None
-   }
-
-   async fn deferred(tag: Hook, _id: u64) {
-      if tag != Hook::Lookup {
-         return;
-      }
-      let ids = STATE.with_borrow_mut(|state| std::mem::take(&mut state.batch));
-      let rows = cached(&ids).await;
-      let start = STATE.with_borrow_mut(|state| {
-         let account = Account::default();
-         for text in rows {
-            state.learn(Value::parse(&text), &account);
-         }
-         for id in ids {
-            match state.pending.get(&id) {
-               Some(true) => state.fetch.push_back(id),
-               Some(false) => state.settle(id, None, &account),
-               None => {},
-            }
-         }
-         let start = !state.fetching && !state.fetch.is_empty();
-         state.fetching |= start;
-         start
-      });
-      if start {
-         fetch().await;
-      }
    }
 }

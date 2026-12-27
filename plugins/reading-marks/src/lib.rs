@@ -83,18 +83,18 @@ thread_local! {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push(' '),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         _ => " ".to_owned(),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn id_of(value: Option<Value>) -> Option<u64> {
@@ -267,7 +267,7 @@ struct ReadingMarks;
    grants: [gateway, navigation],
    description: "Lets you set a reading mark in any chat and jump back to it later with /resume, so you can read long chats over several days",
    warning: "Saves up to 300 marks on this PC, each with the sender's name and the first 140 characters of the message",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

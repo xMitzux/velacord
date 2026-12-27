@@ -169,23 +169,17 @@ const site = join(out, "site");
 mkdirSync(join(site, "plugins"), { recursive: true });
 mkdirSync(join(out, "binaries"), { recursive: true });
 
-const plugins = {};
 const wasm_plugins = {};
 const sha256 = {};
 const listed = [];
 for (const entry of index) {
    if (typeof entry?.name !== "string" || !/^[a-z0-9_-]+$/i.test(entry.name)) fail(`index.json has an invalid entry ${JSON.stringify(entry)}`);
-   if (entry.format === "wasm") {
-      const sealed = seal(need(join(options.plugins, `${entry.name}.wasm`), `${entry.name}.wasm`));
-      writeFileSync(join(site, "plugins", `${entry.name}.wasm`), sealed);
-      wasm_plugins[entry.name] = crc32(sealed);
-      sha256[`${entry.name}.wasm`] = sha(sealed);
-   } else {
-      const source = need(join(options.plugins, `${entry.name}.js`), `${entry.name}.js`);
-      writeFileSync(join(site, "plugins", `${entry.name}.js`), source);
-      plugins[entry.name] = crc32(source);
-      sha256[`${entry.name}.js`] = sha(source);
-   }
+   if (entry.format !== "wasm") fail(`${entry.name} is not a wasm plugin`);
+   const file = `${entry.name}.wasm`;
+   const sealed = seal(need(join(options.plugins, file), file));
+   writeFileSync(join(site, "plugins", file), sealed);
+   wasm_plugins[entry.name] = crc32(sealed);
+   sha256[file] = sha(sealed);
    listed.push(entry);
 }
 writeFileSync(join(site, "plugins", "index.json"), JSON.stringify(listed, null, 2) + "\n");
@@ -212,7 +206,7 @@ writeFileSync(join(out, "binaries", "SHA256SUMS.txt"), [...binaries].map(([name,
 if (Object.keys(discord.loaders ?? {}).length) console.warn("web/discord.json maps Discord builds to older loaders, which this release does not carry; they are left out of version.json");
 copyFileSync(join(repo, "web", "discord.json"), join(site, "discord.json"));
 
-const version = { loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders: {}, sha256 };
+const version = { loader, loader_crcs, launcher_crcs, plugins: {}, wasm_plugins, discord_loaders: {}, sha256 };
 const manifest = Buffer.from(JSON.stringify(version, null, 2) + "\n");
 const signature = sign(null, manifest, signingKey);
 if (!verify(null, manifest, createPublicKey(signingKey), signature)) fail("the version.json signature does not verify");
@@ -231,7 +225,7 @@ if (options.site) {
 const size = (dir) => readdirSync(dir, { withFileTypes: true }).reduce((sum, item) => sum + (item.isDirectory() ? size(join(dir, item.name)) : statSync(join(dir, item.name)).size), 0);
 const mb = (bytes) => `${(bytes / 2 ** 20).toFixed(1)} MB`;
 console.log(`Velacord ${loader}, release tag ${tag}`);
-console.log(`${Object.keys(wasm_plugins).length} sealed plugins, ${Object.keys(plugins).length} script plugins, site files ${mb(size(site))} in ${site}`);
+console.log(`${Object.keys(wasm_plugins).length} sealed plugins, site files ${mb(size(site))} in ${site}`);
 for (const [name, bytes] of binaries) console.log(`  ${basename(name)}  ${mb(bytes.length)}  crc ${crc32(bytes)}`);
 console.log(`version.json signed, ${Object.keys(sha256).length} SHA-256 hashes`);
 console.log(`Upload everything in ${join(out, "binaries")} to the ${tag} release of xMitzux/velacord-releases.`);

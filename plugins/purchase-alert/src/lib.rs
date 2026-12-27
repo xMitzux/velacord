@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use velacord::plugin::{
    discord::{
       RequestError,
@@ -25,7 +27,7 @@ const SLEEP_SLICE_MS: u64 = 60_000;
 const MIN_INTERVAL_MIN: f64 = 5.0;
 const MAX_INTERVAL_MIN: f64 = 240.0;
 const DEFAULT_INTERVAL_MIN: f64 = 15.0;
-const MAX_COOLDOWN_MS: u64 = 6 * 3_600_000;
+const MAX_COOLDOWN_SECS: f64 = 21_600.0;
 const MAX_REMEMBERED: usize = 200;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 const DAY_MS: i64 = 86_400_000;
@@ -98,30 +100,18 @@ enum Checked {
    RateLimited(u64),
 }
 
-#[expect(
-   clippy::cast_possible_truncation,
-   clippy::cast_sign_loss,
-   reason = "clamped to 5 to 240 minutes"
-)]
-fn interval_ms(minutes: f64) -> u64 {
-   let clamped = if minutes.is_finite() {
-      minutes.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN)
-   } else {
-      DEFAULT_INTERVAL_MIN
-   };
-   (clamped * 60_000.0) as u64
+fn whole_ms(seconds: f64) -> u64 {
+   let nanos = Duration::try_from_secs_f64(seconds).unwrap_or_default().as_nanos();
+   u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
-#[expect(
-   clippy::cast_possible_truncation,
-   clippy::cast_sign_loss,
-   reason = "clamped to 0..=MAX_COOLDOWN_MS"
-)]
+fn interval_ms(minutes: f64) -> u64 {
+   let chosen = Some(minutes).filter(|minutes| minutes.is_finite()).unwrap_or(DEFAULT_INTERVAL_MIN);
+   whole_ms(chosen.clamp(MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) * 60.0)
+}
+
 fn cooldown_ms(retry_after: f64) -> u64 {
-   if !retry_after.is_finite() || retry_after <= 0.0 {
-      return 0;
-   }
-   (retry_after * 1000.0).ceil().min(MAX_COOLDOWN_MS as f64) as u64
+   if retry_after.is_finite() { whole_ms(retry_after.min(MAX_COOLDOWN_SECS)) } else { 0 }
 }
 
 async fn sleep_for(mut remaining: u64) {
@@ -133,20 +123,37 @@ async fn sleep_for(mut remaining: u64) {
    }
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+fn civil_from_days(days: i64) -> (i64, usize, i64) {
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
+   let mut left = days - new_year(year);
+   let mut month = 0;
+   for length in month_lengths(year) {
+      if left < length {
+         break;
+      }
+      left -= length;
+      month += 1;
+   }
+   (year, month, left + 1)
+}
+
 fn when(id: u64) -> String {
    let at = (id >> 22) + DISCORD_EPOCH_MS;
    let offset = i64::from(local_offset(at).unwrap_or(0)) * 1000;
    let local = i64::try_from(at).unwrap_or(0) + offset;
-   let days = local.div_euclid(DAY_MS) + 719_468;
-   let era = days.div_euclid(146_097);
-   let day_of_era = days.rem_euclid(146_097);
-   let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let month_index = (5 * day_of_year + 2) / 153;
-   let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-   let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
-   let year = year_of_era + era * 400 + i64::from(month <= 2);
-   let month_name = usize::try_from(month - 1).ok().and_then(|index| MONTHS.get(index)).copied().unwrap_or("");
+   let (year, month, day) = civil_from_days(local.div_euclid(DAY_MS));
+   let month_name = MONTHS[month];
    let ms = local.rem_euclid(DAY_MS);
    format!("{day} {month_name} {year}, {:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60)
 }
@@ -301,7 +308,7 @@ struct PurchaseAlert;
    grants: [discord_read],
    settings: Options,
    description: "Tells you when something is bought with your Discord account or a new payment method is added",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "Velacord",
    warning: "Reads your purchases and payment methods from Discord every 15 minutes by default. Only their IDs are saved on this PC",
 )]

@@ -24,10 +24,7 @@ use phoenix_hook::image::{
    swap_words,
 };
 
-use crate::os::{
-   DesktopOs,
-   Os,
-};
+use crate::os::image_base;
 
 type CfRef = *const c_void;
 
@@ -65,7 +62,7 @@ pub fn install(image: &Image<'static>) {
       return;
    };
    let _ = BUNDLE.set(bundle);
-   let header = Os::image_base(image);
+   let header = image_base(image);
    if header != 0 {
       hook_got(
          header as *const c_void,
@@ -126,9 +123,7 @@ extern "C" fn media_core_added(header: *const c_void, _slide: isize) {
    }
    hook_got(
       header,
-      |slot| {
-         Some(unsafe { (slot as *const usize).read_unaligned() })
-      },
+      |slot| Some(unsafe { (slot as *const usize).read_unaligned() }),
       "media core",
    );
 }

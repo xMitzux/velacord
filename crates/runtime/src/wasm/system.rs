@@ -40,14 +40,14 @@ use crate::{
          },
          ui::Shortcut,
       },
-      imports::{
-         drop_mount,
-         flush,
-         hold_mount,
-         next_id,
-         owner,
-      },
+      calls::owner,
+      next_id,
       session::off_thread,
+      storage::wait_for_saves,
+      ui::{
+         hold,
+         let_go,
+      },
    },
 };
 
@@ -88,7 +88,10 @@ impl system::Host for Guest {
    fn hide_from_capture(&mut self) -> Result<Resource<CaptureShield>, SystemError> {
       platform()?.hide_from_capture(true)?;
       SHIELDS.fetch_add(1, Ordering::AcqRel);
-      self.table.push(CaptureShield).map_err(|_| SystemError::Failed)
+      self
+         .table
+         .push(CaptureShield)
+         .map_err(|_| SystemError::Failed)
    }
 
    fn window_focused(&mut self) -> Option<bool> {
@@ -108,7 +111,7 @@ impl system::Host for Guest {
    }
 
    fn restart_in_background(&mut self) -> Result<(), SystemError> {
-      flush(Duration::from_secs(2));
+      wait_for_saves(Duration::from_secs(2));
       Ok(platform()?.restart_in_background()?)
    }
 
@@ -128,8 +131,11 @@ impl system::Host for Guest {
          shift: shortcut.shift,
          alt:   shortcut.alt,
       })?;
-      hold_mount(id, self.session.clone(), tag);
-      self.table.push(GlobalShortcut(id)).map_err(|_| SystemError::Failed)
+      hold(id, self.target(tag));
+      self
+         .table
+         .push(GlobalShortcut(id))
+         .map_err(|_| SystemError::Failed)
    }
 
    fn show_cover(&mut self, tag: u32, look: WitCoverLook) -> Result<Resource<Cover>, SystemError> {
@@ -144,9 +150,9 @@ impl system::Host for Guest {
          WitCoverLook::Text(text) => CoverLook::Text(clipped(text)),
       };
       let id = next_id();
-      hold_mount(id, self.session.clone(), tag);
+      hold(id, self.target(tag));
       if let Err(err) = platform.show_cover(id, look) {
-         drop_mount(id);
+         let_go(id);
          return Err(err.into());
       }
       self.table.push(Cover(id)).map_err(|_| SystemError::Failed)
@@ -214,9 +220,11 @@ impl<T: Send> system::HostWithStore<T> for HasSelf<Guest> {
       if wanted.is_empty() {
          return 0;
       }
-      off_thread(&owner(accessor), move || scrub(&files.join("logs"), &wanted))
-         .await
-         .unwrap_or(0)
+      off_thread(&owner(accessor), move || {
+         scrub(&files.join("logs"), &wanted)
+      })
+      .await
+      .unwrap_or(0)
    }
 
    async fn clear_image_cache(accessor: &Accessor<T, Self>) -> Result<(), SystemError> {
@@ -237,7 +245,7 @@ pub struct GlobalShortcut(u64);
 
 impl Drop for GlobalShortcut {
    fn drop(&mut self) {
-      drop_mount(self.0);
+      let_go(self.0);
       if let Some(platform) = crate::platform() {
          platform.remove_global_shortcut(self.0);
       }
@@ -248,7 +256,7 @@ pub struct Cover(u64);
 
 impl Drop for Cover {
    fn drop(&mut self) {
-      drop_mount(self.0);
+      let_go(self.0);
       if let Some(platform) = crate::platform() {
          platform.close_cover(self.0);
       }
@@ -324,10 +332,11 @@ fn scrub_file(path: &Path, wanted: &[String]) -> std::io::Result<u32> {
       let needle = id.as_bytes();
       let zeros = vec![b'0'; needle.len()];
       let mut at = 0;
-      while let Some(found) = data
-         .get(at..)
-         .and_then(|rest| rest.windows(needle.len()).position(|window| window == needle))
-      {
+      while let Some(found) = data.get(at..).and_then(|rest| {
+         rest
+            .windows(needle.len())
+            .position(|window| window == needle)
+      }) {
          let start = at + found;
          file.seek(SeekFrom::Start(start as u64))?;
          file.write_all(&zeros)?;
@@ -382,26 +391,45 @@ fn clear_media(media: &Path) -> Result<(), SystemError> {
          }
       }
    }
-   if cleared { Ok(()) } else { Err(SystemError::Failed) }
+   if cleared {
+      Ok(())
+   } else {
+      Err(SystemError::Failed)
+   }
 }
 
 #[cfg(windows)]
 fn random(count: usize) -> Option<Vec<u8>> {
    #[link(name = "bcrypt")]
    unsafe extern "system" {
-      fn BCryptGenRandom(algorithm: *mut core::ffi::c_void, buffer: *mut u8, size: u32, flags: u32) -> i32;
+      fn BCryptGenRandom(
+         algorithm: *mut core::ffi::c_void,
+         buffer: *mut u8,
+         size: u32,
+         flags: u32,
+      ) -> i32;
    }
    const SYSTEM_PREFERRED_RNG: u32 = 2;
    let mut bytes = vec![0u8; count];
    let size = u32::try_from(count).ok()?;
-   let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), bytes.as_mut_ptr(), size, SYSTEM_PREFERRED_RNG) };
+   let status = unsafe {
+      BCryptGenRandom(
+         core::ptr::null_mut(),
+         bytes.as_mut_ptr(),
+         size,
+         SYSTEM_PREFERRED_RNG,
+      )
+   };
    (status >= 0).then_some(bytes)
 }
 
 #[cfg(not(windows))]
 fn random(count: usize) -> Option<Vec<u8>> {
    let mut bytes = vec![0u8; count];
-   fs::File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
+   fs::File::open("/dev/urandom")
+      .ok()?
+      .read_exact(&mut bytes)
+      .ok()?;
    Some(bytes)
 }
 

@@ -1,36 +1,33 @@
 use std::cell::RefCell;
 
 use exports::velacord::plugin::{
-   discord_write_handler,
-   messages_handler,
-   ui_handler,
+   discord_write_handler::RequestVerdict,
+   ui_handler::Event,
 };
 use velacord::plugin::{
    discord::{
+      Endpoint,
       Interceptor,
       Method,
+      Pattern,
       Request,
       Route,
    },
    discord_write::intercept_requests,
-   entities::{
-      Body,
-      Message,
-   },
-   host::running_on,
+   entities::Body,
+   json::Value,
    log::{
       Level,
       write,
    },
-   messages::{
-      SendHook,
-      hook_send,
+   settings::{
+      Value as Setting,
+      set,
    },
    storage,
    types::{
       Icon,
       Place,
-      Platform,
    },
    ui::{
       Button,
@@ -47,205 +44,184 @@ use velacord_sdk::{
    Slot,
 };
 
+const SENDING: u32 = 1;
+const EYE: u32 = 2;
+const SWITCH: &str = "enabled";
+const MARKS: &str = "||";
+const FILE_MARK: &str = "SPOILER_";
+const LONGEST_MESSAGE: usize = 2000;
+const OPEN_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><path d="M2 12Q12 -1 22 12Q12 25 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>"##;
+const COVERED_EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><path d="M2 10Q12 21 22 10"/><path d="M4.5 13L2.5 16M9 15.5L8 19M15 15.5L16 19M19.5 13L21.5 16"/></svg>"##;
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "enabled",
       title = "Spoiler mode",
-      description = "Wrap outgoing messages and attachments in spoilers automatically",
+      description = "Everything you write or upload is covered until someone clicks it",
       default = false
    )]
    enabled: bool,
 }
 
-const KEY: &str = "enabled";
-const LIMIT: usize = 2000;
-const EYE: &str = concat!(
-   "M12 4.5C6.9 4.5 3 7.9 1.3 11.3a1.6 1.6 0 0 0 0 1.4C3 16.1 6.9 19.5 12 19.5s9-3.4 10.7-6.8a1.6 \
-    1.6 0 0 0 0-1.4C21 7.9 17.1 4.5 12 4.5Z",
-   "M12 16.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Z",
-   "M12 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z",
-);
-
-fn glyph(path: &str, struck: bool) -> String {
-   let (open, line) = if struck {
-      (
-         r##"<defs><mask id="cut"><rect width="24" height="24" fill="#fff"/><path d="M3 3 21 21" stroke="#000" stroke-width="5" stroke-linecap="round"/></mask></defs><g mask="url(#cut)">"##,
-         r##"<path d="M3 3 21 21" stroke="#000" stroke-width="2" stroke-linecap="round"/>"##,
-      )
-   } else {
-      ("<g>", "")
-   };
-   format!(
-      r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g>{open}<path fill="#000" fill-rule="evenodd" d="{path}"/></g>{line}</g></svg>"##
-   )
+struct ChatBar {
+   _mounted: Mounted,
+   eye:      Node,
 }
 
-fn desktop() -> bool {
-   matches!(
-      running_on(),
-      Platform::Windows | Platform::Linux | Platform::Macos
-   )
+#[derive(Default)]
+struct State {
+   interceptors: Vec<Interceptor>,
+   chat_bar:     Option<ChatBar>,
 }
 
-fn icon(on: bool) -> Icon {
-   if desktop() {
-      Icon::Svg(glyph(EYE, !on))
-   } else {
-      Icon::Mana("ImageSpoiler".to_owned())
-   }
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
 }
 
-fn look(on: bool) -> Component {
-   let label = if on {
-      "Spoiler mode (on)"
+fn eye(covering: bool) -> Component {
+   let (label, svg) = if covering {
+      ("Spoiler mode (on)", COVERED_EYE)
    } else {
-      "Spoiler mode (off)"
+      ("Spoiler mode (off)", OPEN_EYE)
    };
    Component::Button(Button {
       label:    label.to_owned(),
-      icon:     Some(icon(on)),
+      icon:     Some(Icon::Svg(svg.to_owned())),
       style:    ButtonStyle::Icon,
-      active:   on,
+      active:   covering,
       disabled: false,
    })
 }
 
-fn wrap_text(text: &str) -> Option<String> {
-   if text.trim().is_empty() || text.contains("||") {
-      return None;
+fn redraw(covering: bool) {
+   STATE.with_borrow(|state| {
+      if let Some(chat_bar) = &state.chat_bar
+         && let Err(err) = chat_bar.eye.update(&eye(covering))
+      {
+         write(Level::Warn, &format!("spoiler-mode: the eye button did not change: {}", err.name()));
+      }
+   });
+}
+
+fn switch_to(covering: bool) -> bool {
+   let saved = set(SWITCH, &Setting::Switch(covering));
+   if !saved {
+      write(Level::Warn, "spoiler-mode: the switch could not be saved");
    }
-   if text.len() + 4 > LIMIT {
+   saved
+}
+
+fn take_over_old_switch() {
+   let Some(old) = storage::get(SWITCH).and_then(|json| Value::parse(&json)) else {
+      return;
+   };
+   if old.boolean().is_none_or(switch_to) {
+      storage::delete(SWITCH);
+   }
+}
+
+fn cover_text(post: &Value) -> bool {
+   let Some(text) = post.get("content").and_then(|content| content.text()) else {
+      return true;
+   };
+   if text.trim().is_empty() || text.contains(MARKS) {
+      return true;
+   }
+   let covered = format!("{MARKS}{text}{MARKS}");
+   if covered.chars().count() > LONGEST_MESSAGE {
       toast("Message too long to wrap in spoilers");
-      return None;
+      return true;
    }
-   Some(format!("||{text}||"))
+   post.set("content", &covered.to_json())
 }
 
-fn spoilerize(message: &Message) {
-   if let Some(content) = message.content()
-      && let Some(wrapped) = wrap_text(&content)
-   {
-      if let Err(err) = message.set_content(&wrapped) {
-         write(Level::Warn, &format!("spoiler-mode: hiding the text: {err:?}"));
+fn cover_files(post: &Value) -> bool {
+   let files = post.get("attachments").map(|list| list.items()).unwrap_or_default();
+   files.iter().all(|file| {
+      match file.get("filename").and_then(|name| name.text()) {
+         Some(name) if !name.starts_with(FILE_MARK) => {
+            file.set("filename", &format!("{FILE_MARK}{name}").to_json())
+         },
+         _ => true,
       }
-   }
-   for attachment in message.attachments() {
-      let Some(filename) = attachment.filename() else {
-         continue;
-      };
-      if !filename.starts_with("SPOILER_") {
-         if let Err(err) = attachment.set_filename(&format!("SPOILER_{filename}")) {
-            write(Level::Warn, &format!("spoiler-mode: hiding a file: {err:?}"));
-         }
-      }
-   }
-}
-
-struct Toggle {
-   node:     Node,
-   _mounted: Mounted,
-}
-
-struct Hooks {
-   _send:        SendHook,
-   _interceptor: Interceptor,
-}
-
-struct State {
-   on:     bool,
-   button: Option<Toggle>,
-   hooks:  Option<Hooks>,
-}
-
-impl State {
-   fn set(&mut self, on: bool) {
-      self.on = on;
-      if let Err(err) = storage::set(KEY, if on { "true" } else { "false" }) {
-         write(Level::Warn, &format!("saving {KEY}: {}", err.name()));
-      }
-      if let Some(button) = &self.button {
-         let _ = button.node.update(&look(on));
-      }
-   }
-}
-
-thread_local! {
-   static STATE: RefCell<State> = const { RefCell::new(State {
-      on:     false,
-      button: None,
-      hooks:  None,
-   }) };
+   })
 }
 
 struct SpoilerMode;
 
-#[velacord_sdk::plugin(settings: Options, grants: [discord_write, messages], description: "Adds a toggle to automatically spoiler everything you send", version: "1.4.1", author: "Velacord", enabled: false)]
+#[velacord_sdk::plugin(
+   settings: Options,
+   grants: [discord_write, messages],
+   description: "Covers everything you write and upload as a spoiler while the eye button at the message box is on",
+   version: "1.4.2",
+   author: "Velacord",
+   enabled: false,
+)]
 impl Plugin for SpoilerMode {
    async fn init() -> Result<(), String> {
-      let saved = storage::get(KEY).is_some_and(|json| json == "true");
-      let on = Options::load().enabled || saved;
-      STATE.with_borrow_mut(|state| state.on = on);
-
-      let node = Node::create(0, &look(on))?;
-      match mount(Slot::ComposerActions.name(), &node) {
-         Ok(mounted) => {
-            STATE.with_borrow_mut(|state| {
-               state.button = Some(Toggle {
-                  node,
-                  _mounted: mounted,
-               });
-            });
-         },
-         Err(err) => write(Level::Info, &format!("no composer button: {}", err.name())),
+      take_over_old_switch();
+      let forum_posts = Endpoint::Path(Pattern {
+         prefix: "/channels/".to_owned(),
+         suffix: Some("/threads".to_owned()),
+      });
+      let interceptors = [Api::Messages.into(), forum_posts]
+         .into_iter()
+         .map(|endpoint| {
+            intercept_requests(SENDING, &Route {
+               method: Some(Method::Post),
+               endpoint,
+            })
+         })
+         .collect();
+      let button = Node::create(EYE, &eye(Options::load().enabled))?;
+      let mounted = mount(Slot::ComposerActions.name(), &button);
+      if let Err(err) = &mounted {
+         write(Level::Warn, &format!("spoiler-mode: no eye button here, the switch is in the settings: {}", err.name()));
       }
-
       STATE.with_borrow_mut(|state| {
-         state.hooks = Some(Hooks {
-            _send:        hook_send(0),
-            _interceptor: intercept_requests(0, &Route {
-               method:   Some(Method::Post),
-               endpoint: Api::Messages.into(),
-            }),
+         state.interceptors = interceptors;
+         state.chat_bar = mounted.ok().map(|mounted| {
+            ChatBar {
+               _mounted: mounted,
+               eye:      button,
+            }
          });
       });
       Ok(())
    }
 
-   fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
-      let on = STATE.with_borrow(|state| state.on);
-      if !on {
-         return messages_handler::Verdict::Keep;
+   fn discord_request(_tag: u32, _request: Request, body: &Body) -> RequestVerdict {
+      if !Options::load().enabled {
+         return RequestVerdict::Keep;
       }
-      match wrap_text(&text) {
-         Some(wrapped) => messages_handler::Verdict::Replace(wrapped),
-         None => messages_handler::Verdict::Keep,
+      let Some(root) = body.json() else {
+         return RequestVerdict::Keep;
+      };
+      let first_post = root.get("message");
+      let covered = std::iter::once(&root)
+         .chain(&first_post)
+         .all(|post| cover_text(post) && cover_files(post));
+      if !covered {
+         write(Level::Warn, "spoiler-mode: a message could not be covered, so it was not sent");
+         toast("Your message was not sent, because it could not be covered");
+         return RequestVerdict::Drop;
       }
+      RequestVerdict::Keep
    }
 
-   fn discord_request(
-      _tag: u32,
-      _request: Request,
-      body: &Body,
-   ) -> discord_write_handler::RequestVerdict {
-      let on = STATE.with_borrow(|state| state.on);
-      if !on {
-         return discord_write_handler::RequestVerdict::Keep;
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      if tag != EYE || !matches!(event, Event::Press) {
+         return;
       }
-      for message in body.messages() {
-         spoilerize(&message);
+      if switch_to(!Options::load().enabled) {
+         redraw(Options::load().enabled);
+      } else {
+         toast("Couldn't switch Spoiler mode");
       }
-      discord_write_handler::RequestVerdict::Keep
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      STATE.with_borrow_mut(|state| state.set(options.enabled));
-   }
-
-   async fn ui_event(_tag: u32, event: ui_handler::Event, _place: Place) {
-      if let ui_handler::Event::Press = event {
-         let on = STATE.with_borrow(|state| state.on);
-         STATE.with_borrow_mut(|state| state.set(!on));
-      }
+      redraw(options.enabled);
    }
 }

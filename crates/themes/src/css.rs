@@ -1,601 +1,367 @@
-use std::collections::{
-   BTreeMap,
-   HashSet,
+use std::iter;
+
+use crate::{
+   params::{
+      self,
+      Param,
+   },
+   spec::{
+      ThemeMeta,
+      ThemeMode,
+      ThemeSpec,
+   },
+   variables::{
+      outside_brackets,
+      unquoted,
+   },
 };
 
-use serde::{
-   Deserialize,
-   Serialize,
-};
+const NESTED: usize = 8;
 
-use crate::params::{
-   self,
-   Param,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemeMode {
-   Dark,
-   Light,
+#[derive(Clone, Copy)]
+struct Modes {
+   dark:  bool,
+   light: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThemeMeta {
-   #[serde(default)]
-   pub name:        String,
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub description: Option<String>,
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub author:      Option<String>,
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub version:     Option<String>,
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub source:      Option<String>,
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub mode:        Option<ThemeMode>,
-   #[serde(default, skip_serializing_if = "Vec::is_empty")]
-   pub params:      Vec<Param>,
-}
+impl Modes {
+   const BOTH: Self = Self {
+      dark:  true,
+      light: true,
+   };
+   const NONE: Self = Self {
+      dark:  false,
+      light: false,
+   };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ParsedCss {
-   pub meta:  ThemeMeta,
-   pub root:  BTreeMap<String, String>,
-   pub dark:  BTreeMap<String, String>,
-   pub light: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-   Both,
-   Dark,
-   Light,
-}
-
-fn is_global_token(token: &str) -> bool {
-   matches!(
-      token,
-      ":root"
-         | "html"
-         | "body"
-         | "*"
-         | "#app-mount"
-         | ".theme-dark"
-         | ".theme-light"
-         | ".theme-darker"
-         | ".theme-midnight"
-         | ".visual-refresh"
-         | ".app-focused"
-   )
-}
-
-fn classify_single_selector(selector: &str) -> Option<Scope> {
-   let trimmed = selector.trim();
-   if trimmed.is_empty() {
-      return None;
-   }
-   let mut has_dark = false;
-   let mut has_light = false;
-   let mut any_token = false;
-   for part in trimmed.split_ascii_whitespace() {
-      if matches!(part, ">" | "+" | "~") {
-         return None;
+   const fn within(self, outer: Self) -> Self {
+      Self {
+         dark:  self.dark && outer.dark,
+         light: self.light && outer.light,
       }
-      let lower = part.to_ascii_lowercase();
-      let mut start = 0usize;
-      let bytes = lower.as_bytes();
-      for i in 1..bytes.len() {
-         if matches!(bytes[i], b'.' | b'#' | b':') {
-            let tok = &lower[start..i];
-            if !is_global_token(tok) {
-               return None;
+   }
+
+   fn of_media(rule: &str) -> Self {
+      let rule = rule.to_ascii_lowercase();
+      if !rule.starts_with("@media") || !rule.contains("prefers-color-scheme") {
+         return Self::NONE;
+      }
+      let (dark, light) = (rule.contains("dark"), rule.contains("light"));
+      Self {
+         dark:  dark && !light,
+         light: light && !dark,
+      }
+   }
+
+   fn of_selectors(list: &str) -> Self {
+      list
+         .split(',')
+         .map(Self::of_selector)
+         .fold(Self::NONE, |all, one| {
+            Self {
+               dark:  all.dark || one.dark,
+               light: all.light || one.light,
             }
-            has_dark |= matches!(tok, ".theme-dark" | ".theme-darker" | ".theme-midnight");
-            has_light |= tok == ".theme-light";
-            start = i;
-         }
-      }
-      let last = &lower[start..];
-      if !is_global_token(last) {
-         return None;
-      }
-      has_dark |= matches!(last, ".theme-dark" | ".theme-darker" | ".theme-midnight");
-      has_light |= last == ".theme-light";
-      any_token = true;
+         })
    }
-   if !any_token {
-      return None;
-   }
-   match (has_dark, has_light) {
-      (true, false) => Some(Scope::Dark),
-      (false, true) => Some(Scope::Light),
-      _ => Some(Scope::Both),
-   }
-}
 
-fn classify_selector(selector_list: &str) -> Option<Scope> {
-   let mut want_dark = false;
-   let mut want_light = false;
-   for part in selector_list.split(',') {
-      match classify_single_selector(part) {
-         Some(Scope::Both) => {
-            want_dark = true;
-            want_light = true;
-         },
-         Some(Scope::Dark) => want_dark = true,
-         Some(Scope::Light) => want_light = true,
-         None => {},
+   fn of_selector(selector: &str) -> Self {
+      let selector = selector.trim().to_ascii_lowercase();
+      if selector.is_empty() {
+         return Self::NONE;
       }
-   }
-   match (want_dark, want_light) {
-      (true, true) => Some(Scope::Both),
-      (true, false) => Some(Scope::Dark),
-      (false, true) => Some(Scope::Light),
-      (false, false) => None,
-   }
-}
-fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
-   let mut clean = String::with_capacity(css.len());
-   let mut meta = ThemeMeta::default();
-   let mut rest = css;
-   while let Some(start) = rest.find("/*") {
-      clean.push_str(&rest[..start]);
-      let Some(len) = rest[start + 2..].find("*/") else {
-         return (clean, meta);
-      };
-      let comment = &rest[start + 2..start + 2 + len];
-      for raw_line in comment.lines() {
-         let line = raw_line.trim().trim_start_matches('*').trim();
-         let Some(tagged) = line.strip_prefix('@') else {
-            continue;
-         };
-         let (tag, value) = tagged
-            .split_once(|c: char| c.is_ascii_whitespace())
-            .unwrap_or((tagged, ""));
-         let value = value.trim();
-         if value.is_empty() {
-            continue;
-         }
-         match tag.to_ascii_lowercase().as_str() {
-            "name" if meta.name.is_empty() => value.clone_into(&mut meta.name),
-            "description" if meta.description.is_none() => {
-               meta.description = Some(value.to_owned());
+      let (mut dark, mut light) = (false, false);
+      for part in selector.split_ascii_whitespace().flat_map(simple_selectors) {
+         match part {
+            ".theme-dark" | ".theme-darker" | ".theme-midnight" => dark = true,
+            ".theme-light" => light = true,
+            "*" | ":root" | "html" | "body" | "#app-mount" | ".app-focused" | ".visual-refresh" => {
             },
-            "author" if meta.author.is_none() => meta.author = Some(value.to_owned()),
-            "version" if meta.version.is_none() => meta.version = Some(value.to_owned()),
-            "source" | "website" if meta.source.is_none() => {
-               meta.source = Some(value.to_owned());
-            },
-            "mode" if meta.mode.is_none() => {
-               meta.mode = match value.to_ascii_lowercase().as_str() {
-                  "dark" => Some(ThemeMode::Dark),
-                  "light" => Some(ThemeMode::Light),
-                  _ => None,
-               };
-            },
-            "param" => {
-               if let Some(param) = params::parse(value) {
-                  params::push(&mut meta.params, param);
-               }
-            },
-            _ => {},
+            _ => return Self::NONE,
          }
       }
-      rest = &rest[start + 2 + len + 2..];
-   }
-   clean.push_str(rest);
-   (clean, meta)
-}
-
-fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
-   let mut pos = 0;
-   let bytes = body.as_bytes();
-   while pos < bytes.len() {
-      while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | b';') {
-         pos += 1;
-      }
-      if pos >= bytes.len() {
-         break;
-      }
-      let start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      let mut colon = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               b':' if paren == 0 && colon.is_none() => colon = Some(pos),
-               b';' if paren == 0 => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      let end = pos;
-      if pos < bytes.len() && bytes[pos] == b';' {
-         pos += 1;
-      }
-      let Some(colon) = colon else {
-         continue;
-      };
-      let name = body[start..colon].trim();
-      if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
-         continue;
-      }
-      let raw_val = body[colon + 1..end].trim();
-      let val = strip_important(raw_val);
-      if !val.is_empty() {
-         out.insert(name.to_ascii_lowercase(), val.to_owned());
+      if dark == light {
+         Self::BOTH
+      } else {
+         Self { dark, light }
       }
    }
 }
 
-fn strip_important(value: &str) -> &str {
-   let trimmed = value.trim();
-   let bytes = trimmed.as_bytes();
-   let mut quote: Option<u8> = None;
-   let mut last_bang = None;
-   let mut i = 0;
-   while i < bytes.len() {
-      let b = bytes[i];
-      if let Some(q) = quote {
-         if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-         }
-         if b == q {
-            quote = None;
-         }
-      } else if b == b'"' || b == b'\'' {
-         quote = Some(b);
-      } else if b == b'!' {
-         last_bang = Some(i);
-      }
-      i += 1;
-   }
-   if let Some(bang) = last_bang {
-      let tail = trimmed[bang + 1..].trim();
-      if tail.eq_ignore_ascii_case("important") {
-         return trimmed[..bang].trim();
-      }
-   }
-   trimmed
-}
-
-fn classify_media(selector: &str) -> Option<Scope> {
-   let lower = selector.to_ascii_lowercase();
-   let rest = lower.strip_prefix("@media")?;
-   if !rest.contains("prefers-color-scheme") {
-      return None;
-   }
-   let wants_dark = rest.contains("dark");
-   let wants_light = rest.contains("light");
-   match (wants_dark, wants_light) {
-      (true, false) => Some(Scope::Dark),
-      (false, true) => Some(Scope::Light),
-      _ => None,
-   }
-}
-
-const MAX_MEDIA_DEPTH: usize = 8;
-
-#[must_use]
-pub fn has_background_shader(css: &str) -> bool {
-   let (clean, _) = strip_comments_and_meta(css);
-   clean.match_indices("@shader").any(|(at, rule)| {
-      let rest = &clean[at + rule.len()..];
-      let name = rest.trim_start();
-      name.len() < rest.len()
-         && name
-            .strip_prefix("background")
-            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_whitespace() || c == '{'))
+fn simple_selectors(mut compound: &str) -> impl Iterator<Item = &str> {
+   iter::from_fn(move || {
+      let mut chars = compound.char_indices();
+      chars.next()?;
+      let end = chars
+         .find(|(_, c)| matches!(c, '.' | '#' | ':'))
+         .map_or(compound.len(), |(at, _)| at);
+      let (first, rest) = compound.split_at(end);
+      compound = rest;
+      Some(first)
    })
 }
 
-#[must_use]
-pub fn parse_css(css: &str) -> ParsedCss {
-   let (clean, meta) = strip_comments_and_meta(css);
-   let mut parsed = ParsedCss {
-      meta,
-      ..ParsedCss::default()
-   };
-   let found_block = parse_blocks(&clean, 0, None, &mut parsed);
-
-   if !found_block {
-      parse_declarations(&clean, &mut parsed.root);
-   }
-
-   parsed
+fn statements(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+   let ends = outside_brackets(text)
+      .filter(|(_, byte)| *byte == b';')
+      .map(|(at, _)| at);
+   let mut from = 0;
+   let parts: Vec<&str> = ends
+      .chain([text.len()])
+      .map(|end| {
+         let part = &text[from..end];
+         from = end + 1;
+         part
+      })
+      .collect();
+   parts.into_iter()
 }
 
-fn parse_blocks(
-   clean: &str,
-   depth: usize,
-   forced_scope: Option<Scope>,
-   parsed: &mut ParsedCss,
-) -> bool {
-   if depth > MAX_MEDIA_DEPTH {
-      return false;
-   }
-   let bytes = clean.as_bytes();
-   let mut pos = 0;
-   let mut found_block = false;
-   while pos < bytes.len() {
-      let mut sel_start = pos;
-      let mut paren = 0usize;
-      let mut quote: Option<u8> = None;
-      while pos < bytes.len() {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'(' => paren += 1,
-               b')' => paren = paren.saturating_sub(1),
-               b';' if paren == 0 => sel_start = pos + 1,
-               b'{' => break,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      if pos >= bytes.len() {
-         break;
-      }
-      let selector = clean[sel_start..pos].trim();
-      let body_start = pos + 1;
-      pos += 1;
-      let mut brace_depth = 1usize;
-      quote = None;
-      while pos < bytes.len() && brace_depth > 0 {
-         let b = bytes[pos];
-         if let Some(q) = quote {
-            if b == b'\\' && pos + 1 < bytes.len() {
-               pos += 2;
-               continue;
-            }
-            if b == q {
-               quote = None;
-            }
-         } else {
-            match b {
-               b'"' | b'\'' => quote = Some(b),
-               b'{' => brace_depth += 1,
-               b'}' => brace_depth -= 1,
-               _ => {},
-            }
-         }
-         pos += 1;
-      }
-      let body_end = if brace_depth == 0 { pos - 1 } else { pos };
-      let body = &clean[body_start..body_end];
-      found_block = true;
+fn variables(body: &str) -> impl Iterator<Item = (String, String)> {
+   statements(body).filter_map(|statement| {
+      let (colon, _) = outside_brackets(statement).find(|(_, byte)| *byte == b':')?;
+      let name = statement[..colon].trim();
+      let value = without_important(statement[colon + 1..].trim());
+      let named =
+         name.starts_with("--") && !name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']);
+      (named && !value.is_empty()).then(|| (name.to_ascii_lowercase(), value.to_owned()))
+   })
+}
 
-      if selector.starts_with('@') {
-         if depth < MAX_MEDIA_DEPTH
-            && body.contains('{')
-            && let Some(media_scope) = classify_media(selector)
-         {
-            let combined = match (forced_scope, media_scope) {
-               (None, s) => Some(s),
-               (Some(prev), s) if prev == s => Some(s),
-               _ => None,
-            };
-            if let Some(next_scope) = combined {
-               parse_blocks(body, depth + 1, Some(next_scope), parsed);
-            }
+fn without_important(value: &str) -> &str {
+   match unquoted(value).filter(|(_, byte)| *byte == b'!').last() {
+      Some((at, _)) if value[at + 1..].trim().eq_ignore_ascii_case("important") => {
+         value[..at].trim_end()
+      },
+      _ => value,
+   }
+}
+
+fn blocks(mut text: &str) -> impl Iterator<Item = (&str, &str)> {
+   iter::from_fn(move || {
+      let (open, _) = unquoted(text).find(|(_, byte)| *byte == b'{')?;
+      let head = statements(&text[..open]).next_back()?.trim();
+      let inside = &text[open + 1..];
+      let mut depth = 1_usize;
+      let close = unquoted(inside).find(|(_, byte)| {
+         match byte {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {},
+         }
+         depth == 0
+      });
+      let (body, rest) = close.map_or((inside, ""), |(at, _)| (&inside[..at], &inside[at + 1..]));
+      text = rest;
+      Some((head, body))
+   })
+}
+
+fn read_blocks(text: &str, outer: Modes, nested: usize, theme: &mut ThemeSpec) -> bool {
+   let mut any = false;
+   for (head, body) in blocks(text) {
+      any = true;
+      if head.starts_with('@') {
+         let modes = Modes::of_media(head).within(outer);
+         if nested < NESTED && (modes.dark || modes.light) {
+            read_blocks(body, modes, nested + 1, theme);
          }
          continue;
       }
-
-      let Some(sel_scope) = classify_selector(selector) else {
-         continue;
+      let modes = Modes::of_selectors(head).within(outer);
+      let values = match (modes.dark, modes.light) {
+         (true, true) => &mut theme.root,
+         (true, false) => &mut theme.dark,
+         (false, true) => &mut theme.light,
+         (false, false) => continue,
       };
-      let effective = match (forced_scope, sel_scope) {
-         (None, s) => Some(s),
-         (Some(f), Scope::Both) => Some(f),
-         (Some(f), s) if f == s => Some(f),
-         _ => None,
-      };
-      let Some(scope) = effective else {
-         continue;
-      };
-      let target = match scope {
-         Scope::Both => &mut parsed.root,
-         Scope::Dark => &mut parsed.dark,
-         Scope::Light => &mut parsed.light,
-      };
-      parse_declarations(body, target);
+      values.extend(variables(body));
    }
-   found_block
+   any
 }
 
-const MAX_VAR_DEPTH: usize = 16;
-const MAX_VAR_EXPANSIONS: usize = 4096;
-const MAX_VAR_BYTES: usize = 16_384;
-
-fn find_var_call(s: &str) -> Option<usize> {
-   let bytes = s.as_bytes();
-   bytes
-      .windows(4)
-      .position(|w| w.eq_ignore_ascii_case(b"var("))
+fn draws_a_background(css: &str) -> bool {
+   css.split("@shader").skip(1).any(|rule| {
+      let name = rule.trim_start();
+      name.len() < rule.len()
+         && name
+            .strip_prefix("background")
+            .is_some_and(|rest| rest.starts_with(|c: char| c == '{' || c.is_ascii_whitespace()))
+   })
 }
 
-struct VarResolver<'a> {
-   vars:       &'a BTreeMap<String, String>,
-   memo:       BTreeMap<String, String>,
-   visiting:   HashSet<String>,
-   expansions: usize,
+pub fn read(css: &str) -> ThemeSpec {
+   let mut theme = ThemeSpec::default();
+   let mut plain = String::with_capacity(css.len());
+   let mut rest = css;
+   while let Some((before, comment)) = rest.split_once("/*") {
+      plain.push_str(before);
+      let (comment, after) = comment.split_once("*/").unwrap_or_default();
+      theme.meta.read_tags(comment);
+      rest = after;
+   }
+   plain.push_str(rest);
+   theme.has_shader = draws_a_background(&plain);
+   if !read_blocks(&plain, Modes::BOTH, 0, &mut theme) {
+      theme.root.extend(variables(&plain));
+   }
+   theme
 }
 
-impl<'a> VarResolver<'a> {
-   fn new(vars: &'a BTreeMap<String, String>) -> Self {
-      Self {
-         vars,
-         memo: BTreeMap::new(),
-         visiting: HashSet::new(),
-         expansions: 0,
-      }
-   }
-
-   fn resolve_key(&mut self, key: &str, depth: usize) -> String {
-      if let Some(cached) = self.memo.get(key) {
-         return cached.clone();
-      }
-      let Some(raw) = self.vars.get(key) else {
-         return String::new();
-      };
-      if depth >= MAX_VAR_DEPTH || self.expansions >= MAX_VAR_EXPANSIONS {
-         return raw.clone();
-      }
-      self.visiting.insert(key.to_owned());
-      let resolved = self.expand_str(raw, depth + 1);
-      self.visiting.remove(key);
-      self.memo.insert(key.to_owned(), resolved.clone());
-      resolved
-   }
-
-   fn expand_str(&mut self, input: &str, depth: usize) -> String {
-      if depth >= MAX_VAR_DEPTH
-         || self.expansions >= MAX_VAR_EXPANSIONS
-         || find_var_call(input).is_none()
-      {
-         return input.to_owned();
-      }
-      let mut out = String::with_capacity(input.len().min(MAX_VAR_BYTES));
-      let mut rest = input;
-      while let Some(idx) = find_var_call(rest) {
-         push_capped(&mut out, &rest[..idx]);
-         if out.len() >= MAX_VAR_BYTES || self.expansions >= MAX_VAR_EXPANSIONS {
-            return out;
-         }
-         self.expansions += 1;
-         let after = &rest[idx + 4..];
-         let Some((inner, tail)) = split_balanced_paren(after) else {
-            push_capped(&mut out, &rest[idx..]);
-            return out;
+impl ThemeMeta {
+   fn read_tags(&mut self, comment: &str) {
+      for line in comment.lines() {
+         let line = line.trim().trim_start_matches('*').trim_start();
+         let tag = line
+            .strip_prefix('@')
+            .and_then(|tag| tag.split_once(|c: char| c.is_ascii_whitespace()));
+         let Some((tag, value)) = tag.map(|(tag, value)| (tag.to_ascii_lowercase(), value.trim()))
+         else {
+            continue;
          };
-         let (raw_name, fallback) = split_top_level_comma(inner);
-         let key = raw_name.trim().to_ascii_lowercase();
-         if key.starts_with("--") && self.vars.contains_key(&key) && !self.visiting.contains(&key) {
-            let resolved = self.resolve_key(&key, depth);
-            push_capped(&mut out, &resolved);
-         } else if let Some(fb) = fallback {
-            let resolved = self.expand_str(fb.trim(), depth + 1);
-            push_capped(&mut out, &resolved);
-         }
-         rest = tail;
-      }
-      push_capped(&mut out, rest);
-      out
-   }
-}
-
-fn push_capped(out: &mut String, piece: &str) {
-   let remain = MAX_VAR_BYTES.saturating_sub(out.len());
-   if remain == 0 {
-      return;
-   }
-   if piece.len() <= remain {
-      out.push_str(piece);
-   } else {
-      let mut end = remain;
-      while end > 0 && !piece.is_char_boundary(end) {
-         end -= 1;
-      }
-      out.push_str(&piece[..end]);
-   }
-}
-
-#[must_use]
-pub fn resolve_all_vars(vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-   let mut resolver = VarResolver::new(vars);
-   let mut out = BTreeMap::new();
-   for key in vars.keys() {
-      let value = resolver.resolve_key(key, 0);
-      out.insert(key.clone(), value);
-   }
-   out
-}
-
-fn split_balanced_paren(s: &str) -> Option<(&str, &str)> {
-   let bytes = s.as_bytes();
-   let mut depth = 1usize;
-   let mut quote: Option<u8> = None;
-   let mut i = 0;
-   while i < bytes.len() {
-      let b = bytes[i];
-      if let Some(q) = quote {
-         if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-         }
-         if b == q {
-            quote = None;
-         }
-      } else {
-         match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => {
-               depth -= 1;
-               if depth == 0 {
-                  return Some((&s[..i], &s[i + 1..]));
-               }
-            },
+         let text = || Some(value.to_owned()).filter(|value| !value.is_empty());
+         match tag.as_str() {
+            "name" if self.name.is_empty() => value.clone_into(&mut self.name),
+            "description" => self.description = self.description.take().or_else(text),
+            "author" => self.author = self.author.take().or_else(text),
+            "version" => self.version = self.version.take().or_else(text),
+            "source" | "website" => self.source = self.source.take().or_else(text),
+            "mode" => self.mode = self.mode.or_else(|| ThemeMode::named(value)),
+            "param" => params::add(&mut self.params, Param::read(value)),
             _ => {},
          }
       }
-      i += 1;
    }
-   None
 }
 
-fn split_top_level_comma(s: &str) -> (&str, Option<&str>) {
-   let bytes = s.as_bytes();
-   let mut depth = 0usize;
-   let mut quote: Option<u8> = None;
-   let mut i = 0;
-   while i < bytes.len() {
-      let b = bytes[i];
-      if let Some(q) = quote {
-         if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-         }
-         if b == q {
-            quote = None;
-         }
-      } else {
-         match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => return (&s[..i], Some(&s[i + 1..])),
-            _ => {},
-         }
-      }
-      i += 1;
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn found(css: &str) -> [String; 3] {
+      let theme = read(css);
+      [theme.root, theme.dark, theme.light].map(|values| {
+         let pairs: Vec<String> = values
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+         pairs.join(" ")
+      })
    }
-   (s, None)
+
+   #[test]
+   fn a_rule_counts_for_the_modes_it_names() {
+      for (selector, expected) in [
+         (":root", ["--x=1", "", ""]),
+         ("HTML BODY *", ["--x=1", "", ""]),
+         (".theme-dark", ["", "--x=1", ""]),
+         (":root.theme-midnight #app-mount", ["", "--x=1", ""]),
+         (".visual-refresh.theme-light, .sidebar", ["", "", "--x=1"]),
+         (".theme-darker, .theme-light", ["--x=1", "", ""]),
+         (".theme-dark.theme-light", ["--x=1", "", ""]),
+         (".sidebar", ["", "", ""]),
+         (":root > .theme-dark", ["", "", ""]),
+         (".theme-darkest", ["", "", ""]),
+         ("a::before", ["", "", ""]),
+         ("", ["", "", ""]),
+         ("@media (prefers-color-scheme: light) { :root", [
+            "", "", "--x=1",
+         ]),
+         (
+            "@media (prefers-color-scheme: dark) { .theme-dark, .theme-light",
+            ["", "--x=1", ""],
+         ),
+         ("@media (prefers-color-scheme: dark) { .theme-light", [
+            "", "", "",
+         ]),
+         ("@media (min-width: 10px) { :root", ["", "", ""]),
+         ("@supports (color: red) { :root", ["", "", ""]),
+      ] {
+         assert_eq!(
+            found(&format!("{selector} {{ --x: 1; }}")),
+            expected,
+            "{selector}"
+         );
+      }
+   }
+
+   #[test]
+   fn values_keep_what_stands_in_quotes_and_brackets() {
+      let css = r#"
+         @charset "utf-8";
+         @import url("https://example.com/a;b{c}.css");
+         :root {
+            color: red;
+            --Ink : #112233 ! important ;;
+            --quoted: "a; } !important b";
+            --link: url(data:image/png;base64,AA==);
+            --empty: ;
+            --not a name: 1;
+            --last: 'it\'s'
+         }
+         @import url(b.css);
+         .theme-dark { --ink: blue }
+         .theme-light { --ink: red"#;
+      assert_eq!(found(css), [
+         r#"--ink=#112233 --last='it\'s' --link=url(data:image/png;base64,AA==) --quoted="a; } !important b""#,
+         "--ink=blue",
+         "--ink=red",
+      ]);
+   }
+
+   #[test]
+   fn bare_variables_need_no_rule() {
+      assert_eq!(found("--a: 1; --b: 2")[0], "--a=1 --b=2");
+      assert_eq!(found(".x { --a: 1 } --b: 2"), ["", "", ""]);
+   }
+
+   #[test]
+   fn comments_carry_the_tags() {
+      let theme = read(
+         "/**\n * @name Ink\n * @name Later\n * @author\n * @Author Zeno\n\t* @website a.dev\n * \
+          @source b.dev\n * @mode purple\n * @mode DARK\n * @param ink color #f00 Ink\n * @param \
+          ink switch on\n * @param no\n */\n:root { --a: /* @version 2 */ 1; } /* --b: 3 */ /* \
+          @description never closed",
+      );
+      let meta = theme.meta;
+      assert_eq!(
+         (meta.name.as_str(), meta.author.as_deref()),
+         ("Ink", Some("Zeno"))
+      );
+      assert_eq!(
+         (meta.source.as_deref(), meta.version.as_deref()),
+         (Some("a.dev"), Some("2"))
+      );
+      assert_eq!(
+         (meta.description, meta.mode, meta.params.len()),
+         (None, Some(ThemeMode::Dark), 1)
+      );
+      assert_eq!(theme.root["--a"], "1");
+      assert_eq!(theme.root.len(), 1);
+   }
+
+   #[test]
+   fn a_background_shader_is_noticed() {
+      for (css, expected) in [
+         (
+            ":root { --x: #fff; }\n@shader background {\n fn f() {}\n}",
+            true,
+         ),
+         ("@shader\tbackground{}", true),
+         ("@shader backgrounds {} @shader background\n{}", true),
+         ("@shader backgrounds {}", false),
+         ("@shaderbackground {}", false),
+         ("/* @shader background { } */", false),
+      ] {
+         assert_eq!(read(css).has_shader, expected, "{css}");
+      }
+   }
+
+   #[test]
+   fn endless_nesting_ends_early() {
+      let nested = "@media (prefers-color-scheme: dark) { ".repeat(50_000) + ":root { --a: 1; }";
+      assert_eq!(found(&nested), ["", "", ""]);
+      let fine = "@media (prefers-color-scheme: dark) { ".repeat(NESTED) + ":root { --a: 1; }";
+      assert_eq!(found(&fine), ["", "--a=1", ""]);
+   }
 }

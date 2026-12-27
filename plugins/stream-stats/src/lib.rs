@@ -672,7 +672,7 @@ struct StreamStats;
    grants: [gateway],
    description: "Keeps stats for your streams: how long they ran, how many people watched and who watched the longest",
    warning: "Saves who watched your streams and for how long on this PC",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for StreamStats {

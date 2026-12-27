@@ -791,7 +791,7 @@ struct GameStats;
    grants: [gateway],
    description: "Shows which games you and your friends play most, counted while Discord is open",
    warning: "Saves which games you and your friends play and for how long on this PC, for 30 days",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for GameStats {

@@ -13,8 +13,6 @@
 !README.md
 !CHANGELOG.md
 !PLUGIN-DATA.md
-!flake.lock
-!flake.nix
 
 !.cargo/
 !.cargo/config.toml
@@ -35,48 +33,22 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/ui-desktop/src/linux/tray.py
 !crates/plugin-harness/tests/
 !crates/plugin-harness/tests/plugins/
 !crates/plugin-harness/tests/plugins/*.rs
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
+!crates/shadowhook/c/
+!crates/shadowhook/c/**
 !crates/runtime-desktop/located/
 !crates/runtime-desktop/located/*.json
-!crates/runtime/phoenix.d.ts
 !crates/runtime/src/seal.mask
 !crates/runtime/src/seal.lock
-!crates/ui-desktop/src/dashboard.html
-!crates/themes/src/mobile/*.in
-!crates/themes/tests/
-!crates/themes/tests/*.rs
-!crates/themes/tests/fixtures/
-!crates/themes/tests/fixtures/mobile/
-!crates/themes/tests/fixtures/mobile/*
-!crates/ui-mobile/src/props.in
-!crates/ui-mobile/src/templates.json
-!crates/patcher/keys/
-!crates/patcher/keys/README.md
-!crates/patcher/keys/lineage
-!crates/patcher/keys/phoenix.der
-!crates/patcher/keys/phoenix.pk8
-
-!docs/
-!docs/phoenix-*.json
-!docs/phoenix-*.md
+!crates/ui-desktop/src/devtools/*
 
 !wit/
 !wit/*.wit
-
-!frida/
-!frida/*.js
-!frida/*.mjs
-!frida/*.sh
-!frida/package.json
-!frida/package-lock.json
-
-!nix/
-!nix/*.nix
-!nix/*.nu
 
 !plugins/
 !plugins/*/
@@ -92,7 +64,6 @@
 !plugins/*/src/**/*.png
 !plugins/*/src/**/*.rs
 !plugins/*/src/**/*.ts
-!plugins/tsconfig.json
 
 !scripts/
 !scripts/*.nu
@@ -109,8 +80,6 @@
 !web/tools/
 !web/tools/*.ts
 !web/plugins/
-!web/plugins/frida-*.js
-!web/plugins/frida-gadget-*.so.gz
 !web/plugins/platform-indicators/
 !web/plugins/platform-indicators/*.svg
 !web/plugins/platform-indicators/*.png

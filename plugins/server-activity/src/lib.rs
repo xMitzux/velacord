@@ -537,7 +537,7 @@ struct ServerActivity;
    grants: [gateway],
    description: "Adds a Server activity row to the server menu that shows the busiest channels, people and hours, counted while Discord is open",
    warning: "Saves how many messages people write in your servers on this PC, not the text",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

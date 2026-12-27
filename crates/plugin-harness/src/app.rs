@@ -1,5 +1,6 @@
 use std::{
    env,
+   fs,
    process::Command,
    thread,
    time::{
@@ -10,7 +11,6 @@ use std::{
 };
 
 use phoenix_runtime::{
-   gateway::SendAction,
    Chosen,
    CommandOutcome,
    Decoration,
@@ -30,6 +30,7 @@ use phoenix_runtime::{
       self,
       RequestAction,
    },
+   gateway::SendAction,
    wasm::commands,
 };
 use serde::{
@@ -52,6 +53,7 @@ use crate::{
    session::{
       Paths,
       Session,
+      home,
    },
 };
 
@@ -314,19 +316,39 @@ const SESSION: &str = "session";
 #[derive(Clone, Copy, Debug)]
 pub enum Change {
    SignedIn,
-   Voice { user: u64, channel: Option<u64> },
-   VoiceMuted { user: u64, channel: u64 },
+   Voice {
+      user:    u64,
+      channel: Option<u64>,
+   },
+   VoiceMuted {
+      user:    u64,
+      channel: u64,
+   },
    Streaming {
       user:    u64,
       server:  Option<u64>,
       channel: u64,
    },
-   Joined { server: u64, ago: Duration },
-   AgeRestricted { channel: u64 },
-   Typing { user: u64, channel: u64 },
-   Blocked { user: u64 },
-   Ignored { user: u64 },
-   Forgiven { user: u64 },
+   Joined {
+      server: u64,
+      ago:    Duration,
+   },
+   AgeRestricted {
+      channel: u64,
+   },
+   Typing {
+      user:    u64,
+      channel: u64,
+   },
+   Blocked {
+      user: u64,
+   },
+   Ignored {
+      user: u64,
+   },
+   Forgiven {
+      user: u64,
+   },
 }
 
 #[derive(Serialize)]
@@ -976,7 +998,7 @@ impl App {
    }
 
    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
-      let action = discord::observe_request("POST", url, &[], &body).now_or_pass();
+      let action = discord::observe_request("POST", url, &[], &body);
       self.session.wait().expect("the plugin settles");
       match action {
          RequestAction::Pass => Some(body),
@@ -1369,8 +1391,15 @@ impl Page<'_> {
 
    fn nodes(&self) -> Vec<&PageNode> {
       let mut found = Vec::new();
-      let footer = self.spec.dialog.as_ref().and_then(|dialog| dialog.footer.as_ref());
-      let mut rest = footer.into_iter().chain([&self.spec.root]).collect::<Vec<_>>();
+      let footer = self
+         .spec
+         .dialog
+         .as_ref()
+         .and_then(|dialog| dialog.footer.as_ref());
+      let mut rest = footer
+         .into_iter()
+         .chain([&self.spec.root])
+         .collect::<Vec<_>>();
       while let Some(node) = rest.pop() {
          found.push(node);
          rest.extend(node.children.iter().rev());
@@ -1443,7 +1472,9 @@ impl Page<'_> {
       let key = self
          .nodes()
          .into_iter()
-         .find(|node| matches!(&node.kind, PageKind::Checkbox { label: shown, .. } if shown == label))
+         .find(
+            |node| matches!(&node.kind, PageKind::Checkbox { label: shown, .. } if shown == label),
+         )
          .map(|node| node.key)
          .expect("a checkbox with that label");
       phoenix_runtime::wasm_page_event(self.id, PageEvent::Toggled(key, on));
@@ -1566,6 +1597,10 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
 
    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
+      let left_over = home();
+      if left_over.exists() {
+         fs::remove_dir_all(&left_over).expect("an older test leaves its folder");
+      }
       let session = Session::start(&paths, host, &plugin).unwrap_or_else(|err| panic!("{err}"));
       match session.state().unwrap_or_else(|err| panic!("{err}")) {
          PluginState::Unsupported { .. } => {},

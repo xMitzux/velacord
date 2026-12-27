@@ -56,7 +56,6 @@ use phoenix_runtime::{
       JsonKind,
       Kind,
    },
-   js::At,
 };
 #[cfg(arm64_desktop)]
 use phoenix_sigs::locate::{
@@ -287,54 +286,6 @@ pub struct ChoiceOption {
 }
 
 #[derive(Clone)]
-struct CodeEditorModal {
-   plugin:       String,
-   pending_init: Option<String>,
-   status:       FieldStatus,
-   excerpt:      Option<Excerpt>,
-   preview:      Option<Arc<CodeLines>>,
-   under:        Option<(u64, PageModalSpec)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Excerpt {
-   first: usize,
-   text:  String,
-   caret: Option<(usize, usize)>,
-}
-
-impl Excerpt {
-   const AROUND: usize = 2;
-
-   fn of(code: &str, at: At) -> Option<Self> {
-      let lines: Vec<&str> = code
-         .split('\n')
-         .map(|line| line.trim_end_matches('\r'))
-         .collect();
-      let (first, last, caret) = match at {
-         At::Line { line, column } => {
-            let first = line.saturating_sub(Self::AROUND).max(1);
-            (
-               first,
-               (line + Self::AROUND).min(lines.len()),
-               Some((line, column)),
-            )
-         },
-         At::End => {
-            let last = lines.iter().rposition(|line| !line.trim().is_empty())? + 1;
-            (last.saturating_sub(Self::AROUND).max(1), last, None)
-         },
-         At::Nowhere => return None,
-      };
-      Some(Self {
-         first,
-         text: lines.get(first - 1..last)?.join("\n"),
-         caret,
-      })
-   }
-}
-
-#[derive(Clone)]
 enum FieldStatus {
    Idle,
    Working(String),
@@ -391,14 +342,12 @@ enum ActiveModal {
       choice: Arc<Choice>,
       under:  Option<(u64, PageModalSpec)>,
    },
-   CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
 
 enum Snapshot {
    Page(PageModalSpec),
    Choice(PageModalSpec),
-   CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
 
@@ -510,11 +459,8 @@ type TextAreaIntoAnyFn =
 type ListenerPushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 type IsHoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 type AnimationFrameFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
-type ScaleFadeIntoAnyFn = unsafe extern "C" fn(
-   *mut RawAnyElement,
-   *mut RawScaleFade,
-   *const c_void,
-) -> *mut RawAnyElement;
+type ScaleFadeIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawScaleFade, *const c_void) -> *mut RawAnyElement;
 
 struct ScaleFadeSymbols {
    into_any:   ScaleFadeIntoAnyFn,
@@ -522,11 +468,8 @@ struct ScaleFadeSymbols {
    layout:     ScaleFadeLayout,
 }
 
-type DeferredIntoAnyFn = unsafe extern "C" fn(
-   *mut RawAnyElement,
-   *mut RawDeferred,
-   *const c_void,
-) -> *mut RawAnyElement;
+type DeferredIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawDeferred, *const c_void) -> *mut RawAnyElement;
 
 struct DeferredSymbols {
    into_any: DeferredIntoAnyFn,
@@ -826,20 +769,6 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
    match modal {
       ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone()),
       ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
-      ActiveModal::CodeEditor(ed) => {
-         Snapshot::CodeEditor(CodeEditorModal {
-            plugin:       ed.plugin.clone(),
-            pending_init: if take_init {
-               ed.pending_init.take()
-            } else {
-               None
-            },
-            status:       ed.status.clone(),
-            excerpt:      ed.excerpt.clone(),
-            preview:      ed.preview.clone(),
-            under:        None,
-         })
-      },
       ActiveModal::InstallUrl(inst) => {
          Snapshot::InstallUrl(InstallUrlModal {
             target:       inst.target.clone(),
@@ -857,7 +786,8 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
 
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> = LazyLock::new(|| Mutex::new(ModalState::empty()));
+static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> =
+   LazyLock::new(|| Mutex::new(ModalState::empty()));
 
 struct ActiveGuard(MutexGuard<'static, ModalState>);
 
@@ -955,7 +885,6 @@ fn wrap_scale_fade(
 
 struct FieldEntities {
    url:    Option<RawEntity>,
-   code:   Option<RawEntity>,
    search: Option<RawEntity>,
 }
 
@@ -963,7 +892,6 @@ impl FieldEntities {
    const fn slot(&mut self, which: FieldSlot) -> &mut Option<RawEntity> {
       match which {
          FieldSlot::Url => &mut self.url,
-         FieldSlot::Code => &mut self.code,
          FieldSlot::Search => &mut self.search,
       }
    }
@@ -972,7 +900,6 @@ impl FieldEntities {
 static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
    Mutex::new(FieldEntities {
       url:    None,
-      code:   None,
       search: None,
    })
 });
@@ -1188,7 +1115,6 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldSlot {
    Url,
-   Code,
    Search,
 }
 
@@ -1213,9 +1139,6 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    Select(Vec<OnPress>),
    ListItem(ListPress),
-   SaveCode(String),
-   CopyCode,
-   TogglePreview,
    SubmitInstallUrl,
 }
 
@@ -1275,7 +1198,9 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
       );
    }
    let (words, _) = config.bytes().as_chunks::<{ size_of::<usize>() }>();
-   let slot = words.iter().position(|word| *word == stack.theirs.to_ne_bytes());
+   let slot = words
+      .iter()
+      .position(|word| *word == stack.theirs.to_ne_bytes());
    let Some(slot) = slot else {
       return;
    };
@@ -1322,7 +1247,10 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
       }
    };
    let _ = DISMISS_STACK.set(stack);
-   log::info!("desktop modal: modals join mana's dismiss stack (kind {:#x})", found.kind);
+   log::info!(
+      "desktop modal: modals join mana's dismiss stack (kind {:#x})",
+      found.kind
+   );
 }
 
 unsafe fn scrim_press(
@@ -1434,7 +1362,13 @@ unsafe fn secondary_press_at(event: *const c_void, hitbox: *const c_void) -> Opt
    let point = POSITION_BEFORE_BUTTON
       .into_iter()
       .filter_map(|back| button.checked_sub(back))
-      .map(|at| unsafe { event.cast::<u8>().add(at).cast::<[f32; 2]>().read_unaligned() })
+      .map(|at| unsafe {
+         event
+            .cast::<u8>()
+            .add(at)
+            .cast::<[f32; 2]>()
+            .read_unaligned()
+      })
       .find(|[x, y]| (left..=left + width).contains(x) && (top..=top + height).contains(y));
    Some(point.unwrap_or([left + 24.0, top + height]))
 }
@@ -1749,8 +1683,10 @@ pub fn submit_on_enter(app: *mut c_void) -> bool {
 )]
 fn multiline(section: &ModalSection) -> bool {
    fn holds(node: &PageNode) -> bool {
-      matches!(node.kind, PageKind::Input { multiline: true, .. })
-         || node.children.iter().any(holds)
+      matches!(node.kind, PageKind::Input {
+         multiline: true,
+         ..
+      }) || node.children.iter().any(holds)
    }
    match section {
       ModalSection::Tree { root, .. } => holds(root),
@@ -1763,25 +1699,6 @@ fn run_action(action: ModalAction, app: *mut c_void) {
       ModalAction::Close => close_active(),
       ModalAction::PageButton(cb) => page_work(move || cb()),
       ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::ListItem(_) => {},
-      ModalAction::CopyCode => {
-         if let Some(code) = read_field(app, FieldSlot::Code) {
-            match phoenix_ui_desktop::copy(&code) {
-               Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
-               Err(err) => {
-                  log::warn!("desktop modal: copy: {err}");
-                  phoenix_ui_desktop::toast("Couldn't copy that. Try again.");
-               },
-            }
-         }
-      },
-      ModalAction::SaveCode(plugin) => {
-         let Some(code) = read_field(app, FieldSlot::Code) else {
-            set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
-            return;
-         };
-         save_code(&plugin, &code);
-      },
-      ModalAction::TogglePreview => toggle_preview(app),
       ModalAction::SubmitInstallUrl => {
          let target = match active_modal().active.as_ref() {
             Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
@@ -1816,7 +1733,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
          let url = raw.trim().to_owned();
          if url.is_empty() {
             set_install_status(FieldStatus::Failed(
-               "Enter an https:// link to a plugin .js file".to_owned(),
+               "Enter an https:// link to a .wasm plugin file".to_owned(),
             ));
             return;
          }
@@ -1911,9 +1828,7 @@ pub fn open_choice(
    let under = match active_modal().active.as_ref() {
       Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
       Some(
-         ActiveModal::Choice { under, .. }
-         | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
-         | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+         ActiveModal::Choice { under, .. } | ActiveModal::InstallUrl(InstallUrlModal { under, .. }),
       ) => under.clone(),
       _ => None,
    };
@@ -1997,10 +1912,6 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
       | ActiveModal::InstallUrl(InstallUrlModal {
          under: Some((id, spec)),
          ..
-      })
-      | ActiveModal::CodeEditor(CodeEditorModal {
-         under: Some((id, spec)),
-         ..
       }) => {
          Some(ActiveModal::Page {
             id:   *id,
@@ -2037,19 +1948,6 @@ pub fn close_page(id: u64) {
       drop(guard);
       refresh_overlays();
    }
-}
-
-pub fn open_code_editor(plugin: String, initial_source: String) {
-   resolve_pending_choice();
-   let under = page_shown();
-   set_active(ActiveModal::CodeEditor(CodeEditorModal {
-      plugin,
-      pending_init: Some(initial_source),
-      status: FieldStatus::Idle,
-      excerpt: None,
-      preview: None,
-      under,
-   }));
 }
 
 pub fn open_install_url() {
@@ -2123,70 +2021,11 @@ fn close_active() {
    }
 }
 
-fn set_editor_status(status: FieldStatus) {
-   set_editor_failure(status, None);
-}
-
-fn set_editor_failure(status: FieldStatus, excerpt: Option<Excerpt>) {
-   let mut guard = active_modal();
-   if let Some(ActiveModal::CodeEditor(ed)) = guard.active.as_mut() {
-      ed.status = status;
-      ed.excerpt = excerpt;
-   }
-   drop(guard);
-   refresh_overlays();
-}
-
-fn toggle_preview(app: *mut c_void) {
-   let previewing = matches!(
-      active_modal().active.as_ref(),
-      Some(ActiveModal::CodeEditor(ed)) if ed.preview.is_some()
-   );
-   let preview = if previewing {
-      None
-   } else {
-      let Some(code) = read_field(app, FieldSlot::Code) else {
-         set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
-         return;
-      };
-      Some(Arc::new(CodeLines::of(&code)))
-   };
-   let mut guard = active_modal();
-   if let Some(ActiveModal::CodeEditor(ed)) = guard.active.as_mut() {
-      ed.preview = preview;
-   }
-   drop(guard);
-   refresh_overlays();
-}
-
-fn save_code(plugin: &str, code: &str) {
-   let saved = phoenix_runtime::installer::check(plugin, code)
-      .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
-   let err = match saved {
-      Ok(()) => {
-         close_active();
-         phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
-         return;
-      },
-      Err(err) => err,
-   };
-   let (message, excerpt) = match err {
-      phoenix_runtime::Error::PluginSyntax { error, .. } => {
-         (format!("Not saved: {error}"), Excerpt::of(code, error.at))
-      },
-      phoenix_runtime::Error::PluginStart { error, .. } => {
-         (
-            format!("Not saved, it failed to start: {error}"),
-            Excerpt::of(code, error.at),
-         )
-      },
-      other => (format!("Save failed: {other}"), None),
-   };
-   set_editor_failure(FieldStatus::Failed(message), excerpt);
-}
-
 fn close_install_url() {
-   let open = matches!(active_modal().active.as_ref(), Some(ActiveModal::InstallUrl(_)));
+   let open = matches!(
+      active_modal().active.as_ref(),
+      Some(ActiveModal::InstallUrl(_))
+   );
    if open {
       close_active();
    }
@@ -2494,9 +2333,8 @@ fn install_transitions(ix: &LazyIndex<'_>) {
    let anim = crate::located::ANIMATION_FRAME.get(ix);
    match anim {
       Ok(addr) => {
-         let _ = ANIMATION_FRAME.set(unsafe {
-            std::mem::transmute::<usize, AnimationFrameFn>(addr)
-         });
+         let _ =
+            ANIMATION_FRAME.set(unsafe { std::mem::transmute::<usize, AnimationFrameFn>(addr) });
          log::info!("desktop modal: resolved animation_frame @ {addr:#x}");
       },
       Err(err) => log::info!("desktop modal: animation_frame unavailable ({err}), using timer"),
@@ -2536,7 +2374,6 @@ unsafe fn ensure_field_entity(
    which: FieldSlot,
    placeholder: &'static str,
 ) -> Option<RawEntity> {
-   let multiline = which == FieldSlot::Code;
    let mut guard = FIELD_ENTITIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
@@ -2544,7 +2381,7 @@ unsafe fn ensure_field_entity(
    if let Some(ent) = *slot {
       return Some(ent);
    }
-   let ent = unsafe { new_field_entity(app, window, multiline, placeholder) }?;
+   let ent = unsafe { new_field_entity(app, window, false, placeholder) }?;
    *slot = Some(ent);
    drop(guard);
    Some(ent)
@@ -2578,7 +2415,7 @@ unsafe fn field_has_pending(tf: &TextFieldSymbols, field: *mut c_void) -> bool {
          .add(tf.layout.pending_value)
          .read_unaligned()
    };
-   tag != 0xff
+   tag != 0xFF
 }
 
 #[repr(C)]
@@ -2791,7 +2628,9 @@ unsafe extern "C" fn overlay_render_detour(
 ) -> *mut RawVecAny {
    let all = [sret as usize, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
    if let Some(scope) = OVERLAY_SCOPE.get()
-      && all.get(scope.arg).is_some_and(|arg| arg.to_le_bytes()[0] != scope.value)
+      && all
+         .get(scope.arg)
+         .is_some_and(|arg| arg.to_le_bytes()[0] != scope.value)
       && let Some(orig) = ORIG_OVERLAY_RENDER.get().copied()
    {
       return unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
@@ -2806,12 +2645,16 @@ unsafe extern "C" fn overlay_render_detour(
       unsafe { crate::mana_theme::flush_pending(app) };
       unsafe { crate::stream::renew(app) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      unsafe { crate::redraw::observe_app(app) };
+      unsafe {
+         crate::redraw::observe_app(app)
+      };
       unsafe { crate::profile_card::remember(cx) };
       app
    };
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe { crate::redraw::capture(crate::redraw::Target::Overlays, window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Overlays, window)
+   };
    let Some(orig) = ORIG_OVERLAY_RENDER.get().copied() else {
       return sret;
    };
@@ -2837,7 +2680,8 @@ unsafe extern "C" fn overlay_render_detour(
       }
       #[cfg(x86_desktop)]
       if !sret.is_null()
-         && let Ok(Some(layer)) = std::panic::catch_unwind(|| crate::image_zoom::overlay(window, app))
+         && let Ok(Some(layer)) =
+            std::panic::catch_unwind(|| crate::image_zoom::overlay(window, app))
       {
          push_overlay(sret, layer);
       }
@@ -2847,7 +2691,9 @@ unsafe extern "C" fn overlay_render_detour(
                push_overlay(sret, notices);
             }
          });
-         if let Ok(Some(layer)) = std::panic::catch_unwind(|| crate::layout_edit::overlay(window, app)) {
+         if let Ok(Some(layer)) =
+            std::panic::catch_unwind(|| crate::layout_edit::overlay(window, app))
+         {
             push_overlay(sret, layer);
          }
       }
@@ -3022,8 +2868,6 @@ const ALIGN_STRETCH: u8 = 6;
 const JUSTIFY_END: u8 = 3;
 const SIDE_PANEL: u8 = 4;
 
-const EDITOR_ROWS: u8 = 30;
-const CODE_PLACEHOLDER: &str = "// Plugin JavaScript source...";
 const SETTING_ROWS: u8 = 8;
 
 fn set_mono_font(s: &Style, font_px: f32, line_px: f32) {
@@ -3086,10 +2930,6 @@ fn push_modal_button(
    gpui::push_raw_button(parent, btn)
 }
 
-fn mono_span(text: &str, argb: u32) -> Option<RawDiv> {
-   mono_div(gpui::str_to_any(text)?, argb)
-}
-
 fn code_text(text: &str, key: &mut u64) -> Option<RawAnyElement> {
    if crate::selectable::ready() {
       *key += 1;
@@ -3125,10 +2965,15 @@ fn spilled(url: &str) -> Option<String> {
       return None;
    }
    let bytes = url.as_bytes();
-   let edge = |part: &[u8]| part.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-      (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-   });
-   let key = (url.len(), edge(&bytes[..256]) ^ edge(&bytes[bytes.len() - 1024..]).rotate_left(1));
+   let edge = |part: &[u8]| {
+      part.iter().fold(0xCBF2_9CE4_8422_2325_u64, |hash, &byte| {
+         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+      })
+   };
+   let key = (
+      url.len(),
+      edge(&bytes[..256]) ^ edge(&bytes[bytes.len() - 1024..]).rotate_left(1),
+   );
    let mut known = SPILLED.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(found) = known.get(&key) {
       return found.clone();
@@ -3138,7 +2983,9 @@ fn spilled(url: &str) -> Option<String> {
       let (head, body) = url.split_once(',')?;
       let kind = head.strip_prefix("data:")?.split(';').next()?;
       let ext = kind.strip_prefix("image/").unwrap_or("bin");
-      let data = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+      let data = base64::engine::general_purpose::STANDARD
+         .decode(body)
+         .ok()?;
       let dir = crate::image_server::folder();
       std::fs::create_dir_all(&dir).ok()?;
       let path = dir.join(format!("{:x}-{:x}.{ext}", key.0, key.1));
@@ -3207,7 +3054,10 @@ fn card_title(title: &str, accent: Option<u32>) -> Option<RawDiv> {
       });
       row = gpui::push_div(row, dot);
    }
-   Some(gpui::push_div(row, weighted_text(title, col_text(), 14.0, 650.0)?))
+   Some(gpui::push_div(
+      row,
+      weighted_text(title, col_text(), 14.0, 650.0)?,
+   ))
 }
 
 fn stat_div(label: &str, value: &str, hint: Option<&str>, accent: Option<u32>) -> Option<RawDiv> {
@@ -3221,7 +3071,10 @@ fn stat_div(label: &str, value: &str, hint: Option<&str>, accent: Option<u32>) -
       s.lengths(&s.at.corner_radii, gpui_px(10.0));
       s.solid_background([0.0, 0.0, 0.0, 0.22]);
    });
-   tile = gpui::push_div(tile, weighted_text(&label.to_uppercase(), col_muted(), 10.5, 700.0)?);
+   tile = gpui::push_div(
+      tile,
+      weighted_text(&label.to_uppercase(), col_muted(), 10.5, 700.0)?,
+   );
    let shade = accent.map_or_else(col_text, |rgb| 0xFF00_0000 | rgb);
    tile = gpui::push_div(tile, weighted_text(value, shade, 22.0, 750.0)?);
    if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
@@ -3276,7 +3129,7 @@ fn code_colors() -> (u32, &'static SyntaxColors) {
    (crate::mana_theme::color_to_argb(pal.text), syntax)
 }
 
-const fn js_color(kind: Kind, syntax: &SyntaxColors, plain: u32) -> u32 {
+const fn code_color(kind: Kind, syntax: &SyntaxColors, plain: u32) -> u32 {
    match kind {
       Kind::Keyword => syntax.keyword,
       Kind::String => syntax.string,
@@ -3367,9 +3220,9 @@ fn build_code_box(
             }))
          } else {
             coalesce(
-               highlight::js(line)
+               highlight::code(line)
                   .into_iter()
-                  .map(|(kind, tok)| (js_color(kind, syntax, plain), tok)),
+                  .map(|(kind, tok)| (code_color(kind, syntax, plain), tok)),
             )
          };
          for (color, text) in &spans {
@@ -3399,100 +3252,6 @@ fn push_code_box(mut parent: RawDiv, code: RawDiv, id: &str, page: u64, key: u64
    } else {
       gpui::push_div(parent, code)
    }
-}
-
-const TAB: &str = "    ";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CodeLines {
-   text:   Vec<String>,
-   tokens: Vec<Vec<(Kind, String)>>,
-}
-
-impl CodeLines {
-   fn of(code: &str) -> Self {
-      let code = code.replace("\r\n", "\n");
-      let mut tokens: Vec<Vec<(Kind, String)>> = vec![Vec::new()];
-      for (kind, token) in highlight::js(&code) {
-         for (idx, piece) in token.split('\n').enumerate() {
-            if idx > 0 {
-               tokens.push(Vec::new());
-            }
-            let Some(line) = tokens.last_mut().filter(|_| !piece.is_empty()) else {
-               continue;
-            };
-            let piece = piece.replace('\t', TAB);
-            match line.last_mut() {
-               Some((last, text)) if *last == kind => text.push_str(&piece),
-               _ => line.push((kind, piece)),
-            }
-         }
-      }
-      Self {
-         text: code.split('\n').map(str::to_owned).collect(),
-         tokens,
-      }
-   }
-}
-
-fn caret_indent(line: &str, column: usize) -> usize {
-   line
-      .chars()
-      .take(column.saturating_sub(1))
-      .map(|c| if c == '\t' { TAB.len() } else { 1 })
-      .sum()
-}
-
-fn numbered_code_box(
-   msym: &ModalSymbols,
-   box_id: &str,
-   first: usize,
-   code: &CodeLines,
-   caret: Option<(usize, usize)>,
-) -> Option<RawDiv> {
-   let (plain, syntax) = code_colors();
-   let mut box_div = code_frame(msym, box_id, true)?;
-   let width = (first + code.tokens.len()).saturating_sub(1).to_string().len();
-   for (idx, spans) in code.tokens.iter().enumerate() {
-      let number = first + idx;
-      let failing = caret.filter(|&(line, _)| line == number);
-      let Some(mut row) = gpui::h_row(0.0, false) else {
-         continue;
-      };
-      gpui::style_div(&mut row, |s| {
-         s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-         s.set(s.at.flex_wrap, FLEX_NOWRAP);
-      });
-      let gutter_color = if failing.is_some() {
-         col_error()
-      } else {
-         col_muted()
-      };
-      if let Some(gutter) = mono_span(&format!("{number:>width$}  "), gutter_color) {
-         row = gpui::push_div(row, gutter);
-      }
-      if idx < MAX_HIGHLIGHT_LINES {
-         for (kind, text) in spans {
-            if let Some(span) = mono_span(text, js_color(*kind, syntax, plain)) {
-               row = gpui::push_div(row, span);
-            }
-         }
-      } else {
-         let text: String = spans.iter().map(|(_, text)| text.as_str()).collect();
-         if let Some(span) = mono_span(&text, plain) {
-            row = gpui::push_div(row, span);
-         }
-      }
-      box_div = gpui::push_div(box_div, row);
-      if let Some((_, column)) = failing {
-         let line = code.text.get(idx).map_or("", String::as_str);
-         let pad = width + 2 + caret_indent(line, column);
-         if let Some(mark) = mono_span(&format!("{:pad$}^", ""), col_error()) {
-            box_div = gpui::push_div(box_div, mark);
-         }
-      }
-   }
-   Some(box_div)
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
@@ -3747,11 +3506,18 @@ impl Select<'_> {
       if !self.checks && gpui::supports_push_any() {
          let labels: Vec<&str> = options.iter().map(|(label, ..)| label.as_str()).collect();
          let picked = options.iter().position(|(_, chosen, _)| *chosen);
-         let presses = options.iter().map(|(.., press)| Arc::clone(press)).collect();
+         let presses = options
+            .iter()
+            .map(|(.., press)| Arc::clone(press))
+            .collect();
          let action = register_modal_action(ModalAction::Select(presses));
-         if let Some(mut select) =
-            gpui::native_select(self.id, &labels, picked, &raw const MODAL_SELECT_VTBL, action)
-            && gpui::push_any(&mut block, &mut select)
+         if let Some(mut select) = gpui::native_select(
+            self.id,
+            &labels,
+            picked,
+            &raw const MODAL_SELECT_VTBL,
+            action,
+         ) && gpui::push_any(&mut block, &mut select)
          {
             return block;
          }
@@ -3812,12 +3578,19 @@ impl Tree<'_> {
          PageKind::Row { gap, align, wrap } => {
             let mut row = gpui::h_row(gap.px(), false)?;
             let tiles = !node.children.is_empty()
-               && node.children.iter().all(|child| matches!(child.kind, PageKind::Stat { .. }));
+               && node
+                  .children
+                  .iter()
+                  .all(|child| matches!(child.kind, PageKind::Stat { .. }));
             gpui::style_div(&mut row, |s| {
                s.set(s.at.align_items, align_items(*align));
                s.set(
                   s.at.flex_wrap,
-                  if *wrap && !tiles { FLEX_WRAP } else { FLEX_NOWRAP },
+                  if *wrap && !tiles {
+                     FLEX_WRAP
+                  } else {
+                     FLEX_NOWRAP
+                  },
                );
                if tiles {
                   s.length(s.at.size[0], W_FULL);
@@ -3895,8 +3668,10 @@ impl Tree<'_> {
             active,
             disabled,
          } => {
-            if matches!(style, ButtonStyle::Ghost | ButtonStyle::Pill | ButtonStyle::Icon)
-               && gpui::supports_hover_style()
+            if matches!(
+               style,
+               ButtonStyle::Ghost | ButtonStyle::Pill | ButtonStyle::Icon
+            ) && gpui::supports_hover_style()
                && let Some(soft) =
                   self.soft_button(node, label, icon.as_ref(), *style, *active, *disabled)
             {
@@ -4017,7 +3792,10 @@ impl Tree<'_> {
                st.lengths(&st.at.corner_radii, gpui_px(4.0));
                st.solid_background([h, s, l, 0.16]);
             });
-            Some(gpui::push_div(pill, weighted_text(&text.to_uppercase(), shade, 10.0, 700.0)?))
+            Some(gpui::push_div(
+               pill,
+               weighted_text(&text.to_uppercase(), shade, 10.0, 700.0)?,
+            ))
          },
          PageKind::Badge { text, color } => {
             let mut badge = gpui::hosted::badge(text, color.map(|rgb| rgb << 8 | 0xFF))?;
@@ -4105,7 +3883,10 @@ impl Tree<'_> {
          s.length(s.at.size[0], W_FULL);
          s.float(s.at.flex_shrink, 0.0);
          s.set(s.at.align_items, ALIGN_CENTER);
-         s.pad_xy(if reacts { 8.0 } else { 4.0 }, if picture { 4.0 } else { 5.0 });
+         s.pad_xy(
+            if reacts { 8.0 } else { 4.0 },
+            if picture { 4.0 } else { 5.0 },
+         );
          s.lengths(&s.at.corner_radii, gpui_px(6.0));
          if item.active {
             s.solid_background(crate::mana_theme::color_to_hsla(pal.text, Some(0.1)));
@@ -4279,7 +4060,11 @@ impl Tree<'_> {
                set_open(false);
                on_event(PageEvent::Typed(key, value.clone()));
             });
-            (entry.label.clone(), selected == Some(entry.value.as_str()), press)
+            (
+               entry.label.clone(),
+               selected == Some(entry.value.as_str()),
+               press,
+            )
          })
          .collect::<Vec<_>>();
       let open = OPEN_SELECTS
@@ -4327,7 +4112,14 @@ impl Tree<'_> {
          }
       }));
       let wrap = gpui::raw_div()?;
-      Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
+      Some(push_modal_button(
+         wrap,
+         &self.id(node),
+         label,
+         variant,
+         BtnSize::Small,
+         action,
+      ))
    }
 
    fn soft_button(
@@ -4358,14 +4150,22 @@ impl Tree<'_> {
       gpui::style_div(&mut cell, |s| {
          s.set(s.at.align_items, ALIGN_CENTER);
          s.float(s.at.flex_shrink, 0.0);
-         let (y, x) = if only_icon && glyph.is_some() { (6.0, 6.0) } else { (4.0, 10.0) };
+         let (y, x) = if only_icon && glyph.is_some() {
+            (6.0, 6.0)
+         } else {
+            (4.0, 10.0)
+         };
          s.length(s.at.padding[0], gpui_px(y));
          s.length(s.at.padding[2], gpui_px(y));
          s.length(s.at.padding[1], gpui_px(x));
          s.length(s.at.padding[3], gpui_px(x));
          s.lengths(
             &s.at.corner_radii,
-            gpui_px(if matches!(style, ButtonStyle::Pill) { 999.0 } else { 8.0 }),
+            gpui_px(if matches!(style, ButtonStyle::Pill) {
+               999.0
+            } else {
+               8.0
+            }),
          );
          if let Some(rest) = rest {
             s.solid_background(rest);
@@ -4396,10 +4196,9 @@ impl Tree<'_> {
       gpui::hover_background(&mut cell, &self.id(node), [0.0, 0.0, 1.0, 0.09]);
       let key = node.key;
       let on_event = Arc::clone(self.on_event);
-      let action =
-         register_modal_action(ModalAction::PageButton(Arc::new(move || {
-            on_event(PageEvent::Pressed(key));
-         })));
+      let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+         on_event(PageEvent::Pressed(key));
+      })));
       gpui::pointing(&mut cell);
       listen_mouse_down(&mut cell, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(cell)
    }
@@ -4443,7 +4242,13 @@ impl Tree<'_> {
             let code = build_code_box(self.msym, &id, text, true, highlight)?;
             let mut outer = gpui::v_stack(0.0)?;
             gpui::style_div(&mut outer, |s| s.length(s.at.size[0], W_FULL));
-            return Some(push_code_box(outer, code, &id, self.page, u64::from(node.key)));
+            return Some(push_code_box(
+               outer,
+               code,
+               &id,
+               self.page,
+               u64::from(node.key),
+            ));
          },
          TextStyle::Heading => (17.0, argb),
          TextStyle::Label => (12.0, argb.or_else(|| Some(col_muted()))),
@@ -4468,7 +4273,11 @@ fn clock_text(text: &str) -> bool {
    let bytes = text.as_bytes();
    matches!(bytes.len(), 5 | 8)
       && bytes.iter().enumerate().all(|(at, byte)| {
-         if at % 3 == 2 { *byte == b':' } else { byte.is_ascii_digit() }
+         if at % 3 == 2 {
+            *byte == b':'
+         } else {
+            byte.is_ascii_digit()
+         }
       })
 }
 
@@ -4560,11 +4369,18 @@ fn row_menu_layer(instance: u64) -> Option<RawDiv> {
       s.lengths(&s.at.padding, gpui_px(ROW_MENU_PAD));
       s.lengths(&s.at.corner_radii, gpui_px(8.0));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, Some(0.6)));
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.border, Some(0.6)),
+      );
       s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_surface, Some(1.0)));
    });
    for (index, choice) in menu.row.menu.iter().enumerate() {
-      let shade = if choice.danger { col_error() } else { col_text() };
+      let shade = if choice.danger {
+         col_error()
+      } else {
+         col_text()
+      };
       let mut line = gpui::h_row(8.0, true)?;
       gpui::style_div(&mut line, |s| {
          s.length(s.at.size[0], W_FULL);
@@ -4985,102 +4801,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          let body = build_page_body(msym, &spec, instance_id, window, app);
          (spec.title, None, if dialog { 2 } else { 1 }, body, footer)
       },
-      Snapshot::CodeEditor(ed) => {
-         let mut body = gpui::v_stack(10.0);
-         if let Some(ref mut b) = body {
-            gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
-            if let Some((msg, color)) = ed.status.line()
-               && let Some(st) = plain_text_div(msg, Some(color), 13.0)
-            {
-               append(b, st);
-            }
-            if let Some(excerpt) = &ed.excerpt
-               && let Some(lines) = numbered_code_box(
-                  msym,
-                  "velacord-edit-excerpt",
-                  excerpt.first,
-                  &CodeLines::of(&excerpt.text),
-                  excerpt.caret,
-               )
-            {
-               append(b, lines);
-            }
-            if let Some(code) = &ed.preview {
-               if let Some(view) = numbered_code_box(msym, "velacord-edit-preview", 1, code, None) {
-                  append(b, view);
-               }
-            } else if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) =
-                  unsafe { ensure_field_entity(app, window, FieldSlot::Code, CODE_PLACEHOLDER) }
-            {
-               if let Some(init) = &ed.pending_init {
-                  unsafe { set_field_text(app, window, &ent, init) };
-               }
-               let mut ta_any =
-                  unsafe { field_element(tf, ent, Some(EDITOR_ROWS), CODE_PLACEHOLDER) };
-               if let Some(mut wrap) = gpui::v_stack(4.0) {
-                  gpui::style_div(&mut wrap, |s| {
-                     s.length(s.at.size[0], W_FULL);
-                     s.shared_string(s.at.font_family, SharedString::from_static(MONO_FONT));
-                     s.length(s.at.font_size, gpui_px(12.5));
-                  });
-                  if gpui::push_any(&mut wrap, &mut ta_any) {
-                     append(b, wrap);
-                  }
-               }
-            } else if let Some(msg) = plain_text_div(
-               "Native TextArea could not be resolved on this Discord build.",
-               Some(col_error()),
-               13.5,
-            ) {
-               append(b, msg);
-            }
-         }
-         let preview = if ed.preview.is_some() {
-            "Edit"
-         } else {
-            "Preview"
-         };
-         let footer = [
-            footer_button(
-               "velacord-edit-cancel",
-               "Cancel",
-               BtnVariant::Secondary,
-               ModalAction::Close,
-            ),
-            footer_button(
-               "velacord-edit-copy",
-               "Copy Source",
-               BtnVariant::Secondary,
-               ModalAction::CopyCode,
-            ),
-            footer_button(
-               "velacord-edit-preview",
-               preview,
-               BtnVariant::Secondary,
-               ModalAction::TogglePreview,
-            ),
-            footer_button(
-               "velacord-edit-save",
-               "Save & Reload",
-               BtnVariant::Primary,
-               ModalAction::SaveCode(ed.plugin.clone()),
-            ),
-         ];
-         (
-            format!("Edit Plugin · {}", ed.plugin),
-            None,
-            3,
-            body,
-            footer.into_iter().flatten().collect(),
-         )
-      },
       Snapshot::InstallUrl(inst) => {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
             let placeholder = match &inst.target {
-               FieldTarget::Install => "https://example.com/plugin.js",
+               FieldTarget::Install => "https://example.com/plugin.wasm",
                FieldTarget::Setting(_) => "Leave empty to clear",
                FieldTarget::Prompt(_) => "",
             };
@@ -5136,9 +4862,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             FieldTarget::Install => {
                (
                   "Install Plugin from URL".to_owned(),
-                  Some(
-                     "Paste an https:// URL pointing to a Velacord .js or .wasm plugin.".to_owned(),
-                  ),
+                  Some("Paste an https:// link to a .wasm plugin for Velacord.".to_owned()),
                )
             },
          };
@@ -5305,72 +5029,27 @@ mod tests {
       ]);
    }
 
-   const CODE: &str = "// @name p\n\"use strict\";\nconst a = 1;\nconst b = ;\nphoenix.log(a);\n\n";
-
-   #[test]
-   fn an_excerpt_holds_the_lines_around_the_error() {
-      let excerpt = super::Excerpt::of(CODE, super::At::Line {
-         line:   4,
-         column: 11,
-      })
-      .unwrap();
-      assert_eq!(excerpt.first, 2);
-      assert_eq!(
-         excerpt.text,
-         "\"use strict\";\nconst a = 1;\nconst b = ;\nphoenix.log(a);\n"
-      );
-      assert_eq!(excerpt.caret, Some((4, 11)));
-      let top = super::Excerpt::of(CODE, super::At::Line {
-         line:   1,
-         column: 1,
-      })
-      .unwrap();
-      assert_eq!((top.first, top.text.lines().count()), (1, 3));
-   }
-
-   #[test]
-   fn an_excerpt_at_the_end_shows_the_last_code() {
-      let excerpt = super::Excerpt::of(CODE, super::At::End).unwrap();
-      assert_eq!(excerpt.first, 3);
-      assert_eq!(excerpt.text, "const a = 1;\nconst b = ;\nphoenix.log(a);");
-      assert_eq!(excerpt.caret, None);
-      assert_eq!(super::Excerpt::of(CODE, super::At::Nowhere), None);
-   }
-
-   #[test]
-   fn code_lines_keep_a_comment_across_lines() {
-      use phoenix_runtime::highlight::Kind::{
-         Comment,
-         Plain,
-      };
-      let code = super::CodeLines::of("a /* x\ny */ b\r\n\tc");
-      assert_eq!(code.tokens, vec![
-         vec![(Plain, "a ".to_owned()), (Comment, "/* x".to_owned())],
-         vec![(Comment, "y */".to_owned()), (Plain, " b".to_owned())],
-         vec![(Plain, "    c".to_owned())],
-      ]);
-      assert_eq!(code.text, ["a /* x", "y */ b", "\tc"]);
-   }
-
    #[test]
    fn a_window_stays_as_it_is_without_the_deferred_element() {
       let child = super::RawAnyElement([7; phoenix_sigs::layout::ANY_ELEMENT]);
-      assert_eq!(super::raised(child).0, [7; phoenix_sigs::layout::ANY_ELEMENT]);
+      assert_eq!(
+         super::raised(child).0,
+         [7; phoenix_sigs::layout::ANY_ELEMENT]
+      );
    }
 
    #[test]
    fn a_row_menu_stays_inside_the_window() {
-      use super::{ROW_MENU_EDGE, ROW_MENU_ROW, ROW_MENU_WIDTH, menu_place};
+      use super::{
+         ROW_MENU_EDGE,
+         ROW_MENU_ROW,
+         ROW_MENU_WIDTH,
+         menu_place,
+      };
       let room = [960.0, 560.0];
       assert_eq!(menu_place([300.0, 200.0], 3, room), [300.0, 200.0]);
       let [left, top] = menu_place([950.0, 555.0], 3, room);
       assert!(left + ROW_MENU_WIDTH < room[0] && top + 3.0 * ROW_MENU_ROW < room[1]);
       assert_eq!(menu_place([10.0, 10.0], 3, [0.0, 0.0]), [ROW_MENU_EDGE; 2]);
-   }
-
-   #[test]
-   fn the_caret_counts_tabs_as_drawn() {
-      assert_eq!(super::caret_indent("\tconst b = ;", 12), 14);
-      assert_eq!(super::caret_indent("x", 1), 0);
    }
 }

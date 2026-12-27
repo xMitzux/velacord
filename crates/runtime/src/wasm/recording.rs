@@ -12,7 +12,7 @@ use crate::{
          self,
          RecordingError,
       },
-      imports::owner,
+      calls::owner,
       media::allowed,
       session::off_thread,
    },
@@ -61,10 +61,12 @@ impl<T: Send> recording::HostWithStore<T> for HasSelf<Guest> {
       }
       let platform = crate::platform().ok_or(RecordingError::NotOnThisPlatform)?;
       let name = plugin.name.clone();
-      off_thread(&plugin, move || platform.start_recording(&name, seconds, microphone))
-         .await
-         .ok_or(RecordingError::Failed)?
-         .map_err(Into::into)
+      off_thread(&plugin, move || {
+         platform.start_recording(&name, seconds, microphone)
+      })
+      .await
+      .ok_or(RecordingError::Failed)?
+      .map_err(Into::into)
    }
 
    async fn save(accessor: &Accessor<T, Self>) -> Result<String, RecordingError> {
@@ -98,7 +100,10 @@ impl<T: Send> recording::HostWithStore<T> for HasSelf<Guest> {
          return;
       };
       let name = plugin.name.clone();
-      if off_thread(&plugin, move || platform.stop_recording(&name)).await.is_none() {
+      if off_thread(&plugin, move || platform.stop_recording(&name))
+         .await
+         .is_none()
+      {
          log::warn!("{}: stopping the recording was interrupted", plugin.name);
       }
    }

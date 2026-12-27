@@ -1,3 +1,5 @@
+mod palettes;
+
 use std::cell::RefCell;
 
 use velacord::plugin::{
@@ -14,108 +16,86 @@ use velacord::plugin::{
       write,
    },
    settings::{
+      self,
       Choice,
       Kind,
       Select,
       Spec,
       Value,
-      define,
-      get,
    },
+   ui::toast,
 };
 
-const PRESETS: [(&str, bool, [&str; 8]); 3] = [
-   ("Midnight", false, [
-      "#0b0d14", "#0f121c", "#141825", "#191e2e", "#7289da", "#eef1fa", "#9ba5c0", "#252c42",
-   ]),
-   ("Catppuccin Mocha", false, [
-      "#11111b", "#181825", "#1e1e2e", "#313244", "#cba6f7", "#cdd6f4", "#a6adc8", "#45475a",
-   ]),
-   ("Catppuccin Latte", true, [
-      "#dce0e8", "#e6e9ef", "#eff1f5", "#ccd0da", "#8839ef", "#4c4f69", "#6c6f85", "#bcc0cc",
-   ]),
-];
+const THEME: &str = "theme";
+const FOLDER: &str = "openThemesDir";
+const OFF: &str = "off";
+const FILE: &str = "file:";
 
-const VARIABLES: [&str; 8] = [
-   "bg-tertiary",
-   "bg-secondary",
-   "bg-primary",
-   "bg-elevated",
-   "accent-color",
-   "text-normal",
-   "text-muted",
-   "ui-border-color",
-];
+#[derive(Default)]
+struct Worn {
+   choice: String,
+   look:   Option<Look>,
+}
 
 thread_local! {
-   static SHOWN: RefCell<Option<Look>> = const { RefCell::new(None) };
+   static WORN: RefCell<Worn> = RefCell::default();
 }
 
-fn css(light: bool, colors: &[&str; 8]) -> String {
-   let mut css = String::from(if light { "/* @mode light */ :root {" } else { ":root {" });
-   for (name, color) in VARIABLES.iter().zip(colors) {
-      css.push_str(&format!(" --{name}: {color};"));
+fn reason(err: LookError) -> String {
+   match err {
+      LookError::NotOnThisPlatform => "this Discord version can't be themed".to_owned(),
+      LookError::Failed(reason) => reason,
    }
-   css.push_str(" }");
-   css
 }
 
-fn apply(theme: &str) {
-   let look = if let Some(file) = theme.strip_prefix("file:") {
-      apply_theme(file).map(Some)
-   } else if let Some((_, light, colors)) = PRESETS.iter().find(|(name, ..)| *name == theme) {
-      theme_css(&css(*light, colors)).map(Some)
+fn choice(value: &str, label: &str) -> Choice {
+   Choice {
+      value: value.to_owned(),
+      label: label.to_owned(),
+   }
+}
+
+fn choices() -> Result<Vec<Choice>, LookError> {
+   let mut choices = vec![choice(OFF, "Off")];
+   choices.extend(palettes::names().map(|name| choice(name, name)));
+   choices.extend(
+      themes()?
+         .into_iter()
+         .map(|theme| choice(&format!("{FILE}{}", theme.file), &theme.name)),
+   );
+   Ok(choices)
+}
+
+fn picked() -> String {
+   match settings::get(THEME) {
+      Value::Text(picked) => picked,
+      Value::Switch(_) | Value::Number(_) | Value::None => OFF.to_owned(),
+   }
+}
+
+fn look_of(picked: &str) -> Result<Option<Look>, String> {
+   if picked == OFF {
+      return Ok(None);
+   }
+   let look = if let Some(file) = picked.strip_prefix(FILE) {
+      apply_theme(file)
    } else {
-      Ok(None)
+      let css = palettes::css(picked).ok_or_else(|| format!("there is no theme \"{picked}\""))?;
+      theme_css(&css)
    };
-   SHOWN.set(None);
-   match look {
-      Ok(look) => SHOWN.set(look),
-      Err(LookError::Failed(why)) => write(Level::Warn, &why),
-      Err(LookError::NotOnThisPlatform) => {},
-   }
+   look.map(Some).map_err(reason)
 }
 
-fn define_page(files: Vec<Choice>) {
-   let mut options = vec![Choice {
-      value: "off".to_owned(),
-      label: "Off".to_owned(),
-   }];
-   options.extend(PRESETS.iter().map(|(name, ..)| {
-      Choice {
-         value: (*name).to_owned(),
-         label: (*name).to_owned(),
-      }
-   }));
-   options.extend(files);
-   define(&[
-      Spec {
-         key:         "theme".to_owned(),
-         title:       "Theme".to_owned(),
-         description: Some(
-            "A preset, or a .theme.css file from the themes folder (reload plugins after adding \
-             one)"
-               .to_owned(),
-         ),
-         kind:        Kind::Select(Select {
-            options,
-            default: "off".to_owned(),
-         }),
-      },
-      Spec {
-         key:         "openThemesDir".to_owned(),
-         title:       "Open themes folder".to_owned(),
-         description: None,
-         kind:        Kind::Button(None),
-      },
-   ]);
-}
-
-fn chosen() -> String {
-   match get("theme") {
-      Value::Text(theme) => theme,
-      _ => "off".to_owned(),
+fn wear(picked: String) -> Result<(), String> {
+   if WORN.with_borrow(|worn| worn.look.is_some() && worn.choice == picked) {
+      return Ok(());
    }
+   let look = look_of(&picked)?;
+   WORN.set(Worn {
+      choice: picked,
+      look,
+   });
+   Ok(())
 }
 
 struct DesktopThemes;
@@ -123,43 +103,62 @@ struct DesktopThemes;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Colors Discord with a built-in theme or your own .theme.css file (Desktop)",
-   version: "0.2.1",
+   description: "Gives Discord new colors: three finished themes, or your own .theme.css file (Desktop)",
+   version: "0.2.2",
    author: "Velacord",
 )]
 impl Plugin for DesktopThemes {
    async fn init() -> Result<(), String> {
-      let files = match themes() {
-         Ok(files) => files,
-         Err(_) => {
-            write(Level::Info, "this Discord build can't be themed");
+      let options = match choices() {
+         Ok(options) => options,
+         Err(err) => {
+            write(Level::Info, &format!("no themes here: {}", reason(err)));
             return Ok(());
          },
       };
-      define_page(
-         files
-            .into_iter()
-            .map(|theme| {
-               Choice {
-                  value: format!("file:{}", theme.file),
-                  label: theme.name,
-               }
-            })
-            .collect(),
-      );
-      apply(&chosen());
+      settings::define(&[
+         Spec {
+            key:         THEME.to_owned(),
+            title:       "Theme".to_owned(),
+            description: Some("A finished theme or one of your own files from the themes folder".to_owned()),
+            kind:        Kind::Select(Select {
+               options,
+               default: OFF.to_owned(),
+            }),
+         },
+         Spec {
+            key:         FOLDER.to_owned(),
+            title:       "Open themes folder".to_owned(),
+            description: Some(
+               "Put your .theme.css files here, then turn the plugin off and on to see them in the list".to_owned(),
+            ),
+            kind:        Kind::Button(None),
+         },
+      ]);
+      if let Err(why) = wear(picked()) {
+         write(Level::Warn, &format!("the theme can't be shown: {why}"));
+      }
       Ok(())
    }
 
-   async fn setting_changed(key: String, value: Value) {
-      if let ("theme", Value::Text(theme)) = (key.as_str(), value) {
-         apply(&theme);
+   async fn setting_changed(key: String, _value: Value) {
+      if key != THEME {
+         return;
+      }
+      if let Err(why) = wear(picked()) {
+         write(Level::Warn, &format!("the theme can't be shown: {why}"));
+         toast(&format!("This theme can't be shown: {why}"));
       }
    }
 
    async fn setting_pressed(key: String) {
-      if key == "openThemesDir" {
-         let _ = open_themes_folder();
+      if key != FOLDER {
+         return;
+      }
+      if let Err(err) = open_themes_folder() {
+         let why = reason(err);
+         write(Level::Warn, &format!("the themes folder can't be opened: {why}"));
+         toast(&format!("The themes folder can't be opened: {why}"));
       }
    }
 }

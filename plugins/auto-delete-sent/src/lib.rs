@@ -363,15 +363,17 @@ fn cancel_pending() -> usize {
 }
 
 async fn delete(channel: u64, id: u64) -> Result<(), String> {
-   let request = Write {
+   let path = format!("/channels/{channel}/messages/{id}");
+   let answer = send(Write {
       method: WriteMethod::Delete,
-      path: format!("/channels/{channel}/messages/{id}"),
+      path,
       body: None,
-   };
-   match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) || response.status == 404 => Ok(()),
-      Ok(response) => Err(format!("status {}", response.status)),
-      Err(err) => Err(err.name().to_owned()),
+   })
+   .await
+   .map_err(|err| err.name().to_owned())?;
+   match answer.status {
+      200..300 | 404 => Ok(()),
+      status => Err(format!("status {status}")),
    }
 }
 
@@ -425,7 +427,7 @@ struct AutoDeleteSent;
    grants: [gateway, discord_write],
    description: "Auto-deletes your messages X seconds after sending. Toggle it per channel via the chat bar button or the right-click menu. Nothing runs by default; you pick each channel/DM yourself. A skip keyword (default !keep) keeps individual messages from being deleted.",
    warning: "Permanently deletes messages you send in the chats where you turn it on. Deleted messages can't be brought back",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    enabled: false,
 )]

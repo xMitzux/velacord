@@ -17,7 +17,10 @@ use std::{
    time::Instant,
 };
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use phoenix_hook::arm64 as member_hook;
 use phoenix_hook::image::Image;
+#[cfg(x86_desktop)] use phoenix_hook::x86 as member_hook;
 use phoenix_runtime::{
    Decoration,
    lists::{
@@ -36,17 +39,15 @@ use phoenix_sigs::locate::{
    },
 };
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use phoenix_hook::arm64 as member_hook;
-#[cfg(x86_desktop)]
-use phoenix_hook::x86 as member_hook;
 #[cfg(any(x86_desktop, target_os = "macos"))]
-use crate::redraw::{self, Target};
+use crate::redraw::{
+   self,
+   Target,
+};
 use crate::{
    accessories::{
       RenderedAccessory,
       Side,
-      render_now,
    },
    cache::{
       BoundedCache,
@@ -61,7 +62,6 @@ type NameChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
    Pending,
-   Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
@@ -105,10 +105,16 @@ impl Place {
       match self {
          Self::Members => &[(Decoration::MemberName, Side::Start)],
          Self::Headers => {
-            &[(Decoration::AuthorName, Side::Start), (Decoration::AuthorRole, Side::End)]
+            &[
+               (Decoration::AuthorName, Side::Start),
+               (Decoration::AuthorRole, Side::End),
+            ]
          },
          Self::Channels => {
-            &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
+            &[
+               (Decoration::ChannelStart, Side::Start),
+               (Decoration::ChannelEnd, Side::End),
+            ]
          },
       }
    }
@@ -141,11 +147,9 @@ impl Place {
 
 pub struct Decorations {
    place:  Place,
-   active: AtomicUsize,
    cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    stale:  LazyLock<RwLock<BoundedCache<Vec<RenderedAccessory>>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
-   slow:   AtomicBool,
    drawn:  LazyLock<Mutex<Drawn>>,
    redraw: AtomicBool,
 }
@@ -156,8 +160,7 @@ pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
 
-fn in_order(items: impl Iterator<Item = RenderedAccessory>) -> Vec<RenderedAccessory> {
-   let mut items = items.collect::<Vec<_>>();
+fn in_order(mut items: Vec<RenderedAccessory>) -> Vec<RenderedAccessory> {
    items.sort_by_key(|item| item.priority);
    items
 }
@@ -166,21 +169,15 @@ impl Decorations {
    const fn new(place: Place) -> Self {
       Self {
          place,
-         active: AtomicUsize::new(0),
          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          stale: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
-         slow: AtomicBool::new(false),
          drawn: LazyLock::new(Mutex::default),
          redraw: AtomicBool::new(false),
       }
    }
 
    pub fn active(&self) -> bool {
-      self.active.load(Ordering::Relaxed) > 0 || self.wasm_active()
-   }
-
-   fn wasm_active(&self) -> bool {
       self
          .place
          .wasm()
@@ -206,13 +203,16 @@ impl Decorations {
             None => map.keys(),
          };
          for user in users {
-            if let Some(CacheEntry::Ready(items) | CacheEntry::Partial(items)) = map.get(user)
+            if let Some(CacheEntry::Ready(items)) = map.get(user)
                && !items.is_empty()
                && let Ok(mut stale) = self.stale.write()
             {
                stale.insert(user, items.clone());
             }
-            if on_screen.as_ref().is_some_and(|shown| !shown.contains(&user)) {
+            if on_screen
+               .as_ref()
+               .is_some_and(|shown| !shown.contains(&user))
+            {
                continue;
             }
             if active {
@@ -243,7 +243,11 @@ impl Decorations {
 
    fn on_screen(&self) -> HashSet<u64> {
       #[allow(unused_mut)]
-      let mut shown = self.drawn.lock().unwrap_or_else(PoisonError::into_inner).lately(Instant::now());
+      let mut shown = self
+         .drawn
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .lately(Instant::now());
       #[cfg(x86_desktop)]
       match self.place {
          Place::Members => shown.extend(rows_cache::shown(rows_cache::List::Members)),
@@ -253,55 +257,21 @@ impl Decorations {
       shown
    }
 
-   pub fn set_active_count(&'static self, count: usize) {
-      self.active.store(count, Ordering::Release);
-      if count > 0 {
-         self.ensure_worker();
-      }
-   }
-
    fn is_ready(&self, user_id: u64) -> bool {
-      self.cache.read().is_ok_and(|map| matches!(map.get(user_id), Some(CacheEntry::Ready(_))))
+      self
+         .cache
+         .read()
+         .is_ok_and(|map| matches!(map.get(user_id), Some(CacheEntry::Ready(_))))
    }
 
    fn stale_items(&self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
-      self.stale.read().ok()?.get(user_id).filter(|items| !items.is_empty()).cloned()
-   }
-
-   pub fn clear_cache(&self) {
-      self.slow.store(false, Ordering::Relaxed);
-      if let Ok(mut map) = self.cache.write() {
-         map.clear();
-      }
-   }
-
-   pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
-      if self.store_js(user_id, items) {
-         #[cfg(x86_desktop)]
-         if self.place == Place::Members {
-            rows_cache::mark(Some(user_id));
-         }
-         self.place.redraw();
-      }
-   }
-
-   fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
-      items.sort_by_key(|a| a.priority);
-      let wasm_after = self.wasm_active();
-      let entry = if wasm_after {
-         CacheEntry::Partial(items)
-      } else {
-         CacheEntry::Ready(items)
-      };
-      let changed = self.cache.write().is_ok_and(|mut map| {
-         let same = map.get(user_id) == Some(&entry);
-         map.insert(user_id, entry);
-         !same
-      });
-      if wasm_after {
-         let _ = self.ensure_worker().send(user_id);
-      }
-      changed
+      self
+         .stale
+         .read()
+         .ok()?
+         .get(user_id)
+         .filter(|items| !items.is_empty())
+         .cloned()
    }
 
    fn ensure_worker(&'static self) -> &'static mpsc::Sender<u64> {
@@ -336,26 +306,18 @@ impl Decorations {
                      if !self.active() {
                         break;
                      }
-                     let Some((revision, partial)) = self.cache.read().ok().and_then(|map| {
-                        let partial = match map.get(uid)? {
-                           CacheEntry::Pending => false,
-                           CacheEntry::Partial(_) => true,
-                           CacheEntry::Ready(_) => return None,
-                        };
-                        Some((map.revision(uid)?, partial))
-                     }) else {
+                     let waiting = self.cache.read().ok().and_then(|map| {
+                        let waits = matches!(map.get(uid)?, CacheEntry::Pending);
+                        map.revision(uid).filter(|_| waits)
+                     });
+                     let Some(revision) = waiting else {
                         continue;
                      };
-                     let mut items = if partial {
-                        Vec::new()
-                     } else {
-                        phoenix_runtime::engine().map_or_default(|engine| {
-                           crate::js::ui::render_decorations(&engine, self.place, uid)
-                        })
-                     };
+                     let mut items = Vec::new();
                      let mut missed = false;
                      for &(decoration, side) in self.place.wasm() {
-                        let (rendered, busy) = phoenix_runtime::wasm_decorate_tried(decoration, uid);
+                        let (rendered, busy) =
+                           phoenix_runtime::wasm_decorate_tried(decoration, uid);
                         missed |= busy;
                         items.extend(
                            rendered
@@ -363,20 +325,14 @@ impl Decorations {
                               .map(|rendered| RenderedAccessory::from_wasm(&rendered, side)),
                         );
                      }
+                     let items = in_order(items);
                      if missed {
                         let tried = tries.entry(uid).or_insert(0);
                         *tried += 1;
                         if *tried <= MOST_RETRIES {
-                           let js = self.cache.read().ok().and_then(|map| match map.get(uid) {
-                              Some(CacheEntry::Partial(js)) => Some(js.clone()),
-                              _ => None,
-                           });
-                           let mut shown = js.unwrap_or_default().into_iter().chain(items.iter().cloned()).collect::<Vec<_>>();
-                           shown.sort_by_key(|a| a.priority);
-                           let before = self.stale_items(uid).unwrap_or_default();
-                           if shown != before {
+                           if items != self.stale_items(uid).unwrap_or_default() {
                               if let Ok(mut stale) = self.stale.write() {
-                                 stale.insert(uid, shown);
+                                 stale.insert(uid, items);
                               }
                               any_drawn = true;
                               #[cfg(x86_desktop)]
@@ -392,14 +348,10 @@ impl Decorations {
                      tries.remove(&uid);
                      let stale = self.stale_items(uid).unwrap_or_default();
                      let changed = self.cache.write().is_ok_and(|mut map| {
-                        let partial = match map.get(uid) {
-                           Some(CacheEntry::Partial(js)) => js.clone(),
-                           _ => Vec::new(),
-                        };
-                        let shown = if partial.is_empty() { stale } else { partial.clone() };
-                        let items = in_order(partial.into_iter().chain(items));
-                        let changed = items != shown;
-                        map.replace_at(uid, revision, CacheEntry::Ready(items)).is_some() && changed
+                        let changed = items != stale;
+                        map.replace_at(uid, revision, CacheEntry::Ready(items))
+                           .is_some()
+                           && changed
                      });
                      if self.is_ready(uid)
                         && let Ok(mut stale) = self.stale.write()
@@ -418,14 +370,20 @@ impl Decorations {
                      self.place.redraw();
                   }
                   if !retry.is_empty() {
-                     let _ = std::thread::Builder::new().name(format!("{name}-retry")).spawn(move || {
-                        std::thread::sleep(if longest <= QUICK_RETRIES { RETRY_BUSY } else { RETRY_SLOW });
-                        if let Some(worker) = self.worker.get() {
-                           for uid in retry {
-                              let _ = worker.send(uid);
+                     let _ = std::thread::Builder::new()
+                        .name(format!("{name}-retry"))
+                        .spawn(move || {
+                           std::thread::sleep(if longest <= QUICK_RETRIES {
+                              RETRY_BUSY
+                           } else {
+                              RETRY_SLOW
+                           });
+                           if let Some(worker) = self.worker.get() {
+                              for uid in retry {
+                                 let _ = worker.send(uid);
+                              }
                            }
-                        }
-                     });
+                        });
                   }
                }
             });
@@ -434,15 +392,17 @@ impl Decorations {
    }
 
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
-      self.drawn.lock().unwrap_or_else(PoisonError::into_inner).note(user_id, Instant::now());
+      self
+         .drawn
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .note(user_id, Instant::now());
       if let Ok(map) = self.cache.read()
          && let Some(entry) = map.get(user_id)
       {
          return match entry {
-            CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
-            CacheEntry::Ready(_) => None,
-            CacheEntry::Partial(items) if !items.is_empty() => Some(items.clone()),
-            _ => self.stale_items(user_id),
+            CacheEntry::Ready(items) => (!items.is_empty()).then(|| items.clone()),
+            CacheEntry::Pending => self.stale_items(user_id),
          };
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
@@ -452,18 +412,10 @@ impl Decorations {
          map.insert(user_id, CacheEntry::Pending);
          true
       });
-      if !queue {
-         return self.stale_items(user_id);
-      }
-      let Some(mut items) = render_now(&self.slow, |engine| {
-         crate::js::ui::render_decorations(engine, self.place, user_id)
-      }) else {
+      if queue {
          let _ = self.ensure_worker().send(user_id);
-         return self.stale_items(user_id);
-      };
-      items.sort_by_key(|a| a.priority);
-      self.store_js(user_id, items.clone());
-      if items.is_empty() { self.stale_items(user_id) } else { Some(items) }
+      }
+      self.stale_items(user_id)
    }
 }
 
@@ -599,7 +551,10 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
       #[cfg(windows)]
       let (args, first_stack) = (regs.args(), 0x28);
       #[cfg(not(windows))]
-      let (args, first_stack) = ([regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9], 8);
+      let (args, first_stack) = (
+         [regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.r8, regs.r9],
+         8,
+      );
       args.get(slot).copied().unwrap_or_else(|| {
          let offset = first_stack + (slot - args.len()) * size_of::<u64>();
          let entry = std::ptr::from_ref(regs)
@@ -609,10 +564,17 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
       })
    };
    #[cfg(target_arch = "aarch64")]
-   let Some(window) = regs.x.get(slot).copied() else { return };
-   let Ok(window) = usize::try_from(window) else { return };
+   let Some(window) = regs.x.get(slot).copied() else {
+      return;
+   };
+   let Ok(window) = usize::try_from(window) else {
+      return;
+   };
    unsafe {
-      redraw::capture(Target::Members, std::ptr::with_exposed_provenance_mut(window));
+      redraw::capture(
+         Target::Members,
+         std::ptr::with_exposed_provenance_mut(window),
+      );
    }
 }
 
@@ -798,7 +760,12 @@ fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
    let _ = ORIG_NODE_ADD.set(unsafe { std::mem::transmute::<usize, AddNameFn>(target) });
    let island = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
    match unsafe { image.hook_call(row.add, &island, node_add_detour as *const () as usize) } {
-      Ok(_) => log::info!("desktop members: hooked the plain member name add @ {:#x}", row.add),
+      Ok(_) => {
+         log::info!(
+            "desktop members: hooked the plain member name add @ {:#x}",
+            row.add
+         )
+      },
       Err(err) => log::warn!("desktop members: plain member name hook failed: {err}"),
    }
 }
@@ -868,7 +835,6 @@ unsafe extern "C" fn builder_detour(
    rows_cache::adopt_current(user_id, rows_cache::List::Members);
    unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
 }
-
 
 unsafe extern "C" fn name_child_detour(
    out: *mut c_void,
@@ -986,7 +952,11 @@ fn fit(items: &mut Vec<RenderedAccessory>) {
       }
    }
    let fixed = |text: &str, icons: usize| {
-      let tag = if text.is_empty() || !short(text) { 0.0 } else { text_room(text) };
+      let tag = if text.is_empty() || !short(text) {
+         0.0
+      } else {
+         text_room(text)
+      };
       tag + LIST_ICON * icons as f32
    };
    let mut room = LIST_ROOM
@@ -996,7 +966,11 @@ fn fit(items: &mut Vec<RenderedAccessory>) {
             if item.pieces.is_empty() {
                fixed(&item.text, item.icons.len())
             } else {
-               item.pieces.iter().map(|piece| fixed(&piece.text, piece.icons.len())).sum()
+               item
+                  .pieces
+                  .iter()
+                  .map(|piece| fixed(&piece.text, piece.icons.len()))
+                  .sum()
             }
          })
          .sum::<f32>();
@@ -1007,7 +981,9 @@ fn fit(items: &mut Vec<RenderedAccessory>) {
          for piece in &mut item.pieces {
             cut(&mut piece.text, &mut room);
          }
-         item.pieces.retain(|piece| !piece.text.is_empty() || !piece.icons.is_empty());
+         item
+            .pieces
+            .retain(|piece| !piece.text.is_empty() || !piece.icons.is_empty());
       }
    }
    items.retain(|item| !item.text.is_empty() || !item.icons.is_empty() || !item.pieces.is_empty());
@@ -1357,10 +1333,20 @@ mod arm64 {
 
 #[cfg(x86_desktop)]
 pub mod rows_cache {
-   use std::cell::Cell;
-   use std::collections::HashSet;
-   use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-   use std::sync::{Mutex, OnceLock, PoisonError};
+   use std::{
+      cell::Cell,
+      collections::HashSet,
+      sync::{
+         Mutex,
+         OnceLock,
+         PoisonError,
+         atomic::{
+            AtomicU32,
+            AtomicUsize,
+            Ordering,
+         },
+      },
+   };
 
    use phoenix_hook::image::Image;
 
@@ -1398,20 +1384,30 @@ pub mod rows_cache {
    static TABLE: AtomicUsize = AtomicUsize::new(0);
    static SEARCHES: AtomicU32 = AtomicU32::new(0);
    static DIRTY: Mutex<Option<Dirty>> = Mutex::new(None);
-   static SHOWN: Mutex<std::collections::VecDeque<(u64, List)>> = Mutex::new(std::collections::VecDeque::new());
+   static SHOWN: Mutex<std::collections::VecDeque<(u64, List)>> =
+      Mutex::new(std::collections::VecDeque::new());
    const MOST_SHOWN: usize = 512;
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::get("rows::list_row", || phoenix_sigs::locate::rows::list_row(ix));
+      let found = crate::located::get("rows::list_row", || {
+         phoenix_sigs::locate::rows::list_row(ix)
+      });
       let target = match found {
          Ok(target) => target,
          Err(err) => {
-            log::warn!("desktop members: list rows not found, member list updates on scroll only: {err}");
+            log::warn!(
+               "desktop members: list rows not found, member list updates on scroll only: {err}"
+            );
             return;
          },
       };
       if let Some(orig) = unsafe {
-         crate::hook::<RowFn>(image, target, row_detour as *const () as usize, "desktop members: list row hook failed")
+         crate::hook::<RowFn>(
+            image,
+            target,
+            row_detour as *const () as usize,
+            "desktop members: list row hook failed",
+         )
       } {
          let _ = ORIG_ROW.set(orig);
       }
@@ -1419,7 +1415,11 @@ pub mod rows_cache {
 
    unsafe extern "C" fn row_detour(a1: usize, holder: *const usize, a3: usize, a4: usize) -> usize {
       let Some(orig) = ORIG_ROW.get() else { return 0 };
-      let state = if holder.is_null() { 0 } else { unsafe { holder.add(12).read() } };
+      let state = if holder.is_null() {
+         0
+      } else {
+         unsafe { holder.add(12).read() }
+      };
       let prev = CURRENT.with(|c| c.replace(state));
       let out = unsafe { orig(a1, holder, a3, a4) };
       CURRENT.with(|c| c.set(prev));
@@ -1428,7 +1428,11 @@ pub mod rows_cache {
 
    pub fn shown(wanted: List) -> HashSet<u64> {
       let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-      shown.iter().filter(|&&(_, list)| list == wanted).map(|&(id, _)| id).collect()
+      shown
+         .iter()
+         .filter(|&&(_, list)| list == wanted)
+         .map(|&(id, _)| id)
+         .collect()
    }
 
    pub fn words(bytes: &[u8]) -> Vec<usize> {
@@ -1443,24 +1447,38 @@ pub mod rows_cache {
          .windows(TABLE_WORDS)
          .enumerate()
          .filter_map(|(at, window)| {
-            let &[ctrl, mask, room, items] = window else { return None };
-            let slots = mask.checked_add(1).filter(|slots| slots.is_power_of_two() && *slots <= LARGEST_TABLE)?;
+            let &[ctrl, mask, room, items] = window else {
+               return None;
+            };
+            let slots = mask
+               .checked_add(1)
+               .filter(|slots| slots.is_power_of_two() && *slots <= LARGEST_TABLE)?;
             let filled = room.checked_add(items)?;
-            (ctrl > 0xFFFF && ctrl % 16 == 0 && items > 0 && filled <= slots).then_some((at, ctrl, slots))
+            (ctrl > 0xFFFF && ctrl % 16 == 0 && items > 0 && filled <= slots)
+               .then_some((at, ctrl, slots))
          })
          .collect()
    }
 
    pub fn holds_member(ctrl: &[u8], entries: &[u8], shown: &HashSet<u64>) -> bool {
       let slots = ctrl.len();
-      (0..slots).filter(|&slot| ctrl[slot] & 0x80 == 0).any(|slot| {
-         let Some(entry) = entries.get((slots - slot - 1) * ENTRY..).and_then(|rest| rest.get(..ENTRY)) else {
-            return false;
-         };
-         let key = u64::from_ne_bytes(entry[..8].try_into().expect("a key is eight bytes"));
-         let width = f32::from_ne_bytes(entry[ENTRY_WIDTH..ENTRY_WIDTH + 4].try_into().expect("a width is four bytes"));
-         shown.contains(&key) && (16.0..8192.0).contains(&width)
-      })
+      (0..slots)
+         .filter(|&slot| ctrl[slot] & 0x80 == 0)
+         .any(|slot| {
+            let Some(entry) = entries
+               .get((slots - slot - 1) * ENTRY..)
+               .and_then(|rest| rest.get(..ENTRY))
+            else {
+               return false;
+            };
+            let key = u64::from_ne_bytes(entry[..8].try_into().expect("a key is eight bytes"));
+            let width = f32::from_ne_bytes(
+               entry[ENTRY_WIDTH..ENTRY_WIDTH + 4]
+                  .try_into()
+                  .expect("a width is four bytes"),
+            );
+            shown.contains(&key) && (16.0..8192.0).contains(&width)
+         })
    }
 
    fn find_table(state: usize) -> Option<usize> {
@@ -1468,12 +1486,17 @@ pub mod rows_cache {
       let bytes = phoenix_hook::x86::read_memory(from, STATE_SEARCHED.len())?;
       let mut shown = shown(List::Members);
       shown.extend(self::shown(List::Channels));
-      table_candidates(&words(&bytes)).into_iter().find_map(|(at, ctrl, slots)| {
-         let tags = phoenix_hook::x86::read_memory(ctrl, slots).filter(|tags| tags.len() == slots)?;
-         let size = slots * ENTRY;
-         let entries = phoenix_hook::x86::read_memory(ctrl.checked_sub(size)?, size).filter(|all| all.len() == size)?;
-         holds_member(&tags, &entries, &shown).then_some(STATE_SEARCHED.start + at * size_of::<usize>())
-      })
+      table_candidates(&words(&bytes))
+         .into_iter()
+         .find_map(|(at, ctrl, slots)| {
+            let tags =
+               phoenix_hook::x86::read_memory(ctrl, slots).filter(|tags| tags.len() == slots)?;
+            let size = slots * ENTRY;
+            let entries = phoenix_hook::x86::read_memory(ctrl.checked_sub(size)?, size)
+               .filter(|all| all.len() == size)?;
+            holds_member(&tags, &entries, &shown)
+               .then_some(STATE_SEARCHED.start + at * size_of::<usize>())
+         })
    }
 
    fn table(state: usize) -> Option<usize> {
@@ -1485,11 +1508,16 @@ pub mod rows_cache {
                return None;
             }
             if searches + 1 == MOST_SEARCHES {
-               log::warn!("desktop members: list row table not found, member list updates on scroll only");
+               log::warn!(
+                  "desktop members: list row table not found, member list updates on scroll only"
+               );
             }
             let found = find_table(state)?;
             TABLE.store(found, Ordering::Relaxed);
-            log::info!("desktop members: list row table at {found:#x} after {} rows", searches + 1);
+            log::info!(
+               "desktop members: list row table at {found:#x} after {} rows",
+               searches + 1
+            );
             Some(found)
          },
          found => Some(found),
@@ -1589,12 +1617,20 @@ pub mod rows_cache {
          0 => return rows,
          table => table,
       };
-      let members = if dirty.groups { shown(List::Members) } else { HashSet::new() };
+      let members = if dirty.groups {
+         shown(List::Members)
+      } else {
+         HashSet::new()
+      };
       let others = dirty.all || dirty.groups || !dirty.users.is_empty();
       let mut busy = false;
       HOLDERS.with(|holders| {
          for &(state, list) in holders.borrow().iter() {
-            if !(if list == List::Channels { dirty.lines } else { others }) {
+            if !(if list == List::Channels {
+               dirty.lines
+            } else {
+               others
+            }) {
                continue;
             }
             unsafe {
@@ -1620,9 +1656,16 @@ pub mod rows_cache {
                   }
                   let entry = ctrl.sub((slot + 1) * ENTRY);
                   let key = entry.cast::<u64>().read();
-                  if list == List::Channels || dirty.all || dirty.users.contains(&key) || (dirty.groups && !members.contains(&key)) {
+                  if list == List::Channels
+                     || dirty.all
+                     || dirty.users.contains(&key)
+                     || (dirty.groups && !members.contains(&key))
+                  {
                      entry.add(ENTRY_WIDTH).cast::<f32>().write(f32::NAN);
-                     rows.push((entry.add(88).cast::<u32>().read(), entry.add(92).cast::<u32>().read()));
+                     rows.push((
+                        entry.add(88).cast::<u32>().read(),
+                        entry.add(92).cast::<u32>().read(),
+                     ));
                   }
                }
             }
@@ -1662,10 +1705,19 @@ mod tests {
    #[cfg(x86_desktop)]
    #[test]
    fn a_row_table_is_only_taken_with_a_member_inside() {
-      use rows_cache::{holds_member, table_candidates, words};
+      use rows_cache::{
+         holds_member,
+         table_candidates,
+         words,
+      };
       const USER: u64 = 1_097_467_242_263_879_770;
-      let state = [7, 0x20_0000, 3, 1, 2, 0x20_0008, 3, 1, 2, 0x20_0000, 4, 1, 2, 0x20_0000, 3, 3, 0].map(usize::to_ne_bytes);
-      assert_eq!(table_candidates(&words(&state.concat())), [(1, 0x20_0000, 4)]);
+      let state = [
+         7, 0x20_0000, 3, 1, 2, 0x20_0008, 3, 1, 2, 0x20_0000, 4, 1, 2, 0x20_0000, 3, 3, 0,
+      ]
+      .map(usize::to_ne_bytes);
+      assert_eq!(table_candidates(&words(&state.concat())), [(
+         1, 0x20_0000, 4
+      )]);
 
       let ctrl = [0xFF, 0x12, 0x80, 0xFF];
       let mut entries = vec![0u8; 4 * 168];
@@ -1683,7 +1735,10 @@ mod tests {
    fn list_names_keep_room_next_to_badges() {
       assert_eq!(fitted(&["xmitzux"]), ["xmitzux"]);
       assert_eq!(fitted(&["xmitzux", "OWNER"]), ["xmit\u{2026}", "OWNER"]);
-      assert_eq!(fitted(&["a_rather_long_username"]), ["a_rather_lon\u{2026}"]);
+      assert_eq!(
+         fitted(&["a_rather_long_username"]),
+         ["a_rather_lon\u{2026}"]
+      );
       assert_eq!(fitted(&["long_name", "MOD"]), ["long_n\u{2026}", "MOD"]);
    }
 }

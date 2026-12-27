@@ -24,10 +24,6 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-pub fn ready() -> bool {
-   PATCH.get().is_some()
-}
-
 pub fn acquire() -> bool {
    let Some(patch) = PATCH.get() else {
       return false;

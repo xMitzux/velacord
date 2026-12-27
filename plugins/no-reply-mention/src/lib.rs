@@ -682,7 +682,7 @@ struct NoReplyMention;
    grants: [discord_write, gateway],
    description: "Pick who your replies ping. Everyone else starts with the ping off. Click the @ in the reply bar or hold Shift when you click Reply to ping anyway. Add people with a right-click, roles from a server icon, and see the list with /noreply. Where Velacord can't change the reply bar, replies never ping",
    warning: "Saves the IDs of the people and roles you pick on this PC",
-   version: "0.4.1",
+   version: "0.4.2",
    author: "Velacord",
    enabled: false,
 )]
@@ -810,16 +810,10 @@ impl Plugin for NoReplyMention {
       _request: Request,
       body: &Body,
    ) -> discord_write_handler::RequestVerdict {
-      for message in body.messages() {
-         if message.reply_to().is_none() {
-            continue;
-         }
-         if !message.reply_ping() {
-            continue;
-         }
-         if let Err(err) = message.set_reply_ping(false) {
-            write(Level::Warn, &format!("{PLUGIN}: {err:?}"));
-         }
+      let mut messages = body.messages();
+      messages.retain(|message| message.reply_to().is_some() && message.reply_ping());
+      for failed in messages.iter().filter_map(|reply| reply.set_reply_ping(false).err()) {
+         write(Level::Warn, &format!("{PLUGIN}: {failed:?}"));
       }
       discord_write_handler::RequestVerdict::Keep
    }

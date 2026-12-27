@@ -682,7 +682,7 @@ struct ChannelHistory;
    grants: [gateway],
    description: "Keeps a history of renamed, created and deleted channels and of changed topics, slow mode and permissions",
    warning: "Saves channel changes with server and channel names on this PC, for 30 days unless you change it",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

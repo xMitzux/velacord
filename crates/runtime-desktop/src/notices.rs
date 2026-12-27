@@ -55,14 +55,13 @@ pub struct Picture {
 
 #[derive(Clone)]
 pub struct Notice {
-   pub source:    String,
-   pub title:     String,
-   pub body:      Option<String>,
-   pub accent:    Option<u32>,
-   pub duration:  Option<Duration>,
-   pub pressable: bool,
-   pub picture:   Option<Picture>,
-   pub actions:   Vec<NoticeAction>,
+   pub source:   String,
+   pub title:    String,
+   pub body:     Option<String>,
+   pub accent:   Option<u32>,
+   pub duration: Option<Duration>,
+   pub picture:  Option<Picture>,
+   pub actions:  Vec<NoticeAction>,
 }
 
 #[derive(Clone)]
@@ -87,14 +86,13 @@ const ACTION_BITS: u32 = 8;
 impl Notice {
    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
       Self {
-         source:    source.to_owned(),
-         title:     title.to_owned(),
-         body:      body.map(str::to_owned),
-         accent:    None,
-         duration:  Some(DURATION),
-         pressable: false,
-         picture:   None,
-         actions:   Vec::new(),
+         source:   source.to_owned(),
+         title:    title.to_owned(),
+         body:     body.map(str::to_owned),
+         accent:   None,
+         duration: Some(DURATION),
+         picture:  None,
+         actions:  Vec::new(),
       }
    }
 }
@@ -197,46 +195,6 @@ pub fn dismiss(id: u64) {
    crate::modal::refresh_overlays();
 }
 
-pub fn is_shown(id: u64) -> bool {
-   shown().iter().any(|shown| shown.id == id)
-}
-
-pub fn remove_plugin(plugin: &str) {
-   let mut shown = shown();
-   let before = shown.len();
-   shown.retain(|shown| shown.notice.source != plugin);
-   if shown.len() != before {
-      drop(shown);
-      crate::modal::refresh_overlays();
-   }
-}
-
-static BUTTON_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: std::ptr::null(),
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
-   call_once:     button_callback as *const c_void,
-   call_mut:      button_callback as *const c_void,
-   call:          button_callback as *const c_void,
-   extra:         std::ptr::null(),
-};
-
-unsafe extern "C" fn button_callback(
-   self_ptr: *const u64,
-   _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
-   if self_ptr.is_null() {
-      return;
-   }
-   let _ = std::panic::catch_unwind(|| {
-      let id = unsafe { *self_ptr };
-      dismiss(id);
-      std::thread::spawn(move || crate::js::ui::press_notice(id));
-   });
-}
-
 static ACTION_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: std::ptr::null(),
    size:          size_of::<u64>(),
@@ -321,7 +279,10 @@ fn waiting_pill(waiting: usize) -> Option<RawDiv> {
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
       s.lengths(&s.at.corner_radii, gpui_px(10.0));
       s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(pal.border, None));
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.border, None),
+      );
       s.solid_background(surface());
    });
    let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
@@ -398,7 +359,9 @@ fn header(notice: &Notice, id: u64) -> Option<RawDiv> {
 
 fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> {
    const ALIGN_START: u8 = 2;
-   let accent_hsla = notice.accent.map_or_else(|| argb_to_hsla(BRAND), argb_to_hsla);
+   let accent_hsla = notice
+      .accent
+      .map_or_else(|| argb_to_hsla(BRAND), argb_to_hsla);
 
    let mut words = gpui::raw_div()?;
    gpui::style_div(&mut words, |s| {
@@ -441,19 +404,6 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
    });
    card = gpui::push_div(card, header(notice, id)?);
    card = gpui::push_div(card, heading);
-   if notice.pressable
-      && let Some(open) = gpui::build_raw_button(
-         &format!("velacord-notice-{slot}-open"),
-         "Open",
-         BtnVariant::Primary,
-         BtnSize::Small,
-         &raw const BUTTON_VTBL,
-         id,
-      )
-   {
-      let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-      card = gpui::push_div(card, gpui::push_raw_button(row, open));
-   }
    if !notice.actions.is_empty() {
       let mut buttons = gpui::h_row(8.0, false)?;
       for (index, action) in notice.actions.iter().enumerate().take(1 << ACTION_BITS) {

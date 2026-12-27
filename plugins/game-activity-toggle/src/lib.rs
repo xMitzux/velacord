@@ -48,8 +48,8 @@ use velacord_sdk::{
 
 const HIDDEN_KEY: &str = "hidden";
 const SHOWN_KINDS_KEY: &str = "shownKinds";
-const GAMEPAD: &str = "M3.06 20.4q-1.53 0-2.37-1.065T.06 16.74l1.26-9q.27-1.8 1.605-2.97T6.06 3.6h11.88q1.8 0 3.135 1.17t1.605 2.97l1.26 9q.21 1.53-.63 2.595T20.94 20.4q-.63 0-1.17-.225T18.78 19.5l-2.7-2.7H7.92l-2.7 2.7q-.45.45-.99.675t-1.17.225Zm14.94-7.2q.51 0 .855-.345T19.2 12q0-.51-.345-.855T18 10.8q-.51 0-.855.345T16.8 12q0 .51.345 .855T18 13.2Zm-2.4-3.6q.51 0 .855-.345T16.8 8.4q0-.51-.345-.855T15.6 7.2q-.51 0-.855.345T14.4 8.4q0 .51.345 .855T15.6 9.6ZM6.9 13.2h1.8v-2.1h2.1v-1.8h-2.1v-2.1h-1.8v2.1h-2.1v1.8h2.1v2.1Z";
-const SLASH: &str = r##"<mask id="gap"><rect fill="#fff" width="24" height="24"/><path d="M23.27 4.73 19.27 .73 -.27 20.27 3.73 24.27Z"/></mask><path d="M22.7 2.7a1 1 0 0 0-1.4-1.4l-20 20a1 1 0 1 0 1.4 1.4Z"/>"##;
+const CONSOLE: &str = "M7.5 1.5H16.5A3 3 0 0 1 19.5 4.5V19.5A3 3 0 0 1 16.5 22.5H7.5A3 3 0 0 1 4.5 19.5V4.5A3 3 0 0 1 7.5 1.5Z";
+const CONSOLE_PARTS: &str = r##"<rect x="7" y="4" width="10" height="7.6" rx="1.2"/><path d="M9.2 14.4V19.2M6.8 16.8H11.6" stroke="#000" stroke-width="1.6" stroke-linecap="round"/><circle cx="15.7" cy="16.8" r="1.35"/>"##;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -153,17 +153,22 @@ fn stays_visible(kind: Kind) -> bool {
    SHOWN_KINDS.with_borrow(|shown| shown.contains(&kind))
 }
 
+fn crossing(width: u8) -> String {
+   format!(r##"<path d="M21 3 3 21" stroke="#000" stroke-width="{width}" stroke-linecap="round"/>"##)
+}
+
+fn console_icon(crossed: bool) -> String {
+   let (gap, bar) = if crossed { (crossing(5), crossing(2)) } else { Default::default() };
+   format!(
+      r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="parts"><rect width="24" height="24" fill="#fff"/>{CONSOLE_PARTS}{gap}</mask></defs><path mask="url(#parts)" d="{CONSOLE}"/>{bar}</svg>"##
+   )
+}
+
 fn panel_button(hidden: bool) -> Component {
-   let (label, slash, mask) = if hidden {
-      ("Activities: hidden from others", SLASH, r#" mask="url(#gap)""#)
-   } else {
-      ("Activities: shown", "", "")
-   };
+   let label = if hidden { "Activities: hidden from others" } else { "Activities: shown" };
    Component::Button(Button {
       label: label.to_owned(),
-      icon: Some(Icon::Svg(format!(
-         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{slash}<path{mask} d="{GAMEPAD}"/></svg>"#
-      ))),
+      icon: Some(Icon::Svg(console_icon(hidden))),
       style: ButtonStyle::Icon,
       active: hidden,
       disabled: false,
@@ -329,9 +334,9 @@ struct GameActivityToggle;
 
 #[velacord_sdk::plugin(
    grants: [gateway_send],
-   description: "Adds a gamepad button to your panel that hides what you do from others: games, Spotify, videos, streams or your custom status. You pick which",
+   description: "Adds a small console button to your panel that hides what you do from others: games, Spotify, videos, streams or your custom status. You pick which",
    warning: "Only hides what Discord on this PC shows. Your phone or console can still show a game. Remembers on this PC what you picked and if it is hidden",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "Velacord",
    enabled: false,
    platform: "desktop",

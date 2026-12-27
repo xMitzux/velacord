@@ -161,25 +161,24 @@ thread_local! {
    static ROUND: Counter<u64> = const { Counter::new(0) };
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-   let year = if month <= 2 { year - 1 } else { year };
-   let era = year.div_euclid(400);
-   let year_of_era = year - era * 400;
-   let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let before = usize::try_from(month - 1).unwrap_or(0);
+   new_year(year) + month_lengths(year).iter().take(before).sum::<i64>() + day - 1
 }
 
 fn year_of(days: i64) -> i64 {
-   let shifted = days + 719_468;
-   let era = shifted.div_euclid(146_097);
-   let day_of_era = shifted - era * 146_097;
-   let year_of_era =
-      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let month_index = (5 * day_of_year + 2) / 153;
-   let year = year_of_era + era * 400;
-   if month_index >= 10 { year + 1 } else { year }
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days)
 }
 
 const fn leap(year: i64) -> bool {
@@ -546,7 +545,7 @@ struct BirthdayMarks;
    settings: Options,
    tags: Hook,
    description: "Save birthdays with a right click and see a cake next to people in your DM and member lists when the day comes",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    warning: "Saves the user IDs and birthdays you enter, and who you already greeted today, on this PC",
    enabled: false,

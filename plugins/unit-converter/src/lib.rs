@@ -281,13 +281,12 @@ struct UnitConverter;
 #[velacord_sdk::plugin(
    grants: [],
    description: "Converts metric and imperial units in a message, like km to miles or °C to °F, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for UnitConverter {
    async fn init() -> Result<(), String> {
-      let decorator =
-         decorate(0, Decoration::MessageContent.name(), 0).map_err(|err| err.name().to_owned())?;
+      let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
       let action = add_message_action(0, &MessageAction {
          row:         Choice {
             label:  "Convert units".to_owned(),
@@ -297,8 +296,7 @@ impl Plugin for UnitConverter {
          priority:    0,
          conditional: true,
          children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+      })?;
       STATE.with_borrow_mut(|state| {
          state.decorator = Some(decorator);
          state.action = Some(action);

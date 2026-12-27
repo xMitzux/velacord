@@ -1,3 +1,5 @@
+mod names;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -15,24 +17,19 @@ use velacord::plugin::{
    },
    host::{
       defer,
-      running_on,
       sleep,
    },
    log::{
       Level,
       write,
    },
-   stores::{
-      Cell,
-      Rows,
-      sql,
-   },
-   types::Platform,
    ui::{
       Decorator,
       Piece,
       Rendered,
+      current_place,
       decorate,
+      place_moved,
    },
 };
 use velacord_sdk::{
@@ -40,9 +37,22 @@ use velacord_sdk::{
    Event,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, velacord_sdk::Choice)]
+use crate::names::{
+   Names,
+   Spot,
+};
+
+const MOST_NAMES: usize = 20_000;
+const LOOK_AGAIN_AFTER_MS: [u32; 3] = [1_000, 4_000, 15_000];
+const PLACE_CHECK_MS: u32 = 60_000;
+
+const MUTED: u32 = 0xFF94_9BA4;
+const LIGHT: u32 = 0xFFDB_DEE1;
+const BLURPLE: u32 = 0xFF58_65F2;
+const OPAQUE: u32 = 0xFF00_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
 enum Style {
-   #[default]
    #[choice(value = "plain", label = "username")]
    Plain,
    #[choice(value = "at", label = "@username")]
@@ -51,6 +61,17 @@ enum Style {
    Parens,
    #[choice(value = "dot", label = "· username")]
    Dot,
+}
+
+impl Style {
+   fn write(self, username: &str) -> String {
+      match self {
+         Self::Plain => username.to_owned(),
+         Self::At => format!("@{username}"),
+         Self::Parens => format!("({username})"),
+         Self::Dot => format!("· {username}"),
+      }
+   }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Choice)]
@@ -70,215 +91,247 @@ struct Options {
    #[setting(
       key = "messageHeaders",
       title = "Show in message headers",
-      description = "After each author's name, on Windows and Linux",
+      description = "Write the username after the name above a message. Works on Windows and Linux",
       default = true
    )]
    message_headers: bool,
    #[setting(
       key = "memberList",
       title = "Show in the member list",
-      description = "After each member's name, and in the DM list",
+      description = "Write the username after the names in the member list and in your list of direct messages",
       default = true
    )]
    member_list:     bool,
-   #[setting(key = "style", title = "Style", description = "How the username is written after the name", default = Style::Plain)]
+   #[setting(
+      key = "style",
+      title = "Style",
+      description = "What the username looks like behind the name",
+      default = Style::Plain
+   )]
    style:           Style,
-   #[setting(key = "color", title = "Color", description = "The color of the username", default = Color::Muted)]
+   #[setting(
+      key = "color",
+      title = "Color",
+      description = "Which color the username has",
+      default = Color::Muted
+   )]
    color:           Color,
    #[setting(
       key = "customColor",
       title = "Custom color",
-      description = "A hex color like #f0b232, used when Color is Custom",
+      description = "Your own color as a hex code like #f0b232. Pick Custom under Color to use it",
       default = "#f0b232"
    )]
    custom_color:    String,
    #[setting(
       key = "always",
       title = "Show matching usernames",
-      description = "Also when the name already is the username",
+      description = "Write the username even if the person is already shown with it",
       default = false
    )]
    always:          bool,
 }
 
 impl Options {
-   fn argb(&self) -> u32 {
-      const MUTED: u32 = 0xFF94_9BA4;
+   fn paint(&self) -> u32 {
       match self.color {
          Color::Muted => MUTED,
-         Color::Light => 0xFFDB_DEE1,
-         Color::Blurple => 0xFF58_65F2,
-         Color::Custom => {
-            let hex = self.custom_color.trim();
-            let hex = hex.strip_prefix('#').unwrap_or(hex);
-            u32::from_str_radix(hex, 16)
-               .ok()
-               .filter(|_| hex.len() == 6)
-               .map_or(MUTED, |rgb| 0xFF00_0000 | rgb)
-         },
+         Color::Light => LIGHT,
+         Color::Blurple => BLURPLE,
+         Color::Custom => hex_color(&self.custom_color).unwrap_or(MUTED),
       }
    }
 }
 
-#[derive(Clone, Copy, velacord_sdk::Tag)]
+#[derive(Clone, Copy, PartialEq, Eq, velacord_sdk::Tag)]
 enum Hook {
-   MemberList,
-   MessageHeaders,
-   MemberUpdate,
-   UserUpdate,
-}
-
-struct Known {
-   username: String,
-   differs:  bool,
+   Headers,
+   Members,
+   Load,
+   Retry,
+   FollowPlace,
+   Written,
+   MemberChanged,
 }
 
 #[derive(Default)]
 struct State {
-   hooks:   Vec<Subscription>,
-   members: Option<Decorator>,
-   headers: Option<Decorator>,
-   users:   HashMap<u64, Known>,
-   loading: HashSet<u64>,
-   nicked:  Option<HashSet<u64>>,
-   style:   Style,
-   argb:    u32,
-   always:  bool,
+   names:     HashMap<(Spot, u64), Names>,
+   tries:     HashMap<(Spot, u64), usize>,
+   wanted:    HashSet<(Spot, u64)>,
+   loading:   bool,
+   following: bool,
+   headers:   Option<Decorator>,
+   members:   Option<Decorator>,
+   listeners: Vec<Subscription>,
 }
-
-thread_local! {
-   static STATE: RefCell<State> = RefCell::default();
-}
-
-const RETRIES_MS: [u32; 3] = [3000, 10_000, 30_000];
-const MAX_USERS: usize = 20_000;
 
 impl State {
-   fn invalidate(&self, user: Option<u64>) {
-      for decorator in [&self.members, &self.headers].into_iter().flatten() {
+   fn redraw(&self, user: Option<u64>) {
+      for decorator in [&self.headers, &self.members].into_iter().flatten() {
          decorator.invalidate(user);
       }
    }
 
-   fn show(&mut self, place: Hook, enabled: bool) {
-      let (slot, decoration) = match place {
-         Hook::MessageHeaders => (&mut self.headers, Decoration::AuthorName),
-         _ => (&mut self.members, Decoration::MemberName),
-      };
-      if !enabled {
-         *slot = None;
-      } else if slot.is_none() {
-         match decorate(place.into(), decoration.name(), -1) {
-            Ok(decorator) => *slot = Some(decorator),
-            Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{} names are off: {err:?}", decoration.name()),
-               )
-            },
+   fn learn(&mut self, spot: Spot, user: u64, names: Names) {
+      if self.names.len() >= MOST_NAMES {
+         self.names.clear();
+      }
+      self.tries.remove(&(spot, user));
+      let news = self.names.get(&(spot, user)) != Some(&names);
+      if news {
+         self.names.insert((spot, user), names);
+         self.redraw(Some(user));
+      }
+   }
+
+   fn want(&mut self, spot: Spot, user: u64) {
+      self.wanted.insert((spot, user));
+      if !self.loading {
+         self.loading = true;
+         defer(Hook::Load.into(), 0);
+      }
+   }
+
+   fn missed(&mut self, spot: Spot, user: u64) {
+      let tries = self.tries.entry((spot, user)).or_insert(0);
+      *tries += 1;
+      if *tries <= LOOK_AGAIN_AFTER_MS.len() {
+         defer(Hook::Retry.into(), user);
+      }
+   }
+}
+
+thread_local! {
+   static STATE: RefCell<State> = RefCell::default();
+   static OPTIONS: RefCell<Option<Options>> = const { RefCell::new(None) };
+}
+
+fn hex_color(text: &str) -> Option<u32> {
+   let digits = text.trim().trim_start_matches('#');
+   if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+      return None;
+   }
+   let full = match digits.len() {
+      3 => digits.chars().flat_map(|digit| [digit, digit]).collect(),
+      6 => digits.to_owned(),
+      _ => return None,
+   };
+   u32::from_str_radix(&full, 16)
+      .ok()
+      .map(|color| OPAQUE | color)
+}
+
+fn spot() -> Spot {
+   let place = current_place();
+   match (place.guild, place.channel) {
+      (Some(server), _) => Spot::Server(server),
+      (None, Some(_)) => Spot::Private,
+      (None, None) => Spot::Unknown,
+   }
+}
+
+fn place_decorators(options: &Options) {
+   STATE.with_borrow_mut(|state| {
+      for (held, wanted, hook, decoration) in [
+         (
+            &mut state.headers,
+            options.message_headers,
+            Hook::Headers,
+            Decoration::AuthorName,
+         ),
+         (
+            &mut state.members,
+            options.member_list,
+            Hook::Members,
+            Decoration::MemberName,
+         ),
+      ] {
+         if !wanted {
+            *held = None;
+         } else if held.is_none() {
+            match decorate(hook.into(), decoration.name(), 0) {
+               Ok(decorator) => *held = Some(decorator),
+               Err(err) => {
+                  write(
+                     Level::Info,
+                     &format!("no usernames at {} here: {}", decoration.name(), err.name()),
+                  );
+               },
+            }
          }
       }
-   }
-
-   fn apply(&mut self, options: &Options) {
-      let headers = matches!(running_on(), Platform::Windows | Platform::Linux);
-      self.show(Hook::MessageHeaders, headers && options.message_headers);
-      self.show(Hook::MemberList, options.member_list);
-      self.style = options.style;
-      self.argb = options.argb();
-      self.always = options.always;
-      self.invalidate(None);
-   }
-
-   fn forget(&mut self, user: u64) {
-      if self.users.remove(&user).is_some() {
-         self.invalidate(Some(user));
-      }
-   }
-}
-
-fn text(cell: &Cell) -> Option<String> {
-   match cell {
-      Cell::Text(text) => Some(text.clone()),
-      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
-      _ => None,
-   }
-}
-
-fn column(rows: &Rows, row: usize, name: &str) -> Option<String> {
-   let at = rows.columns.iter().position(|column| column == name)?;
-   text(rows.rows.get(row)?.get(at)?)
-}
-
-async fn cached(user: u64) -> Option<(String, Option<String>)> {
-   let rows = sql(
-      "SELECT json_extract(CAST(v AS TEXT), '$.username') AS username, \
-       json_extract(CAST(v AS TEXT), '$.global_name') AS global_name \
-       FROM users WHERE k = ? LIMIT 1"
-         .to_owned(),
-      vec![format!("{user:020}")],
-   )
-   .await
-   .ok()?;
-   Some((
-      column(&rows, 0, "username")?,
-      column(&rows, 0, "global_name"),
-   ))
-}
-
-async fn nicknamed(user: u64) -> Option<bool> {
-   if let Some(known) =
-      STATE.with_borrow(|state| state.nicked.as_ref().map(|set| set.contains(&user)))
-   {
-      return Some(known);
-   }
-   let rows = sql(
-      "SELECT DISTINCT substr(k, 22) AS user FROM members \
-       WHERE json_extract(CAST(v AS TEXT), '$.nick') IS NOT NULL"
-         .to_owned(),
-      Vec::new(),
-   )
-   .await
-   .inspect_err(|err| write(Level::Warn, &format!("reading nicknames: {err}")))
-   .ok()?;
-   let set = (0..rows.rows.len())
-      .filter_map(|row| column(&rows, row, "user")?.parse().ok())
-      .collect::<HashSet<u64>>();
-   let has = set.contains(&user);
-   STATE.with_borrow_mut(|state| {
-      state.nicked.get_or_insert(set);
    });
-   Some(has)
 }
 
-async fn load(user: u64) -> Option<()> {
-   let mut found = cached(user).await;
-   for wait in RETRIES_MS {
-      if found.is_some() {
-         break;
+async fn load_wanted() {
+   loop {
+      let wanted = STATE.with_borrow_mut(|state| std::mem::take(&mut state.wanted));
+      if wanted.is_empty() {
+         STATE.with_borrow_mut(|state| state.loading = false);
+         return;
       }
-      sleep(wait).await;
-      found = cached(user).await;
+      let mut spots: HashMap<Spot, Vec<u64>> = HashMap::new();
+      for (spot, user) in wanted {
+         spots.entry(spot).or_default().push(user);
+      }
+      for (spot, users) in spots {
+         let found = names::load(spot, &users).await.unwrap_or_else(|err| {
+            write(Level::Warn, &format!("names can't be read: {err}"));
+            Vec::new()
+         });
+         STATE.with_borrow_mut(|state| {
+            for (user, names) in found {
+               state.learn(spot, user, names);
+            }
+            for user in users {
+               if !state.names.contains_key(&(spot, user)) {
+                  state.missed(spot, user);
+               }
+            }
+         });
+      }
    }
-   let (username, global_name) = found?;
-   let differs = global_name.is_some_and(|name| !name.eq_ignore_ascii_case(&username))
-      || nicknamed(user).await?;
+}
+
+async fn look_again(user: u64) {
+   let spot = spot();
+   let tries = STATE.with_borrow(|state| state.tries.get(&(spot, user)).copied());
+   let Some(pause) = tries.and_then(|tries| LOOK_AGAIN_AFTER_MS.get(tries.checked_sub(1)?)) else {
+      return;
+   };
+   sleep(*pause).await;
    STATE.with_borrow_mut(|state| {
-      if state.users.len() >= MAX_USERS {
-         state.users.clear();
+      if !state.names.contains_key(&(spot, user)) {
+         state.want(spot, user);
       }
-      state.users.insert(user, Known { username, differs });
-      state.invalidate(Some(user));
    });
-   Some(())
+}
+
+async fn follow_place() {
+   if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.following, true)) {
+      return;
+   }
+   let mut last = spot();
+   loop {
+      place_moved(PLACE_CHECK_MS).await;
+      let here = spot();
+      if here != last {
+         last = here;
+         STATE.with_borrow_mut(|state| {
+            state.tries.clear();
+            state.redraw(None);
+         });
+      }
+   }
 }
 
 struct ShowMeYourName;
 
 #[velacord_sdk::plugin(
    grants: [gateway],
-   description: "Shows people's usernames next to their nicknames and display names",
-   version: "0.2.1",
+   description: "Writes the real username behind nicknames and display names, so you always know who is who",
+   version: "0.2.2",
    author: "Velacord",
    enabled: false,
    tags: Hook,
@@ -286,89 +339,91 @@ struct ShowMeYourName;
 )]
 impl Plugin for ShowMeYourName {
    async fn init() -> Result<(), String> {
-      let all = Filter {
+      let options = Options::load();
+      place_decorators(&options);
+      OPTIONS.set(Some(options));
+      let everywhere = Filter {
          channel: None,
          guild:   None,
          author:  None,
       };
-      let mut hooks = Vec::new();
+      let mut listeners = Vec::new();
       for (hook, event) in [
-         (Hook::MemberUpdate, Event::GuildMemberUpdate),
-         (Hook::UserUpdate, Event::UserUpdate),
+         (Hook::Written, Event::MessageCreate),
+         (Hook::MemberChanged, Event::GuildMemberUpdate),
       ] {
-         match subscribe(hook.into(), event.name(), all) {
-            Ok(subscription) => hooks.push(subscription),
-            Err(err) => {
-               write(
-                  Level::Warn,
-                  &format!("{} is not tracked: {err:?}", event.name()),
-               )
-            },
+         match subscribe(hook.into(), event.name(), everywhere) {
+            Ok(listener) => listeners.push(listener),
+            Err(err) => write(Level::Info, &format!("no {} here: {}", event.name(), err.name())),
          }
       }
-      let options = Options::load();
-      STATE.with_borrow_mut(|state| {
-         state.hooks = hooks;
-         state.apply(&options);
-      });
+      STATE.with_borrow_mut(|state| state.listeners = listeners);
+      defer(Hook::FollowPlace.into(), 0);
       Ok(())
+   }
+
+   fn render(_tag: Hook, user: u64) -> Option<Rendered> {
+      let spot = spot();
+      let names = STATE.with_borrow_mut(|state| {
+         let names = state.names.get(&(spot, user)).cloned();
+         if names.is_none() && !state.tries.contains_key(&(spot, user)) {
+            state.want(spot, user);
+         }
+         names
+      })?;
+      OPTIONS.with_borrow(|options| {
+         let options = options.as_ref()?;
+         if names.same() && !options.always {
+            return None;
+         }
+         Some(Rendered {
+            pieces: vec![Piece {
+               text:  options.style.write(&names.username),
+               color: Some(options.paint()),
+               icons: Vec::new(),
+            }],
+            tint:   None,
+         })
+      })
+   }
+
+   async fn deferred(tag: Hook, user: u64) {
+      match tag {
+         Hook::Load => load_wanted().await,
+         Hook::Retry => look_again(user).await,
+         Hook::FollowPlace => follow_place().await,
+         Hook::Headers | Hook::Members | Hook::Written | Hook::MemberChanged => {},
+      }
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
-      let user = match tag {
-         Hook::MemberUpdate => json.get("user").and_then(|user| user.get("id")),
-         _ => json.get("id"),
+      let spot = payload.guild().map_or(Spot::Private, Spot::Server);
+      let told = if tag == Hook::Written {
+         let member = json.get("member");
+         let webhook = json
+            .get("webhook_id")
+            .is_some_and(|hook| hook.unsigned().is_some());
+         if webhook || (member.is_none() && spot != Spot::Private) {
+            return;
+         }
+         json
+            .get("author")
+            .and_then(|author| names::told(&author, member.as_ref()))
+      } else {
+         json
+            .get("user")
+            .and_then(|user| names::told(&user, Some(&json)))
       };
-      let Some(user) = user.and_then(|id| id.unsigned()) else {
+      let Some((user, names)) = told else {
          return;
       };
-      let nick = matches!(tag, Hook::MemberUpdate)
-         && json.get("nick").and_then(|nick| nick.text()).is_some();
-      STATE.with_borrow_mut(|state| {
-         if nick && let Some(nicked) = &mut state.nicked {
-            nicked.insert(user);
-         }
-         state.forget(user);
-      });
-   }
-
-   fn render(tag: Hook, id: u64) -> Option<Rendered> {
-      let (text, argb) = STATE.with_borrow_mut(|state| {
-         let Some(known) = state.users.get(&id) else {
-            if state.loading.insert(id) {
-               defer(tag.into(), id);
-            }
-            return None;
-         };
-         if !known.differs && !state.always {
-            return None;
-         }
-         let name = &known.username;
-         let text = match state.style {
-            Style::Plain => name.clone(),
-            Style::At => format!("@{name}"),
-            Style::Parens => format!("({name})"),
-            Style::Dot => format!("· {name}"),
-         };
-         Some((text, state.argb))
-      })?;
-      Some(Rendered {
-         pieces: vec![Piece {
-            text,
-            color: Some(argb),
-            icons: Vec::new(),
-         }],
-         tint:   None,
-      })
-   }
-
-   async fn deferred(_tag: Hook, id: u64) {
-      load(id).await;
-      STATE.with_borrow_mut(|state| state.loading.remove(&id));
+      STATE.with_borrow_mut(|state| state.learn(spot, user, names));
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      STATE.with_borrow_mut(|state| state.apply(&options));
+      place_decorators(&options);
+      OPTIONS.set(Some(options));
+      STATE.with_borrow(|state| state.redraw(None));
    }
 }

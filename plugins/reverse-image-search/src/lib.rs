@@ -1,7 +1,12 @@
 use std::cell::RefCell;
 
 use velacord::plugin::{
-   entities::Message,
+   entities::{
+      Attachment,
+      Embed,
+      Media,
+      Message,
+   },
    http::open_url,
    log::{
       Level,
@@ -9,182 +14,207 @@ use velacord::plugin::{
    },
    types::Icon,
    ui::{
+      Action,
       Choice,
       MessageAction,
       add_message_action,
       choose,
+      toast,
    },
 };
 
-const ENGINES: [(&str, &str); 6] = [
-   ("Google Lens", "https://lens.google.com/uploadbyurl?url="),
-   ("Yandex", "https://yandex.com/images/search?rpt=imageview&url="),
-   ("Bing", "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:"),
-   ("TinEye", "https://www.tineye.com/search?url="),
-   ("SauceNAO", "https://saucenao.com/search.php?url="),
-   ("IQDB", "https://iqdb.org/?url="),
+const SEARCH: u32 = 1;
+const PICTURE_ENDINGS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"];
+
+struct Engine {
+   name:    &'static str,
+   address: &'static str,
+}
+
+const ENGINES: [Engine; 6] = [
+   Engine {
+      name:    "Google Lens",
+      address: "https://lens.google.com/uploadbyurl?url=",
+   },
+   Engine {
+      name:    "Yandex",
+      address: "https://yandex.com/images/search?rpt=imageview&url=",
+   },
+   Engine {
+      name:    "Bing",
+      address: "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:",
+   },
+   Engine {
+      name:    "TinEye",
+      address: "https://www.tineye.com/search?url=",
+   },
+   Engine {
+      name:    "SauceNAO",
+      address: "https://saucenao.com/search.php?url=",
+   },
+   Engine {
+      name:    "IQDB",
+      address: "https://iqdb.org/?url=",
+   },
 ];
 
-struct Image {
-   label: String,
-   url:   String,
+struct Picture {
+   name: String,
+   link: String,
 }
 
-fn is_image_ext(filename: &str) -> bool {
-   let lower = filename.to_ascii_lowercase();
-   let Some(dot) = lower.rfind('.') else {
-      return false;
-   };
-   let rest = &lower[dot + 1..];
-   let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-   matches!(rest, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif")
+thread_local! {
+   static ROW: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
-fn images(message: &Message) -> Vec<Image> {
-   let mut found = Vec::new();
-   for attachment in message.attachments() {
-      let content_type = attachment.content_type().unwrap_or_default();
-      let filename = attachment.filename().unwrap_or_default();
-      if !content_type.starts_with("image/") && !is_image_ext(&filename) {
-         continue;
-      }
-      let Some(url) = attachment.url() else {
-         continue;
-      };
-      found.push(Image {
-         label: filename,
-         url,
-      });
-   }
-   for embed in message.embeds() {
-      let media = embed.image().or_else(|| embed.thumbnail());
-      let Some(media) = media else {
-         continue;
-      };
-      let Some(url) = media.url() else {
-         continue;
-      };
-      let label = embed.title().unwrap_or_else(|| {
-         url.rsplit('/').next().unwrap_or("Embed image").to_owned()
-      });
-      found.push(Image { label, url });
-   }
-   found
-}
-
-fn open(url: &str) {
-   if let Err(err) = open_url(url) {
-      write(Level::Warn, &format!("reverse-image-search: {err:?}"));
+fn choice(label: &str) -> Choice {
+   Choice {
+      label:  label.to_owned(),
+      icon:   None,
+      danger: false,
    }
 }
 
-async fn pick_image(list: &[Image]) -> Option<u32> {
-   if list.len() < 2 {
-      return Some(0);
+fn is_picture(file: &Attachment) -> bool {
+   if let Some(kind) = file.content_type() {
+      return kind.starts_with("image/");
    }
-   let options = list
+   file
+      .filename()
+      .and_then(|name| name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()))
+      .is_some_and(|ending| PICTURE_ENDINGS.contains(&ending.as_str()))
+}
+
+fn attached(file: &Attachment) -> Option<Picture> {
+   if !is_picture(file) {
+      return None;
+   }
+   Some(Picture {
+      name: file.filename().unwrap_or_else(|| "Picture".to_owned()),
+      link: file.url().or_else(|| file.proxy_url())?,
+   })
+}
+
+fn web_link(media: &Media) -> Option<String> {
+   [media.url(), media.proxy_url()]
+      .into_iter()
+      .flatten()
+      .find(|link| link.starts_with("https://") || link.starts_with("http://"))
+}
+
+fn previewed(embed: &Embed) -> Vec<Picture> {
+   let name = embed
+      .title()
+      .filter(|title| !title.trim().is_empty())
+      .unwrap_or_else(|| "Picture from a link".to_owned());
+   [embed.image(), embed.thumbnail()]
       .iter()
-      .map(|image| Choice {
-         label: image.label.clone(),
-         icon:  None,
-         danger: false,
+      .flatten()
+      .filter_map(web_link)
+      .map(|link| {
+         Picture {
+            name: name.clone(),
+            link,
+         }
       })
-      .collect::<Vec<_>>();
-   choose(Some("Which image?".to_owned()), None, options).await
+      .collect()
 }
 
-async fn search(message: &Message, engine: usize) {
-   let list = images(message);
-   let Some(index) = pick_image(&list).await else {
-      return;
-   };
-   let Some(image) = list.get(index as usize) else {
-      return;
-   };
-   let (_, base) = ENGINES[engine];
-   open(&format!("{base}{}", encode(&image.url)));
+fn pictures_in(message: &Message) -> Vec<Picture> {
+   let mut pictures: Vec<Picture> = Vec::new();
+   let forwarded = message.snapshots();
+   for part in std::iter::once(message).chain(&forwarded) {
+      let files = part.attachments();
+      let embeds = part.embeds();
+      let found = files
+         .iter()
+         .filter_map(attached)
+         .chain(embeds.iter().flat_map(previewed));
+      for picture in found {
+         if !pictures.iter().any(|known| known.link == picture.link) {
+            pictures.push(picture);
+         }
+      }
+   }
+   pictures
 }
 
-fn encode(url: &str) -> String {
-   let mut out = String::with_capacity(url.len());
-   for byte in url.bytes() {
-      match byte {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
-         _ => out.push_str(&format!("%{byte:02X}")),
+fn escaped(link: &str) -> String {
+   let mut out = String::with_capacity(link.len() * 2);
+   for byte in link.bytes() {
+      if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+         out.push(char::from(byte));
+      } else {
+         out.push_str(&format!("%{byte:02X}"));
       }
    }
    out
 }
 
-thread_local! {
-   static ACTION: RefCell<Option<velacord::plugin::ui::Action>> = const { RefCell::new(None) };
+async fn pick_engine(child: Option<u32>) -> Option<&'static Engine> {
+   let index = match child {
+      Some(index) => index,
+      None => {
+         let names = ENGINES.iter().map(|engine| choice(engine.name)).collect();
+         choose(Some("Search with".to_owned()), None, names).await?
+      },
+   };
+   ENGINES.get(usize::try_from(index).ok()?)
+}
+
+async fn pick_picture(pictures: Vec<Picture>) -> Option<Picture> {
+   let index = if pictures.len() > 1 {
+      let names = pictures.iter().map(|picture| choice(&picture.name)).collect();
+      choose(Some("Which image?".to_owned()), None, names).await?
+   } else {
+      0
+   };
+   pictures.into_iter().nth(usize::try_from(index).ok()?)
 }
 
 struct ReverseImageSearch;
 
 #[velacord_sdk::plugin(
    grants: [http],
-   description: "Searches the web for an image in a message, from the message menu",
-   version: "1.0.1",
+   description: "Finds out where a picture comes from: pick one of six search engines in the menu of a message",
+   version: "1.0.2",
    author: "Velacord",
    warning: "Opens the search engine you pick in your browser and gives it the link of the picture: Google, Yandex, Bing, TinEye, SauceNAO or IQDB",
 )]
 impl Plugin for ReverseImageSearch {
    async fn init() -> Result<(), String> {
-      let children = ENGINES
-         .iter()
-         .map(|(label, _)| Choice {
-            label:  label.to_string(),
-            icon:   None,
-            danger: false,
-         })
-         .collect::<Vec<_>>();
-      let action = MessageAction {
-         row: Choice {
-            label:  "Reverse image search".to_owned(),
-            icon:   Some(Icon::Mana("MagnifyingGlass".to_owned())),
-            danger: false,
+      let row = add_message_action(SEARCH, &MessageAction {
+         row:         Choice {
+            icon: Some(Icon::Mana("MagnifyingGlass".to_owned())),
+            ..choice("Reverse image search")
          },
-         priority:   0,
+         priority:    0,
          conditional: true,
-         children,
-      };
-      match add_message_action(0, &action) {
-         Ok(handle) => ACTION.set(Some(handle)),
-         Err(err) => write(Level::Info, &format!("reverse-image-search: no message action: {}", err.name())),
-      }
+         children:    ENGINES.iter().map(|engine| choice(engine.name)).collect(),
+      })?;
+      ROW.set(Some(row));
       Ok(())
    }
 
    fn action_visible(_tag: u32, message: &Message) -> bool {
-      !images(message).is_empty()
+      !pictures_in(message).is_empty()
    }
 
    async fn message_action(_tag: u32, child: Option<u32>, message: &Message) {
-      let engine = child.unwrap_or(0) as usize;
-      if child.is_none() {
-         let list = images(message);
-         let Some(index) = pick_image(&list).await else {
-            return;
-         };
-         let options = ENGINES
-            .iter()
-            .map(|(label, _)| Choice {
-               label:  label.to_string(),
-               icon:   None,
-               danger: false,
-            })
-            .collect::<Vec<_>>();
-         let Some(engine) = choose(Some("Search with".to_owned()), None, options).await else {
-            return;
-         };
-         let Some(image) = list.get(index as usize) else {
-            return;
-         };
-         let (_, base) = ENGINES[engine as usize];
-         open(&format!("{base}{}", encode(&image.url)));
+      let pictures = pictures_in(message);
+      if pictures.is_empty() {
+         toast("This message has no picture");
          return;
       }
-      search(message, engine).await;
+      let Some(engine) = pick_engine(child).await else {
+         return;
+      };
+      let Some(picture) = pick_picture(pictures).await else {
+         return;
+      };
+      if let Err(err) = open_url(&format!("{}{}", engine.address, escaped(&picture.link))) {
+         write(Level::Warn, &format!("reverse-image-search: {} did not open: {}", engine.name, err.name()));
+         toast(&format!("Couldn't open {} in your browser", engine.name));
+      }
    }
 }

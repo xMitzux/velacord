@@ -1,52 +1,59 @@
-#[cfg(feature = "sqlite")] use std::time::Duration;
 use std::{
+   collections::HashMap,
    fs,
    path::{
       Path,
       PathBuf,
    },
-   sync::{
-      Mutex,
-      PoisonError,
-   },
+   sync::Mutex,
 };
 
-#[cfg(feature = "sqlite")]
-use rusqlite::{
-   Connection,
-   config::DbConfig,
-   OpenFlags,
-   params_from_iter,
-   types::ValueRef,
-};
 use serde::{
+   Deserialize,
    Serialize,
    Serializer,
-   ser::{
-      SerializeMap,
-      SerializeSeq,
-   },
+   de::DeserializeOwned,
+};
+use serde_json::value::RawValue;
+
+use crate::{
+   account::FrontAccount,
+   shared::held,
 };
 
 pub const ROW_LIMIT: usize = 10_000;
 
+const CACHE: &str = "cache.sqlite";
+
+#[derive(Debug, flub::Error)]
+pub enum StoreError {
+   #[error(transparent)]
+   Backend(Box<dyn std::error::Error + Send + Sync>),
+   #[error("no Phoenix store under {dir}")]
+   Missing { dir: PathBuf },
+   #[error("phoenix has not started")]
+   NotStarted,
+   #[error("{message}")]
+   Sql { message: String },
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Cell {
-   Null,
-   Integer(i64),
-   Float(f64),
-   Text(String),
    Blob(Vec<u8>),
+   Float(f64),
+   Integer(i64),
+   Null,
+   Text(String),
 }
 
 impl Cell {
    #[must_use]
    pub fn text(&self) -> Option<&str> {
       match self {
-         Self::Text(text) => Some(text),
          Self::Blob(bytes) => str::from_utf8(bytes).ok(),
-         Self::Null | Self::Integer(_) | Self::Float(_) => None,
+         Self::Text(text) => Some(text),
+         _ => None,
       }
    }
 }
@@ -59,95 +66,79 @@ pub struct Rows {
 impl Rows {
    #[must_use]
    pub fn first(&self, column: &str) -> Option<&Cell> {
-      let at = self.columns.iter().position(|name| name == column)?;
-      self.rows.first()?.get(at)
+      let mut named = self.columns.iter().zip(self.rows.first()?);
+      named
+         .find(|(name, _)| *name == column)
+         .map(|(_, cell)| cell)
+   }
+}
+
+struct Row<'a> {
+   columns: &'a [String],
+   cells:   &'a [Cell],
+}
+
+impl Serialize for Row<'_> {
+   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.collect_map(self.columns.iter().zip(self.cells))
    }
 }
 
 impl Serialize for Rows {
    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      struct Row<'a>(&'a [String], &'a [Cell]);
-
-      impl Serialize for Row<'_> {
-         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(Some(self.0.len()))?;
-            for (name, cell) in self.0.iter().zip(self.1) {
-               map.serialize_entry(name, cell)?;
-            }
-            map.end()
-         }
-      }
-
-      let mut seq = serializer.serialize_seq(Some(self.rows.len()))?;
-      for row in &self.rows {
-         seq.serialize_element(&Row(&self.columns, row))?;
-      }
-      seq.end()
+      let columns = &self.columns;
+      serializer.collect_seq(self.rows.iter().map(|cells| Row { columns, cells }))
    }
 }
 
-#[derive(Debug, flub::Error)]
-pub enum StoreError {
-   #[error("no Phoenix store under {dir}")]
-   Missing { dir: PathBuf },
-   #[error("{message}")]
-   Sql { message: String },
-   #[error("phoenix has not started")]
-   NotStarted,
-   #[error(transparent)]
-   Backend(Box<dyn std::error::Error + Send + Sync>),
+fn folders(files: &Path) -> impl Iterator<Item = fs::DirEntry> {
+   let store = fs::read_dir(files.join("store"));
+   store.into_iter().flatten().flatten()
+}
+
+#[must_use]
+pub fn accounts(files: &Path) -> Vec<u64> {
+   let ids = folders(files).filter_map(|folder| folder.file_name().to_str()?.parse().ok());
+   ids.collect()
+}
+
+fn preference<T: DeserializeOwned>(files: &Path, name: &str) -> Option<T> {
+   let saved = fs::read(files.join("device_prefs.json")).ok()?;
+   let saved = serde_json::from_slice::<HashMap<String, &RawValue>>(&saved).ok()?;
+   serde_json::from_str(saved.get(name)?.get()).ok()
+}
+
+#[must_use]
+pub fn main_account(files: &Path) -> Option<String> {
+   let id = preference::<String>(files, "desktop.main_account")?;
+   let is_number = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+   is_number.then_some(id)
 }
 
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
-   let front = match crate::platform().map(|platform| platform.front_account()) {
-      Some(crate::account::FrontAccount::User(id)) => Some(id),
+   let front = crate::platform().map(|platform| platform.front_account());
+   let front = match front {
+      Some(FrontAccount::User(user)) => Some(user.to_string()),
       _ => None,
    };
    database_of(files, front)
 }
 
-fn database_of(files: &Path, front: Option<u64>) -> Result<PathBuf, StoreError> {
+fn database_of(files: &Path, front: Option<String>) -> Result<PathBuf, StoreError> {
    let dir = files.join("store");
-   let cache = |id: &str| Some(dir.join(id).join("cache.sqlite")).filter(|path| path.is_file());
-   if let Some(path) = front.and_then(|id| cache(&id.to_string())) {
-      return Ok(path);
+   let cache = |account: String| Some(dir.join(account).join(CACHE)).filter(|file| file.is_file());
+   let known = front
+      .and_then(cache)
+      .or_else(|| main_account(files).and_then(cache));
+   let latest = || {
+      let caches = folders(files).map(|folder| folder.path().join(CACHE));
+      let dated = caches.filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file)));
+      dated.max().map(|(_, file)| file)
+   };
+   match known.or_else(latest) {
+      Some(file) => Ok(file),
+      None => Err(StoreError::Missing { dir }),
    }
-   if let Some(path) = main_account(files).and_then(|id| cache(&id)) {
-      return Ok(path);
-   }
-   fs::read_dir(&dir)
-      .into_iter()
-      .flatten()
-      .filter_map(Result::ok)
-      .map(|entry| entry.path().join("cache.sqlite"))
-      .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
-      .max()
-      .map(|(_, path)| path)
-      .ok_or(StoreError::Missing { dir })
-}
-
-#[must_use]
-pub fn accounts(files: &Path) -> Vec<u64> {
-   fs::read_dir(files.join("store"))
-      .into_iter()
-      .flatten()
-      .filter_map(Result::ok)
-      .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-      .collect()
-}
-
-#[must_use]
-pub fn main_account(files: &Path) -> Option<String> {
-   #[derive(serde::Deserialize)]
-   struct Prefs {
-      #[serde(rename = "desktop.main_account")]
-      main_account: Option<String>,
-   }
-   let prefs: Prefs =
-      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
-   prefs
-      .main_account
-      .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,172 +147,187 @@ pub struct Microphone {
    pub push_to_talk: bool,
 }
 
+#[derive(Deserialize)]
+struct VoicePreferences {
+   input_device: Option<String>,
+   input_mode:   Option<InputMode>,
+}
+
+#[derive(Deserialize)]
+struct InputMode {
+   push_to_talk: Option<bool>,
+}
+
 #[must_use]
 pub fn microphone(files: &Path) -> Option<Microphone> {
-   #[derive(serde::Deserialize)]
-   struct Prefs {
-      #[serde(rename = "libdiscord.voice.preferences")]
-      voice: Option<String>,
-   }
-   #[derive(serde::Deserialize)]
-   struct Voice {
-      input_device: Option<String>,
-      input_mode:   Option<Mode>,
-   }
-   #[derive(serde::Deserialize)]
-   struct Mode {
-      push_to_talk: Option<bool>,
-   }
-   let prefs: Prefs =
-      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
-   let voice: Voice = serde_json::from_str(&prefs.voice?).ok()?;
+   let voice = preference::<String>(files, "libdiscord.voice.preferences")?;
+   let VoicePreferences {
+      input_device,
+      input_mode,
+   } = serde_json::from_str(&voice).ok()?;
    Some(Microphone {
-      device:       voice.input_device.filter(|id| id.starts_with('{')),
-      push_to_talk: voice
-         .input_mode
-         .and_then(|mode| mode.push_to_talk)
-         .unwrap_or(false),
+      push_to_talk: input_mode.and_then(|mode| mode.push_to_talk) == Some(true),
+      device:       input_device.filter(|device| device.starts_with('{')),
    })
 }
 
+pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+   let platform = crate::platform().ok_or(StoreError::NotStarted)?;
+   platform.query(database, sql, args)
+}
+
 pub fn meta(database: &Path, key: &str) -> Result<Option<String>, StoreError> {
-   let rows = query(
+   let found = query(
       database,
       "SELECT v FROM meta WHERE k = ?",
       &[key.to_owned()],
    )?;
-   Ok(rows.first("v").and_then(Cell::text).map(str::to_owned))
+   Ok(found.first("v").and_then(Cell::text).map(str::to_owned))
 }
 
 #[must_use]
 pub fn current_user(files: &Path) -> Option<u64> {
-   #[derive(serde::Deserialize)]
+   #[derive(Deserialize)]
    struct Me {
       id: serde_json::Value,
    }
 
-   static KNOWN: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+   static LAST: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+
    let database = database(files).ok()?;
-   let known = KNOWN
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|(path, _)| *path == database)
-      .map(|&(_, id)| id);
-   if known.is_some() {
-      return known;
+   if let Some((of, user)) = &*held(&LAST)
+      && *of == database
+   {
+      return Some(*user);
    }
-   let id = match serde_json::from_str::<Me>(&meta(&database, "me").ok()??).ok()?.id {
-      serde_json::Value::String(text) => text.parse().ok()?,
-      other => other.as_u64()?,
+   let me = meta(&database, "me").ok()??;
+   let Me { id } = serde_json::from_str(&me).ok()?;
+   let user = match id.as_str() {
+      Some(id) => id.parse().ok()?,
+      None => id.as_u64()?,
    };
-   *KNOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some((database, id));
-   Some(id)
+   *held(&LAST) = Some((database, user));
+   Some(user)
+}
+
+fn ending_with(files: &Path, id: u64, sql: &str) -> Option<String> {
+   let found = query(&database(files).ok()?, sql, &[format!("%:{id:020}")]).ok()?;
+   let cell = found.rows.first()?.first()?;
+   cell.text().map(str::to_owned)
 }
 
 #[must_use]
 pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
-   let rows = query(
-      &database(files).ok()?,
+   let key = ending_with(
+      files,
+      channel,
       "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
-   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
-   (guild != 0).then_some(guild)
+   )?;
+   let (guild, _) = key.split_once(':')?;
+   guild.parse().ok().filter(|&guild| guild != 0)
 }
 
 #[must_use]
 pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
-   #[derive(serde::Deserialize)]
+   #[derive(Deserialize)]
    struct Channel {
-      #[serde(rename = "type")]
-      kind: u16,
+      r#type: u16,
    }
-   let rows = query(
-      &database(files).ok()?,
+
+   let saved = ending_with(
+      files,
+      channel,
       "SELECT v FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
-   serde_json::from_str::<Channel>(rows.first("v")?.text()?)
-      .ok()
-      .map(|channel| channel.kind)
+   )?;
+   let Channel { r#type } = serde_json::from_str(&saved).ok()?;
+   Some(r#type)
 }
 
 #[must_use]
 pub fn message(files: &Path, id: u64) -> Option<serde_json::Value> {
-   let rows = query(
-      &database(files).ok()?,
-      "SELECT v FROM messages WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{id:020}")],
-   )
-   .ok()?;
-   serde_json::from_str(rows.first("v")?.text()?).ok()
+   let saved = ending_with(files, id, "SELECT v FROM messages WHERE k LIKE ? LIMIT 1")?;
+   serde_json::from_str(&saved).ok()
 }
 
-pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   crate::platform()
-      .ok_or(StoreError::NotStarted)?
-      .query(database, sql, args)
-}
+#[cfg(feature = "sqlite")] pub use on_disk::sqlite;
 
 #[cfg(feature = "sqlite")]
-fn open(database: &Path) -> rusqlite::Result<Connection> {
-   let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-   if cfg!(windows) {
-      return Connection::open_with_flags(database, flags);
-   }
-   let path = database
-      .to_string_lossy()
-      .replace('%', "%25")
-      .replace('?', "%3f")
-      .replace('#', "%23");
-   let conn = Connection::open_with_flags(
-      format!("file:{path}?vfs=unix-none"),
-      flags | OpenFlags::SQLITE_OPEN_URI,
-   )?;
+mod on_disk {
+   use std::{
+      path::Path,
+      time::Duration,
+   };
 
-   conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-   conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
-   Ok(conn)
-}
+   use rusqlite::{
+      Connection,
+      OpenFlags,
+      config::DbConfig,
+      params_from_iter,
+      types::ValueRef,
+   };
 
-#[cfg(feature = "sqlite")]
-pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   let conn = open(database)?;
-   let _ = conn.busy_timeout(Duration::from_secs(3));
-   let mut stmt = conn.prepare(sql)?;
-   let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
-   let col_count = columns.len();
+   use super::{
+      Cell,
+      ROW_LIMIT,
+      Rows,
+      StoreError,
+   };
 
-   let mut cursor = stmt.query(params_from_iter(args.iter().map(String::as_str)))?;
-   let mut rows = Vec::new();
-   while rows.len() < ROW_LIMIT
-      && let Some(row) = cursor.next()?
-   {
-      let mut cells = Vec::with_capacity(col_count);
-      for index in 0..col_count {
-         let cell = match row.get_ref(index)? {
-            ValueRef::Null => Cell::Null,
-            ValueRef::Integer(value) => Cell::Integer(value),
-            ValueRef::Real(value) => Cell::Float(value),
-            ValueRef::Text(bytes) => Cell::Text(String::from_utf8_lossy(bytes).into_owned()),
-            ValueRef::Blob(bytes) => Cell::Blob(bytes.to_vec()),
-         };
-         cells.push(cell);
+   const PATIENCE: Duration = Duration::from_secs(3);
+
+   impl From<rusqlite::Error> for StoreError {
+      fn from(error: rusqlite::Error) -> Self {
+         let message = error.to_string();
+         Self::Sql { message }
       }
-      rows.push(cells);
    }
-   Ok(Rows { columns, rows })
-}
 
-#[cfg(feature = "sqlite")]
-impl From<rusqlite::Error> for StoreError {
-   fn from(err: rusqlite::Error) -> Self {
-      Self::Sql {
-         message: err.to_string(),
+   impl From<ValueRef<'_>> for Cell {
+      fn from(value: ValueRef<'_>) -> Self {
+         match value {
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+            ValueRef::Integer(whole) => Self::Integer(whole),
+            ValueRef::Null => Self::Null,
+            ValueRef::Real(number) => Self::Float(number),
+            ValueRef::Text(text) => Self::Text(String::from_utf8_lossy(text).into_owned()),
+         }
       }
+   }
+
+   fn read_only(file: &Path) -> rusqlite::Result<Connection> {
+      let mode = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_READ_ONLY;
+      if cfg!(windows) {
+         return Connection::open_with_flags(file, mode);
+      }
+      let mut address = "file:".to_owned();
+      for ch in file.to_string_lossy().chars() {
+         match ch {
+            '%' => address += "%25",
+            '?' => address += "%3f",
+            '#' => address += "%23",
+            _ => address.push(ch),
+         }
+      }
+      address += "?vfs=unix-none";
+      let database = Connection::open_with_flags(address, mode | OpenFlags::SQLITE_OPEN_URI)?;
+      database.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+      database.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+      Ok(database)
+   }
+
+   pub fn sqlite(file: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+      let database = read_only(file)?;
+      database.busy_timeout(PATIENCE)?;
+      let mut question = database.prepare(sql)?;
+      let columns = question.column_names().into_iter().map(str::to_owned);
+      let columns = columns.collect::<Vec<_>>();
+      let cells = |row: &rusqlite::Row<'_>| {
+         let cells = (0..columns.len()).map(|at| row.get_ref(at).map(Cell::from));
+         cells.collect::<rusqlite::Result<Vec<_>>>()
+      };
+      let found = question.query_map(params_from_iter(args), cells)?;
+      let rows = found.take(ROW_LIMIT).collect::<rusqlite::Result<_>>()?;
+      Ok(Rows { columns, rows })
    }
 }
 
@@ -334,75 +340,95 @@ mod tests {
 
    use super::*;
 
-   #[test]
-   fn reads_the_microphone_and_push_to_talk() {
-      let files = std::env::temp_dir().join(format!("phoenix-microphone-{}", std::process::id()));
-      fs::create_dir_all(&files).unwrap();
-      let read = |voice: &str| {
-         let prefs = serde_json::json!({ "libdiscord.voice.preferences": voice });
-         fs::write(files.join("device_prefs.json"), prefs.to_string()).unwrap();
-         microphone(&files)
-      };
-      let found = read(r#"{"input_device":"{0.0.1}.{a}","input_mode":{"push_to_talk":true}}"#).unwrap();
-      assert_eq!(found.device.as_deref(), Some("{0.0.1}.{a}"));
-      assert!(found.push_to_talk);
-      let found = read(r#"{"input_device":"default"}"#).unwrap();
-      assert_eq!(found, Microphone::default());
-      assert_eq!(read("broken"), None);
-      fs::remove_dir_all(&files).unwrap();
-      assert_eq!(microphone(&files), None);
-   }
+   struct Files(PathBuf);
 
-   #[test]
-   fn database_prefers_the_main_account() {
-      let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&files);
-      let cache = |id: &str, age: u64| {
-         let dir = files.join("store").join(id);
-         fs::create_dir_all(&dir).unwrap();
-         let file = fs::File::create(dir.join("cache.sqlite")).unwrap();
-         file
+   impl Files {
+      fn new(name: &str) -> Self {
+         let files = std::env::temp_dir().join(format!("velacord-{name}-{}", std::process::id()));
+         fs::create_dir_all(files.join("store")).unwrap();
+         Self(files)
+      }
+
+      fn cache(&self, account: &str, age: u64) -> PathBuf {
+         let folder = self.0.join("store").join(account);
+         fs::create_dir_all(&folder).unwrap();
+         let cache = fs::File::create(folder.join(CACHE)).unwrap();
+         cache
             .set_modified(SystemTime::now() - Duration::from_secs(age))
             .unwrap();
-         dir.join("cache.sqlite")
-      };
-      let front = cache("1", 60);
-      let newest = cache("2", 0);
-      assert_eq!(database(&files).unwrap(), newest);
-      let prefs = |main: &str| {
-         fs::write(
-            files.join("device_prefs.json"),
-            format!(r#"{{"desktop.main_account":"{main}","other":1}}"#),
-         )
-         .unwrap();
-      };
-      prefs("1");
-      assert_eq!(database(&files).unwrap(), front);
-      for unusable in ["3", "../2", ""] {
-         prefs(unusable);
-         assert_eq!(database(&files).unwrap(), newest);
+         folder.join(CACHE)
       }
-      fs::remove_dir_all(&files).unwrap();
+
+      fn prefer(&self, name: &str, value: &str) {
+         let saved = serde_json::json!({ "other": [1.5, null], name: value });
+         fs::write(self.0.join("device_prefs.json"), saved.to_string()).unwrap();
+      }
+   }
+
+   impl Drop for Files {
+      fn drop(&mut self) {
+         fs::remove_dir_all(&self.0).unwrap();
+      }
    }
 
    #[test]
-   fn the_account_on_screen_beats_the_main_account() {
-      let files = std::env::temp_dir().join(format!("phoenix-store-front-{}", std::process::id()));
-      let _ = fs::remove_dir_all(&files);
-      for id in ["1", "2"] {
-         let dir = files.join("store").join(id);
-         fs::create_dir_all(&dir).unwrap();
-         fs::File::create(dir.join("cache.sqlite")).unwrap();
+   fn the_right_account_has_the_database() {
+      let files = Files::new("accounts");
+      let of = |front: Option<&str>| database_of(&files.0, front.map(str::to_owned));
+      assert!(matches!(of(Some("1")), Err(StoreError::Missing { .. })));
+      let (old, new) = (files.cache("1", 60), files.cache("2", 0));
+      assert_eq!(of(None).unwrap(), new);
+      assert_eq!(of(Some("1")).unwrap(), old);
+      files.prefer("desktop.main_account", "1");
+      assert_eq!(of(None).unwrap(), old);
+      assert_eq!(of(Some("3")).unwrap(), old);
+      assert_eq!(of(Some("2")).unwrap(), new);
+      for unusable in ["3", "../1", ""] {
+         files.prefer("desktop.main_account", unusable);
+         assert_eq!(of(None).unwrap(), new);
       }
-      fs::write(
-         files.join("device_prefs.json"),
-         r#"{"desktop.main_account":"2"}"#,
-      )
-      .unwrap();
-      let of = |id: &str| files.join("store").join(id).join("cache.sqlite");
-      assert_eq!(database_of(&files, Some(1)).unwrap(), of("1"));
-      assert_eq!(database_of(&files, None).unwrap(), of("2"));
-      assert_eq!(database_of(&files, Some(3)).unwrap(), of("2"));
-      fs::remove_dir_all(&files).unwrap();
+      fs::create_dir(files.0.join("store/x")).unwrap();
+      let mut found = accounts(&files.0);
+      found.sort_unstable();
+      assert_eq!(found, [1, 2]);
+   }
+
+   #[test]
+   fn the_microphone_comes_from_the_voice_preferences() {
+      let files = Files::new("microphone");
+      let read = |voice: &str| {
+         files.prefer("libdiscord.voice.preferences", voice);
+         microphone(&files.0)
+      };
+      assert_eq!(microphone(&files.0), None);
+      let voice = r#"{"input_device":"{0.0.1}.{a}","input_mode":{"push_to_talk":true}}"#;
+      let expected = Microphone {
+         device:       Some("{0.0.1}.{a}".to_owned()),
+         push_to_talk: true,
+      };
+      assert_eq!(read(voice), Some(expected));
+      assert_eq!(
+         read(r#"{"input_device":"default","x":1}"#),
+         Some(Microphone::default())
+      );
+      assert_eq!(read("broken"), None);
+   }
+
+   #[test]
+   fn rows_become_objects() {
+      let rows = Rows {
+         columns: vec!["k".to_owned(), "v".to_owned()],
+         rows:    vec![
+            vec![Cell::Text("a".to_owned()), Cell::Integer(-1)],
+            vec![Cell::Blob(vec![98]), Cell::Null],
+            vec![Cell::Float(0.5)],
+         ],
+      };
+      let json = serde_json::to_string(&rows).unwrap();
+      assert_eq!(json, r#"[{"k":"a","v":-1},{"k":[98],"v":null},{"k":0.5}]"#);
+      assert_eq!(rows.first("k").and_then(Cell::text), Some("a"));
+      assert!(rows.first("v").is_some_and(|cell| cell.text().is_none()));
+      assert!(rows.first("x").is_none());
+      assert_eq!(rows.rows[1][0].text(), Some("b"));
    }
 }

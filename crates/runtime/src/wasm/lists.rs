@@ -23,7 +23,7 @@ use crate::{
          Marked,
          SideList as WitList,
       },
-      imports::next_id,
+      next_id,
    },
 };
 
@@ -135,7 +135,10 @@ impl Host for Guest {
       if !platform.dm_layouts() {
          return Err(ListError::NotInThisBuild);
       }
-      let list = self.table.push(DmList).map_err(|_| ListError::NotOnThisPlatform)?;
+      let list = self
+         .table
+         .push(DmList)
+         .map_err(|_| ListError::NotOnThisPlatform)?;
       platform.watch_dm_menus(true);
       Ok(list)
    }
@@ -143,9 +146,14 @@ impl Host for Guest {
 
 impl HostDmList for Guest {
    fn set(&mut self, list: Resource<DmList>, given: DmLayout) -> Result<(), ListError> {
-      self.table.get(&list).map_err(|_| ListError::NotOnThisPlatform)?;
+      self
+         .table
+         .get(&list)
+         .map_err(|_| ListError::NotOnThisPlatform)?;
       let platform = crate::platform().ok_or(ListError::NotOnThisPlatform)?;
-      platform.set_dm_layout(layout(given)).map_err(|err| refused(&err))
+      platform
+         .set_dm_layout(layout(given))
+         .map_err(|err| refused(&err))
    }
 
    fn clear(&mut self, list: Resource<DmList>) {

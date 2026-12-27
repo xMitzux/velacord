@@ -430,7 +430,7 @@ struct UnsentTypingLog;
    grants: [gateway],
    description: "Keeps a list of people who started typing to you in a DM but didn't send anything",
    warning: "Saves who typed to you in DMs without sending, on this PC",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "Velacord",
 )]
 impl Plugin for UnsentTypingLog {

@@ -1,90 +1,38 @@
-use std::{
-   ffi::c_void,
-   ptr::NonNull,
-};
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 pub mod arm64;
+mod exec;
+mod functions;
 pub mod image;
+mod inline;
+mod memory;
+mod parallel;
+mod patch;
 pub mod pattern;
+mod process;
+mod search;
 pub mod sorted;
-#[cfg(any(
-   all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm")),
-   x86_desktop,
-   arm64_desktop,
-))]
-pub mod shadowhook;
-#[cfg(all(target_os = "ios", target_arch = "aarch64"))]
-pub mod ellekit;
-#[cfg(desktop_locators)]
 pub mod x86;
 
-#[cfg(any(
-   all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm")),
-   x86_desktop,
-   arm64_desktop,
-))]
-pub type Inline = shadowhook::ShadowHook;
-#[cfg(all(target_os = "ios", target_arch = "aarch64"))]
-pub type Inline = ellekit::ElleKit;
+use std::io;
 
-#[cfg(any(
-   x86_desktop,
-   all(any(target_os = "macos", windows), target_arch = "aarch64")
-))]
-pub struct Observed {
-   addr: usize,
-   hook: Inline,
-}
-
-#[cfg(any(
-   x86_desktop,
-   all(any(target_os = "macos", windows), target_arch = "aarch64")
-))]
-impl Observed {
-   #[must_use]
-   pub const fn addr(&self) -> usize {
-      self.addr
-   }
-
-   pub unsafe fn remove(self) -> Result<(), Error> {
-      unsafe { self.hook.detach() }
-   }
-}
+pub use inline::{
+   Inline,
+   Observed,
+};
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
-   #[error("{backend} failed to initialize: {message}")]
-   Init {
-      backend: &'static str,
-      message: String,
-   },
-   #[error("{backend} could not hook {target:#x}: {message}")]
-   Attach {
-      backend: &'static str,
-      target:  usize,
-      message: String,
-   },
-   #[error("{backend} could not unhook {target:#x}: {message}")]
-   Detach {
-      backend: &'static str,
-      target:  usize,
-      message: String,
-   },
+   #[error("ShadowHook did not start: {reason}")]
+   Start { reason: String },
+   #[error("could not hook {target:#x}: {reason}")]
+   Attach { target: usize, reason: String },
+   #[error("could not unhook {target:#x}: {reason}")]
+   Detach { target: usize, reason: String },
    #[error("{addr:#x} is not in any mapping")]
    Unmapped { addr: usize },
-   #[error("mprotect {addr:#x}")]
+   #[error("the page at {addr:#x} stays locked")]
    Protect {
       addr:   usize,
       #[source]
-      source: std::io::Error,
+      source: io::Error,
    },
-}
-
-pub trait Hook: Sized + Send + Sync {
-   unsafe fn attach(target: NonNull<c_void>, detour: NonNull<c_void>) -> Result<Self, Error>;
-
-   fn original(&self) -> NonNull<c_void>;
-
-   unsafe fn detach(self) -> Result<(), Error>;
 }

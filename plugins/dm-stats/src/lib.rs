@@ -1471,7 +1471,7 @@ struct DmStats;
    grants: [gateway],
    description: "Open any direct message and see how long the other person takes to reply, how often each of you starts the conversation, and the days you have spent in voice calls together. Also warns you when someone you haven't written with in a long time suddenly sends a link or file, the typical sign of a hacked account. Everything is collected locally and the contents of your messages are never stored.",
    warning: "Saves names, message counts, reply times and call times for up to 200 people on this PC. Message text is not saved",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Velacord",
    enabled: false,
 )]

@@ -12,69 +12,80 @@ use serde_json::Value;
 
 #[must_use]
 pub fn stamp(path: &str) -> Option<String> {
-   let meta = fs::metadata(path).ok()?;
-   let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-   Some(format!("{path}:{}:{}", meta.len(), modified.as_nanos()))
+   let file = fs::metadata(path).ok()?;
+   let changed = file.modified().ok()?;
+   let changed = changed.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+   Some(format!("{path}:{}:{changed}", file.len()))
 }
 
-pub fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
-   let tmp = path.with_extension("json.tmp");
-   if let Some(dir) = path.parent() {
-      fs::create_dir_all(dir)?;
-   }
-   fs::write(&tmp, serde_json::to_vec(value)?)?;
-   fs::rename(&tmp, path)
+pub fn save(path: &Path, places: &impl Serialize) -> io::Result<()> {
+   crate::atomic_file::replace(path, &serde_json::to_vec(places)?)
 }
 
 #[must_use]
 pub fn span(image: &Image<'_>) -> Option<(u64, u64)> {
-   let base = image.segments.iter().map(|segment| segment.addr).min()?;
-   let end = image
-      .segments
-      .iter()
-      .map(|segment| segment.addr + segment.bytes.len())
-      .max()?;
-   Some((u64::try_from(base).ok()?, u64::try_from(end).ok()?))
+   let parts = image.segments.iter();
+   let (start, end) = parts
+      .map(|part| (part.addr, part.addr + part.bytes.len()))
+      .reduce(|all, part| (all.0.min(part.0), all.1.max(part.1)))?;
+   Some((start.try_into().ok()?, end.try_into().ok()?))
 }
 
-pub fn rebase(value: &mut Value, old: Range<u64>, moved: u64) {
+fn change_numbers(value: &mut Value, change: &dyn Fn(u64) -> Option<u64>) {
    match value {
-      Value::Number(number) => {
-         if let Some(addr) = number.as_u64()
-            && old.contains(&addr)
-         {
-            *number = addr.wrapping_add(moved).into();
-         }
-      },
       Value::Array(items) => {
-         for item in items {
-            rebase(item, old.clone(), moved);
-         }
+         items
+            .iter_mut()
+            .for_each(|item| change_numbers(item, change))
       },
       Value::Object(fields) => {
-         for field in fields.values_mut() {
-            rebase(field, old.clone(), moved);
+         fields
+            .values_mut()
+            .for_each(|field| change_numbers(field, change))
+      },
+      _ => {
+         if let Some(changed) = value.as_u64().and_then(change) {
+            *value = changed.into();
          }
       },
-      Value::Null | Value::Bool(_) | Value::String(_) => {},
    }
+}
+
+pub fn rebase(places: &mut Value, old: Range<u64>, moved: u64) {
+   change_numbers(places, &|address| {
+      old.contains(&address).then(|| address.wrapping_add(moved))
+   });
 }
 
 #[cfg(test)]
 mod tests {
+   use serde_json::json;
+
    use super::*;
 
    #[test]
-   fn rebase_moves_only_addresses() {
-      let mut value = serde_json::json!({
-         "Ok": { "func": 0x1_4000_1000_u64, "offset": 0x88, "list": [0x1_4000_2000_u64, 3] }
-      });
-      rebase(&mut value, 0x1_4000_0000..0x1_5000_0000, 0x10_0000);
-      assert_eq!(
-         value,
-         serde_json::json!({
-            "Ok": { "func": 0x1_4010_1000_u64, "offset": 0x88, "list": [0x1_4010_2000_u64, 3] }
+   fn only_addresses_inside_the_old_image_move() {
+      let places = |base: u64| {
+         json!({
+            "Ok": { "func": base + 0x1000, "offset": 0x88, "none": null },
+            "list": [base, base + 0xFFF_FFFF, 0x9_0000_0000_u64, -1, "5368713216"],
          })
-      );
+      };
+      let (old, new) = (0x1_4000_0000, 0x7FF6_0000_0000);
+      let mut moved = places(old);
+      rebase(&mut moved, old..old + 0x1000_0000, new - old);
+      assert_eq!(moved, places(new));
+      rebase(&mut moved, new..new + 0x1000_0000, old.wrapping_sub(new));
+      assert_eq!(moved, places(old));
+   }
+
+   #[test]
+   fn saved_places_are_read_back() {
+      let file = std::env::temp_dir().join(format!("velacord-places-{}.json", std::process::id()));
+      assert_eq!(stamp(file.to_str().unwrap()), None);
+      save(&file, &json!({ "a": 1 })).unwrap();
+      assert_eq!(fs::read(&file).unwrap(), br#"{"a":1}"#);
+      assert!(stamp(file.to_str().unwrap()).unwrap().contains(".json:7:"));
+      fs::remove_file(file).unwrap();
    }
 }

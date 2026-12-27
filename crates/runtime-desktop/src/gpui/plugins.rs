@@ -111,10 +111,10 @@ fn shipped_with_velacord(name: &str) -> bool {
 }
 
 pub(super) struct Context {
-   pub(super) new:     BTreeSet<String>,
-   official:           Option<HashSet<String>>,
-   sources:            phoenix_runtime::repos::Sources,
-   restart:            Vec<String>,
+   pub(super) new: BTreeSet<String>,
+   official:       Option<HashSet<String>>,
+   sources:        phoenix_runtime::repos::Sources,
+   restart:        Vec<String>,
 }
 
 impl Context {
@@ -213,7 +213,10 @@ pub(super) fn render_tab(
             || filter == ui.filter
             || matches!(
                filter,
-               PluginFilter::All | PluginFilter::Enabled | PluginFilter::Disabled | PluginFilter::Yours
+               PluginFilter::All
+                  | PluginFilter::Enabled
+                  | PluginFilter::Disabled
+                  | PluginFilter::Yours
             )
       })
       .collect();
@@ -235,7 +238,11 @@ pub(super) fn render_tab(
    let wanted = |plugin: &PluginInfo, facts: &Facts| {
       ui.filter.keeps(plugin, facts)
          && (matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
-            || matches_query(&phoenix_runtime::display::display_name(&plugin.name), None, &query)
+            || matches_query(
+               &phoenix_runtime::display::display_name(&plugin.name),
+               None,
+               &query,
+            )
             || plugin
                .header
                .author
@@ -299,13 +306,22 @@ pub(super) fn render_tab(
    if yours_total == 0 {
       return more(b.push_div(root, grid_counted(b, "Plugins", ours_total, ours, empty)));
    }
-   let root = b.push_div(root, grid_counted(b, "Your plugins", yours_total, yours, empty));
+   let root = b.push_div(
+      root,
+      grid_counted(b, "Your plugins", yours_total, yours, empty),
+   );
    if ours.is_empty() {
       return more(root);
    }
    more(b.push_div(
       root,
-      grid_counted(b, "Plugins that come with Velacord", ours_total, ours, empty),
+      grid_counted(
+         b,
+         "Plugins that come with Velacord",
+         ours_total,
+         ours,
+         empty,
+      ),
    ))
 }
 
@@ -359,7 +375,12 @@ fn yours_empty(b: &Builder) -> RawDiv {
    }
    let mut message = b.card(8.0, 18.0, 10.0, 0.22);
    let lines = [
-      ("You have not added any plugins of your own yet.", b.theme.text, 15.0, Some(600.0)),
+      (
+         "You have not added any plugins of your own yet.",
+         b.theme.text,
+         15.0,
+         Some(600.0),
+      ),
       (
          "Anyone can write a Velacord plugin. Install one from a link or a file, or drop it into \
           your plugins folder.",
@@ -428,7 +449,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
       (
          "velacord-toolbar-install-file",
          "Install from file",
-         "Pick a .wasm or .js plugin file from your computer",
+         "Pick a .wasm plugin file from your computer",
          BtnVariant::Secondary,
          Action::InstallFromFile,
       ),
@@ -482,7 +503,12 @@ fn card(b: &Builder, plugin: &PluginInfo, facts: &Facts) -> RawDiv {
    text = b.push_div(text, title);
 
    let mut byline = Vec::new();
-   if let Some(version) = plugin.header.version.as_deref().filter(|version| !version.is_empty()) {
+   if let Some(version) = plugin
+      .header
+      .version
+      .as_deref()
+      .filter(|version| !version.is_empty())
+   {
       byline.push(format!("v{version}"));
    }
    byline.push(author_line(plugin.header.author.as_deref()));
@@ -568,14 +594,24 @@ pub(super) fn author_line(author: Option<&str>) -> String {
 pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDiv>) -> RawDiv {
    let mut text = b.v_stack(6.0);
    match (
-      b.text_line_weighted(&phoenix_runtime::display::display_name(name), b.theme.text, 15.0, Some(600.0)),
+      b.text_line_weighted(
+         &phoenix_runtime::display::display_name(name),
+         b.theme.text,
+         15.0,
+         Some(600.0),
+      ),
       b.text_line(desc, b.theme.muted, 13.0),
    ) {
       (Some(title), Some(line)) => {
          text = b.push_div(text, title);
          text = b.push_div(text, line);
       },
-      _ => text = b.push_div(text, b.text_block(&phoenix_runtime::display::display_name(name), desc)),
+      _ => {
+         text = b.push_div(
+            text,
+            b.text_block(&phoenix_runtime::display::display_name(name), desc),
+         )
+      },
    }
    match badge {
       Some(badge) => b.push_div(text, badge),

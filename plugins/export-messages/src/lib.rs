@@ -73,27 +73,34 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::default();
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 fn days_to_date(days: i64) -> (i64, u32, u32) {
-   let shifted = days + 719_468;
-   let era = shifted.div_euclid(146_097);
-   let day_of_era = shifted.rem_euclid(146_097);
-   let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let month_index = (5 * day_of_year + 2) / 153;
-   let day = u32::try_from(day_of_year - (153 * month_index + 2) / 5 + 1).unwrap_or(1);
-   let month = u32::try_from(if month_index < 10 { month_index + 3 } else { month_index - 9 }).unwrap_or(1);
-   let year = year_of_era + era * 400 + i64::from(month <= 2);
-   (year, month, day)
+   let guess = 1970 + (days * 400).div_euclid(146_097);
+   let year = guess + i64::from(new_year(guess + 1) <= days) - i64::from(new_year(guess) > days);
+   let mut left = days - new_year(year);
+   let mut month = 1;
+   for length in month_lengths(year) {
+      if left < length {
+         break;
+      }
+      left -= length;
+      month += 1;
+   }
+   (year, month, u32::try_from(left + 1).unwrap_or(1))
 }
 
 fn date_to_days(year: i64, month: u32, day: u32) -> i64 {
-   let year = year - i64::from(month <= 2);
-   let era = year.div_euclid(400);
-   let year_of_era = year.rem_euclid(400);
-   let month = i64::from(month);
-   let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   era * 146_097 + day_of_era - 719_468
+   let earlier_months = month_lengths(year).into_iter().zip(1..month).map(|(length, _)| length).sum::<i64>();
+   new_year(year) + earlier_months + i64::from(day) - 1
 }
 
 fn parse_iso(stamp: &str) -> Option<i64> {
@@ -264,18 +271,19 @@ fn text_of(cell: Option<&Cell>) -> Option<String> {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(letter))),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 async fn contacts() -> Result<(usize, String), String> {
@@ -319,7 +327,7 @@ struct ExportMessages;
    grants: [gateway],
    tags: Hook,
    description: "Copies any message as plain text or JSON, and your friends list with /exportcontacts",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "Velacord",
 )]
 impl Plugin for ExportMessages {

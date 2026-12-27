@@ -1,16 +1,33 @@
-use std::sync::{
-   Mutex,
-   PoisonError,
-   atomic::{
-      AtomicU64,
-      Ordering,
+use std::{
+   sync::{
+      Mutex,
+      MutexGuard,
+      PoisonError,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
+   },
+   thread,
+};
+
+use phoenix_runtime::{
+   CommandOutcome,
+   CommandRefusal,
+   WasmCommand,
+   arguments::{
+      Input,
+      Parameter,
+      Subcommand,
+   },
+   debug,
+   wasm::{
+      self,
+      commands::Suggestion,
    },
 };
 
-use phoenix_runtime::arguments::{
-   Parameter,
-   Subcommand,
-};
+use crate::discord;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -21,76 +38,118 @@ pub struct Entry {
    pub subcommands: Vec<Subcommand>,
 }
 
-static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-static WASM_ENTRIES: Mutex<Vec<(u64, Entry)>> = Mutex::new(Vec::new());
+pub enum Outcome {
+   Unknown,
+   Nothing,
+   Send(String),
+}
+
+static ADDED: Mutex<Vec<(u64, Entry)>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn added() -> MutexGuard<'static, Vec<(u64, Entry)>> {
+   ADDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn generation() -> u64 {
    GENERATION.load(Ordering::Acquire)
 }
 
-pub fn sync(entries: Vec<Entry>) {
-   *ENTRIES.lock().unwrap_or_else(PoisonError::into_inner) = entries;
-   GENERATION.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn add_wasm(
-   command: &phoenix_runtime::WasmCommand,
-) -> Result<(), phoenix_runtime::CommandRefusal> {
-   let js = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
-   let mut wasm = WASM_ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
-   if js.iter().any(|entry| entry.name == command.name)
-      || wasm.iter().any(|(_, entry)| entry.name == command.name)
-   {
-      return Err(phoenix_runtime::CommandRefusal::Taken);
+pub fn add(command: &WasmCommand) -> Result<(), CommandRefusal> {
+   let mut added = added();
+   if added.iter().any(|(_, entry)| entry.name == command.name) {
+      return Err(CommandRefusal::Taken);
    }
-   drop(js);
-   wasm.push((command.id, Entry {
+   let entry = Entry {
       name:        command.name.clone(),
       description: command.description.clone(),
       plugin:      command.plugin.clone(),
       parameters:  command.parameters.clone().unwrap_or_default(),
       subcommands: command.subcommands.clone(),
-   }));
-   drop(wasm);
+   };
+   added.push((command.id, entry));
+   drop(added);
    GENERATION.fetch_add(1, Ordering::AcqRel);
    Ok(())
 }
 
-pub fn remove_wasm(id: u64) {
-   WASM_ENTRIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .retain(|(entry_id, _)| *entry_id != id);
+pub fn remove(id: u64) {
+   added().retain(|(known, _)| *known != id);
    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub fn entries() -> Vec<Entry> {
-   let mut entries = ENTRIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   for (_, entry) in WASM_ENTRIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-   {
-      if !entries.iter().any(|existing| existing.name == entry.name) {
-         entries.push(entry.clone());
-      }
-   }
-   entries.sort_by(|left, right| left.name.cmp(&right.name));
-   if !entries
-      .iter()
-      .any(|entry| entry.name == phoenix_runtime::debug::COMMAND)
-   {
+   let mut entries = Vec::from_iter(added().iter().map(|(_, entry)| entry.clone()));
+   entries.sort_by(|one, other| one.name.cmp(&other.name));
+   if entries.iter().all(|entry| entry.name != debug::COMMAND) {
       entries.push(Entry {
-         name:        phoenix_runtime::debug::COMMAND.to_owned(),
-         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
+         name:        debug::COMMAND.to_owned(),
+         description: debug::DESCRIPTION.to_owned(),
          plugin:      "Velacord".to_owned(),
          parameters:  Vec::new(),
          subcommands: Vec::new(),
       });
    }
    entries
+}
+
+pub fn typed(text: &str) -> Option<(&str, &str)> {
+   let line = text.strip_prefix('/')?;
+   let end = line.find(char::is_whitespace).unwrap_or(line.len());
+   let (name, arguments) = line.split_at(end);
+   Some((name, arguments.trim()))
+}
+
+pub fn run(name: &str, input: Input<'_>, channel: &str) -> Outcome {
+   if name.eq_ignore_ascii_case(debug::COMMAND) {
+      let channel = channel.to_owned();
+      thread::spawn(move || debug::send(&channel));
+      return Outcome::Nothing;
+   }
+   match wasm::commands::run(name, input, channel.parse().ok()) {
+      None => Outcome::Unknown,
+      Some(CommandOutcome::Nothing) => Outcome::Nothing,
+      Some(CommandOutcome::Send(text)) => Outcome::Send(text),
+   }
+}
+
+pub fn suggest(
+   name: &str,
+   parameter: &str,
+   typed: String,
+   channel: Option<u64>,
+) -> Option<Vec<Suggestion>> {
+   wasm::commands::suggest(name, parameter, typed, Vec::new(), channel)
+}
+
+pub fn send_late(name: &str, text: String, channel: &str) {
+   let Some(text) = phoenix_runtime::wasm_on_send(text, Some(channel)) else {
+      return;
+   };
+   let body = serde_json::json!({ "content": text })
+      .to_string()
+      .into_bytes();
+   let headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+   let sent = discord::send(
+      "POST",
+      &format!("/channels/{channel}/messages"),
+      headers,
+      body,
+   );
+   if let Err(error) = sent {
+      log::error!("/{name}: {error}");
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_typed_line_is_split_at_the_first_space() {
+      assert_eq!(typed("/calc  1 + 2 "), Some(("calc", "1 + 2")));
+      assert_eq!(typed("/calc\n1"), Some(("calc", "1")));
+      assert_eq!(typed("/calc"), Some(("calc", "")));
+      assert_eq!(typed("calc 1"), None);
+   }
 }

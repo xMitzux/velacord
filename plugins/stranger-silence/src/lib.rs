@@ -124,16 +124,11 @@ fn silence(payload: &Payload) -> bool {
    if Some(author) == current_user() {
       return false;
    }
-   let json = payload.json();
-   if json
-      .get("author")
-      .and_then(|author| author.get("bot"))
-      .and_then(|bot| bot.boolean())
-      .unwrap_or(false)
-   {
+   let sender = payload.message().and_then(|message| message.author());
+   if sender.is_some_and(|sender| sender.bot()) {
       return false;
    }
-   let kind = json.get("channel_type").and_then(|kind| kind.unsigned());
+   let kind = payload.json().get("channel_type").and_then(|kind| kind.unsigned());
    STATE.with_borrow(|state| {
       let Some(options) = state.options.as_ref() else {
          return false;
@@ -153,7 +148,7 @@ struct StrangerSilence;
    grants: [rewrite],
    settings: Options,
    description: "Stops direct messages from people who aren't your friends from sending you notifications, while the messages still arrive",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

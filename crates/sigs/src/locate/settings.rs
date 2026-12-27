@@ -739,7 +739,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
       Push::Inline { grow: push }
    };
    let row_steps = ix.func(row)?.flat_steps();
-   let reach = if ix.isa == crate::index::Isa::Aarch64 && ix.image.function_starts.is_none() {
+   let reach = if ix.isa == crate::index::Isa::Aarch64 && !ix.image.has_function_starts() {
       6
    } else {
       1

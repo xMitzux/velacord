@@ -323,7 +323,7 @@ struct StreamHistory;
    grants: [gateway, navigation],
    description: "Keeps a history of who went live in voice, where, when and for how long, so you can see what you missed with /streams",
    warning: "Saves who streamed, where and when on this PC",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

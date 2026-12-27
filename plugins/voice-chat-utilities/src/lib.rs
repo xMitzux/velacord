@@ -19,10 +19,7 @@ use velacord::plugin::{
       current_user,
       sleep,
    },
-   json::{
-      Kind,
-      Value,
-   },
+   json::Value,
    log::{
       Level,
       write,
@@ -166,41 +163,46 @@ fn id(json: &Value, key: &str) -> Option<u64> {
    json.get(key)?.unsigned()
 }
 
+fn list(json: &Value, key: &str) -> Vec<Value> {
+   json.get(key).map(|entries| entries.items()).unwrap_or_default()
+}
+
 impl State {
-   fn read(&mut self, json: &Value, guild: Option<u64>) {
-      match json.kind() {
-         Kind::Array => {
-            for item in json.items() {
-               self.read(&item, guild);
-            }
-         },
-         Kind::Object => {
-            let guild = id(json, "guild_id").or_else(|| id(json, "id")).or(guild);
-            if let Some(user) = id(json, "user_id") {
-               match id(json, "channel_id") {
-                  Some(channel) => {
-                     self.voice.insert(user, Voice { guild, channel });
-                  },
-                  None => {
-                     self.voice.remove(&user);
-                  },
-               }
-            }
-            for key in ["voice_states", "updated_voice_states"] {
-               if let Some(states) = json.get(key) {
-                  self.read(&states, guild);
-               }
-            }
-            if let Some(guilds) = json.get("guilds") {
-               self.read(&guilds, None);
-            }
-            if let Some(removed) = json.get("removed_voice_states") {
-               for user in removed.items().into_iter().filter_map(|user| user.unsigned()) {
-                  self.voice.remove(&user);
-               }
-            }
-         },
-         _ => {},
+   fn place(&mut self, person: &Value, server: Option<u64>) {
+      let Some(user) = id(person, "user_id") else {
+         return;
+      };
+      let guild = id(person, "guild_id").or(server);
+      let joined = id(person, "channel_id").map(|channel| Voice { guild, channel });
+      if let Some(voice) = joined {
+         self.voice.insert(user, voice);
+      } else {
+         self.voice.remove(&user);
+      }
+   }
+
+   fn read_server(&mut self, server: &Value) {
+      let guild = id(server, "guild_id").or_else(|| id(server, "id"));
+      for person in list(server, "voice_states")
+         .iter()
+         .chain(&list(server, "updated_voice_states"))
+      {
+         self.place(person, guild);
+      }
+      for user in list(server, "removed_voice_states") {
+         if let Some(user) = user.unsigned() {
+            self.voice.remove(&user);
+         }
+      }
+   }
+
+   fn read_event(&mut self, event: &Value) {
+      for part in event.items().iter().chain([event]) {
+         self.place(part, None);
+         self.read_server(part);
+         for server in list(part, "guilds") {
+            self.read_server(&server);
+         }
       }
    }
 
@@ -423,7 +425,7 @@ struct VoiceChatUtilities;
    tags: Hook,
    grants: [gateway, discord_write],
    description: "Adds voice channel menu rows to mention, move, disconnect, mute or deafen everyone in it at once",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
 )]
 impl Plugin for VoiceChatUtilities {
@@ -482,11 +484,7 @@ impl Plugin for VoiceChatUtilities {
       let json = payload.json();
       STATE.with_borrow_mut(|state| {
          match tag {
-            Hook::Voice | Hook::Seed => state.read(&json, None),
-            Hook::Passive => {
-               let guild = id(&json, "guild_id");
-               state.read(&json, guild);
-            },
+            Hook::Voice | Hook::Seed | Hook::Passive => state.read_event(&json),
             Hook::GuildGone => {
                let gone = json.get("unavailable").and_then(|flag| flag.boolean()) != Some(true);
                if let Some(guild) = id(&json, "id").filter(|_| gone) {

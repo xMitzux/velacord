@@ -250,25 +250,29 @@ enum Deleted {
 }
 
 async fn delete(channel: u64, id: u64) -> Deleted {
+   let path = format!("/channels/{channel}/messages/{id}");
    for _ in 0..MOST_TRIES {
-      let request = Write {
+      let sent = send(Write {
          method: WriteMethod::Delete,
-         path:   format!("/channels/{channel}/messages/{id}"),
+         path:   path.clone(),
          body:   None,
+      });
+      let problem = match sent.await {
+         Ok(answer) => {
+            match answer.status {
+               200..300 => return Deleted::Yes,
+               404 => return Deleted::Gone,
+               429 => {
+                  sleep(retry_ms(&answer.body)).await;
+                  continue;
+               },
+               status => format!("answered HTTP {status}"),
+            }
+         },
+         Err(err) => format!("failed: {err:?}"),
       };
-      match send(request).await {
-         Ok(response) if (200..300).contains(&response.status) => return Deleted::Yes,
-         Ok(response) if response.status == 404 => return Deleted::Gone,
-         Ok(response) if response.status == 429 => sleep(retry_ms(&response.body)).await,
-         Ok(response) => {
-            write(Level::Warn, &format!("message-cleaner: delete answered HTTP {}", response.status));
-            return Deleted::Failed;
-         },
-         Err(err) => {
-            write(Level::Warn, &format!("message-cleaner: delete failed: {err:?}"));
-            return Deleted::Failed;
-         },
-      }
+      write(Level::Warn, &format!("message-cleaner: delete {problem}"));
+      break;
    }
    Deleted::Failed
 }
@@ -486,7 +490,7 @@ struct MessageCleaner;
    grants: [discord_write],
    description: "Deletes your own messages in a chat in bulk with /cleanup, with a count, an age and a text filter",
    warning: "Permanently deletes your own messages in the chat where you run /cleanup. Deleted messages can't be brought back",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]

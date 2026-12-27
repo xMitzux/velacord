@@ -1,7 +1,4 @@
-use std::{
-   cell::RefCell,
-   collections::HashSet,
-};
+use std::cell::RefCell;
 
 use velacord::plugin::{
    discord_write::{
@@ -30,38 +27,64 @@ use velacord::plugin::{
 };
 use velacord_sdk::Tweak;
 
+const DELETE: u32 = 1;
+
 #[derive(velacord_sdk::Settings)]
 struct Options {
    #[setting(
       key = "showSuccessToast",
       title = "Show success notification",
-      description = "Show a notification after a message is deleted",
+      description = "Tells you when a message was deleted with Quick Delete in the menu. The trash button never does",
       default = false
    )]
    show_success_toast: bool,
 }
 
+enum Way {
+   HoverButton { _held: Held },
+   MenuRow { _row: Action },
+}
+
 thread_local! {
-   static BUTTON: RefCell<Option<Held>> = const { RefCell::new(None) };
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
-   static IN_FLIGHT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+   static WAY: RefCell<Option<Way>> = const { RefCell::new(None) };
 }
 
-fn own(message: &Message) -> bool {
-   let me = current_user();
-   me.is_some() && message.author().and_then(|author| author.id()) == me
+fn is_mine(message: &Message) -> bool {
+   let author = message.author().and_then(|author| author.id());
+   author.is_some() && author == current_user()
 }
 
-async fn delete(channel: u64, id: u64) -> Result<(), String> {
-   let request = Write {
+fn menu_row() -> Result<Way, String> {
+   let row = add_message_action(DELETE, &MessageAction {
+      row:         Choice {
+         label:  "Quick Delete".to_owned(),
+         icon:   Some(Icon::Mana("Trash".to_owned())),
+         danger: true,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   })?;
+   Ok(Way::MenuRow { _row: row })
+}
+
+async fn delete(message: &Message) -> Result<(), String> {
+   let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
+      return Err("Delete failed: this message can't be read".to_owned());
+   };
+   let answer = send(Write {
       method: WriteMethod::Delete,
       path:   format!("/channels/{channel}/messages/{id}"),
       body:   None,
-   };
-   match send(request).await {
-      Ok(response) if (200..300).contains(&response.status) => Ok(()),
-      Ok(response) => Err(format!("Discord returned HTTP {}", response.status)),
-      Err(err) => Err(format!("{err:?}")),
+   })
+   .await
+   .map_err(|err| {
+      write(Level::Warn, &format!("quick-delete: Discord was not reached: {}", err.name()));
+      "Delete failed: Discord could not be reached"
+   })?;
+   match answer.status {
+      200..300 => Ok(()),
+      status => Err(format!("Delete failed: Discord returned HTTP {status}")),
    }
 }
 
@@ -71,57 +94,32 @@ struct QuickDelete;
    settings: Options,
    grants: [discord_write],
    min_velacord: "2026.12.26.2000",
-   description: "Adds a trash button to the bar that shows when you hover a message you are allowed to delete. One click deletes it, without a confirmation. That includes messages from others if you can manage messages in that channel. Delete Message in the right-click menu still asks first. Where Velacord can't add the button, Quick Delete is in the menu of your own messages instead",
-   version: "1.2.0",
+   description: "Deletes a message with one click and no question: point at it and click the trash can. It is on every message you are allowed to delete, so also on messages from others where you can manage messages. Delete Message in the right-click menu still asks first. If Velacord can't add the trash can, the menu of your own messages has a Quick Delete entry instead",
+   version: "1.2.1",
    author: "Velacord",
 )]
 impl Plugin for QuickDelete {
    async fn init() -> Result<(), String> {
-      match take(Tweak::QuickDeleteButton.name()) {
-         Ok(held) => {
-            BUTTON.set(Some(held));
-            return Ok(());
-         },
+      let way = match take(Tweak::QuickDeleteButton.name()) {
+         Ok(held) => Way::HoverButton { _held: held },
          Err(err) => {
-            write(Level::Info, &format!("quick-delete: {}, using the menu entry", err.name()));
+            write(Level::Info, &format!("quick-delete: no trash button here, using the menu: {}", err.name()));
+            menu_row()?
          },
-      }
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
-            label:  "Quick Delete".to_owned(),
-            icon:   Some(Icon::Mana("Trash".to_owned())),
-            danger: true,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
+      };
+      WAY.set(Some(way));
       Ok(())
    }
 
    fn action_visible(_tag: u32, message: &Message) -> bool {
-      own(message)
+      is_mine(message)
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
-         toast("Unable to identify message");
-         return;
-      };
-      if !IN_FLIGHT.with_borrow_mut(|pending| pending.insert(id)) {
-         return;
-      }
-      let result = delete(channel, id).await;
-      IN_FLIGHT.with_borrow_mut(|pending| pending.remove(&id));
-      match result {
+      match delete(message).await {
          Ok(()) if Options::load().show_success_toast => toast("Message deleted"),
          Ok(()) => {},
-         Err(reason) => {
-            write(Level::Warn, &format!("quick-delete: {reason}"));
-            toast(&format!("Delete failed: {reason}"));
-         },
+         Err(explanation) => toast(&explanation),
       }
    }
 }

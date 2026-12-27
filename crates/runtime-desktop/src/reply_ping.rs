@@ -22,7 +22,10 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::store;
 use phoenix_sigs::locate::chat;
 
-use crate::js::ui::Origin;
+use crate::known_message::{
+   self,
+   Origin,
+};
 
 type StartFn = unsafe extern "C" fn(*const u8, u64, u32, u32);
 
@@ -79,8 +82,16 @@ impl Rules {
 
    fn mention(&self, message: u64, shift: bool) -> bool {
       let listed = self.listed(message);
-      let exempt = if self.everyone_except { !listed } else { listed };
-      if self.shift_pings { shift != exempt } else { !shift && exempt }
+      let exempt = if self.everyone_except {
+         !listed
+      } else {
+         listed
+      };
+      if self.shift_pings {
+         shift != exempt
+      } else {
+         !shift && exempt
+      }
    }
 }
 
@@ -125,15 +136,15 @@ fn database() -> Option<PathBuf> {
 }
 
 fn origin(message: u64) -> Option<Origin> {
-   if let Some(origin) = crate::js::ui::remembered_origin(message) {
+   if let Some(origin) = known_message::on_screen(message) {
       return Some(origin);
    }
    let channel = crate::composer::input::drawn_channel()?;
-   let rows = store::query(&database()?, "SELECT v FROM messages WHERE k = ?", &[format!(
-      "{channel:020}:{message:020}"
-   )])
+   let rows = store::query(&database()?, "SELECT v FROM messages WHERE k = ?", &[
+      format!("{channel:020}:{message:020}"),
+   ])
    .ok()?;
-   crate::js::ui::origin_in(rows.first("v")?.text()?)
+   known_message::origin_in(rows.first("v")?.text()?)
 }
 
 fn remember<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
@@ -177,7 +188,10 @@ fn member_roles(origin: &Origin) -> Vec<u64> {
       return Vec::new();
    };
    let key = (guild, origin.author);
-   if let Some((roles, at)) = ROLES.lock().unwrap_or_else(PoisonError::into_inner).get(&key)
+   if let Some((roles, at)) = ROLES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(&key)
       && at.elapsed() < ROLES_FRESH
    {
       return roles.clone();
@@ -222,7 +236,14 @@ unsafe extern "C" fn start_detour(pane: *const u8, message: u64, mention: u32, t
       unsafe { orig(pane, message, mention, toggle) };
       return;
    };
-   unsafe { orig(pane, message, mention & !LOW_BYTE | u32::from(wanted), toggle) };
+   unsafe {
+      orig(
+         pane,
+         message,
+         mention & !LOW_BYTE | u32::from(wanted),
+         toggle,
+      )
+   };
 }
 
 #[cfg(test)]

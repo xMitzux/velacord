@@ -40,8 +40,6 @@ pub use probe::{
    buttons,
    canary,
    probe,
-   read_all,
-   read_state,
 };
 pub use recorder::Host;
 pub use server::{

@@ -27,7 +27,6 @@ use crate::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Owner {
-   Js(String),
    Wasm(u64),
    Settings,
 }
@@ -82,14 +81,6 @@ pub fn active_file() -> Option<String> {
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
       .map_or_else(mana_theme::active_file, |theme| theme.file.clone())
-}
-
-pub fn owns_file(owner: &Owner) -> bool {
-   THEME
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .is_some_and(|theme| &theme.owner == owner && theme.file.is_some())
 }
 
 pub fn set_fonts(owner: Owner, main: &str, mono: &str) {
@@ -197,7 +188,11 @@ pub fn release(owner: &Owner) {
    if theme {
       clear_theme();
    }
-   let fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(owner);
+   let fonts = FONTS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      == Some(owner);
    if fonts {
       clear_fonts();
    }
@@ -221,7 +216,7 @@ fn any_theme_plugin<'a>(plugins: impl IntoIterator<Item = (&'a str, bool)>) -> b
 }
 
 const fn saved_showing(theme: Option<&Owner>) -> bool {
-   !matches!(theme, Some(Owner::Js(_) | Owner::Wasm(_)))
+   !matches!(theme, Some(Owner::Wasm(_)))
 }
 
 pub fn follow_theme_plugins() {
@@ -290,7 +285,6 @@ mod tests {
       assert!(saved_showing(None));
       assert!(saved_showing(Some(&Owner::Settings)));
       assert!(!saved_showing(Some(&Owner::Wasm(3))));
-      assert!(!saved_showing(Some(&Owner::Js("theme".to_owned()))));
    }
 
    #[test]

@@ -301,7 +301,7 @@ struct CatchUp;
 #[velacord_sdk::plugin(
    grants: [gateway, discord_read, navigation],
    description: "Adds a /catchup command that sums up what happened in a chat since your last message: who wrote, what was for you, questions and links",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
 )]
 impl Plugin for CatchUp {

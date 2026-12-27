@@ -70,7 +70,6 @@ pub fn check() {
       body: Some(body.clone()),
       accent: Some(WARNING),
       duration: None,
-      pressable: false,
       picture: None,
       actions,
    };
@@ -95,8 +94,8 @@ fn wording(
                    Discord {supported} to stay on Stable."
                )
             } else {
-               "Velacord Prerelease is tested with this build. Switch to it to keep every \
-                feature on."
+               "Velacord Prerelease is tested with this build. Switch to it to keep every feature \
+                on."
                   .to_owned()
             },
          )
@@ -149,7 +148,9 @@ fn actions(
    #[cfg(any(windows, target_os = "linux"))]
    if let Some(pin) = installable.cloned() {
       let label = format!("Install {}", pin.version);
-      actions.push(NoticeAction::new(&label, !prerelease, move || install(pin.clone())));
+      actions.push(NoticeAction::new(&label, !prerelease, move || {
+         install(pin.clone())
+      }));
    }
    #[cfg(not(any(windows, target_os = "linux")))]
    let _ = installable;

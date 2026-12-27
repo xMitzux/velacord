@@ -1,265 +1,143 @@
 use std::{
    collections::VecDeque,
    ffi::c_void,
-   hint::black_box,
+   ptr,
    slice,
    str,
-   sync::Mutex,
+   sync::{
+      Mutex,
+      MutexGuard,
+      PoisonError,
+   },
 };
 
 use phoenix_sigs::{
+   GatewayEvent,
+   GatewayHandler,
    HandlerResult,
    REST_WORDS,
+   RawStr,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Str {
-   ptr: *const u8,
-   len: usize,
-}
-
-impl Str {
-   const fn new(text: &'static str) -> Self {
-      Self {
-         ptr: text.as_ptr(),
-         len: text.len(),
-      }
-   }
-
-   const fn borrowed(text: &str) -> Self {
-      Self {
-         ptr: text.as_ptr(),
-         len: text.len(),
-      }
-   }
-
-   unsafe fn as_str<'a>(self) -> Option<&'a str> {
-      str::from_utf8(unsafe { slice::from_raw_parts(self.ptr, self.len) }).ok()
-   }
-}
+const ACCEPTED: usize = usize::MAX - 1;
 
 #[repr(C)]
-struct Event {
-   name: Str,
-   data: Str,
-   rest: [u64; REST_WORDS],
+struct Record {
+   name:    RawStr,
+   handler: GatewayHandler,
 }
 
-const OK: HandlerResult = HandlerResult::ok(usize::MAX - 1);
-
-const fn bad_payload() -> HandlerResult {
-   let mut result = OK;
-   result.0[0] = 0;
-   result.0[1] = 1;
-   result
+struct Gateway {
+   table: &'static [Record],
+   taken: VecDeque<String>,
 }
 
-type Handler = extern "C" fn(*mut Store, *const Event, *mut c_void) -> HandlerResult;
+unsafe impl Send for Gateway {}
 
-#[repr(C)]
-struct Entry {
-   name:    Str,
-   handler: Handler,
-}
-
-struct Registry([Entry; 4]);
-
-unsafe impl Sync for Registry {}
-
-static REGISTRY: Registry = Registry([
-   Entry {
-      name:    Str::new("MESSAGE_CREATE"),
-      handler: message_create,
-   },
-   Entry {
-      name:    Str::new("MESSAGE_UPDATE"),
-      handler: message_update,
-   },
-   Entry {
-      name:    Str::new("MESSAGE_DELETE"),
-      handler: message_delete,
-   },
-   Entry {
-      name:    Str::new("MESSAGE_DELETE_BULK"),
-      handler: message_delete,
-   },
-]);
-
-#[derive(Deserialize)]
-struct Author {
-   username: String,
-}
-
-#[derive(Deserialize)]
-struct Message {
-   id:         String,
-   channel_id: String,
-   content:    String,
-   author:     Author,
-}
-
-#[derive(Deserialize)]
-struct Deleted {
-   id: String,
-}
-
-struct Store {
-   messages: Vec<Message>,
-}
-
-static STORE: Mutex<Store> = Mutex::new(Store {
-   messages: Vec::new(),
+static GATEWAY: Mutex<Gateway> = Mutex::new(Gateway {
+   table: &[],
+   taken: VecDeque::new(),
 });
 
-unsafe fn payload<'a, T: Deserialize<'a>>(event: *const Event) -> Option<T> {
-   let data = unsafe { (*event).data.as_str()? };
-   serde_json::from_str(data).ok()
+fn gateway() -> MutexGuard<'static, Gateway> {
+   GATEWAY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-extern "C" fn message_create(
-   store: *mut Store,
-   event: *const Event,
-   _ctx: *mut c_void,
-) -> HandlerResult {
-   let Some(message) = (unsafe { payload::<Message>(event) }) else {
-      return bad_payload();
-   };
-   println!(
-      "[stand-in] #{} <{}> {}",
-      message.channel_id, message.author.username, message.content
-   );
-   unsafe { &mut *store }.messages.push(message);
-   OK
-}
-
-extern "C" fn message_update(
-   store: *mut Store,
-   event: *const Event,
-   _ctx: *mut c_void,
-) -> HandlerResult {
-   let Some(update) = (unsafe { payload::<Message>(event) }) else {
-      return bad_payload();
-   };
-   let store = unsafe { &mut *store };
-   if let Some(message) = store
-      .messages
-      .iter_mut()
-      .find(|message| message.id == update.id)
-   {
-      println!("[stand-in] edited {}: {}", update.id, update.content);
-      *message = update;
+const fn raw(text: &str) -> RawStr {
+   RawStr {
+      ptr: text.as_ptr(),
+      len: text.len(),
    }
-   OK
 }
 
-extern "C" fn message_delete(
-   store: *mut Store,
-   event: *const Event,
+const unsafe fn bytes<'a>(text: RawStr) -> &'a [u8] {
+   unsafe { slice::from_raw_parts(text.ptr, text.len) }
+}
+
+extern "C" fn accept(
+   _store: *mut c_void,
+   event: *const GatewayEvent,
    _ctx: *mut c_void,
 ) -> HandlerResult {
-   let Some(deleted) = (unsafe { payload::<Deleted>(event) }) else {
-      return bad_payload();
-   };
-   unsafe { &mut *store }
-      .messages
-      .retain(|message| message.id != deleted.id);
-   println!("[stand-in] deleted {}", deleted.id);
-   OK
-}
-
-static TAKEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-
-extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
-   let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
-      return bad_payload();
-   };
-   TAKEN
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .push_back(data.to_owned());
-   OK
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
-   let taken = TAKEN
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .pop_front()
-      .unwrap_or_default();
-   if taken.len() > cap {
-      return 0;
+   match str::from_utf8(unsafe { bytes((*event).data) }) {
+      Ok(data) if !data.is_empty() => {
+         gateway().taken.push_back(data.to_owned());
+         HandlerResult::ok(ACCEPTED)
+      },
+      _ => refuse(),
    }
-   unsafe { out.copy_from_nonoverlapping(taken.as_ptr(), taken.len()) };
-   taken.len()
 }
 
-static EVENTS: Mutex<&'static [Entry]> = Mutex::new(&[]);
-
-unsafe impl Send for Entry {}
-unsafe impl Sync for Entry {}
+#[cold]
+#[inline(never)]
+extern "C" fn refuse() -> HandlerResult {
+   let mut answer = HandlerResult::ok(0);
+   answer.0[1] = 1;
+   answer
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stand_in_gateway_events(names: *const u8, len: usize) -> *const c_void {
-   let bytes = unsafe { slice::from_raw_parts(names, len) };
-   let entries = String::from_utf8_lossy(bytes)
+   let names = String::from_utf8_lossy(unsafe { slice::from_raw_parts(names, len) }).into_owned();
+   let table: Vec<Record> = String::leak(names)
       .lines()
       .filter(|name| !name.is_empty())
       .map(|name| {
-         Entry {
-            name:    Str::new(name.to_owned().leak()),
-            handler: black_box(accept),
+         Record {
+            name:    raw(name),
+            handler: accept,
          }
       })
-      .collect::<Vec<Entry>>()
-      .leak();
-   *EVENTS
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
-   entries.as_ptr().cast()
+      .collect();
+   let table: &'static [Record] = table.leak();
+   gateway().table = table;
+   table.as_ptr().cast()
 }
 
 #[derive(Deserialize)]
 struct Frame<'a> {
-   t: &'a str,
-   #[serde(borrow)]
-   d: &'a RawValue,
+   #[serde(rename = "t")]
+   name: &'a str,
+   #[serde(rename = "d", borrow)]
+   data: &'a RawValue,
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) -> bool {
-   let bytes = unsafe { slice::from_raw_parts(frame, len) };
-   let Ok(frame) = serde_json::from_slice::<Frame<'_>>(bytes) else {
+   let Ok(frame) =
+      serde_json::from_slice::<Frame<'_>>(unsafe { slice::from_raw_parts(frame, len) })
+   else {
       return false;
    };
-
-   let registry = black_box(&REGISTRY);
-   let added = *EVENTS
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let entries = if added.is_empty() {
-      &registry.0[..]
-   } else {
-      added
-   };
-   let Some(entry) = entries.iter().find(|entry| {
-      (unsafe { entry.name.as_str() }) == Some(frame.t)
-   }) else {
+   let table = gateway().table;
+   let Some(record) = table
+      .iter()
+      .find(|record| unsafe { bytes(record.name) } == frame.name.as_bytes())
+   else {
       return false;
    };
-
-   let event = Event {
-      name: Str::borrowed(frame.t),
-      data: Str::borrowed(frame.d.get()),
+   let event = GatewayEvent {
+      name: raw(frame.name),
+      data: raw(frame.data.get()),
       rest: [0; REST_WORDS],
    };
-   let mut store = STORE
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let result = (entry.handler)(&raw mut *store, &raw const event, std::ptr::null_mut());
-   drop(store);
-   result.is(OK.0[0])
+   let answer = unsafe {
+      let handler = (&raw const record.handler).read_volatile();
+      let store = (&raw const GATEWAY).cast_mut().cast();
+      handler(store, &raw const event, ptr::null_mut())
+   };
+   answer.is(ACCEPTED)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, room: usize) -> usize {
+   match gateway().taken.pop_front() {
+      Some(data) if data.len() <= room => {
+         unsafe { out.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+         data.len()
+      },
+      _ => 0,
+   }
 }

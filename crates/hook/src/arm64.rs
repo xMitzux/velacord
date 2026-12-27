@@ -1,522 +1,314 @@
-use std::ops::Range;
+use std::{
+   fmt,
+   ops::Range,
+   sync::PoisonError,
+};
 
-use crate::image::{
-   Format,
-   Image,
+#[cfg(arm64_desktop)]
+pub use crate::patch::{
+   Observer,
+   Regs,
+   observe,
+};
+use crate::{
+   image::{
+      Format,
+      Image,
+      Segment,
+   },
+   parallel,
+   sorted,
 };
 
 pub type Reg = u8;
 
+const WORD: usize = 4;
+const ZERO: Reg = 31;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Insn {
-   Adrp {
-      rd:   Reg,
-      page: usize,
-   },
-   Adr {
-      rd:     Reg,
-      target: usize,
-   },
-   AddImm {
-      rd:  Reg,
-      rn:  Reg,
-      imm: usize,
-   },
-   CmpImm {
-      rn:   Reg,
-      imm:  usize,
-      wide: bool,
-   },
-   CmnImm {
-      rn:   Reg,
-      imm:  usize,
-      wide: bool,
-   },
-   CmpReg {
-      rn:   Reg,
-      rm:   Reg,
-      wide: bool,
-   },
-   Load {
-      rt:     Reg,
-      rn:     Reg,
-      offset: usize,
-      size:   usize,
-   },
-   LoadReg {
-      rt:   Reg,
-      rn:   Reg,
-      rm:   Reg,
-      size: usize,
-   },
-   Store {
-      rt:     Reg,
-      rn:     Reg,
-      offset: usize,
-      size:   usize,
-   },
-   MovZ {
-      rd:   Reg,
-      imm:  u64,
-      wide: bool,
-   },
-   MovK {
-      rd:    Reg,
-      imm:   u16,
-      shift: u8,
-      wide:  bool,
-   },
-   MovN {
-      rd:   Reg,
-      imm:  u64,
-      wide: bool,
-   },
-   Bic {
-      rd:   Reg,
-      rn:   Reg,
-      rm:   Reg,
-      wide: bool,
-   },
-   MovReg {
-      rd:   Reg,
-      rm:   Reg,
-      wide: bool,
-   },
-   Cset {
-      rd:   Reg,
-      cond: u8,
-   },
-   Csinc {
-      rd:   Reg,
-      rn:   Reg,
-      rm:   Reg,
-      cond: u8,
-      wide: bool,
-   },
-   Bl {
-      target: usize,
-   },
-   B {
-      target: usize,
-   },
-   BCond {
-      cond:   u8,
-      target: usize,
-   },
-   Cbz {
-      rt:      Reg,
-      nonzero: bool,
-      target:  usize,
-   },
-   Tbz {
-      rt:      Reg,
-      bit:     u8,
-      nonzero: bool,
-      target:  usize,
-   },
-   Writeback {
-      rt:   Reg,
-      rn:   Reg,
-      imm:  isize,
-      load: bool,
-   },
-   LdAdd {
-      rs:   Reg,
-      rt:   Reg,
-      rn:   Reg,
-      size: usize,
-   },
+   AddImm { rd: Reg, rn: Reg, imm: usize },
+   Adr { rd: Reg, target: usize },
+   Adrp { rd: Reg, page: usize },
+   B { target: usize },
+   BCond { cond: u8, target: usize },
+   Bic { rd: Reg, rn: Reg, rm: Reg, wide: bool },
+   Bl { target: usize },
+   Blr { rn: Reg },
+   Br { rn: Reg },
+   Cbz { rt: Reg, nonzero: bool, target: usize },
+   CmnImm { rn: Reg, imm: usize, wide: bool },
+   CmpImm { rn: Reg, imm: usize, wide: bool },
+   CmpReg { rn: Reg, rm: Reg, wide: bool },
+   Cset { rd: Reg, cond: u8 },
+   Csinc { rd: Reg, rn: Reg, rm: Reg, cond: u8, wide: bool },
+   LdAdd { rs: Reg, rt: Reg, rn: Reg, size: usize },
+   Load { rt: Reg, rn: Reg, offset: usize, size: usize },
+   LoadReg { rt: Reg, rn: Reg, rm: Reg, size: usize },
+   MovK { rd: Reg, imm: u16, shift: u8, wide: bool },
+   MovN { rd: Reg, imm: u64, wide: bool },
+   MovReg { rd: Reg, rm: Reg, wide: bool },
+   MovZ { rd: Reg, imm: u64, wide: bool },
    Ret,
-   Br {
-      rn: Reg,
-   },
-   Blr {
-      rn: Reg,
-   },
+   Store { rt: Reg, rn: Reg, offset: usize, size: usize },
+   Tbz { rt: Reg, bit: u8, nonzero: bool, target: usize },
+   Writeback { rt: Reg, rn: Reg, imm: isize, load: bool },
    Other(u32),
 }
 
-pub mod cond {
-   pub const EQ: u8 = 0;
-   pub const NE: u8 = 1;
-}
+#[derive(Clone, Copy)]
+struct Word(u32);
 
-const fn sign_extend(value: u32, bits: u32) -> isize {
-   let shift = 32 - bits;
-   (((value << shift).cast_signed()) >> shift) as isize
-}
+impl Word {
+   const fn bits(self, from: u32, count: u32) -> u32 {
+      self.0 >> from & ((1 << count) - 1)
+   }
 
-const fn rel(pc: usize, imm: u32, bits: u32) -> usize {
-   pc.wrapping_add_signed(sign_extend(imm, bits) * 4)
-}
+   const fn bit(self, at: u32) -> bool {
+      self.bits(at, 1) == 1
+   }
 
-#[must_use]
-#[expect(
-   clippy::too_many_lines,
-   clippy::cast_possible_truncation,
-   reason = "one arm per instruction form, each field masked to its width before the cast"
-)]
-pub fn decode(word: u32, pc: usize) -> Insn {
-   let rd = (word & 0x1F) as Reg;
-   let rn = ((word >> 5) & 0x1F) as Reg;
-   let wide = word >> 31 == 1;
-   match word {
-      _ if word == 0xD65F_03C0 => Insn::Ret,
-      _ if word & 0xFFFF_FC1F == 0xD61F_0000 => Insn::Br { rn },
-      _ if word & 0xFFFF_FC1F == 0xD63F_0000 => Insn::Blr { rn },
-      _ if word & 0x3F20_FC00 == 0x3820_0000 => {
-         Insn::LdAdd {
-            rs: ((word >> 16) & 0x1F) as Reg,
-            rt: rd,
-            rn,
-            size: 1 << (word >> 30),
-         }
-      },
-      _ if word & 0x9F00_0000 == 0x9000_0000 => {
-         let immlo = (word >> 29) & 3;
-         let immhi = (word >> 5) & 0x7_FFFF;
-         let imm = sign_extend((immhi << 2) | immlo, 21) << 12;
-         Insn::Adrp {
-            rd,
-            page: (pc & !0xFFF).wrapping_add_signed(imm),
-         }
-      },
-      _ if word & 0x9F00_0000 == 0x1000_0000 => {
-         let immlo = (word >> 29) & 3;
-         let immhi = (word >> 5) & 0x7_FFFF;
-         Insn::Adr {
-            rd,
-            target: pc.wrapping_add_signed(sign_extend((immhi << 2) | immlo, 21)),
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x1100_0000 => {
-         let shift = (word >> 22) & 1;
-         let imm = ((word >> 10) & 0xFFF) as usize;
-         Insn::AddImm {
-            rd,
-            rn,
-            imm: imm << (12 * shift),
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x7100_0000 && rd == 31 => {
-         let shift = (word >> 22) & 1;
-         let imm = ((word >> 10) & 0xFFF) as usize;
-         Insn::CmpImm {
-            rn,
-            imm: imm << (12 * shift),
-            wide,
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x3100_0000 && rd == 31 => {
-         let shift = (word >> 22) & 1;
-         let imm = ((word >> 10) & 0xFFF) as usize;
-         Insn::CmnImm {
-            rn,
-            imm: imm << (12 * shift),
-            wide,
-         }
-      },
-      _ if word & 0x7FE0_FC00 == 0x6B00_0000 && rd == 31 => {
-         Insn::CmpReg {
-            rn,
-            rm: ((word >> 16) & 0x1F) as Reg,
-            wide,
-         }
-      },
-      _ if word & 0x3B20_0400 == 0x3800_0400 => {
-         Insn::Writeback {
-            rt: rd,
-            rn,
-            imm: sign_extend((word >> 12) & 0x1FF, 9),
-            load: (word >> 22) & 1 == 1,
-         }
-      },
-      _ if word & 0x3B00_0000 == 0x3900_0000 && (word >> 26) & 1 == 0 => {
-         let size = 1usize << (word >> 30);
-         let opc = (word >> 22) & 3;
-         let offset = ((word >> 10) & 0xFFF) as usize * size;
-         match opc {
-            0 => {
-               Insn::Store {
-                  rt: rd,
-                  rn,
-                  offset,
-                  size,
-               }
-            },
-            1 => {
-               Insn::Load {
-                  rt: rd,
-                  rn,
-                  offset,
-                  size,
-               }
-            },
-            _ => Insn::Other(word),
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x5280_0000 => {
-         let hw = (word >> 21) & 3;
-         Insn::MovZ {
-            rd,
-            imm: u64::from((word >> 5) & 0xFFFF) << (16 * hw),
-            wide,
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x7280_0000 => {
-         Insn::MovK {
-            rd,
-            imm: ((word >> 5) & 0xFFFF) as u16,
-            shift: (16 * ((word >> 21) & 3)) as u8,
-            wide,
-         }
-      },
-      _ if word & 0x7F80_0000 == 0x1280_0000 => {
-         let hw = (word >> 21) & 3;
-         Insn::MovN {
-            rd,
-            imm: u64::from((word >> 5) & 0xFFFF) << (16 * hw),
-            wide,
-         }
-      },
-      _ if word & 0x3FE0_0C00 == 0x3860_0800 => {
-         Insn::LoadReg {
-            rt: rd,
-            rn,
-            rm: ((word >> 16) & 0x1F) as Reg,
-            size: 1 << (word >> 30),
-         }
-      },
-      _ if word & 0x7FE0_FC00 == 0x0A20_0000 => {
-         Insn::Bic {
-            rd,
-            rn,
-            rm: ((word >> 16) & 0x1F) as Reg,
-            wide,
-         }
-      },
-      _ if word & 0x7FE0_FFE0 == 0x2A00_03E0 => {
-         Insn::MovReg {
-            rd,
-            rm: ((word >> 16) & 0x1F) as Reg,
-            wide,
-         }
-      },
-      _ if word & 0x7FFF_0FE0 == 0x1A9F_07E0 => {
-         Insn::Cset {
-            rd,
-            cond: (((word >> 12) & 0xF) ^ 1) as u8,
-         }
-      },
-      _ if word & 0x7FE0_0C00 == 0x1A80_0400 => {
-         Insn::Csinc {
-            rd,
-            rn,
-            rm: ((word >> 16) & 0x1F) as Reg,
-            cond: ((word >> 12) & 0xF) as u8,
-            wide,
-         }
-      },
-      _ if word & 0xFC00_0000 == 0x9400_0000 => {
-         Insn::Bl {
-            target: rel(pc, word & 0x03FF_FFFF, 26),
-         }
-      },
-      _ if word & 0xFC00_0000 == 0x1400_0000 => {
-         Insn::B {
-            target: rel(pc, word & 0x03FF_FFFF, 26),
-         }
-      },
-      _ if word & 0xFF00_0010 == 0x5400_0000 => {
-         Insn::BCond {
-            cond:   (word & 0xF) as u8,
-            target: rel(pc, (word >> 5) & 0x7_FFFF, 19),
-         }
-      },
-      _ if word & 0x7E00_0000 == 0x3400_0000 => {
-         Insn::Cbz {
-            rt:      rd,
-            nonzero: (word >> 24) & 1 == 1,
-            target:  rel(pc, (word >> 5) & 0x7_FFFF, 19),
-         }
-      },
-      _ if word & 0x7E00_0000 == 0x3600_0000 => {
-         Insn::Tbz {
-            rt:      rd,
-            bit:     (((word >> 31) << 5) | ((word >> 19) & 0x1F)) as u8,
-            nonzero: (word >> 24) & 1 == 1,
-            target:  rel(pc, (word >> 5) & 0x3FFF, 14),
-         }
-      },
-      _ => Insn::Other(word),
+   const fn signed(self, from: u32, count: u32) -> isize {
+      let spare = 32 - count;
+      (self.bits(from, count) << spare).cast_signed() as isize >> spare
+   }
+
+   const fn reg(self, from: u32) -> Reg {
+      self.bits(from, 5) as Reg
+   }
+
+   const fn wide(self) -> bool {
+      self.bit(31)
+   }
+
+   const fn size(self) -> usize {
+      1 << self.bits(30, 2)
+   }
+
+   const fn cond(self) -> u8 {
+      self.bits(12, 4) as u8
+   }
+
+   fn immediate(self, pc: usize) -> Option<Insn> {
+      let (rd, rn, wide) = (self.reg(0), self.reg(5), self.wide());
+      let kind = self.bits(29, 2);
+      if self.bits(24, 5) == 0b10000 {
+         let offset = self.signed(5, 19) << 2 | kind as isize;
+         return Some(if wide {
+            Insn::Adrp { rd, page: (pc >> 12 << 12).wrapping_add_signed(offset << 12) }
+         } else {
+            Insn::Adr { rd, target: pc.wrapping_add_signed(offset) }
+         });
+      }
+      match (self.bits(23, 6), kind) {
+         (0b10_0010, 0) => Some(Insn::AddImm { rd, rn, imm: self.shifted() }),
+         (0b10_0010, 1) if rd == ZERO => Some(Insn::CmnImm { rn, imm: self.shifted(), wide }),
+         (0b10_0010, 3) if rd == ZERO => Some(Insn::CmpImm { rn, imm: self.shifted(), wide }),
+         (0b10_0101, 0) => Some(Insn::MovN { rd, imm: self.placed(), wide }),
+         (0b10_0101, 2) => Some(Insn::MovZ { rd, imm: self.placed(), wide }),
+         (0b10_0101, 3) => {
+            let shift = self.bits(21, 2) as u8 * 16;
+            Some(Insn::MovK { rd, imm: self.bits(5, 16) as u16, shift, wide })
+         },
+         _ => None,
+      }
+   }
+
+   const fn shifted(self) -> usize {
+      (self.bits(10, 12) as usize) << if self.bit(22) { 12 } else { 0 }
+   }
+
+   const fn placed(self) -> u64 {
+      (self.bits(5, 16) as u64) << (self.bits(21, 2) * 16)
+   }
+
+   fn branch(self, pc: usize) -> Option<Insn> {
+      const INDIRECT: u32 = 0xD61F_0000;
+      const CALL: u32 = 0xD63F_0000;
+      const RETURN: u32 = 0xD65F_03C0;
+
+      let to = |from: u32, count: u32| pc.wrapping_add_signed(self.signed(from, count) << 2);
+      let (rt, nonzero) = (self.reg(0), self.bit(24));
+      let rn = self.reg(5);
+      match self.bits(26, 5) {
+         0b00101 if self.wide() => return Some(Insn::Bl { target: to(0, 26) }),
+         0b00101 => return Some(Insn::B { target: to(0, 26) }),
+         _ => {},
+      }
+      match self.bits(25, 6) {
+         0b01_1010 => return Some(Insn::Cbz { rt, nonzero, target: to(5, 19) }),
+         0b01_1011 => {
+            let bit = (self.bits(31, 1) << 5 | self.bits(19, 5)) as u8;
+            return Some(Insn::Tbz { rt, bit, nonzero, target: to(5, 14) });
+         },
+         _ => {},
+      }
+      if self.bits(24, 8) == 0x54 && !self.bit(4) {
+         return Some(Insn::BCond { cond: self.bits(0, 4) as u8, target: to(5, 19) });
+      }
+      match self.0 ^ self.bits(5, 5) << 5 {
+         INDIRECT => Some(Insn::Br { rn }),
+         CALL => Some(Insn::Blr { rn }),
+         _ if self.0 == RETURN => Some(Insn::Ret),
+         _ => None,
+      }
+   }
+
+   fn memory(self) -> Option<Insn> {
+      let (rt, rn, rm, size) = (self.reg(0), self.reg(5), self.reg(16), self.size());
+      let vector = self.bit(26);
+      if self.bits(27, 3) != 0b111 || self.bit(25) {
+         return None;
+      }
+      if self.bit(24) {
+         let offset = self.bits(10, 12) as usize * size;
+         return match self.bits(22, 2) {
+            0 if !vector => Some(Insn::Store { rt, rn, offset, size }),
+            1 if !vector => Some(Insn::Load { rt, rn, offset, size }),
+            _ => None,
+         };
+      }
+      if !self.bit(21) {
+         let writes_back = self.bit(10);
+         return writes_back.then(|| Insn::Writeback { rt, rn, imm: self.signed(12, 9), load: self.bit(22) });
+      }
+      match self.bits(10, 6) {
+         0 if !vector => Some(Insn::LdAdd { rs: rm, rt, rn, size }),
+         how if how & 3 == 2 && !vector && self.bits(22, 2) == 1 => Some(Insn::LoadReg { rt, rn, rm, size }),
+         _ => None,
+      }
+   }
+
+   fn registers(self) -> Option<Insn> {
+      let (rd, rn, rm, wide) = (self.reg(0), self.reg(5), self.reg(16), self.wide());
+      let plain = self.bits(10, 6) == 0;
+      match self.bits(21, 10) {
+         0b00_0101_0001 if plain => Some(Insn::Bic { rd, rn, rm, wide }),
+         0b01_0101_0000 if plain && rn == ZERO => Some(Insn::MovReg { rd, rm, wide }),
+         0b11_0101_1000 if plain && rd == ZERO => Some(Insn::CmpReg { rn, rm, wide }),
+         0b00_1101_0100 if self.bits(10, 2) == 1 => Some(if rn == ZERO && rm == ZERO {
+            Insn::Cset { rd, cond: self.cond() ^ 1 }
+         } else {
+            Insn::Csinc { rd, rn, rm, cond: self.cond(), wide }
+         }),
+         _ => None,
+      }
    }
 }
 
+#[must_use]
+pub fn decode(word: u32, pc: usize) -> Insn {
+   let bits = Word(word);
+   let known = match bits.bits(25, 4) {
+      0b1000 | 0b1001 => bits.immediate(pc),
+      0b1010 | 0b1011 => bits.branch(pc),
+      0b0101 | 0b1101 => bits.registers(),
+      0b0100 | 0b0110 | 0b1100 | 0b1110 => bits.memory(),
+      _ => None,
+   };
+   known.unwrap_or(Insn::Other(word))
+}
+
 pub fn decode_all(code: &[u8], pc: usize) -> impl Iterator<Item = (usize, Insn)> + '_ {
-   code
-      .as_chunks::<4>()
-      .0
-      .iter()
-      .enumerate()
-      .map(move |(at, &word)| {
-         let addr = pc + at * 4;
-         let word = u32::from_le_bytes(word);
-         (addr, decode(word, addr))
-      })
+   let places = (pc..).step_by(WORD);
+   places.zip(code.as_chunks::<WORD>().0).map(|(at, word)| (at, decode(u32::from_le_bytes(*word), at)))
+}
+
+struct Name(Reg, bool, &'static str);
+
+impl fmt::Display for Name {
+   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let Self(register, wide, last) = self;
+      let letter = if *wide { "x" } else { "w" };
+      match (*register, *last) {
+         (ZERO, "sp") => out.write_str("sp"),
+         (ZERO, last) => write!(out, "{letter}{last}"),
+         _ => write!(out, "{letter}{register}"),
+      }
+   }
+}
+
+const fn number(register: Reg, wide: bool) -> Name {
+   Name(register, wide, "zr")
+}
+
+const fn place(register: Reg) -> Name {
+   Name(register, true, "sp")
+}
+
+const fn plain(register: Reg) -> Name {
+   Name(register, true, "31")
+}
+
+const fn condition(cond: u8) -> &'static str {
+   const NAMES: [&str; 16] =
+      ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"];
+   NAMES[cond as usize & 15]
+}
+
+const fn suffix(size: usize) -> &'static str {
+   match size {
+      1 => "b",
+      2 => "h",
+      _ => "",
+   }
+}
+
+impl fmt::Display for Insn {
+   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let n = if let Self::Cbz { nonzero: true, .. } | Self::Tbz { nonzero: true, .. } = self { "n" } else { "" };
+      match *self {
+         Self::AddImm { rd, rn, imm } => write!(out, "add {}, {}, #{imm:#x}", place(rd), place(rn)),
+         Self::Adr { rd, target } => write!(out, "adr {}, {target:#x}", number(rd, true)),
+         Self::Adrp { rd, page } => write!(out, "adrp {}, {page:#x}", number(rd, true)),
+         Self::B { target } => write!(out, "b {target:#x}"),
+         Self::BCond { cond, target } => write!(out, "b.{} {target:#x}", condition(cond)),
+         Self::Bic { rd, rn, rm, wide } => {
+            write!(out, "bic {}, {}, {}", number(rd, wide), number(rn, wide), number(rm, wide))
+         },
+         Self::Bl { target } => write!(out, "bl {target:#x}"),
+         Self::Blr { rn } => write!(out, "blr {}", number(rn, true)),
+         Self::Br { rn } => write!(out, "br {}", number(rn, true)),
+         Self::Cbz { rt, target, .. } => write!(out, "cb{n}z {}, {target:#x}", plain(rt)),
+         Self::CmnImm { rn, imm, wide } => write!(out, "cmn {}, #{imm:#x}", number(rn, wide)),
+         Self::CmpImm { rn, imm, wide } => write!(out, "cmp {}, #{imm:#x}", number(rn, wide)),
+         Self::CmpReg { rn, rm, wide } => write!(out, "cmp {}, {}", number(rn, wide), number(rm, wide)),
+         Self::Cset { rd, cond } => write!(out, "cset {}, {}", number(rd, false), condition(cond)),
+         Self::Csinc { rd, rn, rm, cond, wide } => {
+            let [rd, rn, rm] = [rd, rn, rm].map(|register| number(register, wide));
+            write!(out, "csinc {rd}, {rn}, {rm}, {}", condition(cond))
+         },
+         Self::LdAdd { rs, rt, rn, size } => {
+            let [rs, rt] = [rs, rt].map(|register| number(register, size == 8));
+            write!(out, "ldadd{} {rs}, {rt}, [{}]", suffix(size), place(rn))
+         },
+         Self::Load { rt, rn, offset, size } => {
+            write!(out, "ldr{} {}, [{}, #{offset:#x}]", suffix(size), number(rt, size == 8), place(rn))
+         },
+         Self::LoadReg { rt, rn, rm, size } => {
+            let (rt, rm) = (number(rt, size == 8), number(rm, true));
+            write!(out, "ldr{} {rt}, [{}, {rm}]", suffix(size), place(rn))
+         },
+         Self::MovK { rd, imm, shift, wide } => write!(out, "movk {}, #{imm:#x}, lsl #{shift}", number(rd, wide)),
+         Self::MovN { rd, imm, wide } => write!(out, "movn {}, #{imm:#x}", number(rd, wide)),
+         Self::MovReg { rd, rm, wide } => write!(out, "mov {}, {}", number(rd, wide), number(rm, wide)),
+         Self::MovZ { rd, imm, wide } => write!(out, "mov {}, #{imm:#x}", number(rd, wide)),
+         Self::Ret => out.write_str("ret"),
+         Self::Store { rt, rn, offset, size } => {
+            write!(out, "str{} {}, [{}, #{offset:#x}]", suffix(size), number(rt, size == 8), place(rn))
+         },
+         Self::Tbz { rt, bit, target, .. } => write!(out, "tb{n}z {}, #{bit}, {target:#x}", plain(rt)),
+         Self::Writeback { rt, rn, imm, load } => {
+            write!(out, "{} {}, [{}, #{imm:#x}]!", if load { "ldr" } else { "str" }, plain(rt), place(rn))
+         },
+         Self::Other(word) => write!(out, ".word {word:#010x}"),
+      }
+   }
 }
 
 #[must_use]
 pub fn disasm(code: &[u8], pc: usize, count: usize) -> Vec<(usize, String)> {
-   code
-      .as_chunks::<4>()
-      .0
-      .iter()
-      .take(count)
-      .enumerate()
-      .map(|(i, &bytes)| {
-         let addr = pc + i * 4;
-         let word = u32::from_le_bytes(bytes);
-         (addr, format_insn(word, addr))
-      })
-      .collect()
-}
-
-#[expect(
-   clippy::too_many_lines,
-   reason = "one arm per decoded instruction form"
-)]
-fn format_insn(word: u32, pc: usize) -> String {
-   let x = |r: Reg, wide: bool| {
-      match (r, wide) {
-         (31, true) => "xzr".to_owned(),
-         (31, false) => "wzr".to_owned(),
-         (_, true) => format!("x{r}"),
-         (_, false) => format!("w{r}"),
-      }
-   };
-   let sp = |r: Reg| {
-      if r == 31 {
-         "sp".to_owned()
-      } else {
-         format!("x{r}")
-      }
-   };
-   let cond_name = |c: u8| {
-      match c {
-         0 => "eq",
-         1 => "ne",
-         2 => "hs",
-         3 => "lo",
-         4 => "mi",
-         5 => "pl",
-         6 => "vs",
-         7 => "vc",
-         8 => "hi",
-         9 => "ls",
-         10 => "ge",
-         11 => "lt",
-         12 => "gt",
-         13 => "le",
-         14 => "al",
-         _ => "nv",
-      }
-   };
-   let width = |size: usize| match size {
-      1 => ("b", false),
-      2 => ("h", false),
-      4 => ("", false),
-      _ => ("", true),
-   };
-   match decode(word, pc) {
-      Insn::Adrp { rd, page } => format!("adrp {}, {page:#x}", x(rd, true)),
-      Insn::Adr { rd, target } => format!("adr {}, {target:#x}", x(rd, true)),
-      Insn::AddImm { rd, rn, imm } => format!("add {}, {}, #{imm:#x}", sp(rd), sp(rn)),
-      Insn::CmpImm { rn, imm, wide } => format!("cmp {}, #{imm:#x}", x(rn, wide)),
-      Insn::CmnImm { rn, imm, wide } => format!("cmn {}, #{imm:#x}", x(rn, wide)),
-      Insn::CmpReg { rn, rm, wide } => format!("cmp {}, {}", x(rn, wide), x(rm, wide)),
-      Insn::Load {
-         rt,
-         rn,
-         offset,
-         size,
-      } => {
-         let (suffix, wide) = width(size);
-         format!("ldr{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
-      },
-      Insn::Store {
-         rt,
-         rn,
-         offset,
-         size,
-      } => {
-         let (suffix, wide) = width(size);
-         format!("str{suffix} {}, [{}, #{offset:#x}]", x(rt, wide), sp(rn))
-      },
-      Insn::LoadReg { rt, rn, rm, size } => {
-         let (suffix, wide) = width(size);
-         format!("ldr{suffix} {}, [{}, {}]", x(rt, wide), sp(rn), x(rm, true))
-      },
-      Insn::LdAdd { rs, rt, rn, size } => {
-         let (suffix, wide) = width(size);
-         format!("ldadd{suffix} {}, {}, [{}]", x(rs, wide), x(rt, wide), sp(rn))
-      },
-      Insn::MovZ { rd, imm, wide } => format!("mov {}, #{imm:#x}", x(rd, wide)),
-      Insn::MovK {
-         rd,
-         imm,
-         shift,
-         wide,
-      } => format!("movk {}, #{imm:#x}, lsl #{shift}", x(rd, wide)),
-      Insn::MovN { rd, imm, wide } => format!("movn {}, #{imm:#x}", x(rd, wide)),
-      Insn::Bic { rd, rn, rm, wide } => {
-         format!("bic {}, {}, {}", x(rd, wide), x(rn, wide), x(rm, wide))
-      },
-      Insn::MovReg { rd, rm, wide } => format!("mov {}, {}", x(rd, wide), x(rm, wide)),
-      Insn::Cset { rd, cond } => format!("cset {}, {}", x(rd, false), cond_name(cond)),
-      Insn::Csinc {
-         rd,
-         rn,
-         rm,
-         cond,
-         wide,
-      } => {
-         format!(
-            "csinc {}, {}, {}, {}",
-            x(rd, wide),
-            x(rn, wide),
-            x(rm, wide),
-            cond_name(cond)
-         )
-      },
-      Insn::Bl { target } => format!("bl {target:#x}"),
-      Insn::B { target } => format!("b {target:#x}"),
-      Insn::BCond { cond, target } => format!("b.{} {target:#x}", cond_name(cond)),
-      Insn::Cbz {
-         rt,
-         nonzero,
-         target,
-      } => {
-         let op = if nonzero { "cbnz" } else { "cbz" };
-         format!("{op} x{rt}, {target:#x}")
-      },
-      Insn::Tbz {
-         rt,
-         bit,
-         nonzero,
-         target,
-      } => {
-         let op = if nonzero { "tbnz" } else { "tbz" };
-         format!("{op} x{rt}, #{bit}, {target:#x}")
-      },
-      Insn::Writeback { rt, rn, imm, load } => {
-         let op = if load { "ldr" } else { "str" };
-         format!("{op} x{rt}, [{}, #{imm:#x}]!", sp(rn))
-      },
-      Insn::Ret => "ret".to_owned(),
-      Insn::Br { rn } => format!("br {}", x(rn, true)),
-      Insn::Blr { rn } => format!("blr {}", x(rn, true)),
-      Insn::Other(w) => format!(".word {w:#010x}"),
-   }
+   decode_all(code, pc).take(count).map(|(at, insn)| (at, insn.to_string())).collect()
 }
 
 #[must_use]
@@ -526,512 +318,187 @@ pub fn function(image: &Image<'_>, addr: usize) -> Option<(usize, Vec<(usize, In
    Some((start, decode_all(code, start).collect()))
 }
 
-const PAIR_REACH: usize = 12;
-
-const CHUNK_WORDS: usize = 1 << 21;
-
-struct RefIndex {
-   base:       usize,
-   exec_bytes: usize,
-   refs:       Vec<u64>,
-}
-
-static REF_INDEX: std::sync::Mutex<Option<RefIndex>> = std::sync::Mutex::new(None);
-
-fn exec_summary(image: &Image<'_>) -> Option<(usize, usize, usize)> {
-   let base = image.segments.iter().map(|seg| seg.addr).min()?;
-   let mut exec_bytes = 0usize;
-   let mut max_end = base;
-   for seg in &image.segments {
-      if seg.executable {
-         exec_bytes = exec_bytes.saturating_add(seg.bytes.len());
-      }
-      max_end = max_end.max(seg.addr.saturating_add(seg.bytes.len()));
-   }
-   if exec_bytes < (1 << 20) || max_end.saturating_sub(base) > u32::MAX as usize {
+#[must_use]
+pub fn thunk_target(image: &Image<'_>, thunk: usize) -> Option<usize> {
+   let mut insns = decode_all(image.read(thunk, 3 * WORD)?, thunk).map(|(_, insn)| insn);
+   let (Insn::Adrp { rd: reg @ (16 | 17), page }, Insn::AddImm { rd, rn, imm }, Insn::Br { rn: to }) =
+      (insns.next()?, insns.next()?, insns.next()?)
+   else {
       return None;
-   }
-   Some((base, exec_bytes, max_end))
+   };
+   ([rd, rn, to] == [reg; 3]).then(|| page + imm)
 }
 
-fn with_index<T>(image: &Image<'_>, f: impl FnOnce(&RefIndex) -> T) -> Option<T> {
-   let (base, exec_bytes, max_end) = exec_summary(image)?;
-   let mut guard = REF_INDEX
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let matches = guard
-      .as_ref()
-      .is_some_and(|idx| idx.base == base && idx.exec_bytes == exec_bytes);
-   if !matches {
-      let refs = build_ref_index(image, base, max_end)?;
-      *guard = Some(RefIndex {
-         base,
-         exec_bytes,
-         refs,
-      });
-   }
-   Some(f(guard.as_ref()?))
-}
-
-fn indexed_ranges(image: &Image<'_>, targets: &[Range<usize>]) -> Option<Vec<(usize, usize)>> {
-   with_index(image, |idx| {
-      let mut out = Vec::new();
-      for range in targets {
-         if range.is_empty() || range.end <= idx.base {
-            continue;
-         }
-         let low = u64::try_from(range.start.saturating_sub(idx.base))
-            .unwrap_or(u64::MAX)
-            .min(u64::from(u32::MAX));
-         let high = u64::try_from((range.end - 1).saturating_sub(idx.base))
-            .unwrap_or(u64::MAX)
-            .min(u64::from(u32::MAX));
-         let start = idx.refs.partition_point(|&r| (r >> 32) < low);
-         let end = idx.refs.partition_point(|&r| (r >> 32) <= high);
-         out.extend(idx.refs[start..end].iter().map(|&r| {
-            (
-               idx.base + (r & 0xFFFF_FFFF) as usize,
-               idx.base + (r >> 32) as usize,
-            )
-         }));
-      }
-      out
-   })
-}
-
-fn scan_chunk_refs(
-   segment_addr: usize,
-   words: &[[u8; 4]],
-   from: usize,
-   to: usize,
-   veneer: &(dyn Fn(usize) -> Option<usize> + Sync),
-   mut on_ref: impl FnMut(usize, usize),
-) {
-   let mut pages = [(usize::MAX, 0usize); 32];
-   let warm = from.saturating_sub(PAIR_REACH);
-   for (offset, &raw) in words[warm..to].iter().enumerate() {
-      let index = warm + offset;
-      let pc = segment_addr + index * 4;
-      let word = u32::from_le_bytes(raw);
-      let paired = |rn: Reg, imm: usize| {
-         let (at, page) = pages[usize::from(rn)];
-         (at != usize::MAX && index - at <= PAIR_REACH).then(|| page.wrapping_add(imm))
-      };
-      let target = match decode(word, pc) {
-         Insn::Adrp { rd, page } => {
-            pages[usize::from(rd)] = (index, page);
-            None
-         },
-         Insn::AddImm { rn, imm, .. } => paired(rn, imm),
-         Insn::Load { rn, offset, .. } | Insn::Store { rn, offset, .. } => paired(rn, offset),
-         Insn::Adr { target, .. } | Insn::Bl { target } | Insn::B { target } => Some(target),
-         _ => None,
-      };
-      if index >= from
-         && let Some(target) = target
-      {
-         on_ref(pc, target);
-         if matches!(decode(word, pc), Insn::Bl { .. } | Insn::B { .. })
-            && let Some(behind) = veneer(target)
-         {
-            on_ref(pc, behind);
-         }
-      }
-   }
-}
-
-fn veneer_target(image: &Image<'_>, target: usize) -> Option<usize> {
-   if image.function_starts.is_some() {
-      return None;
-   }
+fn behind(image: &Image<'_>, callee: usize) -> Option<usize> {
    if image.format == Format::Pe {
-      return thunk_target(image, target);
+      return thunk_target(image, callee);
    }
-   let word = u32::from_le_bytes(image.read(target, 4)?.try_into().ok()?);
-   match decode(word, target) {
-      Insn::B { target: behind } if behind != target => Some(behind),
+   if image.has_function_starts() {
+      return None;
+   }
+   match decode(image.read_u32(callee)?, callee) {
+      Insn::B { target } => Some(target).filter(|target| *target != callee),
       _ => None,
    }
 }
 
-#[must_use]
-pub fn thunk_target(image: &Image<'_>, target: usize) -> Option<usize> {
-   let word = |at: usize| Some(u32::from_le_bytes(image.read(at, 4)?.try_into().ok()?));
-   let Insn::Adrp { rd, page } = decode(word(target)?, target) else {
-      return None;
-   };
-   let Insn::AddImm { rd: added, rn, imm } = decode(word(target + 4)?, target + 4) else {
-      return None;
-   };
-   let Insn::Br { rn: branch } = decode(word(target + 8)?, target + 8) else {
-      return None;
-   };
-   (matches!(rd, 16 | 17) && added == rd && rn == rd && branch == rd).then(|| page + imm)
+struct Piece<'s> {
+   segment: &'s Segment<'s>,
+   bytes:   Range<usize>,
 }
 
-fn build_ref_index(image: &Image<'_>, base: usize, max_end: usize) -> Option<Vec<u64>> {
-   let veneer = |target: usize| veneer_target(image, target);
-   let veneer: &(dyn Fn(usize) -> Option<usize> + Sync) = &veneer;
-   let mut runs = Vec::new();
-   for segment in image.segments.iter().filter(|segment| segment.executable) {
-      let words = segment.bytes.as_chunks::<4>().0;
-      let chunks = words.len().div_ceil(CHUNK_WORDS);
-      let parts: Option<Vec<Vec<u64>>> = std::thread::scope(|scope| {
-         #[expect(
-            clippy::needless_collect,
-            reason = "spawn every chunk worker before joining"
-         )]
-         let handles: Vec<_> = (0..chunks)
-            .map(|chunk| {
-               scope.spawn(move || {
-                  let start = chunk * CHUNK_WORDS;
-                  let end = (start + CHUNK_WORDS).min(words.len());
-                  let mut found = Vec::new();
-                  scan_chunk_refs(segment.addr, words, start, end, veneer, |pc, target| {
-                     if target >= base
-                        && target < max_end
-                        && pc >= base
-                        && let (Ok(t_rva), Ok(s_rva)) =
-                           (u32::try_from(target - base), u32::try_from(pc - base))
-                     {
-                        found.push((u64::from(t_rva) << 32) | u64::from(s_rva));
-                     }
-                  });
-                  found.sort_unstable();
-                  found
-               })
-            })
-            .collect();
-         handles
-            .into_iter()
-            .map(|handle| handle.join().ok())
-            .collect()
-      });
-      runs.extend(parts?);
+fn references(image: &Image<'_>, piece: &Piece<'_>, mut found: impl FnMut(usize, usize)) {
+   const REACH: usize = 12 * WORD;
+
+   let mut pages = [(0, 0); 32];
+   let from = piece.bytes.start.saturating_sub(REACH);
+   let first = piece.segment.addr + piece.bytes.start;
+   for (at, insn) in decode_all(&piece.segment.bytes[from..piece.bytes.end], piece.segment.addr + from) {
+      let on_page = |register: Reg, offset: usize| {
+         let (until, page): (usize, usize) = pages[usize::from(register)];
+         (at <= until).then(|| page.wrapping_add(offset))
+      };
+      let (target, goes_there) = match insn {
+         Insn::Adrp { rd, page } => {
+            pages[usize::from(rd)] = (at + REACH, page);
+            continue;
+         },
+         Insn::AddImm { rn, imm, .. } => (on_page(rn, imm), false),
+         Insn::Load { rn, offset, .. } | Insn::Store { rn, offset, .. } => (on_page(rn, offset), false),
+         Insn::Adr { target, .. } => (Some(target), false),
+         Insn::B { target } | Insn::Bl { target } => (Some(target), true),
+         _ => continue,
+      };
+      let Some(target) = target.filter(|_| at >= first) else {
+         continue;
+      };
+      found(at, target);
+      if let Some(target) = goes_there.then(|| behind(image, target)).flatten() {
+         found(at, target);
+      }
    }
-   Some(crate::sorted::join(runs))
+}
+
+fn all_references(image: &Image<'_>, base: usize) -> Vec<u64> {
+   const PIECE: usize = 8 << 20;
+
+   let end = image.segments.iter().map(Segment::end).max().unwrap_or(base);
+   let mut pieces = Vec::new();
+   for segment in image.code() {
+      let len = segment.bytes.len();
+      let starts = (0..len).step_by(PIECE);
+      pieces.extend(starts.map(|start| Piece { segment, bytes: start..len.min(start + PIECE) }));
+   }
+   sorted::join(parallel::each(&pieces, pieces.len(), |piece| {
+      let mut keys = Vec::new();
+      references(image, piece, |at, target| {
+         if (base..end).contains(&target)
+            && let (Ok(to), Ok(from)) = (u32::try_from(target - base), u32::try_from(at - base))
+         {
+            keys.push(u64::from(to) << 32 | u64::from(from));
+         }
+      });
+      keys.sort_unstable();
+      keys
+   }))
 }
 
 #[must_use]
 pub fn code_refs(image: &Image<'_>, targets: &[Range<usize>]) -> Vec<(usize, usize)> {
-   if targets.is_empty() {
+   let Some(base) = image.segments.iter().map(|segment| segment.addr).min() else {
       return Vec::new();
-   }
-   if let Some(found) = indexed_ranges(image, targets) {
-      return found;
-   }
-   let wanted = |target: &usize| {
-      targets
-         .get(targets.partition_point(|range| range.end <= *target))
-         .is_some_and(|range| range.contains(target))
    };
-   let threads = std::thread::available_parallelism().map_or(1, usize::from);
-   let veneer = |target: usize| veneer_target(image, target);
-   let veneer: &(dyn Fn(usize) -> Option<usize> + Sync) = &veneer;
+   let mut references = image.references.lock().unwrap_or_else(PoisonError::into_inner);
+   let keys = references.get_or_insert_with(|| all_references(image, base));
    let mut found = Vec::new();
-   for segment in image.segments.iter().filter(|segment| segment.executable) {
-      let words = segment.bytes.as_chunks::<4>().0;
-      let chunk = words.len().div_ceil(threads).max(PAIR_REACH);
-      std::thread::scope(|scope| {
-         let handles: Vec<_> = (0..words.len())
-            .step_by(chunk)
-            .map(|from| {
-               scope.spawn(move || {
-                  let to = (from + chunk).min(words.len());
-                  let mut part = Vec::new();
-                  scan_chunk_refs(segment.addr, words, from, to, veneer, |pc, target| {
-                     if wanted(&target) {
-                        part.push((pc, target));
-                     }
-                  });
-                  part
-               })
-            })
-            .collect();
-         for handle in handles {
-            found.extend(handle.join().unwrap_or_default());
-         }
-      });
+   for wanted in targets {
+      let target = |key: &u64| base + (key >> 32) as usize;
+      let first = keys.partition_point(|key| target(key) < wanted.start);
+      let known = keys[first..].iter().take_while(|key| target(key) < wanted.end);
+      found.extend(known.map(|key| (base + *key as u32 as usize, target(key))));
    }
    found
 }
 
-pub const JUMP_LEN: usize = 16;
-
-#[must_use]
-pub fn absolute_jump(to: usize) -> [u8; JUMP_LEN] {
-   let mut jump = [0; JUMP_LEN];
-   jump[..4].copy_from_slice(&0x5800_0050u32.to_le_bytes());
-   jump[4..8].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
-   jump[8..].copy_from_slice(&(to as u64).to_le_bytes());
-   jump
-}
-
-#[must_use]
-pub fn pass_x3_stub(detour: usize, slot: usize) -> [u8; 32] {
-   let mut stub = [0; 32];
-   stub[..4].copy_from_slice(&0x5800_0083u32.to_le_bytes());
-   stub[4..8].copy_from_slice(&0xF940_0063u32.to_le_bytes());
-   stub[8..12].copy_from_slice(&0x5800_0090u32.to_le_bytes());
-   stub[12..16].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
-   stub[16..24].copy_from_slice(&(slot as u64).to_le_bytes());
-   stub[24..32].copy_from_slice(&(detour as u64).to_le_bytes());
-   stub
-}
-
-const NOP: u32 = 0xD503_201F;
-
-const fn mov(d: u32, m: u32) -> u32 {
-   0xAA00_03E0 | (m << 16) | d
-}
-
-#[must_use]
-pub fn sret_caller(target: usize) -> Vec<u8> {
-   let mut words = vec![
-      0xA9BE_7BFD,
-      0x9100_03FD,
-      0xF900_0BF3,
-      mov(19, 0),
-      mov(8, 0),
-   ];
-   words.extend((0..7).map(|reg| mov(reg, reg + 1)));
-   words.extend([
-      0xF940_13E7,
-      NOP,
-      0x5800_00D0,
-      0xD63F_0200,
-      mov(0, 19),
-      0xF940_0BF3,
-      0xA8C2_7BFD,
-      0xD65F_03C0,
-   ]);
-   let mut code = words
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect::<Vec<u8>>();
-   code.extend((target as u64).to_le_bytes());
-   code
-}
-
-#[must_use]
-pub fn sret_callee(detour: usize, return_arg: Option<u32>) -> Vec<u8> {
-   let mut words = (1..8)
-      .rev()
-      .map(|reg| mov(reg, reg - 1))
-      .collect::<Vec<u32>>();
-   words.push(mov(0, 8));
-   words.extend(return_arg.map(|arg| mov(arg, 30)));
-   let mut code = words
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect::<Vec<u8>>();
-   code.extend(absolute_jump(detour));
-   code
-}
-
-#[must_use]
-pub fn sret_callee_full(detour: usize) -> Vec<u8> {
-   let mut words = vec![
-      0xD100_83FF,
-      0xA901_7BFD,
-      0x9100_43FD,
-      0xF900_03E7,
-   ];
-   words.extend((1..8).rev().map(|reg| mov(reg, reg - 1)));
-   words.extend([
-      mov(0, 8),
-      0x5800_00D0,
-      0xD63F_0200,
-      0xA941_7BFD,
-      0x9100_83FF,
-      0xD65F_03C0,
-      NOP,
-   ]);
-   let mut code = words
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect::<Vec<u8>>();
-   code.extend((detour as u64).to_le_bytes());
-   code
-}
-
-#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
-#[repr(C)]
-pub struct Regs {
-   pub x:   [u64; 9],
-   pub ret: u64,
-   pub v:   [u128; 8],
-}
-
-#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
-impl Regs {
-   #[must_use]
-   pub const fn args(&self) -> [u64; 4] {
-      [self.x[0], self.x[1], self.x[2], self.x[3]]
-   }
-}
-
-#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
-pub type Observer = extern "C" fn(ctx: usize, regs: &Regs);
-
-#[must_use]
-pub fn observe_stub(observer: usize, ctx: usize, slot: usize) -> Vec<u8> {
-   const FRAME: u32 = 0xD0;
-   let pair = |base: u32, scale: u32, first: u32, second: u32, at: u32| {
-      base | ((at / scale) & 0x7F) << 15 | second << 10 | 31 << 5 | first
-   };
-   let pairs = |gpr: u32, simd: u32| {
-      let gprs = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 30)]
-         .into_iter()
-         .zip((0..).step_by(16))
-         .map(move |((first, second), at)| pair(gpr, 8, first, second, at));
-      let simds = [(0, 1), (2, 3), (4, 5), (6, 7)]
-         .into_iter()
-         .zip((80..).step_by(32))
-         .map(move |((first, second), at)| pair(simd, 16, first, second, at));
-      gprs.chain(simds).collect::<Vec<u32>>()
-   };
-   let literal = |at: usize, pool: usize, index: usize, reg: u32| {
-      let words = u32::try_from(pool + index * 2 - at).unwrap_or(0);
-      0x5800_0000 | words << 5 | reg
-   };
-   let mut words = vec![0xD100_03FF | FRAME << 10];
-   words.extend(pairs(0xA900_0000, 0xAD00_0000));
-   let calls_at = words.len();
-   words.extend([0, 0x9100_03E1, 0, 0xD63F_0200]);
-   words.extend(pairs(0xA940_0000, 0xAD40_0000));
-   words.push(0x9100_03FF | FRAME << 10);
-   let jumps_at = words.len();
-   words.extend([0, 0xF940_0210, 0xD61F_0200]);
-   if words.len() % 2 == 1 {
-      words.push(NOP);
-   }
-   let pool = words.len();
-   words[calls_at] = literal(calls_at, pool, 0, 0);
-   words[calls_at + 2] = literal(calls_at + 2, pool, 1, 16);
-   words[jumps_at] = literal(jumps_at, pool, 2, 16);
-   let mut code = words
-      .iter()
-      .flat_map(|word| word.to_le_bytes())
-      .collect::<Vec<u8>>();
-   for word in [ctx, observer, slot] {
-      code.extend((word as u64).to_le_bytes());
-   }
-   code
-}
-
-#[cfg(all(any(target_os = "macos", windows), target_arch = "aarch64"))]
-pub unsafe fn observe(
-   image: &Image<'static>,
-   addr: usize,
-   observer: Observer,
-   ctx: usize,
-) -> Result<crate::Observed, crate::Error> {
-   use std::sync::atomic::AtomicPtr;
-
-   let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
-   let stub = crate::image::jit_copy(&observe_stub(
-      observer as usize,
-      ctx,
-      std::ptr::from_ref(slot).addr(),
-   ))
-   .ok_or_else(|| {
-      crate::Error::Attach {
-         backend: "observe",
-         target:  addr,
-         message: "no memory for the stub".to_owned(),
-      }
-   })?;
-   let (target, stub) = image.hook_targets(addr, stub)?;
-   let hook = unsafe { crate::Inline::attach_into(target, stub, slot) }?;
-   Ok(crate::Observed { addr, hook })
-}
-
 #[cfg(test)]
 mod tests {
+   use std::borrow::Cow;
+
    use super::*;
 
-   #[test]
-   fn sret_thunks_reach_their_targets() {
-      let caller = sret_caller(0x1234_5678_9ABC);
-      let ldr = caller
-         .as_chunks::<4>()
-         .0
-         .iter()
-         .position(|&word| u32::from_le_bytes(word) == 0x5800_00D0)
-         .expect("loads its target");
-      assert_eq!(caller.len() % 8, 0);
-      assert_eq!(&caller[ldr * 4 + 24..], 0x1234_5678_9ABCu64.to_le_bytes());
-      let entry = sret_callee(0x42, None);
-      assert_eq!(&entry[entry.len() - 8..], 0x42u64.to_le_bytes());
-      assert_eq!(
-         u32::from_le_bytes(entry[28..32].try_into().unwrap()),
-         mov(0, 8)
-      );
-      let full = sret_callee_full(0x42);
-      let ldr = full
-         .as_chunks::<4>()
-         .0
-         .iter()
-         .position(|&word| u32::from_le_bytes(word) == 0x5800_00D0)
-         .expect("loads its detour");
-      assert_eq!(full.len() % 8, 0);
-      assert_eq!(&full[ldr * 4 + 24..], 0x42u64.to_le_bytes());
-      assert_eq!(
-         u32::from_le_bytes(full[44..48].try_into().unwrap()),
-         mov(0, 8)
-      );
+   fn one(word: u32) -> String {
+      decode(word, 0x10000).to_string()
    }
 
    #[test]
-   fn decodes_writeback_loads() {
-      assert_eq!(decode(0x3CCB_8C60, 0), Insn::Writeback {
-         rt:   0,
-         rn:   3,
-         imm:  0xB8,
-         load: true,
-      });
-      assert_eq!(decode(0xB84E_8C68, 0), Insn::Writeback {
-         rt:   8,
-         rn:   3,
-         imm:  0xE8,
-         load: true,
-      });
+   fn instructions_read_as_in_the_manual() {
+      for (word, text) in [
+         (0xD65F_03C0, "ret"),
+         (0x7100_081F, "cmp w0, #0x2"),
+         (0xB100_041F, "cmn x0, #0x1"),
+         (0x9140_07FF, "add sp, sp, #0x1000"),
+         (0x1A9F_07E0, "cset w0, ne"),
+         (0x9A81_0420, "csinc x0, x1, x1, eq"),
+         (0x5280_0040, "mov w0, #0x2"),
+         (0xF2A0_0023, "movk x3, #0x1, lsl #16"),
+         (0x97FF_F3D6, "bl 0xcf58"),
+         (0x5400_0041, "b.ne 0x10008"),
+         (0xB500_0040, "cbnz x0, 0x10008"),
+         (0xB7F8_005F, "tbnz x31, #63, 0x10008"),
+         (0xB940_0BE1, "ldr w1, [sp, #0x8]"),
+         (0x3900_1C41, "strb w1, [x2, #0x7]"),
+         (0xF862_6820, "ldr x0, [x1, x2]"),
+         (0xF8E0_0041, "ldadd x0, x1, [x2]"),
+         (0x3CCB_8C60, "ldr x0, [x3, #0xb8]!"),
+         (0xAA13_03E0, "mov x0, x19"),
+         (0xEB01_001F, "cmp x0, x1"),
+         (0x8A21_0000, "bic x0, x0, x1"),
+         (0xD61F_0200, "br x16"),
+         (0xD63F_0100, "blr x8"),
+         (0xD503_201F, ".word 0xd503201f"),
+      ] {
+         assert_eq!(one(word), text);
+      }
+      assert_eq!(decode(0xF85F_8C20, 0), Insn::Writeback { rt: 0, rn: 1, imm: -8, load: true });
+   }
+
+   fn code(format: Format, words: &[u32]) -> Image<'static> {
+      let mut image = Image::new("", format);
+      let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+      let bytes = Cow::Owned(bytes);
+      image.segments.push(Segment { addr: 0x1000, bytes, executable: true, writable: false });
+      image
    }
 
    #[test]
-   fn decodes_the_forms_locators_match() {
-      assert_eq!(decode(0xD65F_03C0, 0), Insn::Ret);
-      assert_eq!(decode(0x7100_081F, 0), Insn::CmpImm {
-         rn:   0,
-         imm:  2,
-         wide: false,
-      });
-      assert_eq!(decode(0xB100_041F, 0), Insn::CmnImm {
-         rn:   0,
-         imm:  1,
-         wide: true,
-      });
-      assert_eq!(decode(0x3100_091F, 0), Insn::CmnImm {
-         rn:   8,
-         imm:  2,
-         wide: false,
-      });
-      assert_eq!(decode(0x1A9F_07E0, 0), Insn::Cset {
-         rd:   0,
-         cond: cond::NE,
-      });
-      assert_eq!(decode(0x1A9F_17E0, 0), Insn::Cset {
-         rd:   0,
-         cond: cond::EQ,
-      });
-      assert_eq!(decode(0x5280_0040, 0), Insn::MovZ {
-         rd:   0,
-         imm:  2,
-         wide: false,
-      });
-      assert_eq!(decode(0x97FF_F3D6, 0x10000), Insn::Bl {
-         target: 0x10000 - 0x30A8,
-      });
+   fn a_page_and_its_offset_make_a_reference() {
+      let nop = 0xD503_201F;
+      let mut words = vec![0x9000_0001, 0x9101_0020];
+      words.extend([nop; 10]);
+      words.extend([0xB940_2422, 0xB940_2822]);
+      let image = code(Format::MachO, &words);
+      assert_eq!(code_refs(&image, &[0x1000..0x2000]), [(0x1030, 0x1024)]);
+
+      let mut words = vec![0x9000_0001, 0x9100_8020];
+      words.resize(16, nop);
+      let image = code(Format::MachO, &words);
+      assert_eq!(code_refs(&image, &[0x1020..0x1021, 0x1021..0x1030]), [(0x1004, 0x1020)]);
+      assert_eq!(code_refs(&Image::new("", Format::Elf), &[0..usize::MAX]), []);
+   }
+
+   #[test]
+   fn a_call_also_refers_to_what_lies_behind_a_jump() {
+      let words = [0x9400_0002, 0xD65F_03C0, 0x1400_0002, 0xD65F_03C0, 0xD65F_03C0];
+      let every = 0x1000..0x1014;
+      assert_eq!(code_refs(&code(Format::Elf, &words), &[every.clone()]), [
+         (0x1000, 0x1008),
+         (0x1000, 0x1010),
+         (0x1008, 0x1010),
+      ]);
+
+      let words = [0x9400_0002, 0xD65F_03C0, 0x9000_0010, 0x9100_1210, 0xD61F_0200];
+      let image = code(Format::Pe, &words);
+      assert_eq!(thunk_target(&image, 0x1008), Some(0x1004));
+      assert_eq!(code_refs(&image, &[0x1004..0x1005]), [(0x1000, 0x1004), (0x100C, 0x1004)]);
    }
 }

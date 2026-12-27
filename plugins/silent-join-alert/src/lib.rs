@@ -105,14 +105,21 @@ fn digits(bytes: &[u8]) -> Option<u64> {
    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
+fn new_year(year: i64) -> i64 {
+   let whole = year - 1;
+   whole * 365 + whole.div_euclid(4) - whole.div_euclid(100) + whole.div_euclid(400) - 719_162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+   let february = new_year(year + 1) - new_year(year) - 337;
+   [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
 fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
-   let year = if month <= 2 { year.checked_sub(1)? } else { year };
-   let era = year / 400;
-   let year_of_era = year - era * 400;
-   let shifted_month = (month + 9) % 12;
-   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-   (era * 146_097 + day_of_era).checked_sub(719_468)
+   let year = i64::try_from(year).ok()?;
+   let before = usize::try_from(month.checked_sub(1)?).ok()?;
+   let first = new_year(year) + month_lengths(year).iter().take(before).sum::<i64>();
+   u64::try_from(first).ok()?.checked_add(day.checked_sub(1)?)
 }
 
 fn iso_ms(text: &str) -> Option<u64> {
@@ -196,7 +203,7 @@ struct SilentJoinAlert;
    tags: Hook,
    grants: [gateway, discord_read],
    description: "Warns you when you show up in a new server that you did not join from this device",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Velacord",
    enabled: false,
 )]

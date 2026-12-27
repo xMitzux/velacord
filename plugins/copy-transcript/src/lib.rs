@@ -193,7 +193,7 @@ struct CopyTranscript;
    grants: [discord_read],
    settings: Options,
    description: "Copies a stretch of a conversation as readable text with names and times, from the message menu",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Velacord",
    enabled: false,
 )]

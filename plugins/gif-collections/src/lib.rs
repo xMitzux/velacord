@@ -127,18 +127,19 @@ fn save(collections: &[Collection]) -> bool {
 }
 
 fn quoted(text: &str) -> String {
-   let mut out = String::with_capacity(text.len() + 2);
-   out.push('"');
-   for letter in text.chars() {
-      match letter {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         letter if u32::from(letter) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(letter))),
-         letter => out.push(letter),
-      }
+   let mut out = String::from("\"");
+   let mut rest = text;
+   while let Some(at) = rest.find(|letter: char| letter < ' ' || matches!(letter, '"' | '\\')) {
+      let (plain, special) = rest.split_at(at);
+      out += plain;
+      out += &match special.as_bytes()[0] {
+         byte @ (b'"' | b'\\') => format!("\\{}", char::from(byte)),
+         b'\n' => "\\n".to_owned(),
+         byte => format!("\\u{byte:04x}"),
+      };
+      rest = &special[1..];
    }
-   out.push('"');
-   out
+   out + rest + "\""
 }
 
 fn node(tag: u32, component: &Component) -> Option<Node> {
@@ -532,7 +533,7 @@ struct GifCollections;
    grants: [discord_write, http],
    description: "Lets you sort GIFs into your own named collections and send them from the GIF picker",
    warning: "Opening your collections can load the GIFs straight from the site they are on, like Tenor or Giphy. Saves your collections with the GIF links on this PC",
-   version: "1.1.3",
+   version: "1.1.4",
    author: "Velacord",
    enabled: false,
    platform: "desktop",
@@ -554,8 +555,7 @@ impl Plugin for GifCollections {
             active:   false,
             disabled: false,
          }),
-      )
-      .map_err(|err| err.name().to_owned())?;
+      )?;
       let mounted = mount(Slot::GifPicker.name(), &picker)
          .inspect_err(|err| write(Level::Info, &format!("no GIF picker button: {}", err.name())))
          .ok();

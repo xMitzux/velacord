@@ -51,7 +51,9 @@ impl Packed {
          Self::Plain(text) => Some(Cow::Borrowed(text)),
          Self::Small { bytes, len } => {
             let mut text = String::with_capacity(*len);
-            DeflateDecoder::new(&**bytes).read_to_string(&mut text).ok()?;
+            DeflateDecoder::new(&**bytes)
+               .read_to_string(&mut text)
+               .ok()?;
             Some(Cow::Owned(text))
          },
       }

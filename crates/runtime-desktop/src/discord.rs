@@ -27,7 +27,6 @@ use phoenix_runtime::{
       Account,
       Authorization,
       DiscordError,
-      Observed,
       RequestAction,
       api_path,
       log_response_headers,
@@ -605,27 +604,19 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
    let installed = INSTALLED
       .get()
       .expect("send_detour only runs after INSTALLED is set");
-   let observed = if req.is_null() {
-      None
+   let decided = if req.is_null() {
+      Ok(RequestAction::Pass)
    } else {
       panic::catch_unwind(AssertUnwindSafe(|| {
          let fields = unsafe { fields(req, installed.request) };
          unsafe { outgoing::observe(self_ptr, req, &fields) };
-         observe(&fields.method, &fields.url, &fields.headers, fields.body)
+         decide(&fields)
       }))
-      .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
-      .ok()
    };
-   let action = match observed {
-      None => RequestAction::Pass,
-      Some((Observed::Now(action), sent)) => with_sent(action, sent),
-      Some((Observed::Later(later), sent)) => {
-         match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
-            Ok(future) => return future,
-            Err(sent) => with_sent(RequestAction::Pass, sent),
-         }
-      },
-   };
+   let action = decided.unwrap_or_else(|_| {
+      log::error!("discord desktop: send_detour panicked");
+      RequestAction::Pass
+   });
    unsafe { finish(self_ptr, req, action) }
 }
 
@@ -697,171 +688,6 @@ unsafe fn finish(
    }
 
    future
-}
-
-mod deferred {
-   use std::{
-      ffi::c_void,
-      ptr,
-      task::Context,
-   };
-
-   use phoenix_runtime::discord::{
-      Later,
-      RequestAction,
-   };
-
-   use super::{
-      BufferedPollFn,
-      BufferedResult,
-      INSTALLED,
-      Poll,
-      RawPinnedFuture,
-      RawVec,
-      StreamedPollFn,
-      StreamedResult,
-      finish,
-      with_sent,
-   };
-
-   #[repr(C)]
-   struct Vtable<P> {
-      drop:  unsafe fn(*mut c_void),
-      size:  usize,
-      align: usize,
-      poll:  P,
-   }
-
-   struct Deferred {
-      transport: *const c_void,
-      request:   Vec<u64>,
-      later:     Option<Later>,
-      sent:      Option<Vec<u8>>,
-      inner:     Option<RawPinnedFuture>,
-   }
-
-   static BUFFERED: Vtable<BufferedPollFn> = Vtable {
-      drop,
-      size: 0,
-      align: 1,
-      poll: poll_buffered,
-   };
-   static STREAMED: Vtable<StreamedPollFn> = Vtable {
-      drop,
-      size: 0,
-      align: 1,
-      poll: poll_streamed,
-   };
-
-   pub unsafe fn wrap(
-      transport: *const c_void,
-      req: *mut c_void,
-      later: Later,
-      sent: Option<Vec<u8>>,
-   ) -> Result<RawPinnedFuture, Option<Vec<u8>>> {
-      let Some(installed) = INSTALLED.get() else {
-         return Err(sent);
-      };
-      let vtable: *const c_void = match installed.poll {
-         Some(Poll::Buffered(_)) => (&raw const BUFFERED).cast(),
-         Some(Poll::Streamed { .. }) => (&raw const STREAMED).cast(),
-         None => {
-            log::warn!("onRequest: responses aren't hooked, so a hook that waits is skipped");
-            return Err(sent);
-         },
-      };
-      let size = installed.request.size;
-      let mut request = vec![0_u64; size.div_ceil(8)];
-      unsafe { ptr::copy_nonoverlapping(req.cast::<u8>(), request.as_mut_ptr().cast(), size) };
-      let deferred = Box::new(Deferred {
-         transport,
-         request,
-         later: Some(later),
-         sent,
-         inner: None,
-      });
-      Ok(RawPinnedFuture {
-         data: Box::into_raw(deferred).cast(),
-         vtable,
-      })
-   }
-
-   unsafe fn ready(this: *mut c_void, cx: *mut c_void) -> Option<RawPinnedFuture> {
-      let deferred = unsafe { &mut *this.cast::<Deferred>() };
-      if let Some(inner) = deferred.inner {
-         return Some(inner);
-      }
-      let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
-      let action = with_sent(deferred.later.as_ref()?.poll(waker)?, deferred.sent.take());
-      deferred.later = None;
-      let req = deferred.request.as_mut_ptr().cast();
-      let inner = unsafe { finish(deferred.transport, req, action) };
-      deferred.inner = Some(inner);
-      Some(inner)
-   }
-
-   const unsafe fn inner_poll<P: Copy>(inner: RawPinnedFuture) -> P {
-      unsafe { (*inner.vtable.cast::<Vtable<P>>()).poll }
-   }
-
-   const fn pending_buffered() -> BufferedResult {
-      let mut headers = [0; 12];
-      headers[0] = BufferedResult::PENDING_TAG;
-      BufferedResult {
-         headers,
-         body: RawVec {
-            cap: 0,
-            ptr: ptr::null_mut(),
-            len: 0,
-         },
-         status: 0,
-         _pad: [0; 6],
-      }
-   }
-
-   const fn pending_streamed() -> StreamedResult {
-      StreamedResult {
-         tag:       u64::MAX,
-         _response: [0; 46],
-         body_kind: 0,
-         body:      RawPinnedFuture {
-            data:   ptr::null_mut(),
-            vtable: ptr::null(),
-         },
-         _tail:     [0; 7],
-      }
-   }
-
-   unsafe fn poll_buffered(this: *mut c_void, cx: *mut c_void) -> BufferedResult {
-      unsafe { ready(this, cx) }.map_or_else(pending_buffered, |inner| {
-         unsafe { inner_poll::<BufferedPollFn>(inner)(inner.data, cx) }
-      })
-   }
-
-   unsafe fn poll_streamed(this: *mut c_void, cx: *mut c_void) -> StreamedResult {
-      unsafe { ready(this, cx) }.map_or_else(pending_streamed, |inner| {
-         unsafe { inner_poll::<StreamedPollFn>(inner)(inner.data, cx) }
-      })
-   }
-
-   unsafe fn drop(this: *mut c_void) {
-      let mut deferred = unsafe { Box::from_raw(this.cast::<Deferred>()) };
-      let inner = deferred.inner.take().unwrap_or_else(|| {
-         deferred.later = None;
-         let req = deferred.request.as_mut_ptr().cast();
-         unsafe { finish(deferred.transport, req, RequestAction::Drop) }
-      });
-      if inner.data.is_null() {
-         return;
-      }
-      let vtable = unsafe { &*inner.vtable.cast::<Vtable<BufferedPollFn>>() };
-      unsafe { (vtable.drop)(inner.data) };
-      if vtable.size > 0
-         && let Some(dealloc) = INSTALLED.get().and_then(|inst| inst.host_dealloc)
-      {
-         unsafe { dealloc(inner.data.cast(), vtable.size, vtable.align) };
-      }
-   }
 }
 
 unsafe fn buffered_poll_detour(future: *mut c_void, cx: *mut c_void) -> BufferedResult {
@@ -1166,8 +992,7 @@ unsafe fn replace_host_vec(
 ) {
    if new_body.len() == orig_len
       && (orig_len == 0
-         || (!vec.ptr.is_null()
-            && unsafe { slice::from_raw_parts(vec.ptr, orig_len) } == new_body))
+         || (!vec.ptr.is_null() && unsafe { slice::from_raw_parts(vec.ptr, orig_len) } == new_body))
    {
       return;
    }
@@ -1195,7 +1020,9 @@ unsafe fn replace_host_vec(
 }
 
 fn quiet_drop(req: &mut HostRequest<'_>) -> bool {
-   let (Some(url), method) = (unsafe { read_str(req.url) }, unsafe { read_method(req.method) }) else {
+   let (Some(url), method) = (unsafe { read_str(req.url) }, unsafe {
+      read_method(req.method)
+   }) else {
       return false;
    };
    if !method.eq_ignore_ascii_case("POST") {
@@ -1207,12 +1034,19 @@ fn quiet_drop(req: &mut HostRequest<'_>) -> bool {
    if req.body.tag != req.bytes_tag {
       return false;
    }
-   let Ok(sent) = serde_json::from_slice::<serde_json::Value>(unsafe { read_bytes(&req.body.bytes) }) else {
+   let Ok(sent) =
+      serde_json::from_slice::<serde_json::Value>(unsafe { read_bytes(&req.body.bytes) })
+   else {
       return false;
    };
    let Some(nonce) = sent
       .get("nonce")
-      .and_then(|nonce| nonce.as_str().map(str::to_owned).or_else(|| nonce.as_u64().map(|n| n.to_string())))
+      .and_then(|nonce| {
+         nonce
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| nonce.as_u64().map(|n| n.to_string()))
+      })
       .filter(|nonce| !nonce.is_empty() && nonce.bytes().all(|byte| byte.is_ascii_digit()))
    else {
       return false;
@@ -1254,21 +1088,16 @@ fn quiet_drop(req: &mut HostRequest<'_>) -> bool {
 }
 
 fn now_iso() -> String {
-   let secs = std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map_or(0, |since| since.as_secs());
-   let days = secs / 86_400;
-   let rest = secs % 86_400;
-   let (hour, minute, second) = (rest / 3600, rest % 3600 / 60, rest % 60);
-   let z = days as i64 + 719_468;
-   let era = z.div_euclid(146_097);
-   let doe = z - era * 146_097;
-   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-   let mp = (5 * doy + 2) / 153;
-   let day = doy - (153 * mp + 2) / 5 + 1;
-   let month = if mp < 10 { mp + 3 } else { mp - 9 };
-   let year = yoe + era * 400 + i64::from(month <= 2);
+   let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+   let secs = since.map_or(0, |since| since.as_secs().cast_signed());
+   let phoenix_runtime::calendar::Moment {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+   } = phoenix_runtime::calendar::Moment::at(secs);
    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000000+00:00")
 }
 
@@ -1439,8 +1268,8 @@ mod missing {
       drop(head);
       if let Some(Pending { status, body, .. }) = claimed {
          let head = format!(
-            "HTTP/1.1 {status} \r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n",
+            "HTTP/1.1 {status} \r\ncontent-type: application/json\r\ncontent-length: \
+             {}\r\nconnection: close\r\n\r\n",
             body.len()
          );
          let _ = stream.write_all(head.as_bytes());
@@ -1474,42 +1303,28 @@ pub fn send_channel_id(path: &str) -> Option<&str> {
    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
 }
 
-fn observe(
-   method: &str,
-   url: &str,
-   headers: &[(String, String)],
-   body: &[u8],
-) -> (Observed, Option<Vec<u8>>) {
+fn decide(request: &Fields<'_>) -> RequestAction {
+   let Fields {
+      method,
+      url,
+      headers,
+      body,
+   } = request;
    phoenix_runtime::account::nudge();
    if let Some(cleaned) = crate::image_metadata::cleaned(method, url, body) {
-      return (Observed::Now(RequestAction::Pass), Some(cleaned));
+      return RequestAction::Replace(cleaned);
    }
-   let path = api_path(url);
-   let channel = path
-      .filter(|_| method.eq_ignore_ascii_case("POST"))
-      .and_then(send_channel_id);
-   let sent = channel.map_or(RequestAction::Pass, |channel| {
-      let engine = phoenix_runtime::engine_with_plugins();
-      crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
-   });
-   let sent = match sent {
-      RequestAction::Pass => None,
-      RequestAction::Drop => return (Observed::Now(RequestAction::Drop), None),
-      RequestAction::Respond { status, body } => {
-         return (Observed::Now(RequestAction::Respond { status, body }), None);
-      },
-      RequestAction::Replace(body) => Some(body),
+   let posts = method.eq_ignore_ascii_case("POST");
+   let channel = api_path(url).filter(|_| posts).and_then(send_channel_id);
+   let changed = match channel.map(|channel| crate::sends::intercept(channel, body)) {
+      None | Some(RequestAction::Pass) => None,
+      Some(RequestAction::Replace(body)) => Some(body),
+      Some(decided) => return decided,
    };
-   (
-      observe_request(method, url, headers, sent.as_deref().unwrap_or(body)),
-      sent,
-   )
-}
-
-fn with_sent(action: RequestAction, sent: Option<Vec<u8>>) -> RequestAction {
-   match action {
-      RequestAction::Pass => sent.map_or(RequestAction::Pass, RequestAction::Replace),
-      action => action,
+   let action = observe_request(method, url, headers, changed.as_deref().unwrap_or(body));
+   match (action, changed) {
+      (RequestAction::Pass, Some(body)) => RequestAction::Replace(body),
+      (action, _) => action,
    }
 }
 
@@ -1520,7 +1335,9 @@ fn front_session(
    if let Some(user) = crate::front_account::user() {
       static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
       if LAST.swap(user, std::sync::atomic::Ordering::AcqRel) != user {
-         log::info!("discord desktop: plugin requests use the session of account {user}, the one on screen");
+         log::info!(
+            "discord desktop: plugin requests use the session of account {user}, the one on screen"
+         );
       }
       let mut held = client_commands::credentials_of(&user.to_string());
       if let Some(arc) = crate::front_account::client() {
@@ -1563,7 +1380,9 @@ fn front_session(
       Front::Unknown(why) if owner.is_some() => {
          static TOLD: Once = Once::new();
          TOLD.call_once(|| {
-            log::info!("discord desktop: {why}, so plugin requests use the session of the open account");
+            log::info!(
+               "discord desktop: {why}, so plugin requests use the session of the open account"
+            );
          });
          Account::Holding(&owned)
       },

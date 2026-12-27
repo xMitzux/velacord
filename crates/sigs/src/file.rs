@@ -50,15 +50,15 @@ use object::{
 };
 use phoenix_hook::image::{
    BuildId,
-   DataHits,
    Format,
    FunctionStarts,
+   FunctionTable,
    Image,
    Pdata,
    Segment,
+   Unwind,
 };
 
-const PT_ARM_EXIDX: object::elf::ProgramType = object::elf::ProgramType(0x7000_0001);
 
 #[derive(Debug, flub::Error)]
 pub enum FileError {
@@ -161,18 +161,8 @@ impl<'a> ElfFile<'a> {
          },
       };
 
-      let mut image = Image {
-         path: path.to_owned(),
-         format: Format::Elf,
-         build_id: None,
-         segments: Vec::new(),
-         eh_frame_hdr: None,
-         arm_exidx: None,
-         pdata: None,
-         pointer_width,
-         function_starts: None,
-         data_hits: DataHits::default(),
-      };
+      let mut image = Image::new(path, Format::Elf);
+      image.pointer_width = pointer_width;
       let mut loads = Vec::new();
       for segment in header.program_headers(endian, data).map_err(parse)? {
          let bytes = segment.data(endian, data).map_err(|()| truncated())?;
@@ -194,13 +184,7 @@ impl<'a> ElfFile<'a> {
                });
             },
             elf::PT_NOTE if image.build_id.is_none() => image.build_id = BuildId::from_notes(bytes),
-            elf::PT_GNU_EH_FRAME => image.eh_frame_hdr = Some(vaddr),
-            PT_ARM_EXIDX => {
-               image.arm_exidx = Some((
-                  vaddr,
-                  usize::try_from(segment.p_memsz(endian).into()).map_err(address)?,
-               ));
-            },
+            elf::PT_GNU_EH_FRAME => image.table = FunctionTable::Unwind(Unwind::new(vaddr)),
             _ => {},
          }
       }
@@ -279,18 +263,7 @@ impl<'a> MachOFile<'a> {
             });
          },
       };
-      let mut image = Image {
-         path:            path.to_owned(),
-         format:          Format::MachO,
-         build_id:        None,
-         segments:        Vec::new(),
-         eh_frame_hdr:    None,
-         arm_exidx:       None,
-         pdata:           None,
-         pointer_width:   8,
-         function_starts: None,
-         data_hits:       DataHits::default(),
-      };
+      let mut image = Image::new(path, Format::MachO);
 
       let mut by_index = Vec::new();
       let mut text = 0;
@@ -394,7 +367,7 @@ impl<'a> MachOFile<'a> {
       if let (Some((offset, len)), Some((vmaddr, fileoff))) = (starts, linkedit)
          && let Some(into) = (offset as u64).checked_sub(fileoff)
       {
-         image.function_starts = Some(FunctionStarts::new(
+         image.table = FunctionTable::Starts(FunctionStarts::new(
             usize::try_from(vmaddr + into).map_err(address)?,
             len,
             usize::try_from(text).map_err(address)?,
@@ -450,7 +423,8 @@ impl<'a> PeFile<'a> {
             Pdata::new(raw_machine.0, image_base, image_base + rva, len)
          });
 
-      let mut segments = Vec::new();
+      let mut image = Image::new(path, Format::Pe);
+      image.table = pdata.map_or(FunctionTable::Unlisted, FunctionTable::Pdata);
       for section in pe.section_table().iter() {
          let chars = section.characteristics.get(LittleEndian).0;
          if chars & IMAGE_SCN_MEM_READ.0 == 0 {
@@ -460,7 +434,7 @@ impl<'a> PeFile<'a> {
          let rva = usize::try_from(section.virtual_address.get(LittleEndian)).map_err(address)?;
          let vsize = u64::from(section.virtual_size.get(LittleEndian));
          let memsz = vsize.max(bytes.len() as u64);
-         segments.push(Segment {
+         image.segments.push(Segment {
             addr:       image_base + rva,
             bytes:      mapped(bytes, memsz).map_err(address)?,
             executable: chars & IMAGE_SCN_MEM_EXECUTE.0 != 0,
@@ -468,27 +442,13 @@ impl<'a> PeFile<'a> {
          });
       }
 
-      let build_id = pe
+      image.build_id = pe
          .pdb_info()
          .ok()
          .flatten()
          .and_then(|info| BuildId::from_bytes(&info.guid()));
 
-      Ok(Self {
-         image: Image {
-            path: path.to_owned(),
-            format: Format::Pe,
-            build_id,
-            segments,
-            eh_frame_hdr: None,
-            arm_exidx: None,
-            pdata,
-            pointer_width: 8,
-            function_starts: None,
-            data_hits: DataHits::default(),
-         },
-         machine,
-      })
+      Ok(Self { image, machine })
    }
 }
 

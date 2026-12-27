@@ -1,19 +1,13 @@
 use std::cell::RefCell;
 
-use velacord::plugin::{
-   log::{
-      Level,
-      write,
-   },
-   tweaks::{
-      Held,
-      take,
-   },
+use velacord::plugin::tweaks::{
+   Held,
+   take,
 };
 use velacord_sdk::Tweak;
 
 thread_local! {
-   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static OPEN_LIST: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 struct AlwaysExpandRoles;
@@ -21,25 +15,20 @@ struct AlwaysExpandRoles;
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
-   description: "Always expands the role list in profile popouts (Desktop)",
-   version: "1.0.1",
+   description: "Opens the full role list in the small profile right away, without an extra click (Desktop)",
+   version: "1.0.2",
    author: "Velacord",
    enabled: false,
 )]
 impl Plugin for AlwaysExpandRoles {
    async fn init() -> Result<(), String> {
-      match take(Tweak::ExpandProfileRoles.name()) {
-         Ok(held) => HELD.set(Some(held)),
-         Err(err) => {
-            write(
-               Level::Warn,
-               &format!(
-                  "profile popouts cannot expand their roles on this Discord build: {}",
-                  err.name()
-               ),
-            )
-         },
-      }
+      let open_list = take(Tweak::ExpandProfileRoles.name()).map_err(|err| {
+         format!(
+            "The role list can't be kept open in this Discord version: {}",
+            err.name()
+         )
+      })?;
+      OPEN_LIST.set(Some(open_list));
       Ok(())
    }
 }

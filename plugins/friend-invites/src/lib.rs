@@ -185,7 +185,7 @@ struct FriendInvites;
 #[velacord_sdk::plugin(
    grants: [discord_write],
    description: "Adds /friendinvite to make a link people can use to add you as a friend, list your links or delete them all",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Velacord",
 )]
 impl Plugin for FriendInvites {
