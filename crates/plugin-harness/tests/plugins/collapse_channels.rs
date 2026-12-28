@@ -2,16 +2,19 @@ use phoenix_runtime::{
    MountSlot,
    Tweak,
 };
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(collapses_the_channel_list_and_brings_it_back, |app| {
-   let button = || app.button(MountSlot::HeaderActions);
-   assert_eq!(button().label(), "Hide Channel List");
-
-   button().press();
-   assert_eq!(app.tweaks(), [Tweak::CollapseChannels]);
-   assert_eq!(button().label(), "Show Channel List");
-
-   button().press();
-   assert_eq!(app.tweaks(), []);
-});
+#[test]
+fn collapses_the_channel_list_and_brings_it_back() {
+   with_plugin(|app| {
+      let states = [
+         ("Hide Channel List", vec![]),
+         ("Show Channel List", vec![Tweak::CollapseChannels]),
+      ];
+      for (label, tweaks) in states.iter().cycle().take(3) {
+         let button = app.button(MountSlot::HeaderActions);
+         assert_eq!((button.label(), &app.tweaks()), (*label, tweaks));
+         button.press();
+      }
+   });
+}

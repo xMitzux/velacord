@@ -6,40 +6,12 @@ use crate::{
       Isa,
       Op,
       Reg,
+      RegSet,
       Value,
       flow,
    },
+   pick::Pick,
 };
-
-const HEAD: usize = 48;
-const TEXT_CAPS: [u64; 2] = [0x20_0000, 0x20_0001];
-const CAP_REACH: usize = 4;
-
-pub fn ready_parse<'ix>(ix: &'ix Index<'ix>, ready: usize) -> Found<Func<'ix>> {
-   let first = *ix
-      .func(ready)?
-      .calls()
-      .first()
-      .ok_or_else(|| format!("READY handler at {ready:#x} makes no call"))?;
-   let parse = ix.func(first)?;
-   let callers = parse.callers().len();
-   if callers < 3 {
-      return Err(format!(
-         "READY's first call at {first:#x} has {callers} callers, too few for its parse"
-      ));
-   }
-   Ok(parse)
-}
-
-pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
-   let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
-   let len = ix.isa.slot_arg(1).ok_or("no length argument register")?;
-   parse
-      .callers()
-      .filter(|func| stores_text(func, ptr, len))
-      .one("READY text parse")
-      .map(|func| func.start)
-}
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReadySource {
@@ -47,130 +19,114 @@ pub struct ReadySource {
    pub text:    usize,
 }
 
-pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
-   let found = fed_sites(ix, text)?;
-   let (handler, text) = crate::only(found, "READY text source")?;
-   Ok(ReadySource { handler, text })
-}
-
 pub fn source(ix: &Index<'_>, ready: usize) -> Found<ReadySource> {
-   ready_parse(ix, ready)
-      .and_then(|parse| ready_source(ix, ready_text(ix, &parse)?))
-      .or_else(|err| capped_source(ix, ready).map_err(|other| format!("{err}; {other}")))
-}
-
-fn capped_source(ix: &Index<'_>, ready: usize) -> Found<ReadySource> {
-   let length = match ix.isa {
-      Isa::Aarch64 | Isa::Thumb2 => 1,
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => 2,
-   };
-   let first = *ix
-      .func(ready)?
-      .calls()
-      .first()
-      .ok_or_else(|| format!("READY handler at {ready:#x} makes no call"))?;
-   let mut found = Vec::new();
-   for feeder in ix.func(first)?.callers() {
-      for handler in feeder.callers() {
-         let steps = handler.steps();
-         for (at, step) in steps.iter().enumerate() {
-            let Op::Call(text) = step.op else {
-               continue;
-            };
-            let capped = steps[at + 1..]
-               .iter()
-               .take(CAP_REACH)
-               .any(|next| matches!(next.op, Op::Cmp { reg, value } if reg == length && TEXT_CAPS.contains(&value)));
-            if capped {
-               found.push((handler.start, text));
-            }
-         }
-      }
-   }
-   let (handler, text) = crate::only(found, "READY text size check")?;
+   let parse = first_call(ix, ready)?;
+   let (handler, text) = parsed_text(ix, &parse)
+      .or_else(|err| size_checked_text(ix, &parse).map_err(|other| format!("{err}; {other}")))?;
    Ok(ReadySource { handler, text })
 }
 
 pub fn supplemental_parse(ix: &Index<'_>, handler: usize) -> Found<usize> {
-   let parse = *ix
-      .func(handler)?
-      .calls()
-      .first()
-      .ok_or_else(|| format!("READY_SUPPLEMENTAL handler at {handler:#x} makes no call"))?;
-   let inline = fed_sites(ix, parse)?
-      .into_iter()
-      .filter(|&(caller, _)| caller != handler)
-      .count();
-   if inline == 0 {
+   let parse = first_call(ix, handler)?.start;
+   let elsewhere = fed_with(ix, parse)?
+      .iter()
+      .any(|&(caller, _)| caller != handler);
+   elsewhere.then_some(parse).ok_or_else(|| {
+      format!("only its handler at {handler:#x} feeds the parse at {parse:#x} with text")
+   })
+}
+
+fn first_call<'ix>(ix: &'ix Index<'ix>, handler: usize) -> Found<Func<'ix>> {
+   ix.func(handler)?.call(0)
+}
+
+fn parsed_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
+   const LEAST_CALLERS: usize = 3;
+   let callers = parse.callers();
+   if callers.len() < LEAST_CALLERS {
       return Err(format!(
-         "READY_SUPPLEMENTAL's first call at {parse:#x} is not fed frame text outside its handler"
+         "{parse:?} has {} callers, too few for READY's parse",
+         callers.len()
       ));
    }
-   Ok(parse)
+   let (ptr, len) = (ix.isa.takes_after_slot(0)?, ix.isa.takes_after_slot(1)?);
+   let text = callers
+      .filter(|func| keeps_text(func, ptr, len))
+      .one("READY text parse")?;
+   fed_with(ix, text.start)?
+      .into_iter()
+      .agreed("READY text source")
 }
 
-fn fed_sites(ix: &Index<'_>, callee: usize) -> Found<Vec<(usize, usize)>> {
-   let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
-   let ret = ix.isa.ret();
-   let mut found = Vec::new();
-   for site in ix.call_sites(callee) {
-      let Some(caller) = ix.function(site) else {
-         continue;
+fn size_checked_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<(usize, usize)> {
+   const LARGEST: [u64; 2] = [0x20_0000, 0x20_0001];
+   const REACH: usize = 4;
+   let len: Reg = if matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2) {
+      1
+   } else {
+      2
+   };
+   let checks_size =
+      |op| matches!(op, Op::Cmp { reg, value } if reg == len && LARGEST.contains(&value));
+   let handlers = parse
+      .callers()
+      .into_iter()
+      .flat_map(|feeder| feeder.callers());
+   let texts = handlers.flat_map(|handler| {
+      let steps = handler.steps();
+      let checked = |(at, step): (usize, &crate::index::Step)| {
+         let after = steps[at + 1..].iter().take(REACH);
+         let text = step.op.callee()?;
+         after
+            .map(|step| step.op)
+            .any(checks_size)
+            .then_some((handler.start, text))
       };
-      let steps = caller.steps();
-      let Some(at) = steps.iter().position(|step| step.at == site) else {
-         continue;
-      };
-      let Some(call) = steps[..at].iter().rposition(flow::calls) else {
-         continue;
-      };
-      let Op::Call(source) = steps[call].op else {
-         continue;
-      };
+      steps
+         .iter()
+         .enumerate()
+         .filter_map(checked)
+         .collect::<Vec<_>>()
+   });
+   texts.agreed("READY text size check")
+}
+
+fn fed_with(ix: &Index<'_>, callee: usize) -> Found<Vec<(usize, usize)>> {
+   let ptr = ix.isa.takes_after_slot(0)?;
+   let source = |site: usize| {
+      let caller = ix.function(site)?;
+      let mut steps = caller.steps();
+      steps.truncate(steps.iter().position(|step| step.at == site)? + 1);
+      let before = steps[..steps.len() - 1].iter().rposition(flow::calls)?;
+      let source = steps[before].op.callee()?;
       let mut fed = false;
-      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
-         if step.at == site {
-            fed = holds(ptr);
-         }
+      flow::follow(ix.isa, &steps[before + 1..], ix.isa.ret(), |step, holds| {
+         fed = step.at == site && holds(ptr);
       });
-      if fed {
-         found.push((caller.start, source));
-      }
-   }
-   Ok(found)
+      fed.then_some((caller.start, source))
+   };
+   Ok(ix
+      .call_sites(callee)
+      .into_iter()
+      .filter_map(source)
+      .collect())
 }
 
-fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
-   let mut live = 1_u32 << ptr | 1 << len;
-   let mut stored = Vec::<(Reg, Reg, isize)>::new();
+fn keeps_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
+   const HEAD: usize = 48;
+   let mut unwritten = RegSet::of(ptr);
+   unwritten.add(len);
+   let mut kept = Vec::new();
    for step in func.head(HEAD) {
-      let mut store = |value: Reg, base: Reg, offset: isize| {
-         if live & 1 << value != 0 {
-            stored.push((value, base, offset));
+      let words = step.op.stores().filter(|(_, place)| place.size == 8);
+      kept.extend(words.filter(|&(value, _)| unwritten.holds(value)));
+      for reg in [ptr, len] {
+         if step.sets(reg) {
+            unwritten.remove(reg);
          }
-      };
-      match step.op {
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            offset,
-            size: 8,
-         } => store(value, base, offset),
-         Op::StorePair {
-            values: [first, second],
-            base,
-            offset,
-            size: 8,
-         } => {
-            store(first, base, offset);
-            store(second, base, offset + 8);
-         },
-         _ => {},
       }
-      live &= !step.writes;
    }
-   stored
-      .iter()
-      .any(|&(value, base, offset)| value == ptr && stored.contains(&(len, base, offset + 8)))
+   kept.iter().any(|&(value, place)| {
+      value == Value::Reg(ptr) && kept.contains(&(Value::Reg(len), place.next()))
+   })
 }

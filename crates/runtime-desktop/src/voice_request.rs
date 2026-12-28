@@ -85,7 +85,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let update = match crate::located::TEXT_FIELDS.get(ix) {
-      Ok(fields) => fields.update_entity_dyn,
+      Ok(fields) => fields.write.update,
       Err(err) => {
          log::warn!("voice request: {err}, plugins can't join voice channels");
          return;

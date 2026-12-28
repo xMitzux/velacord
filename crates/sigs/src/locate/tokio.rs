@@ -1,10 +1,11 @@
 use crate::{
    Found,
-   index::Index,
+   index::{
+      Func,
+      Index,
+   },
+   pick::Pick,
 };
-
-const ENTER_DEPTH: &[u8] = b"reached max `enter` depth";
-const WRAPPER_MOST: usize = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TokioContext {
@@ -12,47 +13,44 @@ pub struct TokioContext {
    pub try_set_current: usize,
 }
 
+fn wrapper_calls(func: &Func<'_>) -> Option<Vec<usize>> {
+   const LARGEST: usize = 0x100;
+   const MOST: usize = 4;
+   let calls = func.calls();
+   (func.size() <= LARGEST && calls.len() <= MOST).then_some(calls)
+}
+
 pub fn tokio_context(ix: &Index<'_>) -> Found<TokioContext> {
-   let setters = ix.literal(ENTER_DEPTH);
-   if setters.is_empty() {
-      return Err("no function loads the enter depth panic".to_owned());
-   }
-   let mut entered = Vec::new();
-   for setter in setters.iter() {
-      for caller in setter.callers() {
-         let calls = caller.calls();
-         if caller.size() <= WRAPPER_MOST && calls.len() <= 4 && calls.get(1) == Some(&setter.start)
-         {
-            entered.push((caller, calls[0], *setter));
+   let setters = ix.literal(b"reached max `enter` depth");
+   let wrapped = setters.iter().flat_map(|setter| {
+      setter.callers().into_iter().filter_map(|wrapper| {
+         match wrapper_calls(&wrapper)?[..] {
+            [context, set, ..] if set == setter.start => Some((wrapper.start, context, set)),
+            _ => None,
          }
-      }
-   }
-   entered.sort_by_key(|(func, ..)| func.start);
-   entered.dedup_by_key(|(func, ..)| func.start);
-   let (try_set_current, context, setter) = match <[_; 1]>::try_from(entered) {
-      Ok([only]) => only,
-      Err(found) => {
-         return Err(format!(
-            "{} small callers of set_current read a thread-local first",
-            found.len()
-         ));
-      },
+      })
+   });
+   let (try_set_current, context, set) = wrapped.agreed("thread-local read before set_current")?;
+
+   let shared = ix.func(set)?.calls();
+   let reads_handle = |func: &Func<'_>| {
+      wrapper_calls(func).is_some_and(|calls| {
+         calls.split_first().is_some_and(|(first, rest)| {
+            *first == context
+               && rest
+                  .iter()
+                  .any(|call| *call != context && shared.contains(call))
+         })
+      })
    };
-   let shared = setter.calls();
-   let current = ix
+   let try_current = ix
       .func(context)?
       .callers()
-      .filter(|func| {
-         let calls = func.calls();
-         func.start != try_set_current.start
-            && func.size() <= WRAPPER_MOST
-            && calls.first() == Some(&context)
-            && calls.len() <= 4
-            && calls[1..].iter().any(|callee| *callee != context && shared.contains(callee))
-      })
-      .one("try_current")?;
+      .filter(|func| func.start != try_set_current && reads_handle(func))
+      .one("try_current")?
+      .start;
    Ok(TokioContext {
-      try_current:     current.start,
-      try_set_current: try_set_current.start,
+      try_current,
+      try_set_current,
    })
 }

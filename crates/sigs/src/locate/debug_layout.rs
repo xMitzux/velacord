@@ -3,16 +3,12 @@ use std::collections::HashMap;
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
       Op,
       Value,
       flow::Val,
-   },
-   locate::{
-      arg_offset,
-      regs_of,
-      seeded_steps,
    },
 };
 
@@ -102,8 +98,12 @@ pub fn field_names<'a>(text: &'a [u8], name: &[u8]) -> Option<Vec<&'a str>> {
 }
 
 fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layout> {
-   let (this, text_reg, len_reg, values_reg) =
-      (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?, ix.isa.arg(3)?);
+   let (this, text_reg, len_reg, values_reg) = (
+      ix.isa.arg(0)?,
+      ix.isa.arg(1)?,
+      ix.isa.arg(2)?,
+      ix.isa.arg(3)?,
+   );
    let mut steps = func.steps();
    if let Some(first) = steps.iter_mut().find(|step| step.writes & 1 << this != 0)
       && first.op
@@ -120,10 +120,9 @@ fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layo
          offset: 0,
       };
    }
-   let steps = seeded_steps(ix, steps, &[(this, 0)]);
-   let regs = regs_of(ix, &steps);
+   let body = Body::given(ix, steps, &[(this, 0)]);
    let mut memory = HashMap::<isize, Val>::new();
-   for (step, before) in steps.iter().zip(&regs) {
+   for (step, before) in body.steps.iter().zip(&body.regs) {
       match step.op {
          Op::Store {
             value,
@@ -152,14 +151,8 @@ fn read(ix: &Index<'_>, func: &Func<'_>, hit: usize, name: &[u8]) -> Option<Layo
                .map(|at| {
                   let entry = array + ENTRY * isize::try_from(at).ok()?;
                   let pointer = *memory.get(&entry)?;
-                  let offset = arg_offset(pointer).or_else(|| {
-                     match pointer {
-                        Val::Stack(local) if arg_offset(pointer).is_none() => {
-                           arg_offset(*memory.get(&local)?)
-                        },
-                        _ => None,
-                     }
-                  })?;
+                  let through = || memory.get(&pointer.stack()?)?.given();
+                  let offset = pointer.given().or_else(through)?;
                   let Val::Addr(vtable) = *memory.get(&(entry + 8))? else {
                      return None;
                   };
@@ -188,7 +181,10 @@ mod tests {
    #[test]
    fn compact_debug_text_lists_the_fields() {
       assert_eq!(
-         field_names(b"GifFavorite url src width height video gif_src", b"GifFavorite"),
+         field_names(
+            b"GifFavorite url src width height video gif_src",
+            b"GifFavorite"
+         ),
          Some(vec!["url", "src", "width", "height", "video", "gif_src"])
       );
       assert_eq!(field_names(b"GifFavorite", b"GifFavorite"), None);

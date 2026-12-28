@@ -1,57 +1,55 @@
 use std::{
-   panic::{
-      self,
-      AssertUnwindSafe,
-   },
    ptr,
-   sync::{
-      OnceLock,
-      atomic::{
-         AtomicBool,
-         AtomicUsize,
-         Ordering,
-      },
-   },
+   sync::OnceLock,
 };
 
-use phoenix_hook::image::Image;
 use phoenix_sigs::locate::views::ViewEntry;
 
-use crate::gpui::{
-   self,
-   RawAnyElement,
+use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
+   gpui::{
+      self,
+      RawAnyElement,
+      gpui_px,
+   },
+   host::word_at,
+   located::{
+      LazyIndex,
+      VIEWS,
+   },
+   shape::{
+      ABSOLUTE,
+      styled,
+   },
+   switches::Flag,
 };
 
-type RenderFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
+type DrawFn = unsafe extern "C" fn(
+   drawn: *mut RawAnyElement,
+   view: usize,
+   window: usize,
+   app: usize,
+) -> *mut RawAnyElement;
 
-const POSITION_ABSOLUTE: u8 = 1;
 const VEIL_RADIUS: f32 = 9999.0;
 const VEIL: u32 = 0xFF4E_5058;
 const AVATAR: &str = "mana_gpui::components::avatar::Avatar";
 const MAX_AVATARS: usize = 32;
 
-struct Slot {
-   entry:    AtomicUsize,
-   original: AtomicUsize,
-}
-
 static AVATARS: OnceLock<Vec<usize>> = OnceLock::new();
-static COVERED: AtomicBool = AtomicBool::new(false);
-static SLOTS: [Slot; MAX_AVATARS] = [const {
-   Slot {
-      entry:    AtomicUsize::new(0),
-      original: AtomicUsize::new(0),
-   }
-}; MAX_AVATARS];
+static COVERED: Flag = Flag::off();
+static DRAW: [Original<DrawFn>; MAX_AVATARS] = [const { Original::new() }; MAX_AVATARS];
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::VIEWS.get(ix) {
-      Ok(found) => {
-         log::info!("views: {} named render entries", found.entries.len());
-         let _ = AVATARS.set(avatars(&found.entries));
-      },
-      Err(err) => log::warn!("views: {err}, avatars cannot be covered"),
-   }
+pub fn install(ix: &LazyIndex<'_>) {
+   let entries = match VIEWS.get(ix) {
+      Ok(found) => found.named,
+      Err(err) => return log::warn!("views: {err}, avatars cannot be covered"),
+   };
+   log::info!("views: {} named render entries", entries.len());
+   AVATARS.get_or_init(|| avatars(&entries));
 }
 
 fn avatars(entries: &[ViewEntry]) -> Vec<usize> {
@@ -68,14 +66,14 @@ pub fn can_cover_avatars() -> bool {
 }
 
 pub fn cover_avatars(on: bool) {
-   if COVERED.load(Ordering::Acquire) == on {
+   if COVERED.is_on() == on {
       return;
    }
    if on && let Err(reason) = hook_avatars() {
       log::warn!("views: avatars stay uncovered: {reason}");
       return;
    }
-   COVERED.store(on, Ordering::Release);
+   COVERED.turn(on);
    redraw();
 }
 
@@ -89,57 +87,43 @@ fn redraw() {
 }
 
 macro_rules! detours {
-   ($($slot:literal)*) => {
-      const DETOURS: [RenderFn; MAX_AVATARS] = [$(detour::<$slot>),*];
+   ($($place:literal)*) => {
+      const DETOURS: [DrawFn; MAX_AVATARS] = [$(drawn::<$place>),*];
    };
 }
 detours!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 
 fn hook_avatars() -> Result<(), String> {
    let state = phoenix_runtime::state().ok_or("Velacord has not started")?;
-   if found().is_empty() {
+   let found = found();
+   if found.is_empty() {
       return Err("no avatar was found on this build".to_owned());
    }
-   if found().len() > MAX_AVATARS {
-      return Err(format!("{} kinds of avatar are too many", found().len()));
+   if found.len() > MAX_AVATARS {
+      return Err(format!("{} kinds of avatar are too many", found.len()));
    }
-   for ((slot, &entry), detour) in SLOTS.iter().zip(found()).zip(DETOURS) {
-      if slot.entry.load(Ordering::Acquire) == 0 {
-         hook(&state.image, slot, entry, detour)?;
+   for ((&place, draw), detour) in found.iter().zip(&DRAW).zip(DETOURS) {
+      let what = "views: hooking an avatar";
+      if !draw.is_hooked() && !unsafe { draw.at_entry(&state.image, place, detour, what) } {
+         return Err(format!("{place:#x} cannot be hooked"));
       }
    }
    Ok(())
 }
 
-fn hook(image: &Image<'static>, slot: &Slot, entry: usize, detour: RenderFn) -> Result<(), String> {
-   let original = unsafe { image.hook_entry(entry, detour as usize) }
-      .map_err(|error| format!("hooking {entry:#x}: {error}"))?;
-   slot.original.store(original, Ordering::Release);
-   slot.entry.store(entry, Ordering::Release);
-   Ok(())
-}
-
-unsafe extern "C" fn detour<const SLOT: usize>(
-   out: *mut RawAnyElement,
-   closure: usize,
+unsafe extern "C" fn drawn<const PLACE: usize>(
+   element: *mut RawAnyElement,
+   view: usize,
    window: usize,
-   cx: usize,
+   app: usize,
 ) -> *mut RawAnyElement {
-   let slot = &SLOTS[SLOT];
-   let original = slot.original.load(Ordering::Acquire);
-   let original = unsafe { std::mem::transmute::<usize, RenderFn>(original) };
-   let drawn = unsafe { original(out, closure, window, cx) };
+   let drawn = unsafe { DRAW[PLACE].function()(element, view, window, app) };
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   {
-      let entry = slot.entry.load(Ordering::Acquire);
-      if entry != 0 {
-         let target = crate::redraw::Target::View(entry);
-         unsafe { crate::redraw::capture(target, ptr::with_exposed_provenance_mut(window)) };
-      }
+   if let Some(&avatar) = found().get(PLACE) {
+      let target = crate::redraw::Target::View(avatar);
+      unsafe { crate::redraw::capture(target, ptr::with_exposed_provenance_mut(window)) };
    }
-   if COVERED.load(Ordering::Acquire)
-      && panic::catch_unwind(AssertUnwindSafe(|| cover(out))).is_err()
-   {
+   if COVERED.is_on() && guarded(|| cover(element)).is_none() {
       log::error!("views: covering an avatar panicked");
    }
    drawn
@@ -166,47 +150,62 @@ fn cover(out: *mut RawAnyElement) {
 }
 
 fn veil() -> Option<RawAnyElement> {
-   let mut veil = gpui::raw_div()?;
-   gpui::style_div(&mut veil, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
-      s.lengths(&s.at.corner_radii, gpui::gpui_px(VEIL_RADIUS));
-      s.solid_background(gpui::argb_to_hsla(VEIL));
+   let veil = styled(gpui::raw_div()?, |style| {
+      style.set(style.at.position, ABSOLUTE);
+      style.lengths(&style.at.inset, gpui_px(0.0));
+      style.lengths(&style.at.border.corners, gpui_px(VEIL_RADIUS));
+      style.solid_background(gpui::argb_to_hsla(VEIL));
    });
    gpui::div_any(veil)
 }
 
-const fn words(element: &RawAnyElement) -> [usize; 4] {
-   unsafe { ptr::from_ref(element).cast::<[usize; 4]>().read_unaligned() }
+#[derive(Clone, Copy)]
+struct Boxed {
+   data:  usize,
+   table: usize,
 }
 
-fn div_shape() -> Option<(usize, usize)> {
-   static SHAPE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-   *SHAPE.get_or_init(|| {
-      let layout = gpui::layout()?;
-      let mut div = gpui::raw_div()?;
-      let inside = unsafe {
-         let at = div.as_mut_ptr().add(layout.div.interactivity);
-         at.cast::<usize>().read_unaligned()
-      };
-      let boxed = gpui::div_any(div)?;
-      let [_, data, vtable, _] = words(&boxed);
-      let data = ptr::with_exposed_provenance::<usize>(data);
-      let at = (0..layout.div.size * 4 / 8)
-         .find(|word| unsafe { data.add(*word).read_unaligned() } == inside)?;
-      Some((vtable, (at * 8).checked_sub(layout.div.interactivity)?))
-   })
-}
-
-unsafe fn children_of(out: *const RawAnyElement) -> Option<*mut u8> {
-   let (div, offset) = div_shape()?;
-   let layout = gpui::layout()?;
-   let [_, data, vtable, _] = words(unsafe { &*out });
-   if vtable != div || data == 0 {
-      return None;
+impl Boxed {
+   unsafe fn of(element: *const RawAnyElement) -> Self {
+      let [data, table] = [1, 2].map(|word| unsafe { word_at(element.cast(), word * 8) });
+      Self { data, table }
    }
-   let data = ptr::with_exposed_provenance_mut::<u8>(data);
-   Some(data.wrapping_add(offset).wrapping_add(layout.div.children))
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+   table:    usize,
+   children: usize,
+}
+
+impl Shape {
+   fn of_a_div() -> Option<Self> {
+      static KNOWN: OnceLock<Option<Shape>> = OnceLock::new();
+      *KNOWN.get_or_init(Self::measure)
+   }
+
+   fn measure() -> Option<Self> {
+      let at = &gpui::layout()?.div;
+      let mut div = gpui::raw_div()?;
+      let inside = unsafe { word_at(div.as_mut_ptr(), at.interactivity.at) };
+      let boxed = gpui::div_any(div)?;
+      let Boxed { data, table } = unsafe { Boxed::of(&raw const boxed) };
+      let data = ptr::with_exposed_provenance(data);
+      let found = (0..at.bytes * 4)
+         .step_by(8)
+         .find(|&place| unsafe { word_at(data, place) } == inside)?;
+      Some(Self {
+         table,
+         children: found.checked_sub(at.interactivity.at)? + at.children,
+      })
+   }
+}
+
+unsafe fn children_of(element: *const RawAnyElement) -> Option<*mut u8> {
+   let div = Shape::of_a_div()?;
+   let Boxed { data, table } = unsafe { Boxed::of(element) };
+   let is_div = table == div.table && data != 0;
+   is_div.then(|| ptr::with_exposed_provenance_mut::<u8>(data).wrapping_add(div.children))
 }
 
 #[cfg(test)]

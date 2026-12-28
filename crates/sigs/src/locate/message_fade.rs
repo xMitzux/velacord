@@ -6,9 +6,9 @@ use crate::{
       Isa,
       Op,
    },
+   locate::rows::hookable,
+   pick::Pick,
 };
-
-const MOST: usize = 0x30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageFade {
@@ -20,69 +20,60 @@ pub fn message_fade(ix: &Index<'_>) -> Found<MessageFade> {
    if ix.isa == Isa::Aarch64 {
       return Err("arm64 not supported yet".to_owned());
    }
-   let arrival = ix
+   let arriving = ix
       .source("features_ui/message_arrival.rs")
-      .one("MessageArrival::render")?;
-   let instant = crate::only(
-      arrival
-         .calls()
-         .into_iter()
-         .filter(|&target| is_instant_check(ix, target))
-         .collect(),
-      "message arrival's instant motion check",
-   )?;
-   let deletion = ix
+      .one("render of an arriving message")?;
+   let no_motion = arriving
+      .calls()
+      .into_iter()
+      .filter(|&callee| asks_for_a_flag(ix, callee))
+      .agreed("reduced motion check")?;
+   let leaving = ix
       .source("chat/row_motion.rs")
-      .filter(|func| func.calls().contains(&instant))
-      .one("deleted message row render")?;
+      .filter(|func| func.calls().contains(&no_motion))
+      .one("render of a deleted message")?;
    Ok(MessageFade {
-      arrival:  call_site(ix, &arrival, instant, "message arrival")?,
-      deletion: call_site(ix, &deletion, instant, "deleted message row")?,
+      arrival:  tested_call(ix, &arriving, no_motion)?,
+      deletion: tested_call(ix, &leaving, no_motion)?,
    })
 }
 
-fn call_site(ix: &Index<'_>, func: &Func<'_>, target: usize, what: &str) -> Found<usize> {
+fn tested_call(ix: &Index<'_>, func: &Func<'_>, callee: usize) -> Found<usize> {
+   const TEST: usize = 4;
    let steps = func.steps();
-   let sites = steps
+   let calls = steps
       .iter()
       .enumerate()
-      .filter_map(|(at, step)| {
-         (step.op == Op::Call(target)
-            && super::rows::hookable(ix, step)
-            && steps[at + 1..]
-               .iter()
-               .take(4)
-               .any(|next| matches!(next.op, Op::Branch(_))))
-         .then_some(step.at)
+      .filter(|(_, step)| step.op == Op::Call(callee) && hookable(ix, step));
+   calls
+      .filter(|(at, _)| {
+         steps[at + 1..]
+            .iter()
+            .take(TEST)
+            .any(|step| step.op.is_branch())
       })
-      .collect();
-   crate::only(sites, &format!("{what} instant motion call"))
+      .map(|(_, step)| step.at)
+      .agreed(&format!("tested call from {func:?} to {callee:#x}"))
 }
 
-fn is_instant_check(ix: &Index<'_>, start: usize) -> bool {
-   let Some(func) = ix.function(start) else {
+fn asks_for_a_flag(ix: &Index<'_>, callee: usize) -> bool {
+   const LARGEST: usize = 0x30;
+   let Some(func) = ix.func(callee).ok().filter(|func| func.size() <= LARGEST) else {
       return false;
    };
-   if func.start != start || func.size() > MOST {
-      return false;
-   }
    let steps = func.steps();
-   let mut call = None;
-   for (at, step) in steps.iter().enumerate() {
-      match step.op {
-         Op::Call(_) if call.is_none() => call = Some(at),
-         Op::CmpMem { .. } | Op::TestMem { .. } | Op::Call(_) => return false,
-         _ => {},
-      }
-   }
-   let Some(call) = call else {
+   let tests_memory = |op| matches!(op, Op::CmpMem { .. } | Op::TestMem { .. });
+   let calls = steps
+      .iter()
+      .filter(|step| step.op.callee().is_some())
+      .count();
+   if calls != 1 || steps.iter().any(|step| tests_memory(step.op)) {
       return false;
-   };
+   }
    let ret = ix.isa.ret();
-   steps[call + 1..].iter().any(|step| {
-      matches!(
-         step.op,
-         Op::Load { reg, base, size: 1, .. } if reg == ret && base == ret
-      )
-   })
+   steps
+      .iter()
+      .skip_while(|step| step.op.callee().is_none())
+      .filter_map(|step| step.op.load())
+      .any(|(reg, place)| reg == ret && place.base == ret && place.size == 1)
 }

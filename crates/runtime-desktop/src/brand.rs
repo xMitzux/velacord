@@ -40,9 +40,9 @@ pub fn mark(size: f32) -> Option<RawDiv> {
       s.length(s.at.size[0], gpui_px(size));
       s.length(s.at.size[1], gpui_px(size));
       s.length(s.at.min_size[0], gpui_px(size));
-      s.lengths(&s.at.corner_radii, gpui_px(size * 0.24));
-      s.lengths(&s.at.border_widths, gpui_px(border));
-      s.hsla(s.at.border_color, argb_to_hsla(EDGE));
+      s.lengths(&s.at.border.corners, gpui_px(size * 0.24));
+      s.lengths(&s.at.border.widths, gpui_px(border));
+      s.hsla(s.at.border.color, argb_to_hsla(EDGE));
       s.solid_background(argb_to_hsla(TILE));
    });
    tile = gpui::push_div(tile, layer(V_SVG, inner, MARK)?);

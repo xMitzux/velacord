@@ -164,7 +164,7 @@ unsafe fn receive(
       guarded(|| own_voice::seen(data));
    }
    let heard_or_kept = gateway.is_heard(id) || may_keep(name);
-   if heard_or_kept && !accounts::on_screen(call.store) {
+   if heard_or_kept && !accounts::on_screen(call.store, name) {
       return pass_on(event);
    }
    let Some(heard) = Heard::now(id) else {

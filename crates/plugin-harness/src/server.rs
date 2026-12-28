@@ -1,7 +1,10 @@
 use std::{
+   collections::HashMap,
    fs,
    io::{
       self,
+      BufRead,
+      BufReader,
       Read as _,
       Write as _,
    },
@@ -13,11 +16,8 @@ use std::{
    sync::{
       Arc,
       Mutex,
+      MutexGuard,
       PoisonError,
-      atomic::{
-         AtomicU32,
-         Ordering,
-      },
    },
    thread,
    time::{
@@ -26,359 +26,358 @@ use std::{
    },
 };
 
-use base64::{
-   Engine as _,
-   engine::general_purpose::STANDARD,
+use serde_json::{
+   Value,
+   json,
 };
-use serde::{
-   Deserialize,
-   Serialize,
-};
-use serde_json::value::RawValue;
-use sha1_smol::Sha1;
 
 use crate::{
-   discord::{
-      Discord,
+   socket::{
+      self,
+      Sender,
+   },
+   world::{
+      ME,
+      World,
       username,
    },
-   recorder::ACCOUNT,
 };
 
-const ACCEPT: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HEARTBEAT_MS: u32 = 41_250;
+const LONGEST_BODY: u64 = 128 * 1024;
 
-const BLOCK: usize = 128 << 10;
+const DISPATCH: u8 = 0;
+const HEARTBEAT: u64 = 1;
+const IDENTIFY: u64 = 2;
+const HELLO: u8 = 10;
+const HEARTBEAT_TAKEN: u8 = 11;
+const HEARTBEAT_WITH_SESSION: u64 = 40;
 
-const NOT_FOUND: &[u8] = br#"{"message":"404: Not Found","code":0}"#;
-
-#[derive(Deserialize)]
-struct Sent {
-   op: u8,
+struct Request {
+   method:  String,
+   target:  String,
+   headers: HashMap<String, String>,
 }
 
-#[derive(Serialize)]
-struct Hello {
-   heartbeat_interval: u32,
+impl Request {
+   fn read(from: &mut impl BufRead) -> io::Result<Self> {
+      let mut line = String::new();
+      from.read_line(&mut line)?;
+      let mut words = line.split_whitespace().map(str::to_owned);
+      let method = words.next().unwrap_or_default();
+      let target = words.next().unwrap_or_default();
+
+      let mut headers = HashMap::new();
+      loop {
+         line.clear();
+         if from.read_line(&mut line)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+         }
+         if line.trim().is_empty() {
+            break;
+         }
+         if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+         }
+      }
+      Ok(Self {
+         method,
+         target,
+         headers,
+      })
+   }
+
+   fn header(&self, name: &str) -> Option<&str> {
+      self.headers.get(name).map(String::as_str)
+   }
+
+   fn path(&self) -> &str {
+      self.target.split('?').next().unwrap_or_default()
+   }
+
+   fn text(&self, from: &mut impl BufRead) -> io::Result<String> {
+      let len = self
+         .header("content-length")
+         .and_then(|len| len.parse::<u64>().ok());
+      let mut body = Vec::new();
+      from
+         .take(len.unwrap_or(0).min(LONGEST_BODY))
+         .read_to_end(&mut body)?;
+      Ok(String::from_utf8_lossy(&body).into_owned())
+   }
 }
 
-#[derive(Serialize)]
-struct Frame<'frame, T> {
-   op: u8,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   t:  Option<&'frame str>,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   s:  Option<u32>,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   d:  Option<T>,
-}
-
-fn message(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
-   let mut head = [0; 2];
-   stream.read_exact(&mut head)?;
-   let len = match head[1] & 0x7F {
-      126 => {
-         let mut wide = [0; 2];
-         stream.read_exact(&mut wide)?;
-         u64::from(u16::from_be_bytes(wide))
+fn reply(to: &mut TcpStream, body: Option<&Value>) -> io::Result<()> {
+   let (status, body) = body.map_or_else(
+      || {
+         (
+            "404 Not Found",
+            json!({ "message": "404: Not Found", "code": 0 }).to_string(),
+         )
       },
-      127 => {
-         let mut wide = [0; 8];
-         stream.read_exact(&mut wide)?;
-         u64::from_be_bytes(wide)
-      },
-      short => u64::from(short),
-   };
-   let mut mask = [0; 4];
-   stream.read_exact(&mut mask)?;
-   let mut payload = vec![0; usize::try_from(len).map_err(io::Error::other)?];
-   stream.read_exact(&mut payload)?;
-   for (byte, key) in payload.iter_mut().zip(mask.iter().cycle()) {
-      *byte ^= key;
-   }
-   Ok((head[0] & 0x0F, payload))
+      |body| ("200 OK", body.to_string()),
+   );
+   let head = [
+      format!("HTTP/1.1 {status}"),
+      "Content-Type: application/json".to_owned(),
+      format!("Content-Length: {}", body.len()),
+      "Connection: close\r\n\r\n".to_owned(),
+   ];
+   to.write_all((head.join("\r\n") + &body).as_bytes())
 }
 
-const OPENING: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x58];
-
-fn send<T: Serialize>(stream: &mut TcpStream, first: bool, frame: &Frame<'_, T>) -> io::Result<()> {
-   let json = serde_json::to_vec(frame)?;
-   let mut blocks = Vec::with_capacity(json.len() + 16);
-   if first {
-      blocks.extend_from_slice(&OPENING);
-   }
-   for block in json.chunks(BLOCK) {
-      let size = u32::try_from(block.len()).map_err(io::Error::other)?;
-      let [low, mid, high, ..] = (size << 3).to_le_bytes();
-      blocks.extend_from_slice(&[low, mid, high]);
-      blocks.extend_from_slice(block);
-   }
-
-   let mut out = vec![0x82];
-   if let Some(short) = u8::try_from(blocks.len()).ok().filter(|short| *short < 126) {
-      out.push(short);
-   } else if let Ok(wide) = u16::try_from(blocks.len()) {
-      out.push(126);
-      out.extend_from_slice(&wide.to_be_bytes());
-   } else {
-      out.push(127);
-      let wide = u64::try_from(blocks.len()).map_err(io::Error::other)?;
-      out.extend_from_slice(&wide.to_be_bytes());
-   }
-   out.extend_from_slice(&blocks);
-   stream.write_all(&out)
-}
+type Listener = Arc<Mutex<Sender<TcpStream>>>;
 
 #[derive(Default)]
-struct Served {
-   discord:  Mutex<Discord>,
-   gateways: Mutex<Vec<TcpStream>>,
-   sequence: AtomicU32,
-   speaker:  (u64, u64),
-   server:   u64,
+struct Listeners {
+   all:    Vec<Listener>,
+   pushed: u32,
 }
 
-impl Served {
-   fn push(&self, name: &str, event: String) -> io::Result<()> {
-      let event = RawValue::from_string(event)?;
-      let frame = Frame {
-         op: 0,
-         t:  Some(name),
-         s:  Some(self.sequence.fetch_add(1, Ordering::Relaxed) + 2),
-         d:  Some(event),
-      };
+impl Listeners {
+   fn push(&mut self, name: &str, event: &Value) {
+      self.pushed += 1;
+      let at = self.pushed + 1;
+      let frame = json!({ "op": DISPATCH, "t": name, "s": at, "d": event });
       self
-         .gateways
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .retain_mut(|stream| send(stream, false, &frame).is_ok());
-      Ok(())
+         .all
+         .retain(|listener| locked(listener).send(&frame).is_ok());
    }
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Told {
-   pub id: u64,
+struct Discord {
+   world:     Mutex<World>,
+   listeners: Mutex<Listeners>,
+   server:    u64,
+   channel:   u64,
+   friend:    u64,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Where {
-   pub server:  u64,
-   pub channel: u64,
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+   shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Change = (Vec<u8>, Option<(&'static str, String)>);
-
-impl Served {
-   fn change(&self, method: Option<&str>, change: &str, content: &str) -> Option<Change> {
-      let (channel, author) = self.speaker;
-      if (method, change) == (Some("GET"), "channel") {
-         let spot = Where {
-            server: self.server,
-            channel,
-         };
-         return serde_json::to_vec(&spot).ok().map(|spot| (spot, None));
+impl Discord {
+   fn new() -> Self {
+      let mut world = World::default();
+      let server = world.add_server();
+      let channel = world.add_channel(server);
+      let friend = world.add_person();
+      world.add_member(server, friend);
+      world.say(channel, friend, "hello from the harness");
+      Self {
+         world: Mutex::new(world),
+         listeners: Mutex::default(),
+         server,
+         channel,
+         friend,
       }
-      if method != Some("POST") {
+   }
+
+   fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
+      let mut from = BufReader::new(stream.try_clone()?);
+      let request = Request::read(&mut from)?;
+      if let Some(key) = request.header("sec-websocket-key")
+         && request.target.contains("compress=zstd-stream")
+      {
+         let accept = socket::accept(key);
+         let head = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            &format!("Sec-WebSocket-Accept: {accept}\r\n\r\n"),
+         ];
+         stream.write_all(head.join("\r\n").as_bytes())?;
+         return self.gateway(&mut from, stream);
+      }
+      let answer = match request.path().strip_prefix("/harness/") {
+         Some(wish) => {
+            let text = request.text(&mut from)?;
+            self.wish(&request.method, wish, &text)
+         },
+         None => self.api(&request),
+      };
+      reply(&mut stream, answer.as_ref())
+   }
+
+   fn api(&self, request: &Request) -> Option<Value> {
+      if request.method != "GET" {
          return None;
       }
-
-      let (id, name, event) = self
-         .discord
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .told(change, channel, author, content)?;
-      Some((serde_json::to_vec(&Told { id }).ok()?, Some((name, event))))
-   }
-}
-
-fn gateway(mut stream: TcpStream, world: &Served) -> io::Result<()> {
-   let discord = &world.discord;
-   let writing = || world.gateways.lock().unwrap_or_else(PoisonError::into_inner);
-   send(&mut stream, true, &Frame {
-      op: 10,
-      t:  None,
-      s:  None,
-      d:  Some(Hello {
-         heartbeat_interval: 41_250,
-      }),
-   })?;
-   writing().push(stream.try_clone()?);
-
-   loop {
-      let (opcode, payload) = message(&mut stream)?;
-      if opcode == 8 {
-         return Ok(());
+      let path = request.path().strip_prefix("/api/v9/")?;
+      let world = locked(&self.world);
+      match path.split('/').collect::<Vec<&str>>()[..] {
+         ["users", "@me"] => Some(world.me()),
+         ["channels", channel, "messages"] => Some(world.messages(channel.parse().ok()?)),
+         _ => None,
       }
-      let Ok(sent) = serde_json::from_slice::<Sent>(&payload) else {
-         continue;
-      };
-      match sent.op {
-         1 | 40 => {
-            let _writing = writing();
-            send(&mut stream, false, &Frame::<()> {
-               op: 11,
-               t:  None,
-               s:  None,
-               d:  None,
-            })?;
+   }
+
+   fn wish(&self, method: &str, wish: &str, text: &str) -> Option<Value> {
+      if (method, wish) == ("GET", "channel") {
+         return Some(json!({ "server": self.server, "channel": self.channel }));
+      }
+      if method != "POST" {
+         return None;
+      }
+      let mut world = locked(&self.world);
+      let (name, event) = match wish {
+         "say" => {
+            (
+               "MESSAGE_CREATE",
+               world.said(self.channel, self.friend, text)?,
+            )
          },
-         2 => {
-            let ready = discord
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .ready()
-               .and_then(|ready| RawValue::from_string(ready).ok());
-            let _writing = writing();
-            send(&mut stream, false, &Frame {
-               op: 0,
-               t:  Some("READY"),
-               s:  Some(1),
-               d:  ready,
-            })?;
-         },
-         _ => {},
-      }
-   }
-}
-
-fn answer(mut stream: TcpStream, world: &Served) -> io::Result<()> {
-   let discord = &world.discord;
-   let mut head = Vec::new();
-   let mut byte = [0];
-   while !head.ends_with(b"\r\n\r\n") {
-      stream.read_exact(&mut byte)?;
-      head.push(byte[0]);
-   }
-   let head = String::from_utf8_lossy(&head);
-   let mut lines = head.lines();
-   let mut request = lines.next().unwrap_or_default().split(' ');
-   let (method, target) = (request.next(), request.next().unwrap_or_default());
-   let header = |wanted: &str| {
-      head.lines().find_map(|line| {
-         let (name, value) = line.split_once(':')?;
-         name.eq_ignore_ascii_case(wanted).then(|| value.trim())
-      })
-   };
-   let key = header("sec-websocket-key");
-
-   if let Some(key) = key.filter(|_| target.contains("compress=zstd-stream")) {
-      let mut hash = Sha1::new();
-      hash.update(key.as_bytes());
-      hash.update(ACCEPT.as_bytes());
-      let accept = STANDARD.encode(hash.digest().bytes());
-      write!(
-         stream,
-         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: \
-          Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-      )?;
-      return gateway(stream, world);
-   }
-
-   let path = target.split('?').next().unwrap_or_default();
-   if let Some(change) = path.strip_prefix("/harness/") {
-      let len = header("content-length").and_then(|len| len.parse::<usize>().ok());
-      let mut content = vec![0; len.unwrap_or_default().min(BLOCK)];
-      stream.read_exact(&mut content)?;
-      let content = String::from_utf8_lossy(&content);
-      let told = world.change(method, change, &content);
-      let Some((body, event)) = told else {
-         return stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+         "edit" => ("MESSAGE_UPDATE", world.edited(text)?),
+         "delete" => ("MESSAGE_DELETE", world.deleted()?),
+         _ => return None,
       };
-      if let Some((name, event)) = event {
-         world.push(name, event)?;
-      }
-      write!(
-         stream,
-         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-          close\r\n\r\n",
-         body.len()
-      )?;
-      return stream.write_all(&body);
+      drop(world);
+      let id = event["id"].as_str()?.parse::<u64>().ok()?;
+      locked(&self.listeners).push(name, &event);
+      Some(json!({ "id": id }))
    }
 
-   let route = path
-      .strip_prefix("/api/v9/")
-      .unwrap_or_default()
-      .split('/')
-      .collect::<Vec<&str>>();
-   let discord = discord.lock().unwrap_or_else(PoisonError::into_inner);
-   let body = match (method, route.as_slice()) {
-      (Some("GET"), ["users", "@me"]) => Some(discord.me_reply()),
-      (Some("GET"), ["channels", channel, "messages"]) => {
-         channel
-            .parse()
-            .ok()
-            .map(|channel| discord.messages_reply(channel))
-      },
-      _ => None,
-   };
-   drop(discord);
-   let (status, body) = body.map_or_else(
-      || ("404 Not Found", NOT_FOUND.to_vec()),
-      |body| ("200 OK", body),
-   );
-   write!(
-      stream,
-      "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-       close\r\n\r\n",
-      body.len()
-   )?;
-   stream.write_all(&body)
-}
+   fn gateway(&self, from: &mut impl BufRead, stream: TcpStream) -> io::Result<()> {
+      let listener = Arc::new(Mutex::new(Sender::new(stream)));
+      let hello = json!({ "op": HELLO, "d": { "heartbeat_interval": HEARTBEAT_MS } });
+      locked(&listener).send(&hello)?;
+      locked(&self.listeners).all.push(Arc::clone(&listener));
 
-#[derive(Serialize)]
-struct Account {
-   id:            String,
-   username:      String,
-   discriminator: Option<&'static str>,
-   global_name:   Option<&'static str>,
-   avatar:        Option<&'static str>,
-}
-
-#[derive(Serialize)]
-struct Front {
-   user_id:        String,
-   server_time_ms: u128,
-}
-
-pub fn sign_in(data: &Path) -> io::Result<()> {
-   let accounts = [Account {
-      id:            ACCOUNT.to_string(),
-      username:      username(ACCOUNT),
-      discriminator: None,
-      global_name:   None,
-      avatar:        None,
-   }];
-   fs::write(data.join("accounts.json"), serde_json::to_vec(&accounts)?)?;
-   let front = Front {
-      user_id:        ACCOUNT.to_string(),
-      server_time_ms: SystemTime::now()
-         .duration_since(UNIX_EPOCH)
-         .map_or(0, |since| since.as_millis()),
-   };
-   fs::write(data.join("session.json"), serde_json::to_vec(&front)?)
+      loop {
+         let (kind, content) = socket::read(from)?;
+         if kind == socket::CLOSE {
+            return Ok(());
+         }
+         let sent = serde_json::from_slice::<Value>(&content).unwrap_or_default();
+         let answer = match sent["op"].as_u64() {
+            Some(HEARTBEAT | HEARTBEAT_WITH_SESSION) => json!({ "op": HEARTBEAT_TAKEN }),
+            Some(IDENTIFY) => {
+               let ready = locked(&self.world).ready();
+               json!({ "op": DISPATCH, "t": "READY", "s": 1, "d": ready })
+            },
+            _ => continue,
+         };
+         locked(&listener).send(&answer)?;
+      }
+   }
 }
 
 pub fn serve(address: &str) -> io::Result<()> {
-   let mut discord = Discord::default();
-   let server = discord.add_server();
-   let channel = discord.add_channel(Some(server));
-   let friend = discord.add_user();
-   discord.join(server, friend);
-   discord.say(channel, friend, "hello from the harness");
+   serve_on(&TcpListener::bind(address)?)
+}
 
-   let listener = TcpListener::bind(address)?;
-   let world = Arc::new(Served {
-      discord: Mutex::new(discord),
-      speaker: (channel, friend),
-      server,
-      ..Served::default()
-   });
+fn serve_on(listener: &TcpListener) -> io::Result<()> {
+   let discord = Arc::new(Discord::new());
    for stream in listener.incoming() {
-      let (stream, world) = (stream?, Arc::clone(&world));
+      let (stream, discord) = (stream?, Arc::clone(&discord));
       thread::spawn(move || {
-         let _ = answer(stream, &world);
+         if let Err(err) = discord.serve(stream) {
+            eprintln!("a connection ended: {err}");
+         }
       });
    }
    Ok(())
+}
+
+pub fn sign_in(data: &Path) -> io::Result<()> {
+   let account = json!({
+      "id": ME.to_string(),
+      "username": username(ME),
+      "discriminator": null,
+      "global_name": null,
+      "avatar": null,
+   });
+   let now = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_err(io::Error::other)?;
+   let now = u64::try_from(now.as_millis()).map_err(io::Error::other)?;
+   let session = json!({ "user_id": ME.to_string(), "server_time_ms": now });
+   fs::write(data.join("accounts.json"), json!([account]).to_string())?;
+   fs::write(data.join("session.json"), session.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn ask(address: &str, request: &str) -> (String, Value) {
+      let mut stream = TcpStream::connect(address).unwrap();
+      stream.write_all(request.as_bytes()).unwrap();
+      let mut answer = String::new();
+      stream.read_to_string(&mut answer).unwrap();
+      let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+      let status = head.lines().next().unwrap().to_owned();
+      (status, serde_json::from_str(body).unwrap())
+   }
+
+   fn block(from: &mut impl io::Read, opening: usize) -> Value {
+      let mut head = [0; 2];
+      from.read_exact(&mut head).unwrap();
+      let mut wide = [0; 2];
+      if head[1] == 126 {
+         from.read_exact(&mut wide).unwrap();
+      }
+      let mut start = vec![0; opening + 3];
+      from.read_exact(&mut start).unwrap();
+      let size = &start[opening..];
+      let len = u32::from_le_bytes([size[0], size[1], size[2], 0]) >> 3;
+      let mut text = vec![0; len as usize];
+      from.read_exact(&mut text).unwrap();
+      serde_json::from_slice(&text).unwrap()
+   }
+
+   #[test]
+   fn a_client_signs_in_reads_and_hears_what_is_said() {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let address = listener.local_addr().unwrap().to_string();
+      thread::spawn(move || serve_on(&listener));
+
+      let mut socket = TcpStream::connect(&address).unwrap();
+      let upgrade = "GET /?v=9&compress=zstd-stream HTTP/1.1\r\nSec-WebSocket-Key: \
+                     dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+      socket.write_all(upgrade.as_bytes()).unwrap();
+      let mut from = BufReader::new(socket.try_clone().unwrap());
+      let mut head = String::new();
+      while !head.ends_with("\r\n\r\n") {
+         assert_ne!(from.read_line(&mut head).unwrap(), 0);
+      }
+      assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
+      assert_eq!(block(&mut from, 6)["op"], 10);
+
+      socket.write_all(&[0x81, 0x80 | 8, 0, 0, 0, 0]).unwrap();
+      socket.write_all(br#"{"op":2}"#).unwrap();
+      let ready = block(&mut from, 0);
+      assert_eq!(
+         (&ready["t"], &ready["d"]["user"]["id"]),
+         (&json!("READY"), &json!("1"))
+      );
+      assert_eq!(
+         ready["d"]["guilds"][0]["channels"][0]["last_message_id"],
+         "2000000"
+      );
+
+      let say = "POST /harness/say HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi";
+      assert_eq!(ask(&address, say).1, json!({ "id": 2_000_001 }));
+      let heard = block(&mut from, 0);
+      assert_eq!(
+         (&heard["t"], &heard["s"]),
+         (&json!("MESSAGE_CREATE"), &json!(2))
+      );
+      assert_eq!(
+         (&heard["d"]["content"], &heard["d"]["guild_id"]),
+         (&json!("hi"), &json!("1000000"))
+      );
+
+      let (_, messages) = ask(
+         &address,
+         "GET /api/v9/channels/1000001/messages?limit=50 HTTP/1.1\r\n\r\n",
+      );
+      assert_eq!(
+         (&messages[0]["content"], messages.as_array().unwrap().len()),
+         (&json!("hi"), 2)
+      );
+      let (status, _) = ask(&address, "GET /api/v9/nothing HTTP/1.1\r\n\r\n");
+      assert_eq!(status, "HTTP/1.1 404 Not Found");
+   }
 }

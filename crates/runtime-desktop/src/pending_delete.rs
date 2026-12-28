@@ -1,129 +1,111 @@
 use std::{
    ffi::c_void,
+   panic,
    sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::gateway::check_optimistic_delete;
 use phoenix_sigs::locate::pending;
 
-type RecordFn = unsafe extern "Rust" fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
-type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
-type NotifyFn = unsafe extern "C" fn(*mut c_void, *mut Event);
+use crate::{
+   detour::{
+      Original,
+      function_at,
+   },
+   located::{
+      self,
+      LazyIndex,
+   },
+};
 
-const EVENT_WORDS: usize = 0x40;
+type RecordFn = unsafe fn(*mut c_void, u64, u64, *mut u64) -> (u64, u64);
+type RemoveFn = unsafe extern "C" fn(*mut c_void, u64, u64);
+type TellFn = unsafe extern "C" fn(*mut c_void, *mut Told);
+
+const IS_DELETE: u64 = u64::MAX;
 
 #[repr(C, align(16))]
-struct Event([u64; EVENT_WORDS]);
+struct Told([u64; 64]);
 
-static RECORD: OnceLock<RecordFn> = OnceLock::new();
-static REMOVE: OnceLock<RemoveFn> = OnceLock::new();
-static ANNOUNCED: OnceLock<RemoveFn> = OnceLock::new();
-static NOTIFY: OnceLock<(NotifyFn, u64)> = OnceLock::new();
+struct Tell {
+   function: TellFn,
+   kind:     u64,
+}
 
-const DELETE: u64 = u64::MAX;
+static RECORD: Original<RecordFn> = Original::new();
+static REMOVE: Original<RemoveFn> = Original::new();
+static REMOVE_AND_TELL: Original<RemoveFn> = Original::new();
+static TELL: OnceLock<Tell> = OnceLock::new();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("pending::pending_delete", || pending::pending_delete(ix))
-   {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match located::get("pending::pending_delete", || pending::pending_delete(ix)) {
       Ok(found) => found,
       Err(err) => {
-         log::warn!("pending delete: {err}, your own deleted messages leave the screen");
-         return;
+         return log::warn!("pending delete: {err}, your own deleted messages leave the screen");
       },
    };
-   let record = unsafe {
-      crate::hook::<RecordFn>(
-         image,
-         found.record,
-         record_detour as *const () as usize,
-         "pending delete record hook failed",
-      )
+   let hooked = unsafe {
+      [
+         RECORD.at_entry(image, found.record, record, "pending delete, record"),
+         found
+            .remove
+            .is_some_and(|place| REMOVE.at_entry(image, place, remove, "pending delete, removal")),
+         found.announced.is_some_and(|copy| {
+            TELL.get_or_init(|| {
+               Tell {
+                  function: function_at(copy.notify),
+                  kind:     copy.event,
+               }
+            });
+            REMOVE_AND_TELL.at_entry(
+               image,
+               copy.remove,
+               remove_and_tell,
+               "pending delete, announced removal",
+            )
+         }),
+      ]
    };
-   let remove = found.remove.and_then(|remove| unsafe {
-      crate::hook::<RemoveFn>(
-         image,
-         remove,
-         remove_detour as *const () as usize,
-         "pending delete removal hook failed",
-      )
-   });
-   if let Some(copy) = found.announced {
-      let notify = unsafe { std::mem::transmute::<usize, NotifyFn>(copy.notify) };
-      let _ = NOTIFY.set((notify, copy.event));
-      let announced = unsafe {
-         crate::hook::<RemoveFn>(
-            image,
-            copy.remove,
-            announced_detour as *const () as usize,
-            "pending delete announced removal hook failed",
-         )
-      };
-      if let Some(announced) = announced {
-         let _ = ANNOUNCED.set(announced);
-      }
-   }
-   if let Some(record) = record {
-      let _ = RECORD.set(record);
-   }
-   if let Some(remove) = remove {
-      let _ = REMOVE.set(remove);
-   }
    log::info!(
-      "pending delete: hooked record @ {:#x} ({}), removal @ {:x?} ({}), announced ({})",
+      "pending delete: record @ {:#x}, removal @ {:x?}, hooked record, removal, announced: \
+       {hooked:?}",
       found.record,
-      RECORD.get().is_some(),
-      found.remove,
-      REMOVE.get().is_some(),
-      ANNOUNCED.get().is_some()
+      found.remove
    );
 }
 
-fn kept(channel: u64, message: u64) -> bool {
-   channel != 0
-      && message != 0
-      && std::panic::catch_unwind(|| {
-         phoenix_runtime::gateway::check_optimistic_delete(channel, message)
-      })
-      .unwrap_or(false)
+fn stays(channel: u64, message: u64) -> bool {
+   let known = channel != 0 && message != 0;
+   known && panic::catch_unwind(|| check_optimistic_delete(channel, message)).unwrap_or(false)
 }
 
-unsafe extern "Rust" fn record_detour(
-   store: *mut c_void,
-   channel: u64,
-   message: u64,
-   action: *mut u64,
-) -> (u64, u64) {
-   let orig = *RECORD
-      .get()
-      .expect("the detour only runs once RECORD is set");
-   let delete = !action.is_null() && unsafe { action.read_unaligned() } == DELETE;
-   if delete && kept(channel, message) {
+unsafe fn record(store: *mut c_void, channel: u64, message: u64, action: *mut u64) -> (u64, u64) {
+   let deletes = !action.is_null() && unsafe { action.read_unaligned() } == IS_DELETE;
+   if deletes && stays(channel, message) {
       return (0, 0);
    }
-   unsafe { orig(store, channel, message, action) }
+   let record = RECORD.function();
+   unsafe { record(store, channel, message, action) }
 }
 
-unsafe extern "C" fn remove_detour(store: *mut c_void, channel: u64, message: u64) {
-   let orig = *REMOVE
-      .get()
-      .expect("the detour only runs once REMOVE is set");
-   if kept(channel, message) {
-      return;
+unsafe extern "C" fn remove(store: *mut c_void, channel: u64, message: u64) {
+   if !stays(channel, message) {
+      let remove = REMOVE.function();
+      unsafe { remove(store, channel, message) }
    }
-   unsafe { orig(store, channel, message) }
 }
 
-unsafe extern "C" fn announced_detour(store: *mut c_void, channel: u64, message: u64) {
-   let orig = *ANNOUNCED
-      .get()
-      .expect("the detour only runs once ANNOUNCED is set");
-   if kept(channel, message)
-      && let Some(&(notify, tag)) = NOTIFY.get()
-   {
-      let mut event = Event([0; EVENT_WORDS]);
-      event.0[0] = tag;
-      unsafe { notify(store, &raw mut event) };
-      return;
+unsafe extern "C" fn remove_and_tell(store: *mut c_void, channel: u64, message: u64) {
+   match TELL.get() {
+      Some(tell) if stays(channel, message) => {
+         let mut told = Told([0; 64]);
+         told.0[0] = tell.kind;
+         unsafe { (tell.function)(store, &raw mut told) }
+      },
+      _ => {
+         let remove = REMOVE_AND_TELL.function();
+         unsafe { remove(store, channel, message) }
+      },
    }
-   unsafe { orig(store, channel, message) }
 }

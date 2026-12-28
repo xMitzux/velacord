@@ -1,29 +1,47 @@
+use phoenix_runtime::MenuTarget;
 use plugin_harness::{
    App,
-   scenario,
+   with_plugin,
 };
-use serde_json::json;
+use serde_json::{
+   Value,
+   json,
+};
+
+const PROFILE: &str = "GET /users/*/profile";
 
 fn check(app: &App) -> Vec<String> {
-   let them = app.user();
-   app.user_action().press(them);
+   let them = app.world().add_person();
+   app.row(MenuTarget::User).press(them);
    app.toasts()
 }
 
-scenario!(says_blocked_when_the_profile_comes_back_empty, |app| {
-   app.answer("/users/", 200, &json!({ "user": { "id": "2" }, "user_profile": null }));
+fn profile(about: Value) -> Value {
+   json!({ "user": { "id": "2" }, "user_profile": about })
+}
 
-   assert_eq!(check(app), ["It looks like they blocked you"]);
-});
+#[test]
+fn says_blocked_when_the_profile_comes_back_empty() {
+   with_plugin(|app| {
+      app.answers(PROFILE, profile(Value::Null));
+      assert_eq!(check(app), ["It looks like they blocked you"]);
+   });
+}
 
-scenario!(says_not_blocked_when_the_profile_is_there, |app| {
-   app.answer("/users/", 200, &json!({ "user": { "id": "2" }, "user_profile": { "bio": "" } }));
+#[test]
+fn says_not_blocked_when_the_profile_is_there() {
+   with_plugin(|app| {
+      app.answers(PROFILE, profile(json!({ "bio": "" })));
+      assert_eq!(check(app), ["It doesn't look like they blocked you"]);
+   });
+}
 
-   assert_eq!(check(app), ["It doesn't look like they blocked you"]);
-});
-
-scenario!(says_it_could_not_check_on_an_error, |app| {
-   app.answer("/users/", 500, &json!({}));
-
-   assert_eq!(check(app), ["Couldn't check this person right now. Please try again."]);
-});
+#[test]
+fn says_it_could_not_check_on_an_error() {
+   with_plugin(|app| {
+      app.returns(PROFILE, 500);
+      assert_eq!(check(app), [
+         "Couldn't check this person right now. Please try again."
+      ]);
+   });
+}

@@ -6,181 +6,136 @@ use crate::{
       Op,
       flow,
    },
-   one,
+   locate::parts::Element,
+   pick::Pick,
 };
 
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
-const EMOJI_SHEET: &[u8] = b"spritesheet-emoji-";
+const RECORD: usize = 24;
+const HEAD: usize = 16;
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SvgBuilders {
-   pub new:       usize,
-   pub path:      usize,
-   pub into_any:  usize,
-   pub size:      usize,
-   pub style_box: usize,
+   pub element: Element,
+   pub path:    usize,
+   pub style:   usize,
 }
 
 pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
    let mut draws = ix
-      .text(BUNDLED_SVG)
-      .into_iter()
-      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
-      .filter_map(|(site, _)| Some((ix.function(site)?, site)))
+      .text_uses(BUNDLED_SVG)
+      .filter_map(|site| Some((ix.function(site)?, site)))
       .collect::<Vec<_>>();
    draws.dedup_by_key(|(func, _)| func.start);
-   let results = draws
-      .iter()
-      .map(|(func, load)| decode(ix, func, *load))
-      .collect::<Vec<_>>();
-   let mut decoded = results
-      .iter()
-      .filter_map(|result| result.as_ref().ok().copied())
-      .collect::<Vec<_>>();
-   if decoded.is_empty()
-      && let Some(Err(err)) = results.into_iter().next()
-   {
-      return Err(err);
+   let (mut read, mut refused) = (Vec::new(), None);
+   for (func, site) in draws {
+      match builders_around(ix, &func, site) {
+         Ok(found) => read.push(found),
+         Err(err) => refused = refused.or(Some(err)),
+      }
    }
-   decoded.dedup_by_key(|found| {
-      (
-         found.new,
-         found.path,
-         found.into_any,
-         found.size,
-         found.style_box,
-      )
-   });
-   one("bundled SVG draw", &decoded)
+   match refused {
+      Some(err) if read.is_empty() => Err(err),
+      _ => read.into_iter().agreed("bundled SVG draw"),
+   }
 }
 
-fn decode(ix: &Index<'_>, func: &Func<'_>, load: usize) -> Found<SvgBuilders> {
+fn builders_around(ix: &Index<'_>, func: &Func<'_>, drawn: usize) -> Found<SvgBuilders> {
    const SETTERS: usize = 6;
-   const HEAD: usize = 16;
-   let isa = ix.isa;
-   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let steps = func.steps();
-   let at = steps
+   let calls = func.steps();
+   let calls = calls
       .iter()
-      .position(|step| step.at == load)
-      .ok_or("SVG path load not decoded")?;
-   let callee = |index: usize| {
-      match steps[index].op {
-         Op::Call(callee) => Some(callee),
-         _ => None,
-      }
-   };
-   let new = (0..at)
-      .rev()
-      .find_map(callee)
-      .ok_or("svg() call not found")?;
-   let after = (at..steps.len()).filter_map(callee).collect::<Vec<_>>();
-   let path = *after.first().ok_or("Svg::path call not found")?;
-   let style_box = after
+      .filter_map(|step| Some((step.at, step.op.callee()?)));
+   let (before, after) = calls.partition::<Vec<_>, _>(|&(at, _)| at < drawn);
+   let &(_, new) = before
+      .last()
+      .ok_or("nothing is built before the SVG path")?;
+   let ((_, path), setters) = after.split_first().ok_or("nothing takes the SVG path")?;
+   let style = setters
       .iter()
-      .skip(1)
       .take(SETTERS)
-      .find_map(|&setter| {
-         ix.func(setter).ok()?.head(HEAD).iter().find_map(|step| {
-            match step.op {
-               Op::Load {
-                  base,
-                  offset,
-                  size: 8,
-                  ..
-               } if (base == first || base == second) && (0x100..0x800).contains(&offset) => {
-                  usize::try_from(offset).ok()
-               },
-               _ => None,
-            }
-         })
-      })
-      .ok_or("Svg style box not found")?;
-   let flat = func.flat_steps();
-   let body = flat
+      .find_map(|&(_, setter)| style_box(ix, setter))
+      .ok_or("no setter reaches the SVG's style box")?;
+   let into_any = boxed_by(ix, func).ok_or("nothing boxes the SVG")?;
+   let third = ix.isa.takes(2)?;
+   let head = ix.func(into_any)?.head(HEAD);
+   let bytes = head
       .iter()
-      .position(|step| step.op == Op::Ret)
-      .map_or(&flat[..], |ret| &flat[..ret]);
-   let mut writes_ret = Vec::new();
-   flow::follow(isa, body, isa.sret(), |step, holds| {
-      if let Op::Call(callee) = step.op
-         && holds(isa.sret())
-      {
-         writes_ret.push(callee);
-      }
-   });
-   let into_any = *writes_ret.last().ok_or("Svg::into_any call not found")?;
-   let size = ix
-      .func(into_any)?
-      .head(HEAD)
-      .iter()
-      .find_map(|step| {
-         match step.op {
-            Op::Imm { reg, value } if reg == size_arg => usize::try_from(value).ok(),
-            _ => None,
-         }
-      })
-      .filter(|&size| style_box + 8 <= size && size < 0x1000)
-      .ok_or("Svg size not found")?;
+      .filter_map(|step| step.op.constant())
+      .find(|&(reg, _)| reg == third)
+      .and_then(|(_, size)| usize::try_from(size).ok())
+      .filter(|size| (style + 8..0x1000).contains(size))
+      .ok_or("the SVG's size did not decode")?;
    Ok(SvgBuilders {
-      new,
-      path,
-      into_any,
-      size,
-      style_box,
+      element: Element {
+         make: new,
+         finish: into_any,
+         bytes,
+      },
+      path: *path,
+      style,
    })
 }
 
+fn style_box(ix: &Index<'_>, setter: usize) -> Option<usize> {
+   let own = [ix.isa.arg(0)?, ix.isa.arg(1)?];
+   let head = ix.func(setter).ok()?.head(HEAD);
+   let fields = head.iter().filter_map(|step| step.op.load());
+   fields
+      .filter(|(_, place)| place.size == 8 && own.contains(&place.base))
+      .filter_map(|(_, place)| place.field())
+      .find(|field| (0x100..0x800).contains(field))
+}
+
+fn boxed_by(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let mut steps = func.flat_steps();
+   if let Some(ret) = steps.iter().position(|step| step.op == Op::Ret) {
+      steps.truncate(ret);
+   }
+   let (out, mut last) = (ix.isa.sret(), None);
+   flow::follow(ix.isa, &steps, out, |step, holds| {
+      last = step.op.callee().filter(|_| holds(out)).or(last);
+   });
+   last
+}
+
 pub fn asset_load(ix: &Index<'_>) -> Found<usize> {
-   let image = ix.image;
-   let record = |slot: usize| {
-      let ptr = image.read_usize(slot)?;
-      let len = image.read_usize(slot + 8)?;
-      let index = image.read_usize(slot + 16)?;
-      let path = image
-         .read(ptr, len)
-         .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
-      path.iter().all(u8::is_ascii_graphic).then_some(index)
-   };
-   let mut slots = ix
+   let mut first = ix
       .text(BUNDLED_SVG)
       .into_iter()
-      .flat_map(|string| image.pointers_to(string))
-      .filter(|&slot| {
-         image.read_usize(slot + 8) == Some(BUNDLED_SVG.len()) && record(slot).is_some()
-      })
-      .collect::<Vec<_>>();
-   slots.dedup();
-   let mut start = one("bundled SVG record", &slots)?;
-   while let Some(previous) = start.checked_sub(24)
-      && record(previous).is_some()
-   {
-      start = previous;
+      .flat_map(|path| ix.image.pointers_to(path))
+      .filter(|&slot| record_path(ix, slot) == Some(BUNDLED_SVG))
+      .agreed("bundled SVG record")?;
+   while record_path(ix, first.wrapping_sub(RECORD)).is_some() {
+      first -= RECORD;
    }
-   let descriptors = image
-      .pointers_to(start)
+   let bundle = ix
+      .image
+      .pointers_to(first)
       .into_iter()
-      .filter(|&descriptor| !ix.loaders(descriptor..descriptor + 1).is_empty())
-      .collect::<Vec<_>>();
-   let descriptor = one("asset bundle", &descriptors)?;
-   let loaders = ix.loaders(descriptor..descriptor + 1).filter(|func| {
-      func
-         .steps()
-         .iter()
-         .any(|step| matches!(step.op, Op::Branch(_)))
-   });
-   Ok(loaders.one("asset loader")?.start)
+      .filter(|&bundle| ix.uses(bundle).next().is_some())
+      .single("asset bundle")?;
+   ix.loaders(bundle..bundle + 1)
+      .filter(|func| func.has(Op::is_branch))
+      .one("asset loader")
+      .map(|func| func.start)
+}
+
+fn record_path<'ix>(ix: &'ix Index<'_>, slot: usize) -> Option<&'ix [u8]> {
+   const ASSETS: usize = 100_000;
+   let [ptr, len, index] = [0, 8, 16].map(|at| ix.image.read_usize(slot.checked_add(at)?));
+   let len = len.filter(|len| (3..=200).contains(len))?;
+   let path = ix.image.read(ptr?, len)?;
+   (index? < ASSETS && path.iter().all(u8::is_ascii_graphic)).then_some(path)
 }
 
 pub fn emoji_sheet_url(ix: &Index<'_>) -> Found<usize> {
-   let hits = ix.text(EMOJI_SHEET);
-   let mut starts = hits
-      .iter()
-      .flat_map(|&hit| ix.loaders(hit.saturating_sub(1)..hit + 1).into_iter().map(|func| func.start))
-      .collect::<Vec<_>>();
-   starts.sort_unstable();
-   starts.dedup();
-   one("emoji sheet lookup", &starts)
+   let names = ix.text(b"spritesheet-emoji-").into_iter();
+   let sites = names.flat_map(|name| ix.each_load(name.saturating_sub(1)..name + 1));
+   let lookup = ix
+      .funcs(sites.map(|(site, _)| site))
+      .one("emoji sheet lookup")?;
+   Ok(lookup.start)
 }

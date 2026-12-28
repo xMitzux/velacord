@@ -10,6 +10,7 @@ use crate::{
       Index,
       Isa,
       Op,
+      Place,
       Reg,
       Step,
       Value,
@@ -19,7 +20,12 @@ use crate::{
       channel,
       gpui,
       gpui_layout,
+      parts::{
+         Boxed,
+         Element,
+      },
    },
+   pick::Pick,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,159 +48,134 @@ impl Copy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Clickable {
-   pub new:        usize,
-   pub into_any:   usize,
-   pub size:       usize,
-   pub inner:      usize,
-   pub inner_size: usize,
-   pub tooltip:    usize,
+   pub element: Element,
+   pub inner:   Boxed,
+   pub tooltip: usize,
 }
 
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
 
 pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
-   let into_any = ix
-      .literal(TYPE_NAME)
-      .iter()
-      .max_by_key(|func| func.callers().iter().count())
-      .map(|func| func.start)
-      .ok_or("Clickable is never named in code")?;
-   let (new, size, tooltip) = toolbar_placement(ix).or_else(|err| {
-      let into_any = ix.func(into_any)?;
-      element_placement(ix, &into_any, Copy::Inline)
-         .or_else(|plain| {
-            element_placement(ix, &into_any, Copy::Called)
-               .map_err(|called| format!("{plain}; {called}"))
-         })
-         .or_else(|plain| {
-            element_placement(ix, &into_any, Copy::Simd).map_err(|simd| format!("{plain}; {simd}"))
-         })
-         .map_err(|later| format!("{err}, and {later}"))
-   })?;
-   let (inner, inner_size) = inner_block(ix, &ix.func(new)?)
-      .ok_or_else(|| format!("Clickable::new {new:#x} copies no inner Div"))?;
+   let named = ix.literal(TYPE_NAME);
+   let into_any = named.iter().max_by_key(|func| func.callers().len());
+   let into_any = into_any.ok_or("no code names the type Clickable")?;
+   let placed = toolbar_placement(ix).or_else(|missed| {
+      let mut missed = vec![missed];
+      for copy in [Copy::Inline, Copy::Called, Copy::Simd] {
+         match element_placement(ix, into_any, copy) {
+            Ok(placed) => return Ok(placed),
+            Err(err) => missed.push(err),
+         }
+      }
+      Err(missed.join("; "))
+   });
+   let Placed { new, size, tooltip } = placed?;
+   let (at, bytes) = inner_block(ix, &ix.func(new)?)
+      .ok_or_else(|| format!("Clickable::new {new:#x} moves no Div into its value"))?;
    Ok(Clickable {
-      new,
-      into_any,
-      size,
-      inner,
-      inner_size,
+      element: Element {
+         make:   new,
+         finish: into_any.start,
+         bytes:  size,
+      },
+      inner: Boxed { at, bytes },
       tooltip,
    })
 }
 
-fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
-   let toolbar = channel::channel_toolbar(ix)?;
-   let builder = ix.func(toolbar.button)?;
-   let mut works = vec![builder];
-   works.extend(
-      builder
-         .calls()
-         .into_iter()
-         .filter_map(|callee| ix.function(callee)),
-   );
-   let found = works
-      .iter()
-      .filter_map(|func| placement(ix.isa, func, Copy::Inline).map(|(new, field, _)| (new, field)))
-      .collect::<Vec<_>>();
-   let (new, tooltip) = match found.as_slice() {
-      [found] => *found,
-      found => return Err(format!("toolbar button tooltip placements: {found:x?}")),
-   };
-   if tooltip >= toolbar.button_size {
-      return Err(format!(
-         "the tooltip placement +{tooltip:#x} sits past the {:#x}-byte Clickable",
-         toolbar.button_size
-      ));
-   }
-   Ok((new, toolbar.button_size, tooltip))
+struct Placed {
+   new:     usize,
+   size:    usize,
+   tooltip: usize,
 }
 
-fn element_placement(
-   ix: &Index<'_>,
-   into_any: &Func<'_>,
-   copy: Copy,
-) -> Found<(usize, usize, usize)> {
-   let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.size;
-   let mut built = BTreeMap::<usize, usize>::new();
-   for caller in into_any.callers() {
-      let mut calls = caller.calls();
-      calls.sort_unstable();
-      calls.dedup();
-      for callee in calls {
-         *built.entry(callee).or_default() += 1;
+impl Placed {
+   fn inside(self) -> Found<Self> {
+      if self.tooltip < self.size {
+         return Ok(self);
       }
+      Err(format!(
+         "a Clickable of {:#x} bytes has no tooltip placement at {:#x}",
+         self.size, self.tooltip
+      ))
    }
+}
+
+fn toolbar_placement(ix: &Index<'_>) -> Found<Placed> {
+   let toolbar = channel::channel_toolbar(ix)?;
+   let button = ix.func(toolbar.button.make)?;
+   let callees = button.calls().into_iter();
+   let callees = callees.filter_map(|callee| ix.function(callee));
+   let placements = std::iter::once(button)
+      .chain(callees)
+      .filter_map(|func| placement(ix.isa, &func, Copy::Inline));
+   let Placement { new, tooltip, .. } = placements.single("tooltip placed by a toolbar button")?;
+   let placed = Placed {
+      new,
+      size: toolbar.button.bytes,
+      tooltip,
+   };
+   placed.inside()
+}
+
+fn element_placement(ix: &Index<'_>, into_any: &Func<'_>, copy: Copy) -> Found<Placed> {
+   let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.bytes;
    let simd = copy == Copy::Simd;
-   let inner = |func: &Func<'_>| {
-      if simd {
+   let builds_clickable = |func: &Func<'_>| {
+      let inner = if simd {
          inner_block(ix, func)
       } else {
          inner_copy(ix, func, copy)
-      }
+      };
+      let Some((inner, _)) = inner.filter(|&(_, size)| size == div) else {
+         return false;
+      };
+      let unset = || unset_bytes(ix, func, simd);
+      names_by_text(ix, func) && unset().iter().any(|&byte| byte >= inner + div)
    };
-   let mut candidates = built
-      .into_iter()
-      .filter_map(|(callee, count)| Some((ix.function(callee)?, count)))
-      .filter(|(func, _)| {
-         inner(func).is_some_and(|(inner, size)| {
-            size == div
-               && names_by_text(ix, func)
-               && unset_bytes(ix, func, simd)
-                  .iter()
-                  .any(|&byte| byte >= inner + size)
-         })
-      })
+   let users = into_any.callers().into_iter();
+   let called = users.flat_map(|user| user.calls().into_iter().settled());
+   let common = called.tally().into_iter();
+   let functions = common.filter_map(|(times, callee)| Some((times, ix.function(callee)?)));
+   let builders = functions
+      .filter(|(_, func)| builds_clickable(func))
       .collect::<Vec<_>>();
+   let none = || format!("nothing builds a Clickable for {:#x}", into_any.start);
    let (new, tooltip) = if simd {
-      candidates.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-      let mut first = None;
-      let mut found = None;
-      for (new, _) in &candidates {
+      let mut missed = None;
+      let mut tooltips = builders.iter().filter_map(|(_, new)| {
          match tooltip_of(ix, new, copy) {
-            Ok(tooltip) => {
-               found = Some((new.start, tooltip));
-               break;
-            },
+            Ok(tooltip) => Some((new.start, tooltip)),
             Err(err) => {
-               first.get_or_insert(err);
+               missed.get_or_insert(err);
+               None
             },
          }
-      }
-      found.ok_or_else(|| {
-         first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
-      })?
+      });
+      let first = tooltips.next();
+      first.ok_or_else(|| missed.unwrap_or_else(none))?
    } else {
-      let new = candidates
-         .into_iter()
-         .max_by_key(|&(_, count)| count)
-         .map(|(func, _)| func)
-         .ok_or("no caller of Clickable::into_any builds one")?;
-      (new.start, tooltip_of(ix, &new, copy)?)
+      let most = builders.iter().max_by_key(|&&(times, _)| times);
+      let (_, new) = most.ok_or_else(none)?;
+      (new.start, tooltip_of(ix, new, copy)?)
    };
-   let length = ix.isa.arg(2).ok_or("no third argument register")?;
-   let copied = |steps: &[Step]| {
-      steps.iter().enumerate().find_map(|(at, step)| {
-         let Op::Imm { reg, value } = step.op else {
-            return None;
-         };
-         let call = steps[at + 1..].iter().take(3).position(flow::calls)?;
-         (reg == length
-            && !steps[at + 1..=at + call]
-               .iter()
-               .any(|step| matches!(step.op, Op::Imm { reg, .. } if reg == length)))
-         .then(|| usize::try_from(value).ok())?
-      })
-   };
-   let size = copied(&into_any.flat_steps())
-      .or_else(|| copied(&into_any.steps()))
-      .ok_or_else(|| format!("Clickable::into_any {:#x} copies no value", into_any.start))?;
-   if tooltip >= size {
-      return Err(format!(
-         "the tooltip placement +{tooltip:#x} sits past the {size:#x}-byte Clickable"
-      ));
-   }
-   Ok((new, size, tooltip))
+   let size = copied_len(ix.isa, &into_any.flat_steps())
+      .or_else(|| copied_len(ix.isa, &into_any.steps()))
+      .ok_or_else(|| format!("{into_any:?} boxes no Clickable"))?;
+   Placed { new, size, tooltip }.inside()
+}
+
+fn copied_len(isa: Isa, steps: &[Step]) -> Option<usize> {
+   const NEAR: usize = 3;
+   let len = isa.arg(2)?;
+   let sets_len = |step: &Step| step.op.constant().filter(|&(reg, _)| reg == len);
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let (_, size) = sets_len(step)?;
+      let mut next = steps[at + 1..].iter().take(NEAR);
+      let decides = next.find(|step| flow::calls(step) || sets_len(step).is_some())?;
+      let size = usize::try_from(size).ok();
+      size.filter(|_| flow::calls(decides))
+   })
 }
 
 fn names_by_text(ix: &Index<'_>, new: &Func<'_>) -> bool {
@@ -255,51 +236,36 @@ fn named_by_literal(ix: &Index<'_>, new: &Func<'_>, name: Reg, length: Reg) -> b
 }
 
 fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Found<usize> {
+   const STUB: usize = 12;
    let unset = unset_bytes(ix, new, copy == Copy::Simd);
-   let mut placements = BTreeMap::<usize, bool>::new();
-   let stubs = new
-      .callers()
-      .iter()
-      .filter(|caller| {
-         ix.outlined(caller.start, 12)
-            .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(new.start)))
-      })
-      .map(|stub| stub.start)
-      .collect::<Vec<_>>();
-   for caller in new.flat_callers().iter() {
-      if let Some((_, tooltip, value)) =
-         placement(ix.isa, caller, copy).filter(|&(called, tooltip, _)| {
-            (called == new.start || stubs.contains(&called)) && unset.contains(&tooltip)
-         })
-      {
-         *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
-      }
-      for tooltip in stored_after(ix.isa, caller, new.start, &stubs) {
-         if unset.contains(&tooltip) {
-            placements.insert(tooltip, true);
-         }
+   let stubs = new.callers().filter(|caller| {
+      let steps = ix.outlined(caller.start, STUB).unwrap_or_default();
+      steps
+         .last()
+         .is_some_and(|last| last.op == Op::Jump(new.start))
+   });
+   let enters = |called: usize| called == new.start || stubs.starts_with(called);
+   let mut tooltips = BTreeMap::<usize, bool>::new();
+   for caller in new.flat_callers() {
+      let placed = placement(ix.isa, &caller, copy).filter(|placed| enters(placed.new));
+      let placed = placed.map(|placed| (placed.tooltip, placed.constant));
+      let stored = stored_after(ix.isa, &caller, enters).into_iter();
+      let found = placed
+         .into_iter()
+         .chain(stored.map(|tooltip| (tooltip, true)));
+      for (tooltip, constant) in found.filter(|(tooltip, _)| unset.contains(tooltip)) {
+         *tooltips.entry(tooltip).or_default() |= constant;
       }
    }
-   let constant = placements
-      .iter()
-      .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
-      .collect::<Vec<_>>();
-   match (
-      placements.keys().collect::<Vec<_>>().as_slice(),
-      constant.as_slice(),
-   ) {
-      ([tooltip], _) => Ok(**tooltip),
-      (_, [tooltip]) => Ok(*tooltip),
-      _ => {
-         Err(format!(
-            "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
-            new.start
-         ))
-      },
-   }
+   let constant = tooltips.iter().filter(|(_, constant)| **constant);
+   let only = tooltips.keys().lone();
+   only
+      .or_else(|| constant.map(|(tooltip, _)| tooltip).lone())
+      .copied()
+      .ok_or_else(|| format!("callers of {new:?} place tooltips at {tooltips:x?}"))
 }
 
-fn stored_after(isa: Isa, func: &Func<'_>, new: usize, stubs: &[usize]) -> Vec<usize> {
+fn stored_after(isa: Isa, func: &Func<'_>, enters: impl Fn(usize) -> bool) -> Vec<usize> {
    let Some(out) = isa.slot() else {
       return Vec::new();
    };
@@ -310,7 +276,7 @@ fn stored_after(isa: Isa, func: &Func<'_>, new: usize, stubs: &[usize]) -> Vec<u
       let Op::Call(called) = step.op else {
          continue;
       };
-      if called != new && !stubs.contains(&called) {
+      if !enters(called) {
          continue;
       }
       let mut frame = None;
@@ -352,164 +318,118 @@ fn stored_after(isa: Isa, func: &Func<'_>, new: usize, stubs: &[usize]) -> Vec<u
    found
 }
 
-fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<(usize, usize, Value)> {
-   let (destination, length) = copy.regs(isa)?;
+struct Placement {
+   new:      usize,
+   tooltip:  usize,
+   constant: bool,
+}
+
+fn placement(isa: Isa, func: &Func<'_>, copy: Copy) -> Option<Placement> {
+   const SMALLEST: isize = 0x100;
+   const POINTED: usize = 4;
+   const BUILT: usize = 12;
+   let (to, len) = copy.regs(isa)?;
    let steps = func.steps();
-   steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Imm { reg, value } = step.op else {
-         return None;
-      };
-      if reg != length {
-         return None;
-      }
-      let field = isize::try_from(value).ok().filter(|&field| field > 0x100)?;
-      let (base, start) = match isa {
-         Isa::Aarch64 => {
-            steps[..at].iter().rev().take(4).find_map(|step| {
-               match step.op {
-                  Op::Offset { reg, base, offset } if reg == destination => {
-                     Some((Some(base), offset))
-                  },
-                  _ => None,
-               }
-            })?
-         },
-         _ => (None, 0),
-      };
-      let byte = start.checked_add(field)?;
-      let (source, reach) = match isa {
-         Isa::Aarch64 if copy == Copy::Simd => {
-            let from = isa.arg(1)?;
-            let source = steps[..at].iter().rev().take(4).find_map(|step| {
-               match step.op {
-                  Op::Offset { reg, base, offset } if reg == from => {
-                     Some((base, offset.checked_add(field)?))
-                  },
-                  _ => None,
-               }
-            });
-            (source, 32)
-         },
-         _ => (None, 8),
-      };
-      let (store, stored) =
-         steps
-            .iter()
-            .enumerate()
-            .skip(at + 1)
-            .take(reach)
-            .find_map(|(index, step)| {
-               match step.op {
-                  Op::Store {
-                     value,
-                     base: b,
-                     offset,
-                     size: 1,
-                  } if (offset == byte && base.is_none_or(|base| base == b))
-                     || source == Some((b, offset)) =>
-                  {
-                     Some((index, value))
-                  },
-                  _ => None,
-               }
-            })?;
-      let stored = match stored {
-         _ if isa.is_zero(stored) => Value::Imm(0),
-         Value::Reg(held) => {
-            steps[at + 1..store]
-               .iter()
-               .rev()
-               .find_map(|step| {
-                  match step.op {
-                     Op::Imm { reg, value } if reg == held => Some(Value::Imm(value)),
-                     _ => None,
-                  }
-               })
-               .unwrap_or(stored)
-         },
-         Value::Imm(_) => stored,
-      };
-      let new = steps[..at].iter().rev().take(12).find_map(|step| {
-         match step.op {
-            Op::Call(callee) => Some(callee),
+   let before = |at: usize, count: usize| {
+      let near = &steps[at.saturating_sub(count)..at];
+      near.iter().rev().map(|step| step.op)
+   };
+   let pointed = |at: usize, wanted: Reg, by: isize| {
+      before(at, POINTED).find_map(|op| {
+         match op {
+            Op::Offset { reg, base, offset } if reg == wanted => {
+               Some(Place::byte(base, offset.checked_add(by)?))
+            },
             _ => None,
          }
+      })
+   };
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let (_, size) = step.op.constant().filter(|&(reg, _)| reg == len)?;
+      let size = isize::try_from(size).ok().filter(|&size| size > SMALLEST)?;
+      let vectors = isa == Isa::Aarch64 && copy == Copy::Simd;
+      let behind = if isa == Isa::Aarch64 {
+         let source = isa
+            .arg(1)
+            .filter(|_| vectors)
+            .and_then(|from| pointed(at, from, size));
+         [Some(pointed(at, to, size)?), source]
+      } else {
+         [None; 2]
+      };
+      let is_behind = |place: Place| {
+         behind.contains(&Some(place))
+            || isa != Isa::Aarch64 && (place.offset, place.size) == (size, 1)
+      };
+      let after = steps.iter().enumerate().skip(at + 1);
+      let reach = if vectors { 32 } else { 8 };
+      let (stored, value) = after.take(reach).find_map(|(at, step)| {
+         let (value, place) = step.op.store()?;
+         is_behind(place).then_some((at, value))
       })?;
-      Some((new, usize::try_from(field).ok()?, stored))
+      let constant = match value {
+         Value::Imm(_) => true,
+         Value::Reg(held) => {
+            let mut between = steps[at + 1..stored].iter();
+            isa.is_zero(value)
+               || between.any(|step| step.op.constant().is_some_and(|(reg, _)| reg == held))
+         },
+      };
+      Some(Placement {
+         new: before(at, BUILT).find_map(Op::callee)?,
+         tooltip: usize::try_from(size).ok()?,
+         constant,
+      })
    })
 }
 
 fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
-   let isa = ix.isa;
-   let mut held = HashMap::new();
-   let mut vectors = HashMap::new();
-   let mut moved = HashMap::new();
+   const UNSET: u8 = 0xFF;
+   let mut numbers = HashMap::<Reg, u64>::new();
+   let mut vectors = HashMap::<Reg, u64>::new();
+   let mut shifts = HashMap::<Reg, isize>::new();
    let mut unset = Vec::new();
-   let mut set = |offset: isize, value: u64, size: u8| {
-      unset.extend((0..usize::from(size)).filter_map(|byte| {
-         let shifted = value.checked_shr(u32::try_from(byte * 8).ok()?)?;
-         (shifted & 0xFF == 0xFF).then(|| usize::try_from(offset).ok()?.checked_add(byte))?
-      }));
-   };
    for step in new.flat_steps() {
+      let vector = step.op.vectors().map(|(_, _, place)| place);
+      let place = step.op.store().map(|(_, place)| place).or(vector);
+      let number = match step.op {
+         Op::Store { value, .. } => {
+            match value {
+               Value::Imm(number) => Some(number),
+               Value::Reg(reg) => numbers.get(&reg).copied(),
+            }
+         },
+         Op::VecStore { value, size: 8, .. } if simd => vectors.get(&value).copied(),
+         _ => None,
+      };
+      if let Some((number, place)) = number.zip(place) {
+         let shift = shifts.get(&place.base).copied().unwrap_or(0);
+         let start = place.offset.checked_add(shift);
+         let start = start.and_then(|start| usize::try_from(start).ok());
+         let bytes = number
+            .to_le_bytes()
+            .into_iter()
+            .take(usize::from(place.size));
+         let ones = bytes.enumerate().filter(|&(_, byte)| byte == UNSET);
+         unset.extend(ones.filter_map(|(at, _)| start?.checked_add(at)));
+      }
       match step.op {
          Op::Imm { reg, value } => {
-            held.insert(reg, value);
+            numbers.insert(reg, value);
+         },
+         Op::Offset { reg, base, offset } if base != ix.isa.sp() => {
+            shifts.insert(reg, offset);
          },
          Op::VecGlobal { reg, target, size } => {
-            let value = ix
-               .image
-               .read(target, usize::from(size))
-               .and_then(|bytes| bytes.try_into().ok())
-               .map(u64::from_le_bytes);
-            match value {
-               Some(value) => vectors.insert(reg, value),
-               None => vectors.remove(&reg),
-            };
+            vectors.remove(&reg);
+            let global = ix.bytes(target).filter(|_| size == 8);
+            vectors.extend(global.map(|bytes| (reg, u64::from_le_bytes(bytes))));
          },
          Op::VecLoad { reg, .. } => {
             vectors.remove(&reg);
          },
-         Op::VecLoadPair { regs, .. } => {
-            for reg in regs {
-               vectors.remove(&reg);
-            }
-         },
-         Op::VecStore {
-            value,
-            base,
-            offset,
-            size: 8,
-         } if simd => {
-            let Some(offset) = offset.checked_add(moved.get(&base).copied().unwrap_or(0)) else {
-               continue;
-            };
-            if let Some(&value) = vectors.get(&value) {
-               set(offset, value, 8);
-            }
-         },
-         Op::Other | Op::Call(_) => vectors.clear(),
-         Op::Offset { reg, base, offset } if base != isa.sp() => {
-            moved.insert(reg, offset);
-         },
-         Op::Store {
-            value,
-            base,
-            offset,
-            size,
-         } => {
-            let Some(offset) = offset.checked_add(moved.get(&base).copied().unwrap_or(0)) else {
-               continue;
-            };
-            let value = match value {
-               Value::Imm(value) => Some(value),
-               Value::Reg(reg) => held.get(&reg).copied(),
-            };
-            let Some(value) = value else {
-               continue;
-            };
-            set(offset, value, size);
-         },
+         Op::VecLoadPair { regs, .. } => vectors.retain(|reg, _| !regs.contains(reg)),
+         Op::Call(_) | Op::Other => vectors.clear(),
          _ => {},
       }
    }
@@ -517,22 +437,20 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
 }
 
 fn inner_copy(ix: &Index<'_>, new: &Func<'_>, copy: Copy) -> Option<(usize, usize)> {
-   let (destination, length) = copy.regs(ix.isa)?;
+   const NEAR: usize = 4;
+   let (to, len) = copy.regs(ix.isa)?;
    let steps = new.flat_steps();
-   let copies = steps.iter().enumerate().filter_map(|(at, step)| {
-      let Op::Offset { reg, offset, .. } = step.op else {
-         return None;
-      };
-      if reg != destination {
-         return None;
+   let targets = steps.iter().enumerate().filter_map(|(at, step)| {
+      match step.op {
+         Op::Offset { reg, offset, .. } if reg == to => Some((at, usize::try_from(offset).ok()?)),
+         _ => None,
       }
-      let size = steps[at + 1..].iter().take(4).find_map(|step| {
-         match step.op {
-            Op::Imm { reg, value } if reg == length => usize::try_from(value).ok(),
-            _ => None,
-         }
-      })?;
-      Some((usize::try_from(offset).ok()?, size))
+   });
+   let copies = targets.filter_map(|(at, inner)| {
+      let next = steps[at + 1..].iter().take(NEAR);
+      let mut lens = next.filter_map(|step| step.op.constant());
+      let (_, size) = lens.find(|&(reg, _)| reg == len)?;
+      Some((inner, usize::try_from(size).ok()?))
    });
    copies.max_by_key(|&(_, size)| size)
 }
@@ -543,124 +461,126 @@ fn inner_block(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
       .or_else(|| moved_block(ix.isa, &new.flat_steps()))
 }
 
-fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
-   let mut pieces = moved_pieces(isa, steps);
-   pieces.sort_unstable();
-   let mut best = None::<(isize, isize)>;
-   let mut run = None::<((Reg, Reg, isize), isize, isize)>;
-   for &(root, from, distance, offset, size) in &pieces {
-      let block = (root, from, distance);
-      let end = offset + isize::from(size);
-      run = match run {
-         Some((held, start, until)) if held == block && offset == until => Some((held, start, end)),
-         _ => Some((block, offset, end)),
-      };
-      if let Some((_, start, until)) = run
-         && best.is_none_or(|(low, high)| until - start > high - low)
-      {
-         best = Some((start, until));
-      }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Piece {
+   to:       Reg,
+   from:     Reg,
+   distance: isize,
+   at:       isize,
+   size:     u8,
+}
+
+impl Piece {
+   fn end(&self) -> isize {
+      self.at + isize::from(self.size)
    }
-   let (start, end) = best?;
+
+   fn leads_to(&self, next: &Self) -> bool {
+      let block = |piece: &Self| (piece.to, piece.from, piece.distance);
+      block(self) == block(next) && self.end() == next.at
+   }
+}
+
+fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+   let mut moves = Moves::default();
+   for step in steps {
+      moves.pass(isa, step);
+   }
+   moves.pieces.sort_unstable();
+   let runs = moves.pieces.chunk_by(Piece::leads_to);
+   let blocks = runs.filter_map(|run| Some((run.first()?.at, run.last()?.end())));
+   let (start, end) = blocks.rev().max_by_key(|(start, end)| end - start)?;
    Some((
       usize::try_from(start).ok()?,
       usize::try_from(end - start).ok()?,
    ))
 }
 
-fn moved_pieces(isa: Isa, steps: &[Step]) -> Vec<(Reg, Reg, isize, isize, u8)> {
-   let sp = isa.sp();
-   let mut loaded = HashMap::<(bool, Reg), (Reg, isize, u8)>::new();
-   let mut derived = HashMap::<Reg, (Reg, isize)>::new();
-   let mut pieces = Vec::new();
-   for step in steps {
-      for reg in 0..31 {
-         if step.writes & 1 << reg != 0 {
-            loaded.remove(&(false, reg));
-            derived.remove(&reg);
-         }
+#[derive(Default)]
+struct Moves {
+   pointers: HashMap<Reg, (Reg, isize)>,
+   words:    HashMap<Reg, Place>,
+   vectors:  HashMap<Reg, Place>,
+   pieces:   Vec<Piece>,
+}
+
+impl Moves {
+   fn origin(&self, place: Place) -> Place {
+      let pointer = self.pointers.get(&place.base).copied();
+      let (base, by) = pointer.unwrap_or((place.base, 0));
+      Place {
+         base,
+         offset: place.offset.wrapping_add(by),
+         ..place
       }
-      let mut piece = |value: (bool, Reg), base: Reg, offset: isize, size: u8| {
-         let (root, by) = derived.get(&base).copied().unwrap_or((base, 0));
-         if let Some(&(from, at, bytes)) = loaded.get(&value)
-            && bytes == size
-            && root != sp
-            && let Some(offset) = offset.checked_add(by)
-         {
-            pieces.push((root, from, offset - at, offset, size));
+   }
+
+   fn put(&mut self, isa: Isa, held: Option<Place>, into: Place) {
+      let into = self.origin(into);
+      let held = held.filter(|held| held.size == into.size && into.base != isa.sp());
+      self.pieces.extend(held.map(|held| {
+         Piece {
+            to:       into.base,
+            from:     held.base,
+            distance: into.offset.wrapping_sub(held.offset),
+            at:       into.offset,
+            size:     into.size,
          }
-      };
-      let source = |base: Reg, offset: isize| {
-         let (root, by) = derived.get(&base).copied().unwrap_or((base, 0));
-         (root, offset + by)
-      };
+      }));
+   }
+
+   fn pass(&mut self, isa: Isa, step: &Step) {
+      self.words.retain(|&reg, _| !step.sets(reg));
+      self.pointers.retain(|&reg, _| !step.sets(reg));
       match step.op {
-         Op::Move { dst, src } => {
-            derived.insert(dst, derived.get(&src).copied().unwrap_or((src, 0)));
-         },
-         Op::Offset { reg, base, offset } => {
-            match derived.get(&base).copied() {
-               Some((root, by)) => derived.insert(reg, (root, by + offset)),
-               None => derived.insert(reg, (base, offset)),
-            };
-         },
-         Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } => {
-            let (from, at) = source(base, offset);
-            loaded.insert((false, reg), (from, at, 8));
-         },
-         Op::VecLoad {
-            reg,
-            base,
-            offset,
-            size,
-         } => {
-            let (from, at) = source(base, offset);
-            loaded.insert((true, reg), (from, at, size));
-         },
-         Op::VecLoadPair {
-            regs: [first, second],
-            base,
-            offset,
-            size,
-         } => {
-            let (from, at) = source(base, offset);
-            loaded.insert((true, first), (from, at, size));
-            loaded.insert((true, second), (from, at + isize::from(size), size));
+         Op::Move { dst, src } => self.point(dst, src, 0),
+         Op::Offset { reg, base, offset } => self.point(reg, base, offset),
+         Op::Load { reg, size: 8, .. } => {
+            let from = step.op.load().map(|(_, place)| (reg, self.origin(place)));
+            self.words.extend(from);
          },
          Op::Store {
             value: Value::Reg(value),
-            base,
-            offset,
-            size,
-         } => piece((false, value), base, offset, size),
-         Op::VecStore {
-            value,
-            base,
-            offset,
-            size,
-         } => piece((true, value), base, offset, size),
-         Op::VecStorePair {
-            values: [first, second],
-            base,
-            offset,
-            size,
+            ..
          } => {
-            piece((true, first), base, offset, size);
-            piece((true, second), base, offset + isize::from(size), size);
+            if let Some((_, into)) = step.op.store() {
+               self.put(isa, self.words.get(&value).copied(), into);
+            }
          },
          Op::Call(_) => {
             let kept = |reg: Reg| isa.caller_saved() & 1 << reg == 0;
-            loaded.retain(|&(vector, reg), _| !vector && kept(reg));
-            derived.retain(|&reg, _| kept(reg));
+            self.words.retain(|&reg, _| kept(reg));
+            self.pointers.retain(|&reg, _| kept(reg));
+            self.vectors.clear();
          },
-         Op::Other => loaded.retain(|&(vector, _), _| !vector),
-         _ => {},
+         Op::Other => self.vectors.clear(),
+         _ => self.vector(isa, step.op),
       }
    }
-   pieces
+
+   fn point(&mut self, reg: Reg, base: Reg, by: isize) {
+      let Place { base, offset, .. } = self.origin(Place::word(base, by));
+      self.pointers.insert(reg, (base, offset));
+   }
+
+   fn vector(&mut self, isa: Isa, op: Op) {
+      let (regs, place) = match (op, op.vectors()) {
+         (Op::VecLoad { reg, .. } | Op::VecStore { value: reg, .. }, Some((.., place))) => {
+            ([Some(reg), None], place)
+         },
+         (
+            Op::VecLoadPair { regs, .. } | Op::VecStorePair { values: regs, .. },
+            Some((.., place)),
+         ) => (regs.map(Some), place),
+         _ => return,
+      };
+      let stores = matches!(op, Op::VecStore { .. } | Op::VecStorePair { .. });
+      for (reg, place) in regs.into_iter().flatten().zip([place, place.next()]) {
+         if stores {
+            self.put(isa, self.vectors.get(&reg).copied(), place);
+         } else {
+            self.vectors.insert(reg, self.origin(place));
+         }
+      }
+   }
 }

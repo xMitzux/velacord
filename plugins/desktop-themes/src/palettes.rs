@@ -1,3 +1,5 @@
+use crate::on_light::OnLight;
+
 struct Palette {
    name:     &'static str,
    light:    bool,
@@ -51,6 +53,15 @@ const PALETTES: [Palette; 3] = [
 ];
 
 impl Palette {
+   const fn on_light(&self) -> OnLight<'static> {
+      OnLight {
+         text:   self.text,
+         quiet:  self.muted,
+         page:   self.channels,
+         raised: self.raised,
+      }
+   }
+
    fn css(&self) -> String {
       let mode = if self.light { "/* @mode light */\n" } else { "" };
       let colors = [
@@ -65,7 +76,8 @@ impl Palette {
       ]
       .map(|(name, color)| format!("   --{name}: {color};\n"))
       .concat();
-      format!("{mode}:root {{\n{colors}}}\n")
+      let rest = if self.light { self.on_light().css() } else { String::new() };
+      format!("{mode}:root {{\n{colors}{rest}}}\n")
    }
 }
 
@@ -78,4 +90,19 @@ pub fn css(name: &str) -> Option<String> {
       .iter()
       .find(|palette| palette.name == name)
       .map(Palette::css)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_a_light_theme_changes_the_rest_of_the_text() {
+      for palette in &PALETTES {
+         let css = palette.css();
+         for name in ["text-code", "reaction-text-default", "embed-background"] {
+            assert_eq!(css.contains(&format!(" --{name}: ")), palette.light, "{name} in {}", palette.name);
+         }
+      }
+   }
 }

@@ -1,15 +1,11 @@
 use iced_x86::Mnemonic;
-use phoenix_hook::{
-   arm64::Insn,
-   image::Image,
-};
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
-      Isa,
       Native,
       Op,
       Step,
@@ -20,53 +16,34 @@ use crate::{
    },
    locate::{
       CodePatch,
-      arm64_b,
+      entry_hookable,
    },
-   one,
+   pick::Pick,
 };
 
-const URI_SINK: [u8; 5] = [0xbf, 1, 0, 0, 0];
-const URI_SOURCE: [u8; 5] = [0xbf, 2, 0, 0, 0];
-
 pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
-   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   const SINK: u8 = 2;
+   const MOV_EDI: u8 = 0xBF;
+   let kind = ix.isa.takes(0)?;
    let fallback = ix.literal(
       b"video: GStreamer has no http(s) source plugin (souphttpsrc); fetching through the app's HTTP client",
    );
-   let sites = fallback
-      .iter()
-      .flat_map(|func| {
-         func
-            .steps()
-            .windows(4)
-            .filter_map(|window| {
-               let [kind, rest @ ..] = window else {
-                  return None;
-               };
-               let call = rest.iter().position(flow::calls)?;
-               (rest[call].op == Op::Other
-                  && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0)
-                  && [URI_SINK, URI_SOURCE]
-                     .iter()
-                     .any(|asks| ix.image.read(kind.at, asks.len()) == Some(&asks[..])))
-               .then_some(kind.at + 1)
-            })
-            .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   CodePatch::at(ix, one("HTTP video source check", &sites)?, &[2])
+   let mut sites = Vec::new();
+   for func in fallback.iter() {
+      for window in func.steps().windows(4) {
+         let asks = matches!(ix.bytes(window[0].at), Some([MOV_EDI, 1 | SINK, 0, 0, 0]));
+         let call = window[1..].iter().find(|step| flow::calls(step));
+         let before = window[1..].iter().take_while(|step| !flow::calls(step));
+         let kept = before.clone().all(|step| !step.sets(kind));
+         if asks && kept && call.is_some_and(|call| call.op == Op::Other) {
+            sites.push(window[0].at + 1);
+         }
+      }
+   }
+   CodePatch::at(ix, sites.into_iter().single("HTTP video source check")?, &[
+      SINK,
+   ])
 }
-
-const FALLBACKS: [&[(&[u8], &[u8])]; 2] = [
-   &[
-      (b"vpx", b"vp8dec"),
-      (b"vpx", b"vp9dec"),
-      (b"dav1d", b"dav1ddec"),
-   ],
-   &[(b"vpx", b"vp8dec"), (b"dav1d", b"dav1ddec")],
-];
-const ALLOWLIST_LEN: u64 = 22;
-const ENTRY: usize = 32;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoFallbacks {
@@ -74,203 +51,151 @@ pub struct VideoFallbacks {
    pub contains: usize,
 }
 
-pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
-   let (table, len) = fallback_table(ix.image)?;
-   let len = Val::Imm(len as u64);
-   let checks = calls_passing(ix, ix.loaders(table..table + 1), |passed| {
-      passed == Val::Addr(table)
-   })?;
-   if checks.is_empty() {
-      return Err(format!(
-         "no call passes the video fallback table {table:#x}"
-      ));
-   }
-   let mut callees = checks
-      .iter()
-      .map(|call| {
-         if call.len == len {
-            Ok(call.callee)
-         } else {
-            Err(format!(
-               "{:#x} checks the video fallbacks with length {:?}",
-               call.site, call.len
-            ))
-         }
-      })
-      .collect::<Found<Vec<_>>>()?;
-   callees.sort_unstable();
-   callees.dedup();
-   let contains = one("video fallback contains", &callees)?;
-   let sites = ix.call_sites(contains);
-   if let Some(missing) = checks.iter().find(|call| !sites.contains(&call.site)) {
-      return Err(format!(
-         "{:#x} is no call site of {contains:#x}",
-         missing.site
-      ));
-   }
-   let flat = ix.func(contains)?.flat_call_sites();
-   let mut users = flat
-      .iter()
-      .filter_map(|&site| ix.function(site))
-      .collect::<Vec<_>>();
-   users.sort_unstable_by_key(|func| func.start);
-   users.dedup_by_key(|func| func.start);
-   let calls = calls_passing(ix, users, |_| true)?
-      .into_iter()
-      .filter(|call| call.callee == contains)
-      .collect::<Vec<_>>();
-   if calls.len() != flat.len() {
-      return Err(format!(
-         "{} of {contains:#x}'s {} calls decode",
-         calls.len(),
-         flat.len()
-      ));
-   }
-   let runtime_slice =
-      |call: &Check| !matches!(call.table, Val::Addr(_)) && !matches!(call.len, Val::Imm(_));
-   if let Some(other) = calls
-      .iter()
-      .find(|call| call.len != len && call.len != Val::Imm(ALLOWLIST_LEN) && !runtime_slice(call))
-   {
-      return Err(format!(
-         "{:#x} calls {contains:#x} with length {:?}, not an allowlist check",
-         other.site, other.len
-      ));
-   }
-   crate::locate::entry_hookable(ix, contains)?;
-   Ok(VideoFallbacks {
-      table,
-      contains,
-   })
-}
-
-fn fallback_table(image: &Image<'_>) -> Found<(usize, usize)> {
-   let holds = |slot: usize, text: &[u8]| {
-      image.read_usize(slot + 8) == Some(text.len())
-         && image
-            .read_usize(slot)
-            .and_then(|ptr| image.read(ptr, text.len()))
-            == Some(text)
-   };
-   let is_table = |table: usize, entries: &[(&[u8], &[u8])]| {
-      entries.iter().enumerate().all(|(index, &(plugin, element))| {
-         let entry = table + index * ENTRY;
-         holds(entry, plugin) && holds(entry + 16, element)
-      })
-   };
-   let slots = image
-      .find_data(b"dav1ddec")
-      .into_iter()
-      .flat_map(|name| image.pointers_to(name))
-      .collect::<Vec<_>>();
-   let mut tables = FALLBACKS
-      .iter()
-      .flat_map(|entries| {
-         let last = (entries.len() - 1) * ENTRY + 16;
-         slots
-            .iter()
-            .filter_map(move |slot| slot.checked_sub(last))
-            .filter(|&table| is_table(table, entries))
-            .map(|table| (table, entries.len()))
-      })
-      .collect::<Vec<_>>();
-   tables.sort_unstable();
-   tables.dedup();
-   one("video fallback table", &tables)
-}
-
-struct Check {
+struct Lookup {
    site:   usize,
    callee: usize,
    table:  Val,
    len:    Val,
 }
 
-fn calls_passing<'ix>(
-   ix: &'ix Index<'ix>,
-   funcs: impl IntoIterator<Item = Func<'ix>>,
-   keep: impl Fn(Val) -> bool,
-) -> Found<Vec<Check>> {
-   let table_arg = ix.isa.arg(1).ok_or("no register for the table")?;
-   let len_arg = ix.isa.arg(2).ok_or("no register for the length")?;
-   let mut checks = Vec::new();
-   for func in funcs {
-      flow::walk(ix.isa, &func.flat_steps(), |_, step, regs| {
-         let Op::Call(callee) = step.op else {
-            return;
-         };
-         let table = regs[usize::from(table_arg)];
-         if keep(table) {
-            checks.push(Check {
-               site: step.at,
-               callee,
-               table,
-               len: regs[usize::from(len_arg)],
-            });
-         }
+impl Lookup {
+   fn all_in(func: &Func<'_>) -> Vec<Self> {
+      let body = func.flat_body();
+      let calls = body.lines().filter_map(|line| {
+         Some(Self {
+            site:   line.step.at,
+            callee: line.op().callee()?,
+            table:  line.arg(1),
+            len:    line.arg(2),
+         })
       });
+      calls.collect()
    }
-   Ok(checks)
+
+   const fn is_allowlist(&self, fallbacks: u64) -> bool {
+      const SHIPPED: u64 = 22;
+      match (self.table, self.len) {
+         (_, Val::Imm(len)) => len == fallbacks || len == SHIPPED,
+         (Val::Addr(_), _) => false,
+         _ => true,
+      }
+   }
+}
+
+pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
+   let (table, len) = fallback_table(ix)?;
+   let users = ix.funcs(ix.uses(table));
+   let checks = users.iter().flat_map(Lookup::all_in);
+   let checks = checks
+      .filter(|check| check.table == Val::Addr(table))
+      .collect::<Vec<_>>();
+   if let Some(other) = checks.iter().find(|check| check.len != Val::Imm(len)) {
+      return Err(format!(
+         "{:#x} reads {:?} video fallbacks",
+         other.site, other.len
+      ));
+   }
+   let callees = checks.iter().map(|check| check.callee);
+   let contains = callees.agreed("video fallback lookup")?;
+   let sites = ix.call_sites(contains);
+   if let Some(missing) = checks.iter().find(|check| !sites.contains(&check.site)) {
+      return Err(format!(
+         "{:#x} doesn't really call {contains:#x}",
+         missing.site
+      ));
+   }
+   let sites = ix.func(contains)?.flat_call_sites();
+   let users = ix.funcs(sites.iter().copied());
+   let calls = users.iter().flat_map(Lookup::all_in);
+   let calls = calls
+      .filter(|call| call.callee == contains)
+      .collect::<Vec<_>>();
+   if calls.len() != sites.len() {
+      return Err(format!(
+         "{contains:#x} is called {} times, {} are read",
+         sites.len(),
+         calls.len()
+      ));
+   }
+   if let Some(other) = calls.iter().find(|call| !call.is_allowlist(len)) {
+      return Err(format!(
+         "{:#x} looks {:?} up in something else",
+         other.site, other.len
+      ));
+   }
+   entry_hookable(ix, contains)?;
+   Ok(VideoFallbacks { table, contains })
+}
+
+fn fallback_table(ix: &Index<'_>) -> Found<(usize, u64)> {
+   const ENTRY: usize = 32;
+   const ELEMENT: usize = 16;
+   const WITH_VP9: [[&str; 2]; 3] = [["vpx", "vp8dec"], ["vpx", "vp9dec"], ["dav1d", "dav1ddec"]];
+   const LAST: &str = WITH_VP9[2][1];
+   let names = |at: usize, text: &str| {
+      let slot = [at, at + 8].map(|at| ix.image.read_usize(at));
+      let [Some(ptr), Some(len)] = slot else {
+         return false;
+      };
+      len == text.len() && ix.image.read(ptr, len) == Some(text.as_bytes())
+   };
+   let lists = |table: usize, entries: &[[&str; 2]]| {
+      entries.iter().zip(0..).all(|([plugin, element], at)| {
+         let entry = table + at * ENTRY;
+         names(entry, plugin) && names(entry + ELEMENT, element)
+      })
+   };
+   let ends = ix.text(LAST.as_bytes()).into_iter();
+   let ends = ends
+      .flat_map(|name| ix.image.pointers_to(name))
+      .collect::<Vec<_>>();
+   let known = [WITH_VP9.to_vec(), vec![WITH_VP9[0], WITH_VP9[2]]];
+   let tables = known.iter().flat_map(|entries| {
+      let last = (entries.len() - 1) * ENTRY + ELEMENT;
+      let starts = ends.iter().filter_map(move |end| end.checked_sub(last));
+      let tables = starts.filter(|&table| lists(table, entries));
+      tables.map(|table| (table, entries.len() as u64))
+   });
+   tables.agreed("video fallback table")
 }
 
 pub fn va_scaler(ix: &Index<'_>) -> Found<CodePatch> {
-   const BEFORE: usize = 4;
-   const AFTER: usize = 6;
-   const STUB: usize = 4 * 4;
+   const STUB: usize = 16;
    let mut sites = Vec::new();
    for text in ix.text(b"\0vapostproc\0") {
-      for (site, _) in ix.loads_of(text + 1..text + 2) {
+      for site in ix.uses(text + 1) {
          sites.push(site);
-         if let Some(stub) = ix.function(site).filter(|func| func.size() <= STUB) {
-            sites.extend(ix.call_sites(stub.start));
-         }
+         let stub = ix.function(site).filter(|func| func.size() <= STUB);
+         sites.extend(stub.into_iter().flat_map(|stub| ix.call_sites(stub.start)));
       }
    }
-   let skips_lookup = |step: &Step| {
-      match step.native {
-         Native::X86(mnemonic) => mnemonic == Mnemonic::Jne,
-         _ => matches!(step.op, Op::Branch(_)),
-      }
+   let skips = sites.into_iter().filter_map(|site| skips_scaler(ix, site));
+   let mut skips = skips.collect::<Vec<_>>();
+   skips.sort_unstable_by_key(|skip| skip.at);
+   skips.dedup_by_key(|skip| skip.at);
+   CodePatch::always(ix, &skips.into_iter().single("VA scaler lookup")?)
+}
+
+fn skips_scaler(ix: &Index<'_>, site: usize) -> Option<Step> {
+   const BEFORE: usize = 4;
+   const AFTER: usize = 6;
+   let is_skip = |step: &&Step| {
+      step.op.is_branch() && !matches!(step.native, Native::X86(kind) if kind != Mnemonic::Jne)
    };
-   let lookup_failed = |step: &Step| {
-      match step.native {
-         Native::X86(mnemonic) => mnemonic == Mnemonic::Je,
-         Native::Arm64(insn) => {
-            matches!(insn, Insn::Cbz {
+   let is_failure = |step: &&Step| {
+      matches!(
+         step.native,
+         Native::X86(Mnemonic::Je)
+            | Native::Arm64(Insn::Cbz {
                rt: 0,
                nonzero: false,
                ..
             })
-         },
-         Native::Thumb(_) => false,
-      }
+      )
    };
-   let mut skips = sites
-      .into_iter()
-      .filter_map(|site| {
-         let steps = ix.function(site)?.steps();
-         let at = steps.iter().position(|step| step.at == site)?;
-         let skip = steps[at.saturating_sub(BEFORE)..at]
-            .iter()
-            .rfind(|step| skips_lookup(step))?;
-         let fails = steps[at + 1..steps.len().min(at + 1 + AFTER)]
-            .iter()
-            .find(|step| lookup_failed(step))?;
-         match (skip.op, fails.op) {
-            (Op::Branch(target), Op::Branch(failed)) if target == failed => Some((skip.at, target)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   skips.sort_unstable();
-   skips.dedup();
-   let (site, target) = one("VA scaler lookup", &skips)?;
-   if ix.isa == Isa::Aarch64 {
-      return CodePatch::at(ix, site, &arm64_b(site, target)?.to_le_bytes());
-   }
-   match ix.image.read(site, 2) {
-      Some([0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
-      Some([0x0F, 0x85]) => CodePatch::at(ix, site, &[0x90, 0xE9]),
-      _ => Err(format!("VA scaler branch at {site:#x} is no jne")),
-   }
+   let steps = ix.function(site)?.steps();
+   let at = steps.iter().position(|step| step.at == site)?;
+   let skip = steps[..at].iter().rev().take(BEFORE).find(is_skip)?;
+   let failure = steps[at + 1..].iter().take(AFTER).find(is_failure)?;
+   (failure.op.is_branch() && skip.op == failure.op).then_some(*skip)
 }

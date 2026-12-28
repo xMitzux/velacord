@@ -1,3 +1,4 @@
+mod on_light;
 mod palettes;
 
 use std::cell::RefCell;
@@ -11,6 +12,11 @@ use velacord::plugin::{
       theme_css,
       themes,
    },
+   commands::{
+      Command,
+      Outcome,
+      register,
+   },
    log::{
       Level,
       write,
@@ -23,6 +29,7 @@ use velacord::plugin::{
       Spec,
       Value,
    },
+   types::Place,
    ui::toast,
 };
 
@@ -39,6 +46,7 @@ struct Worn {
 
 thread_local! {
    static WORN: RefCell<Worn> = RefCell::default();
+   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
 }
 
 fn reason(err: LookError) -> String {
@@ -98,13 +106,21 @@ fn wear(picked: String) -> Result<(), String> {
    Ok(())
 }
 
+fn show_folder() {
+   if let Err(err) = open_themes_folder() {
+      let why = reason(err);
+      write(Level::Warn, &format!("the themes folder can't be opened: {why}"));
+      toast(&format!("The themes folder can't be opened: {why}"));
+   }
+}
+
 struct DesktopThemes;
 
 #[velacord_sdk::plugin(
    platform: "desktop",
    grants: [],
    description: "Gives Discord new colors: three finished themes, or your own .theme.css file (Desktop)",
-   version: "0.2.2",
+   version: "0.2.3",
    author: "Velacord",
 )]
 impl Plugin for DesktopThemes {
@@ -135,6 +151,10 @@ impl Plugin for DesktopThemes {
             kind:        Kind::Button(None),
          },
       ]);
+      let command = register(0, "themes-folder", "Open the folder for your own themes", None)
+         .inspect_err(|err| write(Level::Info, &format!("no /themes-folder: {}", err.name())))
+         .ok();
+      COMMAND.set(command);
       if let Err(why) = wear(picked()) {
          write(Level::Warn, &format!("the theme can't be shown: {why}"));
       }
@@ -152,13 +172,13 @@ impl Plugin for DesktopThemes {
    }
 
    async fn setting_pressed(key: String) {
-      if key != FOLDER {
-         return;
+      if key == FOLDER {
+         show_folder();
       }
-      if let Err(err) = open_themes_folder() {
-         let why = reason(err);
-         write(Level::Warn, &format!("the themes folder can't be opened: {why}"));
-         toast(&format!("The themes folder can't be opened: {why}"));
-      }
+   }
+
+   async fn command(_tag: u32, _args: String, _place: Place) -> Outcome {
+      show_folder();
+      Outcome::None
    }
 }

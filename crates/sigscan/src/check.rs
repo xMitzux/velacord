@@ -166,10 +166,10 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
    let http = http.as_ref().map_err(Clone::clone);
    let transport = http.clone().and_then(|http| {
       if x86 {
-         locate::entry_moved(ix.image, http.send_fn)?;
+         locate::entry_moved(ix.image, http.send.func)?;
       }
-      let (sends, polls) = (http.send_slots.len(), http.poll_slots.len());
-      let (send, poll) = (http.send_fn, http.poll_fn);
+      let (sends, polls) = (http.send.slots.len(), http.poll.slots.len());
+      let (send, poll) = (http.send.func, http.poll.func);
       Ok(format!(
          "send {send:#x} ({sends} slots), poll {poll:#x} ({polls} slots), request {:x?}",
          http.request
@@ -180,8 +180,8 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
       let layout = http
          .response
          .as_ref()
-         .map_err(|err| format!("{:#x} {err}", http.poll_fn))?;
-      Ok(format!("{:#x} {layout:x?}", http.poll_fn))
+         .map_err(|err| format!("{:#x} {err}", http.poll.func))?;
+      Ok(format!("{:#x} {layout:x?}", http.poll.func))
    });
    results.add("http responses", responses);
    let requests = http
@@ -194,9 +194,9 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
    let send = gateway::send(ix).map(|send| {
       format!(
          "{:#x} ({} slots, ok {:#x})",
-         send.start_send_fn,
-         send.start_send_slots.len(),
-         send.ok_tag
+         send.send,
+         send.slots.len(),
+         send.sent
       )
    });
    results.add("gateway send", send);
@@ -207,7 +207,7 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
    );
    if x86 {
       let memory = http.and_then(|http| {
-         match (http.host_alloc, http.host_dealloc) {
+         match (http.heap.alloc, http.heap.free) {
             (Some(alloc), Some(dealloc)) => Ok(format!("alloc {alloc:#x}, dealloc {dealloc:#x}")),
             (alloc, dealloc) => Err(format!("alloc {alloc:x?}, dealloc {dealloc:x?}")),
          }
@@ -218,24 +218,24 @@ fn network(results: &mut Results, ix: &Index<'_>, x86: bool) {
 
 fn dialog_text(found: &modal::Modal) -> String {
    let places = [
-      ("backdrop", found.overlay_render),
-      ("backdrop args", found.overlay_args),
-      ("new", found.modal_new),
-      ("into any", found.modal_into_any),
-      ("child", found.modal_child_div),
-      ("footer button", found.modal_footer_button),
-      ("div id", found.div_id),
+      ("backdrop", found.overlay.draw),
+      ("backdrop args", found.overlay.args),
+      ("new", found.window.make),
+      ("into any", found.window.finish),
+      ("child", found.window.hold),
+      ("footer button", found.window.add),
+      ("div id", found.name_div),
    ];
    let places: Vec<String> = places
       .iter()
       .map(|(name, addr)| format!("{name} {addr:#x}"))
       .collect();
-   let (scope, push) = (found.overlay_scope, &found.vec_push_any);
+   let (scope, push) = (found.overlay.scope, &found.push);
    format!(
       "{}, scope {scope:x?}, push {push:x?}, {:x?}, {:x?}",
       places.join(", "),
       found.dismiss,
-      found.layout
+      found.places
    )
 }
 
@@ -245,7 +245,7 @@ fn windows(results: &mut Results, ix: &Index<'_>, x86: bool) {
    if !x86 {
       let memory = builders
          .clone()
-         .and_then(|gpui| http::host_allocator(ix, gpui.alloc_or_oom));
+         .and_then(|gpui| http::host_allocator(ix, gpui.alloc));
       results.add(
          "host allocator",
          memory.map(|(alloc, dealloc)| format!("alloc {alloc:#x}, dealloc {dealloc:#x}")),
@@ -265,11 +265,11 @@ fn windows(results: &mut Results, ix: &Index<'_>, x86: bool) {
 
    let pictures = layouts
       .clone()
-      .and_then(|layouts| image::img_builders(ix, layouts.div.interactivity_size));
+      .and_then(|layouts| image::img_builders(ix, layouts.div.interactivity.bytes));
    results.add("img builders", pictures.map(|found| format!("{found:x?}")));
    let dialog = builders
       .clone()
-      .and_then(|gpui| modal::modal(ix, gpui.div_into_any, &layouts.clone()?.div));
+      .and_then(|gpui| modal::modal(ix, gpui.div.finish, &layouts.clone()?.div));
    results.add("native modal", dialog.map(|found| dialog_text(&found)));
    let clicks = layouts
       .clone()
@@ -283,9 +283,8 @@ fn windows(results: &mut Results, ix: &Index<'_>, x86: bool) {
             .map_err(Clone::clone),
       );
    }
-   let blocking = clicks.and_then(|clicks| {
-      modal::hitbox_behavior(ix, &layouts.clone()?.div, clicks.mouse_down_listeners)
-   });
+   let blocking = clicks
+      .and_then(|clicks| modal::hitbox_behavior(ix, &layouts.clone()?.div, clicks.listeners.at));
    results.add(
       "hitbox behavior",
       blocking.map(|found| format!("{found:x?}")),

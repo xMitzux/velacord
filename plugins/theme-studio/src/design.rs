@@ -12,6 +12,7 @@ use crate::{
       Piece,
       Position,
    },
+   on_light::OnLight,
 };
 
 const CODE_START: &str = "VELA2";
@@ -1045,6 +1046,16 @@ impl Design {
       for button in Button::ALL.into_iter().filter(|button| self.servers.is_bare(*button)) {
          css.push_str(&format!(" --{}: #00000000;", button.token()));
       }
+      if self.light() && self.is_own(Area::Chat) && self.is_own(Area::Text) {
+         let [text, quiet, page, raised] = [text, quiet, chat, card].map(|color| hex(not_black(color)));
+         let rest = OnLight {
+            text:   &text,
+            quiet:  &quiet,
+            page:   &page,
+            raised: &raised,
+         };
+         css.push_str(&rest.css());
+      }
       let mut add = |area: Area, name: &str, color: String| {
          if self.is_own(area) {
             css.push_str(&format!(" --{name}: {color};"));
@@ -1751,6 +1762,23 @@ mod tests {
       design.set_solid(Area::Chat, 0.0);
       assert_eq!(design.paint(Area::Menus) >> 24, 0xFF);
       assert_eq!(design.paint(Area::Chat) >> 24, 0);
+   }
+
+   #[test]
+   fn everything_stays_readable_in_a_light_design() {
+      let design = preset("Paper");
+      let css = design.css().unwrap_or_default();
+      let written = css
+         .split("; ")
+         .filter_map(|line| line.trim().strip_prefix("--")?.split_once(": "))
+         .filter(|(name, _)| name.starts_with("text-code") || name.starts_with("reaction-text"))
+         .filter_map(|(name, color)| Some((name, parse(color)?)))
+         .collect::<Vec<_>>();
+      assert!(written.len() > 20, "{css}");
+      for (name, color) in written {
+         assert!(contrast(color, design.color(Area::Chat)) >= READABLE, "{name}");
+      }
+      assert!(!preset("Crimson").css().unwrap_or_default().contains("text-code"));
    }
 
    #[test]

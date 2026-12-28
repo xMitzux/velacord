@@ -1,147 +1,113 @@
+mod flights;
+mod shared;
+
 use std::{
    ffi::c_void,
-   mem::{
-      self,
-      MaybeUninit,
-   },
+   mem::MaybeUninit,
    ptr,
    slice,
-   str,
    sync::{
-      Arc,
       Condvar,
       Mutex,
       OnceLock,
       PoisonError,
       atomic::{
-         self,
-         AtomicPtr,
          AtomicUsize,
          Ordering,
       },
-      mpsc::{
-         self,
-         Receiver,
-         RecvTimeoutError,
-         Sender,
-      },
    },
-   task::{
-      Context,
-      Wake,
-      Waker,
-   },
-   thread,
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
 use phoenix_runtime::{
    discord::{
       DiscordError,
-      TIMEOUT,
       api_path,
    },
    fetch::{
       LIMIT,
       Response,
    },
-   traffic,
 };
-use phoenix_sigs::locate::http::{
-   self,
-   ERROR_AT,
-   ERROR_KIND,
-   RequestExtras,
-   arc_inner_size,
+use phoenix_sigs::{
+   Found,
+   locate::http::{
+      self,
+      HttpTransport,
+      RequestExtras,
+      RequestLayout,
+   },
 };
 
+use self::shared::{
+   Shared,
+   counter,
+   data_offset,
+};
 use super::{
-   HostDeallocFn,
-   INSTALLED,
-   MOST_HEADERS,
-   Poll,
-   RawBody,
-   RawBytes,
-   RawHeaderBucket,
-   RawHeaderMap,
-   RawMethod,
-   RawPinnedFuture,
-   RawVec,
-   STANDARD_HEADERS,
-   STANDARD_METHODS,
-   StreamedPollFn,
-   StreamedResult,
-   body_stream,
-   buckets,
-   host_alloc,
-   make_owned_bytes,
-   header_name,
-   read_headers,
+   bytes::Bytes,
+   headers::{
+      self,
+      Header,
+      HeaderMap,
+      Headers,
+   },
+   host_allocator,
+   memory::{
+      Blocks,
+      ObjectTable,
+      RawVec,
+   },
+   replies::{
+      self,
+      Replies,
+      Streamed,
+      StreamedFn,
+   },
+   request::{
+      Body,
+      METHODS,
+      Method,
+      Request,
+      Sent,
+   },
+};
+use crate::{
+   detour::function_at,
+   gpui,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::locked,
 };
 
-struct ArcRef {
-   inner:  usize,
-   vtable: usize,
-}
+type CurrentFn = unsafe fn() -> Entered;
+type EnterFn = unsafe fn(*const Handle) -> Entered;
+type DropReplyFn = unsafe fn(*mut Streamed);
+type Handle = [usize; 2];
 
-impl ArcRef {
-   unsafe fn retain(inner: usize, vtable: usize) -> Option<Self> {
-      if inner == 0 || !inner.is_multiple_of(8) || vtable == 0 || !vtable.is_multiple_of(8) {
-         return None;
-      }
-      let strong = unsafe { &*ptr::with_exposed_provenance::<AtomicUsize>(inner) };
-      if strong.fetch_add(1, Ordering::Relaxed) > isize::MAX as usize / 2 {
-         strong.fetch_sub(1, Ordering::Relaxed);
-         return None;
-      }
-      Some(Self { inner, vtable })
-   }
+#[repr(C)]
+struct Entered([MaybeUninit<usize>; 3]);
 
-   fn share(&self) -> Option<Self> {
-      unsafe { Self::retain(self.inner, self.vtable) }
-   }
+impl Entered {
+   const NO_RUNTIME: usize = 2;
+   const NOT_ENTERED: usize = usize::MAX;
 
-   const fn vtable(&self) -> [usize; 3] {
-      unsafe { ptr::with_exposed_provenance::<[usize; 3]>(self.vtable).read() }
-   }
-
-   fn data(&self) -> usize {
-      self.inner + 16usize.next_multiple_of(self.vtable()[2].max(1))
-   }
-
-   const fn into_raw(self) {
-      mem::forget(self);
+   const fn tag(&self) -> usize {
+      unsafe { self.0[0].assume_init() }
    }
 }
 
-impl Drop for ArcRef {
-   fn drop(&mut self) {
-      let count = |at: usize| {
-         unsafe { &*ptr::with_exposed_provenance::<AtomicUsize>(self.inner + at) }
-      };
-      if count(0).fetch_sub(1, Ordering::Release) != 1 {
-         return;
-      }
-      atomic::fence(Ordering::Acquire);
-      let [drop_fn, size, align] = self.vtable();
-      if drop_fn != 0 {
-         unsafe {
-            mem::transmute::<usize, unsafe fn(*mut c_void)>(drop_fn)(
-               ptr::with_exposed_provenance_mut(self.data()),
-            );
-         }
-      }
-      if count(8).fetch_sub(1, Ordering::Release) != 1 {
-         return;
-      }
-      atomic::fence(Ordering::Acquire);
-      if let (Some(bytes), Some(dealloc)) = (arc_inner_size(size, align), host_dealloc()) {
-         unsafe { dealloc(ptr::with_exposed_provenance_mut(self.inner), bytes, align.max(8)) };
-      }
-   }
+struct Transport {
+   current:    CurrentFn,
+   enter:      EnterFn,
+   poll:       StreamedFn,
+   drop_reply: DropReplyFn,
+   status:     usize,
+   table:      usize,
+   layout:     RequestLayout,
+   extras:     RequestExtras,
 }
 
 #[derive(Clone, Copy)]
@@ -152,685 +118,238 @@ struct Copied {
    flags:    usize,
 }
 
-struct Template {
+struct Example {
    credential: String,
-   transport:  ArcRef,
-   policy:     Option<ArcRef>,
+   client:     Shared,
+   policy:     Option<Shared>,
    copied:     Copied,
    sensitive:  Vec<String>,
 }
 
-const MOST_TEMPLATES: usize = 16;
-const FIRST_SEQUENCE: usize = 1 << 48;
-const STARTUP_WAIT: Duration = Duration::from_secs(15);
-const MOST_IN_FLIGHT: usize = 64;
+const MOST_EXAMPLES: usize = 16;
+const FIRST_NUMBER: usize = 1 << 48;
+const START_PATIENCE: Duration = Duration::from_secs(15);
 
-static TEMPLATES: Mutex<Vec<Template>> = Mutex::new(Vec::new());
-static OBSERVED: Condvar = Condvar::new();
-static SEQUENCE: AtomicUsize = AtomicUsize::new(FIRST_SEQUENCE);
-static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-static BROKEN: OnceLock<String> = OnceLock::new();
+static TRANSPORT: OnceLock<Result<Transport, String>> = OnceLock::new();
+static STOPPED: OnceLock<String> = OnceLock::new();
+static HANDLE: OnceLock<Handle> = OnceLock::new();
+static EXAMPLES: Mutex<Vec<Example>> = Mutex::new(Vec::new());
+static NEW_EXAMPLE: Condvar = Condvar::new();
+static NUMBER: AtomicUsize = AtomicUsize::new(FIRST_NUMBER);
 
-type TryCurrentFn = unsafe fn() -> Slot;
-type TrySetCurrentFn = unsafe fn(*const [usize; 2]) -> Slot;
-type ResponseDropFn = unsafe fn(*mut StreamedResult);
-
-#[repr(C)]
-struct Slot {
-   words: [MaybeUninit<usize>; 3],
-}
-
-const NO_RUNTIME: usize = 2;
-const NOT_ENTERED: usize = usize::MAX;
-
-struct Runtime {
-   try_current:      TryCurrentFn,
-   try_set_current:  TrySetCurrentFn,
-   extras:           RequestExtras,
-   send:             super::SendFn,
-   poll:             StreamedPollFn,
-   status:           usize,
-   response_drop:    ResponseDropFn,
-   transport_vtable: usize,
-   layout:           http::RequestLayout,
-   dealloc:          HostDeallocFn,
-}
-
-static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-static HANDLE: OnceLock<[usize; 2]> = OnceLock::new();
-
-fn runtime() -> Result<&'static Runtime, DiscordError> {
-   let why = match (BROKEN.get(), RUNTIME.get()) {
-      (Some(why), _) | (None, Some(Err(why))) => why.as_str(),
-      (None, Some(Ok(runtime))) => return Ok(runtime),
-      (None, None) => "Discord's HTTP transport is not hooked",
-   };
-   Err(DiscordError::Network {
-      path:    String::new(),
-      message: format!("Discord's API transport is unavailable to plugins: {why}"),
-   })
-}
-
-fn host_dealloc() -> Option<HostDeallocFn> {
-   RUNTIME.get()?.as_ref().ok().map(|runtime| runtime.dealloc)
-}
-
-pub fn install(ix: &crate::located::LazyIndex<'_>, found: &http::HttpTransport) {
-   let located = (|| {
-      let installed = INSTALLED
-         .get()
-         .ok_or("Discord's HTTP transport is not hooked")?;
-      let Some(Poll::Streamed { poll, status }) = installed.poll else {
-         return Err("its responses are not read as streamed".to_owned());
-      };
-      let dealloc = installed.host_dealloc.filter(|_| {
-         installed.host_alloc.is_some() || crate::gpui::alloc_or_oom_addr().is_some()
-      });
-      let dealloc = dealloc.ok_or("Discord's allocator is not located")?;
-      let plugin = crate::located::get("http::plugin_requests", || http::plugin_requests(ix, found))?;
-      let (try_current, try_set_current, response_drop) = unsafe {
-         (
-            mem::transmute::<usize, TryCurrentFn>(plugin.context.try_current),
-            mem::transmute::<usize, TrySetCurrentFn>(plugin.context.try_set_current),
-            mem::transmute::<usize, ResponseDropFn>(plugin.response_drop),
-         )
-      };
-      Ok(Runtime {
-         try_current,
-         try_set_current,
-         extras: plugin.extras,
-         send: installed.send,
-         poll,
-         status,
-         response_drop,
-         transport_vtable: plugin.transport_vtable,
-         layout: installed.request,
-         dealloc,
-      })
-   })();
-   if let Err(why) = &located {
+pub fn install(ix: &LazyIndex<'_>, found: &HttpTransport) {
+   let transport = Transport::find(ix, found);
+   if let Err(why) = &transport {
       log::warn!("discord desktop: plugin requests fail: {why}");
    }
-   let _ = RUNTIME.set(located);
+   TRANSPORT.get_or_init(|| transport);
 }
 
-const unsafe fn words<const N: usize>(req: *const c_void, at: usize) -> [usize; N] {
-   unsafe { req.byte_add(at).cast::<[usize; N]>().read_unaligned() }
-}
-
-pub unsafe fn observe(transport: *const c_void, req: *mut c_void, fields: &super::Fields<'_>) {
-   let Ok(runtime) = runtime() else {
-      return;
-   };
-   let Some(path) = api_path(&fields.url) else {
-      return;
-   };
-   let Some(credential) = credential(&fields.headers) else {
-      return;
-   };
-   if path.split('?').next() == Some("/science") {
-      return;
+impl Transport {
+   fn find(ix: &LazyIndex<'_>, found: &HttpTransport) -> Found<Self> {
+      let Some(Replies::Streamed { poll, status }) = replies::known() else {
+         return Err("its responses are not read as streamed".to_owned());
+      };
+      let (alloc, dealloc) = host_allocator();
+      let allocates = alloc.is_some() || gpui::alloc_or_oom_addr().is_some();
+      if dealloc.is_none() || !allocates {
+         return Err("Discord's allocator is not located".to_owned());
+      }
+      let requests = located::get("http::plugin_requests", || http::plugin_requests(ix, found))?;
+      Ok(Self {
+         current: function_at(requests.context.try_current),
+         enter: function_at(requests.context.try_set_current),
+         poll,
+         drop_reply: function_at(requests.drop_response),
+         status,
+         table: requests.transport,
+         layout: found.request,
+         extras: requests.extras,
+      })
    }
-   let extras = runtime.extras;
-   let word = |at: usize| unsafe { words::<1>(req, at)[0] };
-   if word(extras.route) == 0 || word(extras.label) != 0 {
+
+   fn known() -> Result<&'static Self, String> {
+      if let Some(why) = STOPPED.get() {
+         return Err(why.clone());
+      }
+      let unhooked = "Discord's HTTP transport is not hooked";
+      let transport = TRANSPORT.get().ok_or(unhooked)?;
+      transport.as_ref().map_err(Clone::clone)
+   }
+
+   fn handle(&self) -> Option<Handle> {
+      let entered = unsafe { (self.current)() };
+      let tag = entered.tag();
+      (tag != Entered::NO_RUNTIME).then(|| [tag, unsafe { entered.0[1].assume_init() }])
+   }
+
+   fn enter(&self) -> Result<(), String> {
+      let handle = HANDLE
+         .get()
+         .ok_or("no request of Discord's has run on its runtime yet")?;
+      let entered = unsafe { (self.enter)(handle) };
+      if entered.tag() == Entered::NOT_ENTERED {
+         return Err("Discord's runtime context is gone on this thread".to_owned());
+      }
+      Ok(())
+   }
+}
+
+fn give_back([_, shared]: Handle) {
+   counter(shared).fetch_sub(1, Ordering::Release);
+}
+
+fn credential(headers: &Headers) -> Option<&str> {
+   let mut headers = headers.iter();
+   let (_, value) = headers.find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
+   Some(value)
+}
+
+impl Copied {
+   unsafe fn from(request: *const c_void, extras: RequestExtras) -> Self {
+      unsafe fn words<const N: usize>(request: *const c_void, at: usize) -> [usize; N] {
+         unsafe { request.byte_add(at).cast::<[usize; N]>().read_unaligned() }
+      }
+      unsafe {
+         let [flags] = words(request, extras.flags);
+         Self {
+            redirect: words(request, extras.redirect),
+            timeouts: words(request, extras.timeouts),
+            ids: words(request, extras.ids),
+            flags,
+         }
+      }
+   }
+
+   unsafe fn policy(&self) -> Option<Option<Shared>> {
+      const NOTHING: usize = u32::MAX as usize;
+      let [kind, inner, table] = self.redirect;
+      match kind & 0xFFFF_FFFF {
+         2 => unsafe { Shared::join(inner, table) }.map(Some),
+         0 | 1 | NOTHING => Some(None),
+         _ => None,
+      }
+   }
+}
+
+pub unsafe fn learn(
+   client: *const c_void,
+   place: *const c_void,
+   request: &Request<'_>,
+   sent: &Sent<'_>,
+) {
+   let Ok(transport) = Transport::known() else {
+      return;
+   };
+   let path = api_path(&sent.url).and_then(|path| path.split('?').next());
+   let (Some(path), Some(credential)) = (path, credential(&sent.headers)) else {
+      return;
+   };
+   let extras = transport.extras;
+   let word = |at: usize| unsafe { place.byte_add(at).cast::<usize>().read_unaligned() };
+   if path == "/science" || word(extras.route) == 0 || word(extras.label) != 0 {
       return;
    }
    if HANDLE.get().is_none() {
-      let Some(handle) = current_handle(runtime) else {
+      let Some(handle) = transport.handle() else {
          return;
       };
       if HANDLE.set(handle).is_err() {
-         release_handle(handle);
+         give_back(handle);
       }
    }
-   let copied = unsafe {
-      Copied {
-         redirect: words(req, extras.redirect),
-         timeouts: words(req, extras.timeouts),
-         ids:      words(req, extras.ids),
-         flags:    word(extras.flags),
-      }
-   };
-   let [_, _, align] = unsafe {
-      ptr::with_exposed_provenance::<[usize; 3]>(runtime.transport_vtable).read()
-   };
-   let inner = transport
-      .addr()
-      .wrapping_sub(16usize.next_multiple_of(align.max(1)));
-   let get = fields.method.eq_ignore_ascii_case("GET");
-   let mut templates = TEMPLATES.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(kept) = templates.iter_mut().find(|kept| kept.credential == credential) {
-      if kept.transport.inner != inner
-         && let Some(fresh) = unsafe { ArcRef::retain(inner, runtime.transport_vtable) }
+   let copied = unsafe { Copied::from(place, extras) };
+   let align = unsafe { ObjectTable::at(ptr::with_exposed_provenance(transport.table)) }.align;
+   let inner = client.addr().wrapping_sub(data_offset(align));
+   let join = || unsafe { Shared::join(inner, transport.table) };
+   let reads = sent.method.eq_ignore_ascii_case("GET");
+   let mut examples = locked(&EXAMPLES);
+   if let Some(example) = examples
+      .iter_mut()
+      .find(|example| example.credential == credential)
+   {
+      if example.client.inner != inner
+         && let Some(client) = join()
       {
-         kept.transport = fresh;
+         example.client = client;
       }
-      if get {
-         kept.copied = Copied {
-            redirect: kept.copied.redirect,
-            ..copied
-         };
+      if reads {
+         let redirect = example.copied.redirect;
+         example.copied = Copied { redirect, ..copied };
       }
       return;
    }
-   if !get {
+   if !reads {
       return;
    }
-   let [tag, policy_inner, policy_vtable] = copied.redirect;
-   let policy = match tag & 0xFFFF_FFFF {
-      2 => {
-         let Some(policy) = (unsafe { ArcRef::retain(policy_inner, policy_vtable) }) else {
-            return;
-         };
-         Some(policy)
-      },
-      0 | 1 | 0xFFFF_FFFF => None,
-      _ => return,
-   };
-   let Some(transport) = (unsafe { ArcRef::retain(inner, runtime.transport_vtable) }) else {
+   let Some(policy) = (unsafe { copied.policy() }) else {
       return;
    };
-   if templates.len() >= MOST_TEMPLATES {
-      templates.remove(0);
+   let Some(client) = join() else {
+      return;
+   };
+   if examples.len() >= MOST_EXAMPLES {
+      examples.remove(0);
    }
-   templates.push(Template {
+   examples.push(Example {
       credential: credential.to_owned(),
-      transport,
+      client,
       policy,
       copied,
-      sensitive: unsafe { sensitive_names(&*req.cast::<RawHeaderMap>()) },
+      sensitive: unsafe { request.headers.sensitive() },
    });
-   drop(templates);
-   OBSERVED.notify_all();
-}
-
-fn credential(headers: &[(String, String)]) -> Option<&str> {
-   headers
-      .iter()
-      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-      .map(|(_, value)| value.as_str())
-}
-
-unsafe fn sensitive_names(map: &RawHeaderMap) -> Vec<String> {
-   unsafe { buckets(map) }
-      .filter(|bucket| bucket.sensitive & 0xFF == 1)
-      .filter_map(|bucket| unsafe { header_name(bucket) })
-      .collect()
-}
-
-fn current_handle(runtime: &Runtime) -> Option<[usize; 2]> {
-   let slot = unsafe { (runtime.try_current)() };
-   unsafe {
-      let tag = slot.words[0].assume_init();
-      (tag != NO_RUNTIME).then(|| [tag, slot.words[1].assume_init()])
-   }
-}
-
-fn release_handle([_, arc]: [usize; 2]) {
-   let strong = unsafe { &*ptr::with_exposed_provenance::<AtomicUsize>(arc) };
-   strong.fetch_sub(1, Ordering::Release);
+   drop(examples);
+   NEW_EXAMPLE.notify_all();
 }
 
 pub fn send(
    method: &str,
    url: &str,
-   headers: Vec<(String, String)>,
+   headers: Headers,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let path = api_path(url).unwrap_or(url).to_owned();
-   let failed = |message: &str| {
+   let failed = |message: String| {
       DiscordError::Network {
-         path:    path.clone(),
-         message: message.to_owned(),
+         path: path.clone(),
+         message,
       }
    };
-   let runtime = runtime()?;
-   if current_handle(runtime).map(release_handle).is_some() {
-      return Err(failed("sent from one of Discord's own threads, which must never wait on it"));
-   }
-   let credential = credential(&headers).ok_or(DiscordError::NoSession)?;
-   let request = {
-      let (templates, _) = OBSERVED
-         .wait_timeout_while(
-            TEMPLATES.lock().unwrap_or_else(PoisonError::into_inner),
-            STARTUP_WAIT,
-            |templates| {
-               HANDLE.get().is_none() || !templates.iter().any(|kept| kept.credential == credential)
-            },
-         )
-         .unwrap_or_else(PoisonError::into_inner);
-      if HANDLE.get().is_none() {
-         return Err(failed("Discord's runtime hasn't sent a request of its own yet"));
+   let transport = Transport::known().map_err(|why| {
+      DiscordError::Network {
+         path:    String::new(),
+         message: format!("Discord's API transport is unavailable to plugins: {why}"),
       }
-      let template = templates
-         .iter()
-         .find(|kept| kept.credential == credential)
-         .ok_or(DiscordError::NoSession)?;
-      Outgoing::build(template, method, url, headers, body).map_err(|why| failed(&why))?
+   })?;
+   if let Some(handle) = transport.handle() {
+      give_back(handle);
+      let why = "sent from one of Discord's own threads, which must never wait on it";
+      return Err(failed(why.to_owned()));
+   }
+   let own = credential(&headers)
+      .ok_or(DiscordError::NoSession)?
+      .to_owned();
+   let find = |examples: &[Example]| {
+      let mut examples = examples.iter();
+      examples.position(|example| example.credential == own)
    };
-   let _flying = IN_FLIGHT
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-         (count < MOST_IN_FLIGHT).then_some(count + 1)
-      })
-      .map(|_| InFlight)
-      .map_err(|_| failed("too many plugin requests are already waiting on Discord"))?;
-   let (reply, answer) = mpsc::sync_channel(1);
-   worker()
-      .map_err(|why| failed(&why))?
-      .send(Message::Request(Box::new(Job { request, reply })))
-      .map_err(|_| failed("the request thread is gone"))?;
-   match answer.recv_timeout(TIMEOUT + Duration::from_secs(5)) {
-      Ok(Ok(response)) => Ok(response),
-      Ok(Err(Failure::Timeout)) | Err(RecvTimeoutError::Timeout) => {
-         Err(DiscordError::Timeout { path })
-      },
-      Ok(Err(Failure::Other(message))) => Err(failed(&message)),
-      Err(RecvTimeoutError::Disconnected) => Err(failed("the request thread is gone")),
+   let is_missing =
+      |examples: &mut Vec<Example>| HANDLE.get().is_none() || find(examples).is_none();
+   let waited = NEW_EXAMPLE.wait_timeout_while(locked(&EXAMPLES), START_PATIENCE, is_missing);
+   let (examples, _) = waited.unwrap_or_else(PoisonError::into_inner);
+   if HANDLE.get().is_none() {
+      let why = "Discord's runtime hasn't sent a request of its own yet";
+      return Err(failed(why.to_owned()));
    }
-}
-
-struct InFlight;
-
-impl Drop for InFlight {
-   fn drop(&mut self) {
-      IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-   }
-}
-
-struct Outgoing {
-   transport: ArcRef,
-   policy:    Option<ArcRef>,
-   copied:    Copied,
-   method:    u8,
-   url:       String,
-   path:      String,
-   entries:   Vec<Entry>,
-   headers:   Vec<(String, String)>,
-   body:      Vec<u8>,
-}
-
-impl Outgoing {
-   fn build(
-      template: &Template,
-      method: &str,
-      url: &str,
-      headers: Vec<(String, String)>,
-      body: Vec<u8>,
-   ) -> Result<Self, String> {
-      let method = STANDARD_METHODS
-         .iter()
-         .position(|known| known.eq_ignore_ascii_case(method))
-         .and_then(|at| u8::try_from(at).ok())
-         .ok_or_else(|| format!("{method} is not a method Discord's client sends"))?;
-      let path = api_path(url).ok_or("not an API URL")?.to_owned();
-      if body.len() > LIMIT {
-         return Err(format!("the body is larger than {LIMIT} bytes"));
+   let example = find(&examples).ok_or(DiscordError::NoSession)?;
+   let outgoing = Outgoing::like(&examples[example], method, url, headers, body);
+   drop(examples);
+   flights::fly(outgoing.map_err(failed)?).map_err(|failure| {
+      match failure {
+         Failure::Timeout => DiscordError::Timeout { path: path.clone() },
+         Failure::Other(why) => failed(why),
       }
-      let headers = discord_order(headers);
-      if headers.len() > MOST_HEADERS {
-         return Err(format!("more than {MOST_HEADERS} headers"));
-      }
-      let entries = headers
-         .iter()
-         .map(|(name, value)| Entry::new(name, value, &template.sensitive))
-         .collect::<Result<_, _>>()?;
-      let lost = || "Discord's transport or redirect policy reads as freed".to_owned();
-      let policy = template
-         .policy
-         .as_ref()
-         .map(|policy| policy.share().ok_or_else(lost))
-         .transpose()?;
-      let mut copied = template.copied;
-      copied.ids[1] = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-      Ok(Self {
-         transport: template.transport.share().ok_or_else(lost)?,
-         policy,
-         copied,
-         method,
-         url: url.to_owned(),
-         path,
-         entries,
-         headers,
-         body,
-      })
-   }
-
-   fn lay_out(&mut self, runtime: &Runtime) -> Result<Vec<usize>, String> {
-      let (layout, extras) = (runtime.layout, runtime.extras);
-      let mut held = Allocations {
-         dealloc: runtime.dealloc,
-         made:    Vec::new(),
-      };
-      let url = held.copy(self.url.as_bytes())?;
-      let route_text = route(&self.path);
-      let route = held.arc_str(&route_text)?;
-      let map = header_map(&self.entries, &mut held)?;
-      held.made.clear();
-      if let Some(policy) = self.policy.take() {
-         policy.into_raw();
-      }
-      let mut raw = vec![0_usize; layout.size.div_ceil(8)];
-      let base = raw.as_mut_ptr().cast::<c_void>();
-      unsafe {
-         let words = |at: usize, values: &[usize]| {
-            ptr::copy_nonoverlapping(values.as_ptr(), base.byte_add(at).cast(), values.len());
-         };
-         base.cast::<RawHeaderMap>().write(map);
-         words(extras.redirect, &self.copied.redirect);
-         let body = base.byte_add(layout.body).cast::<RawBody>();
-         if self.body.is_empty() {
-            (*body).tag = layout.empty_tag;
-         } else {
-            (*body).tag = layout.bytes_tag();
-            ptr::addr_of_mut!((*body).bytes).write(make_owned_bytes(self.body.clone()));
-         }
-         base.byte_add(layout.url).cast::<RawVec>().write(RawVec {
-            cap: self.url.len(),
-            ptr: url,
-            len: self.url.len(),
-         });
-         words(extras.timeouts, &self.copied.timeouts);
-         let mut method = RawMethod { bytes: [0; 24] };
-         method.bytes[0] = self.method;
-         base.byte_add(layout.method).cast::<RawMethod>().write(method);
-         words(extras.ids, &self.copied.ids);
-         words(extras.route, &[route.addr(), route_text.len()]);
-         words(extras.flags, &[self.copied.flags]);
-      }
-      Ok(raw)
-   }
-}
-
-struct Allocations {
-   dealloc: HostDeallocFn,
-   made:    Vec<(*mut u8, usize, usize)>,
-}
-
-impl Allocations {
-   fn alloc(&mut self, size: usize, align: usize) -> Result<*mut u8, String> {
-      let made = host_alloc(size, align).ok_or("Discord's allocator gave nothing")?;
-      self.made.push((made, size, align));
-      Ok(made)
-   }
-
-   fn copy(&mut self, bytes: &[u8]) -> Result<*mut u8, String> {
-      if bytes.is_empty() {
-         return Ok(ptr::without_provenance_mut(1));
-      }
-      let made = self.alloc(bytes.len(), 1)?;
-      unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), made, bytes.len()) };
-      Ok(made)
-   }
-
-   fn arc_str(&mut self, text: &str) -> Result<*mut u8, String> {
-      let inner = self.alloc((16 + text.len()).next_multiple_of(8), 8)?;
-      unsafe {
-         inner.cast::<c_void>().cast::<[usize; 2]>().write([1, 1]);
-         ptr::copy_nonoverlapping(text.as_ptr(), inner.add(16), text.len());
-      }
-      Ok(inner)
-   }
-}
-
-impl Drop for Allocations {
-   fn drop(&mut self) {
-      for &(made, size, align) in &self.made {
-         unsafe { (self.dealloc)(made, size, align) };
-      }
-   }
-}
-
-fn header_map(entries: &[Entry], held: &mut Allocations) -> Result<RawHeaderMap, String> {
-   let slots = positions(&entries.iter().map(|entry| entry.hash).collect::<Vec<_>>());
-   let (indices_ptr, entries_ptr) = if entries.is_empty() {
-      (ptr::without_provenance(2), ptr::without_provenance(8))
-   } else {
-      let indices = held.alloc(slots.len() * 4, 2)?;
-      let stored = held
-         .alloc(entries.len() * size_of::<RawHeaderBucket>(), 8)?
-         .cast::<c_void>()
-         .cast::<RawHeaderBucket>();
-      unsafe {
-         ptr::copy_nonoverlapping(slots.as_ptr().cast::<u8>(), indices, slots.len() * 4);
-         for (at, entry) in entries.iter().enumerate() {
-            let name = match &entry.name {
-               Name::Standard(index) => {
-                  RawBytes {
-                     vtable: ptr::null(),
-                     ptr:    ptr::without_provenance(usize::from(*index)),
-                     len:    0,
-                     data:   AtomicPtr::new(ptr::null_mut()),
-                  }
-               },
-               Name::Custom(text) => make_owned_bytes(text.as_bytes().to_vec()),
-            };
-            stored.add(at).write(RawHeaderBucket {
-               tag: 0,
-               links: [0; 2],
-               value: make_owned_bytes(entry.value.clone()),
-               sensitive: u64::from(entry.sensitive),
-               name,
-               hash: u64::from(entry.hash),
-            });
-         }
-      }
-      (indices.cast::<c_void>().cast::<u32>().cast_const(), stored.cast_const())
-   };
-   Ok(RawHeaderMap {
-      danger: [0; 3],
-      entries_cap: entries.len(),
-      entries_ptr,
-      entries_len: entries.len(),
-      extra_cap: 0,
-      extra_ptr: ptr::without_provenance(8),
-      extra_len: 0,
-      indices_ptr,
-      indices_len: slots.len(),
-      mask: slots.len().saturating_sub(1) as u64,
    })
-}
-
-fn discord_order(headers: Vec<(String, String)>) -> Vec<(String, String)> {
-   let mut ordered = Vec::<(String, String)>::with_capacity(headers.len());
-   for (name, value) in headers {
-      let name = name.to_ascii_lowercase();
-      ordered.retain(|(kept, _)| *kept != name);
-      ordered.push((name, value));
-   }
-   for last in ["content-type", "cookie"] {
-      if let Some(at) = ordered.iter().position(|(name, _)| name == last) {
-         let moved = ordered.remove(at);
-         ordered.push(moved);
-      }
-   }
-   ordered
-}
-
-fn route(path: &str) -> String {
-   path
-      .split(['?', '#'])
-      .next()
-      .unwrap_or(path)
-      .split('/')
-      .map(|part| {
-         if !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) {
-            ":id"
-         } else {
-            part
-         }
-      })
-      .collect::<Vec<_>>()
-      .join("/")
-}
-
-struct Entry {
-   name:      Name,
-   value:     Vec<u8>,
-   sensitive: bool,
-   hash:      u16,
-}
-
-enum Name {
-   Standard(u8),
-   Custom(String),
-}
-
-impl Entry {
-   fn new(name: &str, value: &str, sensitive: &[String]) -> Result<Self, String> {
-      if name.is_empty() || !name.bytes().all(token_byte) {
-         return Err(format!("{name:?} is not a header name"));
-      }
-      if !value
-         .bytes()
-         .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7F))
-      {
-         return Err(format!("{name}'s value holds a control character"));
-      }
-      let sensitive = sensitive.iter().any(|kept| kept == name);
-      let name = STANDARD_HEADERS
-         .iter()
-         .position(|known| *known == name)
-         .and_then(|at| u8::try_from(at).ok())
-         .map_or_else(|| Name::Custom(name.to_owned()), Name::Standard);
-      Ok(Self {
-         hash: hash(&name),
-         name,
-         value: value.as_bytes().to_vec(),
-         sensitive,
-      })
-   }
-}
-
-const fn token_byte(byte: u8) -> bool {
-   matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*'
-      | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-}
-
-fn hash(name: &Name) -> u16 {
-   let mut hash = 0xCBF2_9CE4_8422_2325_u64;
-   let mut write = |bytes: &[u8]| {
-      for &byte in bytes {
-         hash ^= u64::from(byte);
-         hash = hash.wrapping_mul(0x0100_0000_01B3);
-      }
-   };
-   match name {
-      Name::Standard(at) => {
-         write(&0_i64.to_le_bytes());
-         write(&i64::from(*at).to_le_bytes());
-      },
-      Name::Custom(text) => {
-         write(&1_i64.to_le_bytes());
-         write(text.as_bytes());
-      },
-   }
-   (hash & 0x7FFF) as u16
-}
-
-const EMPTY_POS: u32 = 0xFFFF;
-
-fn positions(hashes: &[u16]) -> Vec<u32> {
-   if hashes.is_empty() {
-      return Vec::new();
-   }
-   let raw = (hashes.len() + hashes.len() / 3).next_power_of_two();
-   let mask = raw - 1;
-   let mut slots = vec![EMPTY_POS; raw];
-   for (index, &hash) in (0_u32..).zip(hashes) {
-      let mut carried = u32::from(hash) << 16 | index;
-      let mut probe = usize::from(hash) & mask;
-      let mut distance = 0;
-      loop {
-         let held = slots[probe];
-         if held & 0xFFFF == EMPTY_POS {
-            slots[probe] = carried;
-            break;
-         }
-         let theirs = probe.wrapping_sub((held >> 16) as usize & mask) & mask;
-         if theirs < distance {
-            slots[probe] = carried;
-            carried = held;
-            distance = theirs;
-         }
-         distance += 1;
-         probe = (probe + 1) & mask;
-      }
-   }
-   slots
-}
-
-struct Boxed(RawPinnedFuture);
-
-impl Drop for Boxed {
-   fn drop(&mut self) {
-      let boxed = self.0;
-      if boxed.data.is_null() || boxed.vtable.is_null() {
-         return;
-      }
-      unsafe {
-         let [drop_fn, size, align] = boxed.vtable.cast::<[usize; 3]>().read();
-         if drop_fn != 0 {
-            mem::transmute::<usize, unsafe fn(*mut c_void)>(drop_fn)(boxed.data);
-         }
-         if size > 0
-            && let Some(dealloc) = host_dealloc()
-         {
-            dealloc(boxed.data.cast(), size, align);
-         }
-      }
-   }
-}
-
-struct Held {
-   result: Box<MaybeUninit<StreamedResult>>,
-   drop:   ResponseDropFn,
-}
-
-impl Drop for Held {
-   fn drop(&mut self) {
-      unsafe { (self.drop)(self.result.as_mut_ptr()) };
-   }
-}
-
-const MOST_MESSAGE: usize = 1 << 20;
-const MOST_KIND: u8 = 64;
-
-unsafe fn take_error(error: *const u8, dealloc: HostDeallocFn) -> Result<String, String> {
-   let ([cap, data, len], kind) =
-      unsafe { (error.cast::<[usize; 3]>().read_unaligned(), error.add(ERROR_KIND).read()) };
-   if cap > MOST_MESSAGE || len > cap || (cap > 0 && data == 0) || kind >= MOST_KIND {
-      return Err(format!(
-         "an error of its transport doesn't read as a message (capacity {cap}, length {len}, \
-          kind {kind})"
-      ));
-   }
-   let message = if len == 0 {
-      String::new()
-   } else {
-      let bytes = unsafe { slice::from_raw_parts(ptr::with_exposed_provenance::<u8>(data), len) };
-      str::from_utf8(bytes)
-         .map_err(|_| "an error of its transport holds a message that isn't UTF-8".to_owned())?
-         .to_owned()
-   };
-   if cap > 0 {
-      unsafe { dealloc(ptr::with_exposed_provenance_mut(data), cap, 1) };
-   }
-   Ok(message)
-}
-
-const FAILED: &str = "Discord's transport failed the request";
-
-unsafe fn failure(error: *const u8, runtime: &Runtime) -> Failure {
-   match unsafe { take_error(error, runtime.dealloc) } {
-      Ok(message) if message.is_empty() => Failure::Other(FAILED.to_owned()),
-      Ok(message) => Failure::Other(format!("{FAILED}: {message}")),
-      Err(why) => {
-         log::error!("discord desktop: plugin requests stop: {why}");
-         let _ = BROKEN.set(why);
-         Failure::Other(FAILED.to_owned())
-      },
-   }
 }
 
 enum Failure {
@@ -838,328 +357,369 @@ enum Failure {
    Other(String),
 }
 
-struct Job {
-   request: Outgoing,
-   reply:   mpsc::SyncSender<Result<Response, Failure>>,
-}
-
-enum Message {
-   Request(Box<Job>),
-   Wake,
-}
-
-fn worker() -> Result<&'static Sender<Message>, String> {
-   static WORKER: OnceLock<Result<Sender<Message>, String>> = OnceLock::new();
-   WORKER
-      .get_or_init(|| {
-         let (sender, receiver) = mpsc::channel();
-         let wakes = sender.clone();
-         thread::Builder::new()
-            .name("velacord-discord-http".to_owned())
-            .spawn(move || serve(&receiver, wakes))
-            .map_err(|err| err.to_string())?;
-         Ok(sender)
-      })
-      .as_ref()
-      .map_err(Clone::clone)
-}
-
-struct Wakes(Sender<Message>);
-
-impl Wake for Wakes {
-   fn wake(self: Arc<Self>) {
-      self.wake_by_ref();
-   }
-
-   fn wake_by_ref(self: &Arc<Self>) {
-      let _ = self.0.send(Message::Wake);
+impl<T: Into<String>> From<T> for Failure {
+   fn from(why: T) -> Self {
+      Self::Other(why.into())
    }
 }
 
-enum Stage {
-   Sending(Boxed),
-   Reading {
-      _response: Held,
-      stream:    RawPinnedFuture,
-      status:    u16,
-      headers:   Vec<(String, String)>,
-      body:      Vec<u8>,
-   },
+struct Outgoing {
+   client:  Shared,
+   policy:  Option<Shared>,
+   copied:  Copied,
+   method:  u8,
+   url:     String,
+   path:    String,
+   headers: Headers,
+   entries: Vec<Header>,
+   body:    Vec<u8>,
 }
 
-struct Flight {
-   stage:      Stage,
-   _transport: ArcRef,
-   reply:      mpsc::SyncSender<Result<Response, Failure>>,
-   started:    Instant,
-   logged:     Option<u64>,
-}
-
-fn serve(receiver: &Receiver<Message>, sender: Sender<Message>) {
-   let entered = (|| {
-      let runtime = runtime().map_err(|err| err.to_string())?;
-      let handle = HANDLE
-         .get()
-         .ok_or("no request of Discord's has run on its runtime yet")?;
-      let guard = unsafe { (runtime.try_set_current)(handle) };
-      (unsafe { guard.words[0].assume_init() } != NOT_ENTERED)
-         .then_some(runtime)
-         .ok_or_else(|| "Discord's runtime context is gone on this thread".to_owned())
-   })();
-   match &entered {
-      Ok(_) => log::info!("discord desktop: plugin requests run on Discord's runtime"),
-      Err(why) => log::error!("discord desktop: plugin requests can't run: {why}"),
-   }
-   let waker = Waker::from(Arc::new(Wakes(sender)));
-   let mut flights = Vec::<Flight>::new();
-   loop {
-      let wait = flights
+impl Outgoing {
+   fn like(
+      example: &Example,
+      method: &str,
+      url: &str,
+      headers: Headers,
+      body: Vec<u8>,
+   ) -> Result<Self, String> {
+      let number = METHODS
          .iter()
-         .map(|flight| (flight.started + TIMEOUT).saturating_duration_since(Instant::now()))
-         .min()
-         .unwrap_or(Duration::from_secs(3600));
-      match (receiver.recv_timeout(wait), &entered) {
-         (Ok(Message::Request(job)), Ok(runtime)) => flights.extend(start(runtime, *job)),
-         (Ok(Message::Request(job)), Err(why)) => {
-            let _ = job.reply.send(Err(Failure::Other(why.clone())));
-         },
-         (Ok(Message::Wake) | Err(RecvTimeoutError::Timeout), _) => {},
-         (Err(RecvTimeoutError::Disconnected), _) => return,
+         .position(|known| known.eq_ignore_ascii_case(method));
+      let method = number
+         .and_then(|number| u8::try_from(number).ok())
+         .ok_or_else(|| format!("{method} is not a method Discord's client sends"))?;
+      let path = api_path(url).ok_or("not an API URL")?.to_owned();
+      if body.len() > LIMIT {
+         return Err(format!("the body is larger than {LIMIT} bytes"));
       }
-      let Ok(runtime) = &entered else {
-         continue;
+      let headers = in_discords_order(headers);
+      if headers.len() > headers::MOST {
+         return Err(format!("more than {} headers", headers::MOST));
+      }
+      let entries = headers
+         .iter()
+         .map(|(name, value)| Header::new(name, value, example.sensitive.contains(name)))
+         .collect::<Result<_, _>>()?;
+      let again = |shared: &Shared| {
+         shared
+            .again()
+            .ok_or("Discord's transport or redirect policy reads as freed")
       };
-      flights.retain_mut(|flight| {
-         let answer = if flight.started.elapsed() >= TIMEOUT {
-            Some(Err(Failure::Timeout))
-         } else {
-            advance(runtime, flight, &waker)
-         };
-         let Some(answer) = answer else {
-            return true;
-         };
-         finish(flight, answer);
-         false
-      });
+      let mut copied = example.copied;
+      copied.ids[1] = NUMBER.fetch_add(1, Ordering::Relaxed);
+      Ok(Self {
+         client: again(&example.client)?,
+         policy: example.policy.as_ref().map(again).transpose()?,
+         copied,
+         method,
+         url: url.to_owned(),
+         path,
+         headers,
+         entries,
+         body,
+      })
    }
-}
 
-fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
-   let Job { mut request, reply } = job;
-   let mut raw = match request.lay_out(runtime) {
-      Ok(raw) => raw,
-      Err(why) => {
-         let _ = reply.send(Err(Failure::Other(why)));
-         return None;
-      },
-   };
-   let logged = traffic::start(
-      STANDARD_METHODS[usize::from(request.method)],
-      &request.path,
-      &request.headers,
-      &request.body,
-   );
-   if let Some(logged) = logged {
-      traffic::sent_for_plugin(logged);
-   }
-   let future = unsafe {
-      (runtime.send)(
-         ptr::with_exposed_provenance(request.transport.data()),
-         raw.as_mut_ptr().cast(),
-      )
-   };
-   Some(Flight {
-      stage: Stage::Sending(Boxed(future)),
-      _transport: request.transport,
-      reply,
-      started: Instant::now(),
-      logged,
-   })
-}
-
-fn advance(
-   runtime: &Runtime,
-   flight: &mut Flight,
-   waker: &Waker,
-) -> Option<Result<Response, Failure>> {
-   let mut cx = Context::from_waker(waker);
-   let cx_ptr = (&raw mut cx).cast::<c_void>();
-   loop {
-      match &mut flight.stage {
-         Stage::Sending(future) => {
-            let mut result = Box::<StreamedResult>::new_uninit();
-            let ready = result.write(unsafe { (runtime.poll)(future.0.data, cx_ptr) });
-            match ready.tag {
-               u64::MAX => return None,
-               2 => {
-                  let error = unsafe { ptr::from_ref(ready).cast::<u8>().add(ERROR_AT) };
-                  return Some(Err(unsafe { failure(error, runtime) }));
-               },
-               _ => {},
-            }
-            let base = ptr::from_ref(ready).cast::<c_void>();
-            let stream = (ready.body_kind == 1
-               && !ready.body.data.is_null()
-               && !ready.body.vtable.is_null())
-            .then_some(ready.body);
-            let status = unsafe { base.byte_add(runtime.status).cast::<u16>().read_unaligned() };
-            let headers =
-               unsafe { read_headers(&*base.byte_add(http::STREAMED_HEADERS).cast()) };
-            let response = Held {
-               result,
-               drop: runtime.response_drop,
-            };
-            if let Some(logged) = flight.logged {
-               traffic::response_headers(logged, &headers);
-            }
-            let Some(stream) = stream else {
-               return Some(Err(Failure::Other("the response's body isn't a stream".to_owned())));
-            };
-            flight.stage = Stage::Reading {
-               _response: response,
-               stream,
-               status,
-               headers,
-               body: Vec::new(),
-            };
-         },
-         Stage::Reading {
-            stream,
-            status,
-            headers,
-            body,
-            ..
-         } => {
-            match unsafe { body_stream::poll_inner(*stream, cx_ptr, body) } {
-               body_stream::Next::Pending => return None,
-               body_stream::Next::Chunk if body.len() > LIMIT => {
-                  return Some(Err(Failure::Other(format!("larger than {LIMIT} bytes"))));
-               },
-               body_stream::Next::Chunk => {},
-               body_stream::Next::End => {
-                  return Some(Ok(Response {
-                     status:  i32::from(*status),
-                     headers: mem::take(headers),
-                     body:    mem::take(body),
-                  }));
-               },
-               body_stream::Next::Failed(words) => {
-                  return Some(Err(unsafe { failure(words.as_ptr().cast(), runtime) }));
-               },
-            }
-         },
+   fn write(&mut self, transport: &Transport) -> Result<Vec<usize>, String> {
+      let Transport { layout, extras, .. } = *transport;
+      let mut blocks = Blocks::default();
+      let url = blocks.copy(self.url.as_bytes())?;
+      let route = route(&self.path);
+      let route_block = blocks.shared_text(&route)?;
+      let map = HeaderMap::build(&self.entries, &mut blocks)?;
+      blocks.hand_over();
+      if let Some(policy) = self.policy.take() {
+         policy.hand_over();
       }
+      let mut request = vec![0_usize; layout.bytes.div_ceil(size_of::<usize>())];
+      let place = request.as_mut_ptr().cast::<c_void>();
+      let words = |at: usize, words: &[usize]| {
+         let count = words.len();
+         unsafe {
+            let to = slice::from_raw_parts_mut(place.byte_add(at).cast::<usize>(), count);
+            to.copy_from_slice(words);
+         }
+      };
+      words(extras.redirect, &self.copied.redirect);
+      words(extras.timeouts, &self.copied.timeouts);
+      words(extras.ids, &self.copied.ids);
+      words(extras.flags, &[self.copied.flags]);
+      words(extras.route, &[
+         route_block.expose_provenance(),
+         route.len(),
+      ]);
+      let body = if self.body.is_empty() {
+         Body::new(layout.body.empty, Bytes::number(0))
+      } else {
+         Body::new(layout.body.filled(), Bytes::new(self.body.clone()))
+      };
+      let url = RawVec {
+         cap: self.url.len(),
+         ptr: url,
+         len: self.url.len(),
+      };
+      unsafe {
+         place.cast::<HeaderMap>().write(map);
+         place.byte_add(layout.body.at).cast::<Body>().write(body);
+         place.byte_add(layout.url).cast::<RawVec>().write(url);
+         let method = Method::known(self.method);
+         place.byte_add(layout.method).cast::<Method>().write(method);
+      }
+      Ok(request)
    }
 }
 
-fn finish(flight: &Flight, answer: Result<Response, Failure>) {
-   if let Some(logged) = flight.logged {
-      let (status, body) = answer
-         .as_ref()
-         .map_or((0, &[][..]), |response| (response.status, &response.body[..]));
-      traffic::finish(logged, status, body, flight.started.elapsed());
+fn in_discords_order(headers: Headers) -> Headers {
+   let mut ordered = Headers::with_capacity(headers.len());
+   for (name, value) in headers {
+      let name = name.to_ascii_lowercase();
+      ordered.retain(|(earlier, _)| *earlier != name);
+      ordered.push((name, value));
    }
-   let _ = flight.reply.send(answer);
+   ordered.sort_by_key(|(name, _)| {
+      match name.as_str() {
+         "content-type" => 1,
+         "cookie" => 2,
+         _ => 0,
+      }
+   });
+   ordered
+}
+
+fn route(path: &str) -> String {
+   let path = path.split(['?', '#']).next().unwrap_or(path);
+   let parts = path.split('/').map(|part| {
+      let is_id = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+      if is_id { ":id" } else { part }
+   });
+   Vec::from_iter(parts).join("/")
 }
 
 #[cfg(test)]
 mod tests {
-   use super::*;
+   use super::{
+      flights::tests::{
+         client,
+         table,
+         transport,
+      },
+      *,
+   };
+   use crate::{
+      discord::{
+         memory,
+         tests::with_blocks,
+      },
+      host::tests::open_bytes,
+   };
 
-   #[test]
-   fn hashes_match_discords_own_maps() {
-      for (text, expected) in [
-         ("authorization", 0x675),
-         ("x-installation-id", 0x353F),
-         ("user-agent", 0x47E3),
-         ("x-super-properties", 0x1A88),
-         ("x-discord-timezone", 0xA5F),
-         ("cookie", 0x433B),
-      ] {
-         assert_eq!(Entry::new(text, "v", &[]).unwrap().hash, expected, "{text}");
+   const URL: &str = "https://discord.com/api/v9";
+
+   fn example() -> Example {
+      Example {
+         credential: "a.b.c".to_owned(),
+         client:     client(),
+         policy:     None,
+         copied:     Copied {
+            redirect: [1, 2, 3],
+            timeouts: [4, 5, 6, 7, 8, 9],
+            ids:      [10, 11, 12],
+            flags:    13,
+         },
+         sensitive:  vec!["authorization".to_owned()],
       }
    }
 
+   fn outgoing(body: &str) -> Outgoing {
+      let headers = headers([
+         ("Authorization", "a.b.c"),
+         ("x-own", "1"),
+         ("Accept", "*/*"),
+      ]);
+      let url = format!("{URL}/channels/42/messages?limit=1");
+      Outgoing::like(&example(), "patch", &url, headers, body.as_bytes().to_vec()).unwrap()
+   }
+
    #[test]
-   fn every_entry_is_found_where_http_looks() {
-      let hashes = [5, 5, 6, 5, 7, 0x7FFF, 0x3F, 0x1F, 4, 4, 13, 21, 29];
-      let slots = positions(&hashes);
-      let mask = slots.len() - 1;
-      let find = |hash: u16| {
-         let mut probe = usize::from(hash) & mask;
-         for distance in 0.. {
-            let held = slots[probe];
-            let theirs = probe.wrapping_sub((held >> 16) as usize & mask) & mask;
-            if held & 0xFFFF == EMPTY_POS || distance > theirs {
-               return None;
-            }
-            if (held >> 16) as u16 == hash {
-               return Some(held & 0xFFFF);
-            }
-            probe = (probe + 1) & mask;
-         }
-         None
+   fn a_request_is_written_as_discord_reads_it() {
+      let transport = transport();
+      let extras = transport.extras;
+      let mut outgoing = outgoing("{}");
+      let mut written = with_blocks(usize::MAX, || outgoing.write(&transport)).unwrap();
+      let place = written.as_mut_ptr().cast::<c_void>();
+      let request = unsafe { Request::at(place, transport.layout) };
+      let sent = unsafe { request.read() };
+      assert_eq!((&*sent.method, sent.body), ("PATCH", &b"{}"[..]));
+      assert_eq!(sent.url, format!("{URL}/channels/42/messages?limit=1"));
+      let expected = headers([
+         ("authorization", "a.b.c"),
+         ("x-own", "1"),
+         ("accept", "*/*"),
+      ]);
+      assert_eq!(sent.headers, expected);
+      assert_eq!(unsafe { request.headers.sensitive() }, ["authorization"]);
+      let copied = unsafe { Copied::from(place, extras) };
+      assert_eq!(
+         (copied.redirect, copied.timeouts),
+         ([1, 2, 3], [4, 5, 6, 7, 8, 9])
+      );
+      assert_eq!((copied.ids[0], copied.ids[2], copied.flags), (10, 12, 13));
+      assert!(copied.ids[1] >= FIRST_NUMBER);
+      let [route, len] = unsafe {
+         place
+            .byte_add(extras.route)
+            .cast::<[usize; 2]>()
+            .read_unaligned()
       };
-      for (index, &hash) in (0_u32..).zip(&hashes) {
-         assert!(slots.iter().any(|slot| slot & 0xFFFF == index), "entry {index}");
-         assert!(find(hash).is_some(), "lookup of {hash}");
+      let text = "/channels/:id/messages";
+      assert_eq!(
+         [counter(route), counter(route + 8)].map(|count| count.load(Ordering::Relaxed)),
+         [1; 2]
+      );
+      let route = unsafe { memory::read(ptr::with_exposed_provenance(route + 16), len) };
+      assert_eq!(route, text.as_bytes());
+   }
+
+   #[test]
+   fn an_empty_body_is_none_at_all() {
+      let transport = transport();
+      let mut written = with_blocks(usize::MAX, || outgoing("").write(&transport)).unwrap();
+      let place = written.as_mut_ptr().cast::<c_void>();
+      let body = unsafe { &*place.byte_add(transport.layout.body.at).cast::<Body>() };
+      assert_eq!(body.tag, transport.layout.body.empty);
+      assert_eq!(body.bytes.as_number(), Some(0));
+   }
+
+   #[test]
+   fn what_was_taken_is_given_back_when_discord_has_no_memory_left() {
+      for blocks in 0..4 {
+         let written = with_blocks(blocks, || outgoing("{}").write(&transport()));
+         assert_eq!(written.unwrap_err(), "Discord's allocator gave nothing");
+         assert_eq!(open_bytes(), 0, "after {blocks} blocks");
       }
    }
 
    #[test]
-   fn refuses_what_http_would() {
-      assert!(Entry::new("bad name", "v", &[]).is_err());
-      assert!(Entry::new("x-ok", "line\r\nbreak", &[]).is_err());
-      assert!(Entry::new("cookie", "a=b", &["cookie".to_owned()]).unwrap().sensitive);
-   }
-
-   unsafe extern "C" fn test_dealloc(ptr: *mut u8, size: usize, align: usize) {
-      unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, align).unwrap()) };
-   }
-
-   #[test]
-   fn takes_transport_errors_as_discord_lays_them_out() {
-      let mut text = mem::ManuallyDrop::new(b"connection reset".to_vec());
-      let error = [text.capacity(), text.as_mut_ptr().expose_provenance(), text.len(), 3];
-      let message = unsafe { take_error(error.as_ptr().cast(), test_dealloc) };
-      assert_eq!(message.as_deref(), Ok("connection reset"));
-      for words in [
-         [0, 1, 0, 0],
-         [MOST_MESSAGE + 1, 8, 1, 0],
-         [4, 8, 5, 0],
-         [4, 0, 1, 0],
-         [4, 8, 1, usize::from(MOST_KIND)],
+   fn what_discord_would_not_send_is_refused() {
+      let refused = |method: &str, url: &str, headers: Headers, body: usize| {
+         Outgoing::like(&example(), method, url, headers, vec![0; body])
+            .map(|_| ())
+            .unwrap_err()
+      };
+      let url = format!("{URL}/users/@me");
+      let many = (0..=headers::MOST).map(|at| (format!("x-{at}"), String::new()));
+      for (why, expected) in [
+         (
+            refused("LIST", &url, Headers::new(), 0),
+            "LIST is not a method Discord's client sends",
+         ),
+         (
+            refused("GET", "https://example.com/", Headers::new(), 0),
+            "not an API URL",
+         ),
+         (
+            refused("GET", &url, Headers::new(), LIMIT + 1),
+            "the body is larger than",
+         ),
+         (
+            refused("GET", &url, many.collect(), 0),
+            "more than 256 headers",
+         ),
+         (
+            refused("GET", &url, headers([("a b", "")]), 0),
+            "\"a b\" is not a header name",
+         ),
       ] {
-         let taken = unsafe { take_error(words.as_ptr().cast(), test_dealloc) };
-         assert_eq!(taken.is_ok(), words[0] == 0);
+         assert!(why.starts_with(expected), "{why}");
       }
-      let mut bytes = mem::ManuallyDrop::new(vec![0xFF_u8, 0xFE]);
-      let words = [2, bytes.as_mut_ptr().expose_provenance(), 2, 0];
-      assert!(unsafe { take_error(words.as_ptr().cast(), test_dealloc) }.is_err());
-      drop(mem::ManuallyDrop::into_inner(bytes));
-   }
-
-   static DROPPED: AtomicUsize = AtomicUsize::new(0);
-
-   unsafe fn count_drop(_: *mut c_void) {
-      DROPPED.fetch_add(1, Ordering::SeqCst);
    }
 
    #[test]
-   fn arc_refs_count_as_arcs_do() {
-      let vtable: [usize; 3] = [count_drop as *const () as usize, 8, 8];
-      let inner = Box::new([AtomicUsize::new(1), AtomicUsize::new(1), AtomicUsize::new(7)]);
-      let at = ptr::from_ref(&*inner).expose_provenance();
-      let table = vtable.as_ptr().expose_provenance();
-      let first = unsafe { ArcRef::retain(at, table) }.unwrap();
-      let second = first.share().unwrap();
-      assert_eq!(inner[0].load(Ordering::SeqCst), 3);
-      assert_eq!(second.data(), ptr::from_ref(&inner[2]).expose_provenance());
-      drop((first, second));
-      assert_eq!(inner[0].load(Ordering::SeqCst), 1);
-      assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
-      drop(ArcRef { inner: at, vtable: table });
-      assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
-      assert_eq!(inner[1].load(Ordering::SeqCst), 0);
+   fn a_policy_is_counted_once_for_each_request() {
+      let policy = client();
+      let owners = || counter(policy.inner).load(Ordering::SeqCst);
+      let kept = unsafe {
+         Copied::policy(&Copied {
+            redirect: [2, policy.inner, table()],
+            ..example().copied
+         })
+      };
+      assert_eq!(owners(), 3);
+      let example = Example {
+         policy: kept.unwrap(),
+         ..example()
+      };
+      let url = format!("{URL}/users/@me");
+      let send = || Outgoing::like(&example, "GET", &url, Headers::new(), Vec::new()).unwrap();
+      let mut outgoing = send();
+      assert_eq!(owners(), 4);
+      drop(send());
+      assert_eq!(owners(), 4);
+      with_blocks(usize::MAX, || outgoing.write(&transport())).unwrap();
+      drop(outgoing);
+      assert_eq!(owners(), 4);
+   }
+
+   fn headers<const N: usize>(headers: [(&str, &str); N]) -> Headers {
+      headers
+         .map(|(name, value)| (name.to_owned(), value.to_owned()))
+         .into()
+   }
+
+   #[test]
+   fn headers_go_out_in_discords_order() {
+      let ordered = in_discords_order(headers([
+         ("Cookie", "a"),
+         ("X-One", "1"),
+         ("Content-Type", "text"),
+         ("accept", "*"),
+         ("x-one", "2"),
+      ]));
+      let expected = headers([
+         ("accept", "*"),
+         ("x-one", "2"),
+         ("content-type", "text"),
+         ("cookie", "a"),
+      ]);
+      assert_eq!(ordered, expected);
+   }
+
+   #[test]
+   fn ids_do_not_show_in_a_route() {
+      for (path, expected) in [
+         (
+            "/channels/42/messages/7?limit=5",
+            "/channels/:id/messages/:id",
+         ),
+         ("/users/@me#x", "/users/@me"),
+         ("/guilds//4a", "/guilds//4a"),
+      ] {
+         assert_eq!(route(path), expected);
+      }
+   }
+
+   #[test]
+   fn the_credential_is_the_authorization_header() {
+      let with = headers([("accept", "*"), ("Authorization", "a.b.c")]);
+      assert_eq!(credential(&with), Some("a.b.c"));
+      assert_eq!(credential(&headers([("accept", "*")])), None);
+   }
+
+   #[test]
+   fn only_known_redirect_policies_are_copied() {
+      let copied = |redirect| {
+         Copied {
+            redirect,
+            timeouts: [0; 6],
+            ids: [0; 3],
+            flags: 0,
+         }
+      };
+      let policy = |redirect| unsafe { copied(redirect).policy() }.map(|policy| policy.is_some());
+      assert_eq!(policy([0, 1, 1]), Some(false));
+      assert_eq!(policy([0xFFFF_FFFF, 1, 1]), Some(false));
+      assert_eq!(policy([2, 0, 8]), None);
+      assert_eq!(policy([3, 0, 0]), None);
    }
 }

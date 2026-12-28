@@ -3,10 +3,8 @@ use std::{
       Path,
       PathBuf,
    },
-   sync::{
-      Mutex,
-      PoisonError,
-   },
+   sync::Mutex,
+   thread,
 };
 
 use phoenix_runtime::{
@@ -19,10 +17,13 @@ use phoenix_runtime::{
 use crate::{
    arrange,
    camera,
+   emoji_style,
    gpui_font,
    gpui_theme,
    layout,
    mana_theme,
+   settings,
+   switches::locked,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -31,22 +32,136 @@ pub enum Owner {
    Settings,
 }
 
+struct Look {
+   owner:  Mutex<Option<Owner>>,
+   remove: fn(),
+}
+
+impl Look {
+   const fn new(remove: fn()) -> Self {
+      Self {
+         owner: Mutex::new(None),
+         remove,
+      }
+   }
+
+   fn set(&self, owner: Owner, draw: impl FnOnce() -> bool) -> bool {
+      let mut held = locked(&self.owner);
+      let is_drawn = draw();
+      *held = Some(owner);
+      is_drawn
+   }
+
+   fn try_set(
+      &self,
+      owner: Owner,
+      draw: impl FnOnce() -> Result<(), String>,
+   ) -> Result<(), String> {
+      let mut held = locked(&self.owner);
+      draw()?;
+      *held = Some(owner);
+      drop(held);
+      Ok(())
+   }
+
+   fn release(&self, owner: &Owner) {
+      let mut held = locked(&self.owner);
+      if held.take_if(|held| held == owner).is_some() {
+         (self.remove)();
+      }
+   }
+}
+
+static CAMERA: Look = Look::new(|| {
+   if let Err(err) = camera::show(None) {
+      log::warn!("camera picture: {err}");
+   }
+});
+static FOLDERS: Look = Look::new(|| {
+   follow_folders(None);
+});
+static LAYOUT: Look = Look::new(|| {
+   layout::set(&[]);
+});
+static SERVER_BAR: Look = Look::new(|| {
+   arrange::set_server_bar(&ServerBar::default());
+});
+static ARRANGED: Look = Look::new(|| arrange::apply(&Arrangement::default()));
+static FONTS: Look = Look::new(gpui_font::clear);
+static EMOJI: Look = Look::new(emoji_style::clear);
+
+pub fn set_camera(owner: Owner, file: &Path) -> Result<(), String> {
+   CAMERA.try_set(owner, || camera::show(Some(file)))
+}
+
+pub fn set_folders(owner: Owner, rules: FolderRules) -> bool {
+   FOLDERS.set(owner, || follow_folders(Some(rules)))
+}
+
+#[cfg(all(windows, x86_desktop))]
+use crate::folders::set as follow_folders;
+
+#[cfg(not(all(windows, x86_desktop)))]
+const fn follow_folders(_: Option<FolderRules>) -> bool {
+   false
+}
+
+pub fn set_layout(owner: Owner, pieces: &[ScreenPiece]) -> bool {
+   LAYOUT.set(owner, || layout::set(pieces))
+}
+
+pub fn set_server_bar(owner: Owner, bar: &ServerBar) -> bool {
+   SERVER_BAR.set(owner, || arrange::set_server_bar(bar))
+}
+
+pub fn arrange(owner: Owner, arrangement: &Arrangement) {
+   ARRANGED.set(owner, || {
+      arrange::apply(arrangement);
+      true
+   });
+}
+
+pub fn set_fonts(owner: Owner, main: &str, mono: &str) {
+   FONTS.set(owner, || {
+      gpui_font::set(main, mono);
+      true
+   });
+}
+
+pub fn set_emoji(owner: Owner, folder: &Path) -> Result<(), String> {
+   EMOJI.try_set(owner, || emoji_style::set(folder))
+}
+
+pub fn release(owner: &Owner) {
+   for look in [&CAMERA, &FOLDERS, &LAYOUT, &SERVER_BAR, &ARRANGED] {
+      look.release(owner);
+   }
+   let theme = locked(&THEME);
+   let has_theme = theme.as_ref().is_some_and(|theme| theme.is_from(owner));
+   drop(theme);
+   if has_theme {
+      clear_theme();
+   }
+   FONTS.release(owner);
+   EMOJI.release(owner);
+}
+
 struct Theme {
    owner: Owner,
    file:  Option<String>,
 }
 
+impl Theme {
+   fn is_from(&self, owner: &Owner) -> bool {
+      self.owner == *owner
+   }
+}
+
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
-static ARRANGED: Mutex<Option<Owner>> = Mutex::new(None);
-static SERVER_BAR: Mutex<Option<Owner>> = Mutex::new(None);
-static LAYOUT: Mutex<Option<Owner>> = Mutex::new(None);
-static FOLDERS: Mutex<Option<Owner>> = Mutex::new(None);
-static CAMERA: Mutex<Option<Owner>> = Mutex::new(None);
-static FONTS: Mutex<Option<Owner>> = Mutex::new(None);
-static EMOJI: Mutex<Option<Owner>> = Mutex::new(None);
 
 pub fn themes_dir() -> PathBuf {
-   phoenix_runtime::state().map_or_else(
+   let state = phoenix_runtime::state();
+   state.map_or_else(
       || PathBuf::from("themes"),
       |state| state.plugins_dir().with_file_name("themes"),
    )
@@ -54,243 +169,130 @@ pub fn themes_dir() -> PathBuf {
 
 pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    if !mana_theme::is_supported() {
-      return Err("themes are not supported on this build".to_owned());
+      return Err("themes are not supported on this build".into());
    }
    mana_theme::apply_file(&themes_dir(), file)?;
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme {
-      owner,
-      file: Some(file.to_owned()),
-   });
+   let file = Some(file.to_owned());
+   *locked(&THEME) = Some(Theme { owner, file });
    Ok(())
 }
 
 pub fn set_css(owner: Owner, css: &str) -> bool {
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme { owner, file: None });
+   *locked(&THEME) = Some(Theme { owner, file: None });
    mana_theme::forget_saved();
    gpui_theme::set_css(css)
 }
 
 pub fn clear_theme() {
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   *locked(&THEME) = None;
    gpui_theme::clear();
 }
 
 pub fn active_file() -> Option<String> {
-   THEME
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
+   locked(&THEME)
       .as_ref()
       .map_or_else(mana_theme::active_file, |theme| theme.file.clone())
 }
-
-pub fn set_fonts(owner: Owner, main: &str, mono: &str) {
-   gpui_font::set(main, mono);
-   *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner);
-}
-
-pub fn clear_fonts() {
-   *FONTS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-   gpui_font::clear();
-}
-
-pub fn set_emoji(owner: Owner, dir: &std::path::Path) -> Result<(), String> {
-   let mut held = EMOJI.lock().unwrap_or_else(PoisonError::into_inner);
-   crate::emoji_style::set(dir)?;
-   *held = Some(owner);
-   Ok(())
-}
-
-pub fn arrange(owner: Owner, arrangement: &Arrangement) {
-   let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
-   *arranged = Some(owner);
-   arrange::apply(arrangement);
-}
-
-pub fn set_server_bar(owner: Owner, bar: &ServerBar) -> bool {
-   let mut held = SERVER_BAR.lock().unwrap_or_else(PoisonError::into_inner);
-   let drawn = arrange::set_server_bar(bar);
-   *held = Some(owner);
-   drawn
-}
-
-pub fn set_folders(owner: Owner, rules: FolderRules) -> bool {
-   let mut held = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
-   let followed = follow_folders(Some(rules));
-   *held = Some(owner);
-   followed
-}
-
-#[cfg(all(windows, x86_desktop))]
-fn follow_folders(rules: Option<FolderRules>) -> bool {
-   crate::folders::set(rules)
-}
-
-#[cfg(not(all(windows, x86_desktop)))]
-const fn follow_folders(_rules: Option<FolderRules>) -> bool {
-   false
-}
-
-pub fn set_camera(owner: Owner, file: &Path) -> Result<(), String> {
-   let mut held = CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
-   camera::show(Some(file))?;
-   *held = Some(owner);
-   Ok(())
-}
-
-pub fn set_layout(owner: Owner, pieces: &[ScreenPiece]) -> bool {
-   let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
-   let drawn = layout::set(pieces);
-   *held = Some(owner);
-   drawn
-}
-
-pub fn release(owner: &Owner) {
-   {
-      let mut held = CAMERA.lock().unwrap_or_else(PoisonError::into_inner);
-      if held.as_ref() == Some(owner) {
-         *held = None;
-         let _ = camera::show(None);
-      }
-   }
-   {
-      let mut held = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
-      if held.as_ref() == Some(owner) {
-         *held = None;
-         follow_folders(None);
-      }
-   }
-   {
-      let mut held = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
-      if held.as_ref() == Some(owner) {
-         *held = None;
-         layout::set(&[]);
-      }
-   }
-   {
-      let mut held = SERVER_BAR.lock().unwrap_or_else(PoisonError::into_inner);
-      if held.as_ref() == Some(owner) {
-         *held = None;
-         arrange::set_server_bar(&ServerBar::default());
-      }
-   }
-   {
-      let mut arranged = ARRANGED.lock().unwrap_or_else(PoisonError::into_inner);
-      if arranged.as_ref() == Some(owner) {
-         *arranged = None;
-         arrange::apply(&Arrangement::default());
-      }
-   }
-   let theme = THEME
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .is_some_and(|theme| &theme.owner == owner);
-   if theme {
-      clear_theme();
-   }
-   let fonts = FONTS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      == Some(owner);
-   if fonts {
-      clear_fonts();
-   }
-   let mut emoji = EMOJI.lock().unwrap_or_else(PoisonError::into_inner);
-   if emoji.as_ref() == Some(owner) {
-      *emoji = None;
-      crate::emoji_style::clear();
-   }
-}
-
-const THEME_PLUGINS: [&str; 2] = ["desktop-themes", "shader-background"];
 
 pub fn themes_shown() -> bool {
    mana_theme::saved_shown()
 }
 
-fn any_theme_plugin<'a>(plugins: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
-   plugins
-      .into_iter()
-      .any(|(name, on)| on && THEME_PLUGINS.contains(&name))
+fn shows_themes(plugin: &str) -> bool {
+   matches!(plugin, "desktop-themes" | "shader-background")
 }
 
-const fn saved_showing(theme: Option<&Owner>) -> bool {
-   !matches!(theme, Some(Owner::Wasm(_)))
+const fn hides_saved(theme: &Theme) -> bool {
+   matches!(theme.owner, Owner::Wasm(_))
 }
 
 pub fn follow_theme_plugins() {
-   let themed = any_theme_plugin(
-      phoenix_runtime::plugins()
-         .iter()
-         .map(|plugin| (plugin.name.as_str(), plugin.state.is_on())),
-   );
-   if !mana_theme::show_saved(themed) {
+   let plugins = phoenix_runtime::plugins();
+   let mut on = plugins.iter().filter(|plugin| plugin.state.is_on());
+   let is_themed = on.any(|plugin| shows_themes(&plugin.name));
+   if !mana_theme::show_saved(is_themed) {
       return;
    }
-   log::info!(
-      "themes: {}",
-      if themed {
-         "a theme plugin is on"
-      } else {
-         "no theme plugin is on"
-      }
-   );
-   let restore = {
-      let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
-      let restore = saved_showing(theme.as_ref().map(|theme| &theme.owner));
-      if restore {
-         *theme = None;
-      }
-      restore
-   };
-   if restore {
-      if themed {
-         std::thread::spawn(mana_theme::restore_persisted);
-      } else {
-         mana_theme::restore_persisted();
-      }
+   let what = if is_themed { "a" } else { "no" };
+   log::info!("themes: {what} theme plugin is on");
+   let mut theme = locked(&THEME);
+   let is_hidden = theme.as_ref().is_some_and(hides_saved);
+   if !is_hidden {
+      *theme = None;
    }
-   crate::settings::refresh();
+   drop(theme);
+   match (is_hidden, is_themed) {
+      (true, _) => {},
+      (false, true) => {
+         thread::spawn(mana_theme::restore_persisted);
+      },
+      (false, false) => mana_theme::restore_persisted(),
+   }
+   settings::refresh();
 }
 
 #[cfg(test)]
 mod tests {
-   use super::{
-      Owner,
-      any_theme_plugin,
-      saved_showing,
+   use std::sync::atomic::{
+      AtomicUsize,
+      Ordering,
    };
 
+   use super::*;
+
    #[test]
-   fn only_an_enabled_theme_plugin_shows_themes() {
-      assert!(!any_theme_plugin([]));
-      assert!(!any_theme_plugin([
-         ("desktop-themes", false),
-         ("shader-background", false),
-         ("font-changer", true),
-      ]));
-      assert!(any_theme_plugin([
-         ("desktop-themes", true),
-         ("shader-background", false)
-      ]));
-      assert!(any_theme_plugin([
-         ("font-changer", false),
-         ("shader-background", true)
-      ]));
+   fn only_two_plugins_show_themes() {
+      let plugins = [
+         "desktop-themes",
+         "font-changer",
+         "shader-background",
+         "theme-studio",
+      ];
+      assert_eq!(plugins.map(shows_themes), [true, false, true, false]);
    }
 
    #[test]
    fn a_plugin_look_stays_over_the_saved_theme() {
-      assert!(saved_showing(None));
-      assert!(saved_showing(Some(&Owner::Settings)));
-      assert!(!saved_showing(Some(&Owner::Wasm(3))));
+      let hides = |owner| hides_saved(&Theme { owner, file: None });
+      assert!(hides(Owner::Wasm(3)));
+      assert!(!hides(Owner::Settings));
    }
 
    #[test]
-   fn turning_a_look_off_keeps_the_own_list_width() {
-      let own = phoenix_runtime::Arrangement::default();
-      assert_eq!(own.channels_width, 1.0);
-      assert!(own.surfaces.is_none() && own.picture.is_none());
+   fn a_theme_belongs_to_who_set_it() {
+      let theme = Theme {
+         owner: Owner::Wasm(3),
+         file:  None,
+      };
+      assert!(theme.is_from(&Owner::Wasm(3)));
+      assert!(!theme.is_from(&Owner::Wasm(4)) && !theme.is_from(&Owner::Settings));
+   }
+
+   #[test]
+   fn only_the_last_owner_takes_a_look_away() {
+      static REMOVED: AtomicUsize = AtomicUsize::new(0);
+      static LOOK: Look = Look::new(|| {
+         REMOVED.fetch_add(1, Ordering::Relaxed);
+      });
+      let removed = |owner| {
+         LOOK.release(&owner);
+         REMOVED.load(Ordering::Relaxed)
+      };
+      assert!(LOOK.set(Owner::Wasm(1), || true));
+      assert!(!LOOK.set(Owner::Wasm(2), || false));
+      assert_eq!(removed(Owner::Wasm(1)), 0);
+      assert_eq!(removed(Owner::Wasm(2)), 1);
+      assert_eq!(removed(Owner::Wasm(2)), 1);
+      assert!(LOOK.try_set(Owner::Settings, || Ok(())).is_ok());
+      assert!(LOOK.try_set(Owner::Wasm(3), || Err("no".into())).is_err());
+      assert_eq!(removed(Owner::Wasm(3)), 1);
+      assert_eq!(removed(Owner::Settings), 2);
+   }
+
+   #[test]
+   fn no_look_means_the_usual_width() {
+      let usual = Arrangement::default();
+      assert_eq!(usual.channels_width, 1.0);
+      assert!(usual.surfaces.is_none() && usual.picture.is_none());
    }
 }

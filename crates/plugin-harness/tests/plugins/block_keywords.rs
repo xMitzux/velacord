@@ -1,33 +1,36 @@
 use plugin_harness::{
-   Event,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-scenario!(keeps_a_message_with_a_blocked_word_from_discord, |app| {
-   app.setting("blockedWords").text("spoiler\nleak");
+fn gets_through(app: &App, text: &str) -> bool {
+   app.passes_on(&Message::new(900).text(text)).is_some()
+}
 
-   let blocked = Message::new(900).saying("Huge SPOILER ahead");
-   let fine = Message::new(901).saying("nothing to see");
+#[test]
+fn keeps_a_message_with_a_blocked_word_from_discord() {
+   with_plugin(|app| {
+      app.set("blockedWords", "spoiler\nleak");
+      assert!(!gets_through(app, "Huge SPOILER ahead"));
+      assert!(gets_through(app, "nothing to see"));
+   });
+}
 
-   assert!(app.receive(Event::MessageCreate, &blocked).is_none());
-   assert!(app.receive(Event::MessageCreate, &fine).is_some());
-});
+#[test]
+fn matches_case_when_set_to() {
+   with_plugin(|app| {
+      app.set("blockedWords", "spoiler");
+      app.set("caseSensitive", true);
+      assert!(gets_through(app, "Huge SPOILER ahead"));
+   });
+}
 
-scenario!(matches_case_when_set_to, |app| {
-   app.setting("blockedWords").text("spoiler");
-   app.setting("caseSensitive").switch(true);
-
-   let shouted = Message::new(900).saying("Huge SPOILER ahead");
-
-   assert!(app.receive(Event::MessageCreate, &shouted).is_some());
-});
-
-scenario!(reads_the_words_as_regexes_when_set_to, |app| {
-   app.setting("useRegex").switch(true);
-   app.setting("blockedWords").text("sp[o0]iler");
-
-   let blocked = Message::new(900).saying("sp0iler");
-
-   assert!(app.receive(Event::MessageCreate, &blocked).is_none());
-});
+#[test]
+fn reads_the_words_as_regexes_when_set_to() {
+   with_plugin(|app| {
+      app.set("useRegex", true);
+      app.set("blockedWords", "sp[o0]iler");
+      assert!(!gets_through(app, "sp0iler"));
+   });
+}

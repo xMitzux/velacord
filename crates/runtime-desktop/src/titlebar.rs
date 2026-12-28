@@ -1,68 +1,59 @@
-use std::{
-   ffi::c_void,
-   sync::{
-      OnceLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
-   },
-};
+use std::ffi::c_void;
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::titlebar;
 
-type RequestFn = unsafe extern "C" fn(*const c_void, u8);
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
 
-const SERVER: u8 = 0;
+type DecorateFn = unsafe extern "C" fn(*const c_void, u8);
 
-static WAYLAND: OnceLock<RequestFn> = OnceLock::new();
-static X11: OnceLock<RequestFn> = OnceLock::new();
-static ON: AtomicBool = AtomicBool::new(false);
+const BY_THE_DESKTOP: u8 = 0;
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("titlebar::decorations", || titlebar::decorations(ix)) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("native titlebar: {err}, Discord keeps drawing its titlebar");
-         return;
-      },
+static ON_WAYLAND: Original<DecorateFn> = Original::new();
+static ON_X11: Original<DecorateFn> = Original::new();
+static NATIVE: Flag = Flag::off();
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let requests = match located::get("titlebar::decorations", || titlebar::decorations(ix)) {
+      Ok(requests) => requests,
+      Err(err) => return log::warn!("native titlebar: {err}, Discord draws its own"),
    };
-   for (target, detour, slot) in [
-      (found.wayland, wayland as *const () as usize, &WAYLAND),
-      (found.x11, x11 as *const () as usize, &X11),
-   ] {
-      if let Some(original) =
-         unsafe { crate::hook::<RequestFn>(image, target, detour, "native titlebar") }
-      {
-         let _ = slot.set(original);
-         log::info!("native titlebar: hooked @ {target:#x}");
-      }
-   }
+   let wayland =
+      unsafe { ON_WAYLAND.at_entry(image, requests.wayland, wayland, "titlebar on Wayland") };
+   let x11 = unsafe { ON_X11.at_entry(image, requests.x11, x11, "titlebar on X11") };
+   log::info!("native titlebar: Wayland {wayland}, X11 {x11}");
 }
 
 pub fn ready() -> bool {
-   WAYLAND.get().is_some() || X11.get().is_some()
+   [&ON_WAYLAND, &ON_X11]
+      .iter()
+      .any(|request| request.is_hooked())
 }
 
 pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
+   NATIVE.turn(on);
 }
 
-fn decorations(asked: u8) -> u8 {
-   if ON.load(Ordering::Acquire) {
-      SERVER
+fn request(original: &Original<DecorateFn>, window: *const c_void, wanted: u8) {
+   let who = if NATIVE.is_on() {
+      BY_THE_DESKTOP
    } else {
-      asked
-   }
+      wanted
+   };
+   unsafe { original.function()(window, who) }
 }
 
-unsafe extern "C" fn wayland(window: *const c_void, asked: u8) {
-   let original = *WAYLAND.wait();
-   unsafe { original(window, decorations(asked)) }
+unsafe extern "C" fn wayland(window: *const c_void, wanted: u8) {
+   request(&ON_WAYLAND, window, wanted);
 }
 
-unsafe extern "C" fn x11(window: *const c_void, asked: u8) {
-   let original = *X11.wait();
-   unsafe { original(window, decorations(asked)) }
+unsafe extern "C" fn x11(window: *const c_void, wanted: u8) {
+   request(&ON_X11, window, wanted);
 }

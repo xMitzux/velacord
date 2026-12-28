@@ -1,45 +1,54 @@
 use plugin_harness::{
-   Change,
-   Event,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
+use serde_json::json;
 
-fn post(channel: u64) -> Message {
-   Message::new(900)
-      .in_channel(channel)
+const ADULT: u64 = 500;
+const PLAIN: u64 = 501;
+const SPOILER: u64 = 1 << 3;
+
+fn blurred_in(app: &App, channel: u64) -> Vec<String> {
+   app.happens((
+      "CHANNEL_CREATE",
+      json!({ "id": ADULT.to_string(), "nsfw": true }),
+   ));
+   let media = Message::new(900)
+      .channel(channel)
       .file("photo.png")
       .file("clip.mp4")
-      .file("notes.txt")
+      .file("notes.txt");
+   let shown = app.passes_on(&media).expect("Discord takes the message");
+
+   let names = shown.each("/attachments", "filename");
+   assert_eq!(names, ["photo.png", "clip.mp4", "notes.txt"]);
+   let flags = shown
+      .each("/attachments", "flags")
+      .into_iter()
+      .map(|flags| flags.as_u64().unwrap_or(0));
+   names
+      .into_iter()
+      .zip(flags)
+      .filter(|(_, flags)| flags & SPOILER != 0)
+      .filter_map(|(name, _)| name.as_str().map(str::to_owned))
+      .collect()
 }
 
-scenario!(spoilers_media_in_an_age_restricted_channel, |app| {
-   app.change(Change::AgeRestricted { channel: 500 });
+#[test]
+fn spoilers_media_in_an_age_restricted_channel() {
+   with_plugin(|app| assert_eq!(blurred_in(app, ADULT), ["photo.png", "clip.mp4"]));
+}
 
-   let shown = app
-      .receive(Event::MessageCreate, &post(500))
-      .expect("Discord takes the message");
+#[test]
+fn leaves_other_channels_alone() {
+   with_plugin(|app| assert!(blurred_in(app, PLAIN).is_empty()));
+}
 
-   assert_eq!(shown.spoilered(), ["photo.png", "clip.mp4"]);
-});
-
-scenario!(leaves_other_channels_alone, |app| {
-   app.change(Change::AgeRestricted { channel: 500 });
-
-   let shown = app
-      .receive(Event::MessageCreate, &post(501))
-      .expect("Discord takes the message");
-
-   assert_eq!(shown.spoilered(), [""; 0]);
-});
-
-scenario!(leaves_the_kinds_that_are_switched_off, |app| {
-   app.change(Change::AgeRestricted { channel: 500 });
-   app.setting("blurVideos").switch(false);
-
-   let shown = app
-      .receive(Event::MessageCreate, &post(500))
-      .expect("Discord takes the message");
-
-   assert_eq!(shown.spoilered(), ["photo.png"]);
-});
+#[test]
+fn leaves_the_kinds_that_are_switched_off() {
+   with_plugin(|app| {
+      app.set("blurVideos", false);
+      assert_eq!(blurred_in(app, ADULT), ["photo.png"]);
+   });
+}

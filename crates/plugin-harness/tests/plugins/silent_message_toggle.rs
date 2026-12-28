@@ -1,29 +1,38 @@
 use plugin_harness::{
-   Draft,
-   scenario,
+   App,
+   with_plugin,
 };
+use serde_json::json;
 
-scenario!(sends_a_prefixed_message_silently, |app| {
-   let sent = app
-      .post(Draft::new("!s hello"))
-      .expect("the message is sent");
+const SILENT: u64 = 1 << 12;
 
-   assert!(sent.silent());
-   assert_eq!(sent.content(), "hello");
-});
+fn post(app: &App, text: &str) -> (String, bool) {
+   let sent = app.post(json!({ "content": text, "flags": 0, "attachments": [] }));
+   let sent = sent.expect("the message is sent");
+   let flags = sent.at("/flags").as_u64().expect("the flags are a number");
+   (
+      sent.at("/content").as_str().unwrap_or_default().to_owned(),
+      flags & SILENT != 0,
+   )
+}
 
-scenario!(notifies_for_the_message_after_a_silent_one, |app| {
-   let _silent = app.post(Draft::new("!s hello"));
+#[test]
+fn sends_a_prefixed_message_silently() {
+   with_plugin(|app| assert_eq!(post(app, "!s hello"), ("hello".to_owned(), true)));
+}
 
-   let sent = app.post(Draft::new("hello")).expect("the message is sent");
+#[test]
+fn notifies_for_the_message_after_a_silent_one() {
+   with_plugin(|app| {
+      post(app, "!s hello");
+      assert!(!post(app, "hello").1);
+   });
+}
 
-   assert!(!sent.silent());
-});
-
-scenario!(silences_everything_when_set_to, |app| {
-   app.setting("always").switch(true);
-
-   let sent = app.post(Draft::new("hello")).expect("the message is sent");
-
-   assert!(sent.silent());
-});
+#[test]
+fn silences_everything_when_set_to() {
+   with_plugin(|app| {
+      app.set("always", true);
+      assert!(post(app, "hello").1);
+   });
+}

@@ -2,190 +2,141 @@ use crate::{
    Found,
    index::{
       Index,
-      Op,
       flow::Val,
    },
    locate::{
       gpui_layout::handler_store,
       hosted::{
+         Built,
          Call,
-         anchored_calls,
-         empty_vec,
-         extent,
-         inlined,
-         into_any,
-         is_addr,
-         slot_stores,
+         Chooser,
+         Page,
+         fits,
       },
-      regs_of,
+      parts::{
+         Choice,
+         Element,
+         ElementId,
+         NamedId,
+         Tag,
+      },
    },
+   pick::Pick,
 };
-
-const ANCHOR: &[u8] = b"report-radio";
-const OPTION_ALIGN: u64 = 8;
-const OPTION_DEPTH: usize = 3;
-const OPTION_LEAST: usize = 0x30;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Radio {
-   pub new:         usize,
-   pub option_new:  usize,
-   pub value:       usize,
-   pub into_any:    usize,
-   pub id_size:     usize,
-   pub id:          IdLayout,
-   pub options:     usize,
-   pub option_size: usize,
-   pub on_change:   usize,
-   pub size:        usize,
+   pub id:       NamedId,
+   pub id_bytes: usize,
+   pub chooser:  Chooser,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct IdLayout {
-   pub tag_at: usize,
-   pub tag:    u8,
-   pub key:    usize,
-   pub name:   usize,
-}
-
-fn id_layout(ix: &Index<'_>, ctor: usize, size: usize) -> Found<IdLayout> {
+fn named_id(id: &Built, bytes: usize) -> Found<NamedId> {
    const NAME: usize = 24;
-   let stores = slot_stores(ix, ctor)?;
-   let at = |offset: isize| usize::try_from(offset).ok();
-   let tags = stores
-      .iter()
-      .filter(|store| store.size == 1)
-      .filter_map(|store| Some((at(store.offset)?, u8::try_from(store.value?).ok()?)))
-      .collect::<Vec<_>>();
-   let [(tag_at, tag)] = tags[..] else {
-      return Err(format!("{ctor:#x} stores {} constant tag bytes", tags.len()));
-   };
-   let name = size
+   let tags = id
+      .of_size(1)
+      .filter_map(|store| Some((store.at, store.value?)));
+   let (tag_at, tag) = tags.single("constant tag of an ElementId")?;
+   let name = bytes
       .checked_sub(NAME)
-      .ok_or_else(|| format!("{ctor:#x} builds a {size:#x}-byte ElementId"))?;
-   let keys = stores
-      .iter()
-      .filter(|store| store.size == 8 && store.value.is_none())
-      .filter_map(|store| at(store.offset))
-      .filter(|&key| key % 8 == 0 && key + 8 <= name && !(key..key + 8).contains(&tag_at))
-      .collect::<Vec<_>>();
-   let [key] = keys[..] else {
-      return Err(format!("{ctor:#x} stores {} keys before its name", keys.len()));
-   };
-   if tag_at >= name || !stores.iter().any(|store| at(store.offset).is_some_and(|o| o >= name)) {
-      return Err(format!("{ctor:#x} writes no name at {name:#x}"));
+      .ok_or("an ElementId has no room for a name")?;
+   let written = id.of_size(8).filter(|store| store.value.is_none());
+   let keys = written
+      .map(|store| store.at)
+      .filter(|&key| key.is_multiple_of(8) && key + 8 <= name && !(key..key + 8).contains(&tag_at));
+   let key = keys.single("key of an ElementId")?;
+   if tag_at >= name || id.stores.iter().all(|store| store.at < name) {
+      return Err(format!("no name is written at {name:#x} of an ElementId"));
    }
-   Ok(IdLayout {
-      tag_at,
-      tag,
-      key,
+   let kind = Tag {
+      at:    tag_at,
+      value: u8::try_from(tag).map_err(|err| err.to_string())?,
+   };
+   Ok(NamedId {
+      id: ElementId { kind, key },
       name,
    })
 }
 
 pub fn radio(ix: &Index<'_>) -> Found<Option<Radio>> {
-   let (page, hit, calls) = anchored_calls(ix, ANCHOR)?;
-   if inlined(ix, &page, hit) {
+   const OPTION_LEAST: usize = 0x30;
+   let Some(page) = Page::anchored(ix, b"report-radio")? else {
       return Ok(None);
-   }
-   let (end, into_any) = into_any(ix, &calls)?;
-   let calls = &calls[..end];
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let id = calls
-      .iter()
-      .position(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make the radio's ElementId"))?;
-   let id_size = extent(ix, calls[id].callee, 8)?;
-   let layout = id_layout(ix, calls[id].callee, id_size)?;
-   let calls = &calls[id + 1..];
+   };
+   let end = Call::first_located(ix, &page.calls)?;
+   let id = page.builder("the radio's ElementId")?;
+   let calls = page
+      .calls
+      .get(id..end)
+      .ok_or("the radio's ElementId is made too late")?;
+   let (id, calls) = calls
+      .split_first()
+      .ok_or("the radio's page makes no RadioGroup")?;
+   let id = Built::by(ix, id.callee)?;
+   let id_bytes = id.extent(8)?;
 
-   let (new_at, options) = calls
+   let options_in = |call: &Call| Built::by(ix, call.callee)?.empty_vec(8);
+   let (new, options) = calls
       .iter()
       .enumerate()
-      .find_map(|(at, call)| empty_vec(ix, call.callee, OPTION_ALIGN).ok().map(|vec| (at, vec)))
+      .find_map(|(at, call)| Some((at, options_in(call).ok()?)))
       .ok_or("RadioGroup::new not found")?;
-   let (change_at, (on_change, size)) = calls
+   let (change, (changed, bytes)) = calls
       .iter()
       .enumerate()
       .rev()
-      .find_map(|(at, call)| handler_store(ix, call.callee).map(|found| (at, found)))
+      .find_map(|(at, call)| Some((at, handler_store(ix, call.callee)?)))
       .ok_or("RadioGroup::on_change not found")?;
-   let [setter, value] = calls
-      .get(new_at + 1..change_at)
-      .ok_or("RadioGroup::on_change before new")?
-   else {
-      return Err(format!(
-         "{} calls between RadioGroup::new and on_change",
-         change_at.saturating_sub(new_at + 1)
-      ));
+   let Some([setter, choose]) = calls.get(new + 1..change) else {
+      return Err("RadioGroup::new and on_change are not two calls apart".to_owned());
    };
-   let option_new = option_new(ix, setter.callee)?;
-   let option_size = extent(ix, option_new, 8)?;
-   if option_size < OPTION_LEAST {
-      return Err(format!("{option_new:#x} builds a {option_size:#x}-byte RadioOption"));
-   }
-   if options + 24 > size || on_change + 16 > size {
+   let make = option_new(ix, setter.callee)?;
+   let option = Choice {
+      make,
+      bytes: Built::by(ix, make)?.extent(8)?,
+   };
+   if option.bytes < OPTION_LEAST {
       return Err(format!(
-         "fields at {options:#x} and {on_change:#x} past a {size:#x}-byte RadioGroup"
+         "{make:#x} builds a {:#x}-byte RadioOption",
+         option.bytes
       ));
    }
+   fits("RadioGroup", bytes, &[options + 24, changed + 16])?;
    Ok(Some(Radio {
-      new: calls[new_at].callee,
-      option_new,
-      value: value.callee,
-      into_any,
-      id_size,
-      id: layout,
-      options,
-      option_size,
-      on_change,
-      size,
+      id: named_id(&id, id_bytes)?,
+      id_bytes,
+      chooser: Chooser {
+         element: Element {
+            make: calls[new].callee,
+            finish: page.calls[end].callee,
+            bytes,
+         },
+         option,
+         options,
+         choose: choose.callee,
+         changed,
+      },
    }))
 }
 
 fn option_new(ix: &Index<'_>, options: usize) -> Found<usize> {
+   const DEPTH: usize = 3;
    let mut level = vec![options];
-   for _ in 0..OPTION_DEPTH {
-      let calls = level
-         .iter()
-         .filter_map(|&func| ix.func(func).ok())
-         .flat_map(|func| calls_in(ix, &func.flat_steps()))
+   for _ in 0..DEPTH {
+      let funcs = level.iter().filter_map(|&func| ix.func(func).ok());
+      let calls = funcs
+         .flat_map(|func| Call::all_in(&func.flat_body(), 0))
          .collect::<Vec<_>>();
-      if let Some(call) = calls.iter().find(|call| {
-         matches!(
-            (call.args[0], call.args[1]),
-            (Val::Stack(value), Val::Stack(label)) if value != label
-         )
-      }) {
-         return Ok(call.callee);
+      let on_stack = |call: &&Call| matches!(call.args, [Val::Stack(value), Val::Stack(label), ..] if value != label);
+      if let Some(option) = calls.iter().find(on_stack) {
+         return Ok(option.callee);
       }
       level.clear();
-      for call in &calls {
+      for call in calls {
          if !level.contains(&call.callee) {
             level.push(call.callee);
          }
       }
    }
    Err(format!("no RadioOption::new under {options:#x}"))
-}
-
-fn calls_in(ix: &Index<'_>, steps: &[crate::index::Step]) -> Vec<Call> {
-   let regs = regs_of(ix, steps);
-   steps
-      .iter()
-      .zip(&regs)
-      .filter_map(|(step, regs)| {
-         let Op::Call(callee) = step.op else {
-            return None;
-         };
-         Some(Call {
-            callee,
-            args: std::array::from_fn(|at| {
-               ix.isa
-                  .slot_arg(at)
-                  .map_or(Val::Unknown, |reg| regs[usize::from(reg)])
-            }),
-         })
-      })
-      .collect()
 }

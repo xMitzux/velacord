@@ -377,6 +377,7 @@ impl Shown {
       }
    }
 
+   #[cfg(any(test, all(windows, x86_desktop)))]
    fn has_buttons(&self) -> bool {
       self.wanted.values().any(|wanted| {
          wanted.activity["buttons"]

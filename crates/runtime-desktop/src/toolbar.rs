@@ -3,297 +3,269 @@ use std::{
    ffi::c_void,
    ptr,
    sync::{
+      Arc,
+      LazyLock,
+      Mutex,
       OnceLock,
-      PoisonError,
-      RwLock,
-      atomic::{
-         AtomicBool,
-         AtomicUsize,
-         Ordering,
-      },
-      mpsc,
    },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   layout,
-   locate::channel,
+   layout::SCRATCH_CAP,
+   locate::channel::{
+      self,
+      ChannelToolbar,
+   },
 };
 
-use crate::gpui::{
-   self,
-   RcFnVtbl,
-   Scratch,
-   SharedString,
+use crate::{
+   accessories,
+   detour::{
+      Original,
+      guarded,
+   },
+   gpui::{
+      self,
+      RcFnVtbl,
+      Scratch,
+      SharedString,
+   },
+   host::word_at,
+   located::{
+      self,
+      LazyIndex,
+   },
+   presses::Presses,
+   switches::{
+      Flag,
+      locked,
+   },
 };
 
 type ButtonFn = unsafe extern "C" fn(
-   *mut u8,
-   *const u8,
-   usize,
-   u32,
-   *mut SharedString,
-   u8,
-   u8,
-   *mut c_void,
+   made: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   icon: u32,
+   tooltip: *mut SharedString,
+   is_selected: u8,
+   app: *mut c_void,
 ) -> *mut u8;
-type ShortButtonFn = unsafe extern "C" fn(
-   *mut u8,
-   *const u8,
-   usize,
-   u32,
-   *mut SharedString,
-   u8,
-   *mut c_void,
+type FlagButtonFn = unsafe extern "C" fn(
+   made: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   icon: u32,
+   tooltip: *mut SharedString,
+   is_selected: u8,
+   flag: u8,
+   app: *mut c_void,
 ) -> *mut u8;
-type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+type AddFn = unsafe extern "C" fn(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8;
+type Made = Scratch<SCRATCH_CAP>;
 
-#[derive(Clone)]
-pub struct HeaderButton {
-   pub id:       u64,
-   pub icon:     u16,
-   pub label:    String,
-   pub priority: i32,
-   element:      &'static str,
-}
-
-static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
-static SHORT_BUTTON: OnceLock<ShortButtonFn> = OnceLock::new();
-static APPEND: OnceLock<AppendFn> = OnceLock::new();
-static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
-static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
-static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
-static READY: AtomicBool = AtomicBool::new(false);
-static BUTTONS: RwLock<Vec<HeaderButton>> = RwLock::new(Vec::new());
-static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+static BUTTON: Original<ButtonFn> = Original::new();
+static FLAG_BUTTON: Original<FlagButtonFn> = Original::new();
+static ADD: Original<AddFn> = Original::new();
+static FOUND: OnceLock<ChannelToolbar> = OnceLock::new();
+static READY: Flag = Flag::off();
+static BUTTONS: LazyLock<Mutex<Arc<Vec<Button>>>> = LazyLock::new(Mutex::default);
+static PRESSES: Presses = Presses::new("velacord-header");
+static PRESSED: RcFnVtbl = RcFnVtbl::for_u64(pressed as *const c_void);
 
 thread_local! {
-   static APP: Cell<usize> = const { Cell::new(0) };
+   static MEMBERS_DRAWN: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
 }
 
-static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: ptr::null(),
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
-   call_once:     on_click as *const c_void,
-   call_mut:      on_click as *const c_void,
-   call:          on_click as *const c_void,
-   extra:         ptr::null(),
-};
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Button {
+   id:      u64,
+   icon:    u16,
+   label:   String,
+   element: &'static str,
+}
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found =
-      match crate::located::get("channel::channel_toolbar", || channel::channel_toolbar(ix)) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("header buttons: {err}, none are drawn");
-            return;
-         },
-      };
-   MEMBERS_ID.store(found.members_id, Ordering::Release);
-   ON_CLICK.store(found.on_click, Ordering::Release);
-   TOOLBAR_SIZE.store(found.toolbar_size, Ordering::Release);
-   let built = if found.flag {
-      hook(
-         image,
-         &BUTTON,
-         found.button,
-         button_detour as *const () as usize,
-      )
-   } else {
-      hook(
-         image,
-         &SHORT_BUTTON,
-         found.button,
-         short_button_detour as *const () as usize,
-      )
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   const WHAT: &str = "header buttons";
+
+   let found = located::get("channel::channel_toolbar", || channel::channel_toolbar(ix));
+   let found = match found {
+      Ok(found) => FOUND.get_or_init(|| found),
+      Err(err) => return log::warn!("{WHAT}: {err}, none are drawn"),
    };
-   let hooked = built
-      && hook(
-         image,
-         &APPEND,
-         found.append,
-         append_detour as *const () as usize,
+   let logged = |is_hooked: bool, place: usize| {
+      if is_hooked {
+         log::info!("{WHAT}: hooked @ {place:#x}");
+      }
+      is_hooked
+   };
+   let has_button = unsafe {
+      if found.button.takes_flag {
+         FLAG_BUTTON.at_builder(image, found.button.make, flag_button, WHAT)
+      } else {
+         BUTTON.at_builder(image, found.button.make, button, WHAT)
+      }
+   };
+   let is_ready = logged(has_button, found.button.make)
+      && logged(
+         unsafe { ADD.at_builder(image, found.add, added, WHAT) },
+         found.add,
       );
-   READY.store(hooked, Ordering::Release);
-}
-
-fn hook<F: Copy>(image: &Image<'static>, slot: &OnceLock<F>, target: usize, detour: usize) -> bool {
-   let Some(original) = (unsafe { crate::hook_sret::<F>(image, target, detour, "header buttons") })
-   else {
-      return false;
-   };
-   let _ = slot.set(original);
-   log::info!("header buttons: hooked @ {target:#x}");
-   true
+   READY.turn(is_ready);
 }
 
 pub fn ready() -> bool {
-   READY.load(Ordering::Acquire)
+   READY.is_on()
 }
 
-pub fn set(id: u64, icon: u16, label: String, priority: i32) {
-   let mut buttons = BUTTONS.write().unwrap_or_else(PoisonError::into_inner);
-   match buttons.iter_mut().find(|button| button.id == id) {
-      Some(button) => {
-         if button.icon == icon && button.label == label && button.priority == priority {
-            return;
-         }
-         button.icon = icon;
-         button.label = label;
-         button.priority = priority;
-      },
-      None => {
-         buttons.push(HeaderButton {
-            id,
-            icon,
-            label,
-            priority,
-            element: gpui::intern_str(&format!("velacord-header-{id}")),
-         });
-      },
+pub fn set(id: u64, icon: u16, label: String) {
+   let new = Button {
+      id,
+      icon,
+      label,
+      element: gpui::intern_str(&format!("velacord-header-{id}")),
+   };
+   if put(&mut locked(&BUTTONS), new) {
+      accessories::invalidate_discord_windows();
    }
-   buttons.sort_by_key(|button| button.priority);
-   drop(buttons);
-   crate::accessories::invalidate_discord_windows();
+}
+
+fn put(buttons: &mut Arc<Vec<Button>>, new: Button) -> bool {
+   let known = buttons.iter().position(|button| button.id == new.id);
+   if known.is_some_and(|known| buttons[known] == new) {
+      return false;
+   }
+   let buttons = Arc::make_mut(buttons);
+   match known {
+      Some(known) => buttons[known] = new,
+      None => buttons.push(new),
+   }
+   true
 }
 
 pub fn remove(id: u64) {
-   BUTTONS
-      .write()
-      .unwrap_or_else(PoisonError::into_inner)
-      .retain(|button| button.id != id);
-   crate::accessories::invalidate_discord_windows();
+   Arc::make_mut(&mut locked(&BUTTONS)).retain(|button| button.id != id);
+   accessories::invalidate_discord_windows();
 }
 
-unsafe extern "C" fn button_detour(
-   out: *mut u8,
+fn saw(id: *const u8, app: *mut c_void) {
+   if FOUND.wait().members == id.addr() {
+      MEMBERS_DRAWN.set(app);
+   }
+}
+
+unsafe extern "C" fn button(
+   made: *mut u8,
    id: *const u8,
    id_len: usize,
    icon: u32,
    tooltip: *mut SharedString,
-   selected: u8,
+   is_selected: u8,
+   app: *mut c_void,
+) -> *mut u8 {
+   saw(id, app);
+   unsafe { BUTTON.function()(made, id, id_len, icon, tooltip, is_selected, app) }
+}
+
+unsafe extern "C" fn flag_button(
+   made: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   icon: u32,
+   tooltip: *mut SharedString,
+   is_selected: u8,
    flag: u8,
-   cx: *mut c_void,
+   app: *mut c_void,
 ) -> *mut u8 {
-   if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
-      APP.set(cx as usize);
-   }
-   let button = *BUTTON.wait();
-   unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
+   saw(id, app);
+   unsafe { FLAG_BUTTON.function()(made, id, id_len, icon, tooltip, is_selected, flag, app) }
 }
 
-unsafe extern "C" fn short_button_detour(
-   out: *mut u8,
-   id: *const u8,
-   id_len: usize,
-   icon: u32,
-   tooltip: *mut SharedString,
-   selected: u8,
-   cx: *mut c_void,
-) -> *mut u8 {
-   if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
-      APP.set(cx as usize);
-   }
-   let button = *SHORT_BUTTON.wait();
-   unsafe { button(out, id, id_len, icon, tooltip, selected, cx) }
-}
-
-unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
-   let append = *APPEND.wait();
-   let toolbar = unsafe { append(out, toolbar, button) };
-   let cx = APP.replace(0);
-   if cx == 0 || toolbar.is_null() || !ready() {
-      return toolbar;
-   }
-   let buttons = BUTTONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   for button in &buttons {
-      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
-   }
-   toolbar
-}
-
-fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
-   let Some(append) = APPEND.get() else {
-      return;
-   };
-   let on_click = ON_CLICK.load(Ordering::Acquire);
-   let mut raw = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
-   let mut out = Scratch::<{ layout::SCRATCH_CAP }>::zeroed();
-   let mut tooltip = SharedString::from_str(&button.label);
-   let (id, id_len, icon) = (
-      button.element.as_ptr(),
-      button.element.len(),
-      u32::from(button.icon),
-   );
-   unsafe {
-      match (BUTTON.get(), SHORT_BUTTON.get()) {
-         (Some(build), _) => {
-            build(
-               raw.as_mut_ptr(),
-               id,
-               id_len,
-               icon,
-               &raw mut tooltip,
-               0,
-               0,
-               cx,
-            );
-         },
-         (None, Some(build)) => {
-            build(raw.as_mut_ptr(), id, id_len, icon, &raw mut tooltip, 0, cx);
-         },
-         (None, None) => return,
+unsafe extern "C" fn added(longer: *mut u8, bar: *mut u8, button: *mut u8) -> *mut u8 {
+   let bar = unsafe { ADD.function()(longer, bar, button) };
+   let app = MEMBERS_DRAWN.replace(ptr::null_mut());
+   if !app.is_null() && !bar.is_null() && ready() {
+      let buttons = Arc::clone(&locked(&BUTTONS));
+      for button in buttons.iter() {
+         guarded(|| unsafe { add(bar, button, app) });
       }
    }
-   let handler = unsafe {
-      raw.as_mut_ptr()
-         .add(on_click)
-         .cast::<usize>()
-         .read_unaligned()
-   };
-   if handler == 0
-      && let Some(rc) = gpui::alloc_rc_u64(button.id)
-   {
-      raw.put(on_click, [rc as usize, ptr::from_ref(&CLICK_VTBL) as usize]);
+   bar
+}
+
+unsafe fn made(button: &Button, app: *mut c_void) -> Option<Made> {
+   let mut made = Made::zeroed();
+   let place = made.as_mut_ptr();
+   let (id, id_len) = (button.element.as_ptr(), button.element.len());
+   let icon = u32::from(button.icon);
+   let mut tooltip = SharedString::from_str(&button.label);
+   let tooltip = &raw mut tooltip;
+   if let Some(build) = FLAG_BUTTON.known() {
+      unsafe { build(place, id, id_len, icon, tooltip, 0, 0, app) };
+   } else {
+      let build = BUTTON.known()?;
+      unsafe { build(place, id, id_len, icon, tooltip, 0, app) };
    }
+   Some(made)
+}
+
+unsafe fn add(bar: *mut u8, button: &Button, app: *mut c_void) {
+   let found = FOUND.wait();
+   let Some(mut made) = (unsafe { made(button, app) }) else {
+      return;
+   };
+   if unsafe { word_at(made.as_ptr(), found.button.click) } == 0
+      && let Some(id) = gpui::alloc_rc_u64(button.id)
+   {
+      let listener = [
+         id.expose_provenance(),
+         (&raw const PRESSED).expose_provenance(),
+      ];
+      made.put(found.button.click, listener);
+   }
+   let mut longer = Made::zeroed();
    unsafe {
-      append(out.as_mut_ptr(), toolbar, raw.as_mut_ptr());
-      ptr::copy_nonoverlapping(
-         out.as_mut_ptr(),
-         toolbar,
-         TOOLBAR_SIZE.load(Ordering::Acquire),
-      );
+      ADD.function()(longer.as_mut_ptr(), bar, made.as_mut_ptr());
+      ptr::copy_nonoverlapping(longer.as_ptr(), bar, found.bytes);
    }
 }
 
-unsafe extern "C" fn on_click(
-   data: *const u64,
+unsafe extern "C" fn pressed(
+   id: *const u64,
    _event: *const c_void,
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
-   if data.is_null() {
-      return;
+   if !id.is_null() {
+      PRESSES.send(unsafe { id.read() });
    }
-   let id = unsafe { data.read() };
-   let _ = worker().send(id);
 }
 
-fn worker() -> &'static mpsc::Sender<u64> {
-   WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<u64>();
-      let _ = std::thread::Builder::new()
-         .name("velacord-header".to_owned())
-         .spawn(move || {
-            while let Ok(id) = rx.recv() {
-               phoenix_runtime::wasm_button_pressed(id);
-            }
-         });
-      tx
-   })
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn button(id: u64, label: &str) -> Button {
+      Button {
+         id,
+         icon: 7,
+         label: label.to_owned(),
+         element: "velacord-header",
+      }
+   }
+
+   #[test]
+   fn a_button_keeps_its_place_when_it_changes() {
+      let mut buttons = Arc::new(Vec::new());
+      assert!(put(&mut buttons, button(1, "one")));
+      assert!(put(&mut buttons, button(2, "two")));
+      let drawn = Arc::clone(&buttons);
+
+      assert!(!put(&mut buttons, button(1, "one")));
+      assert!(Arc::ptr_eq(&drawn, &buttons));
+      assert!(put(&mut buttons, button(1, "first")));
+      assert_eq!(*buttons, [button(1, "first"), button(2, "two")]);
+      assert_eq!(*drawn, [button(1, "one"), button(2, "two")]);
+   }
 }

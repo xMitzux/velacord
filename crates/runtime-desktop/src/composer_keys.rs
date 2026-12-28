@@ -95,9 +95,9 @@ unsafe fn string_at(event: *const u8, at: usize, most: usize) -> Option<String> 
 }
 
 pub unsafe fn pressed(event: *const u8, layout: &KeyDown, ctrl: bool) -> Option<Pressed> {
-   let key = unsafe { string_at(event, layout.key, MOST_KEY_BYTES) }?;
-   let text = unsafe { string_at(event, layout.key_char, MOST_TEXT_BYTES) };
-   let (alt, shift) = unsafe { (event.add(layout.alt).read(), event.add(layout.shift).read()) };
+   let key = unsafe { string_at(event, layout.name, MOST_KEY_BYTES) }?;
+   let text = unsafe { string_at(event, layout.typed, MOST_TEXT_BYTES) };
+   let (alt, shift) = unsafe { (event.add(layout.with.alt).read(), event.add(layout.with.shift).read()) };
    Some(Pressed {
       key,
       text,

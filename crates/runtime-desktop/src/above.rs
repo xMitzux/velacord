@@ -29,8 +29,14 @@ use crate::{
 
 type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
 type EmptyFn = unsafe extern "C" fn() -> *mut c_void;
-type DrawnFn =
-   unsafe extern "C" fn(*mut u8, *const u8, usize, *mut RcInner, *const RcFnVtbl, *mut c_void) -> *mut u8;
+type DrawnFn = unsafe extern "C" fn(
+   *mut u8,
+   *const u8,
+   usize,
+   *mut RcInner,
+   *const RcFnVtbl,
+   *mut c_void,
+) -> *mut u8;
 
 const NAME: &[u8] = b"velacord-above";
 const DEEPEST: usize = 6;
@@ -60,7 +66,7 @@ pub fn install(ix: &located::LazyIndex<'_>) {
 
 fn locate(ix: &located::LazyIndex<'_>) -> Result<Parts, String> {
    let fill = located::POST_FILL.get(ix)?;
-   let child_node = located::HEADER.get(ix)?.child_node;
+   let child_node = located::HEADER.get(ix)?.add_child;
    unsafe {
       Ok(Parts {
          child_node: std::mem::transmute::<usize, ChildNodeFn>(child_node),
@@ -77,7 +83,11 @@ pub fn ready() -> bool {
 }
 
 pub fn placed(message: u64) -> bool {
-   ready() && !LEFT_OUT.lock().unwrap_or_else(PoisonError::into_inner).contains(&message)
+   ready()
+      && !LEFT_OUT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .contains(&message)
 }
 
 pub unsafe fn put(body: *mut c_void, message: u64) -> *mut c_void {
@@ -106,13 +116,22 @@ unsafe fn before_text(parts: &Parts, body: *mut c_void, message: u64) -> Option<
       let drawing = gpui::host_alloc(parts.own.size, align_of::<u64>())?;
       let capture = gpui::alloc_rc_u64(message)?;
       let grown = (parts.child_node)(body, (parts.empty)());
-      let Some((start, count)) = arrange::slots(grown.cast(), &parts.body).filter(|&(_, count)| count > to) else {
+      let Some((start, count)) =
+         arrange::slots(grown.cast(), &parts.body).filter(|&(_, count)| count > to)
+      else {
          return Some(grown);
       };
       let last = count - 1;
       let slot = start.add(last * arrange::CHILD);
       let held = slot.add(size_of::<u64>()).cast::<*mut c_void>();
-      (parts.drawn)(drawing, NAME.as_ptr(), NAME.len(), capture, &raw const LINES, held.read());
+      (parts.drawn)(
+         drawing,
+         NAME.as_ptr(),
+         NAME.len(),
+         capture,
+         &raw const LINES,
+         held.read(),
+      );
       slot.cast::<u32>().write(parts.own.kind);
       held.write(drawing.cast());
       arrange::bring_forward(grown.cast(), &parts.body, to, last);
@@ -131,7 +150,9 @@ unsafe fn leaves(parts: &Parts, body: *mut u8) -> Vec<Option<u32>> {
    let Some((start, count)) = (unsafe { arrange::slots(body, &parts.body) }) else {
       return Vec::new();
    };
-   (0..count).map(|at| unsafe { leaf(parts, start.add(at * arrange::CHILD)) }).collect()
+   (0..count)
+      .map(|at| unsafe { leaf(parts, start.add(at * arrange::CHILD)) })
+      .collect()
 }
 
 unsafe fn leaf(parts: &Parts, mut slot: *mut u8) -> Option<u32> {
@@ -161,7 +182,9 @@ unsafe extern "C" fn lines(
 ) -> *mut RawAnyElement {
    let message = unsafe { message.read() };
    let shown = catch_unwind(|| {
-      gpui::with_app(app, || gpui::lines_any(&accessories::lines_above(message), message))
+      gpui::with_app(app, || {
+         gpui::lines_any(&accessories::lines_above(message), message)
+      })
    })
    .ok()
    .flatten()
@@ -181,8 +204,14 @@ mod tests {
 
    #[test]
    fn the_lines_go_right_before_the_text() {
-      assert_eq!(text_at(&[None, None, Some(TEXT), Some(DRAWING)], DRAWING), Some(2));
-      assert_eq!(text_at(&[None, Some(TEXT), Some(DRAWING)], DRAWING), Some(1));
+      assert_eq!(
+         text_at(&[None, None, Some(TEXT), Some(DRAWING)], DRAWING),
+         Some(2)
+      );
+      assert_eq!(
+         text_at(&[None, Some(TEXT), Some(DRAWING)], DRAWING),
+         Some(1)
+      );
    }
 
    #[test]

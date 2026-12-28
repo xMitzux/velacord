@@ -1,424 +1,335 @@
-use phoenix_hook::arm64::Insn;
-
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Native,
       Op,
+      Place,
       Reg,
+      RegSet,
+      Step,
       Value,
-      flow::{
-         self,
-         Val,
-      },
    },
    locate::{
       fields,
       hosted::{
-         Stored,
-         calls_from,
-         empty_vec,
-         extent,
-         inlined,
-         is_addr,
-         slot_stores,
+         Built,
+         Page,
       },
-      selectable::holders,
+      parts::Element,
    },
+   pick::Pick,
 };
 
-const ANCHORS: [&[u8]; 3] = [b"menu-saturation", b"image-crop-zoom", b"checkpoint-volume"];
-const STATE: &[u8] = b"::SliderState";
-const REACH: usize = 48;
-const ONE: u64 = 0x3F80_0000;
-const MARK_ALIGN: u64 = 8;
-const MOST: usize = 0x400;
-
 pub const MARK_SIZE: usize = 32;
-pub const MARK_LABEL: usize = 0;
 pub const MARK_VALUE: usize = 24;
+pub const MARK_LABEL: usize = 0;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Slider {
-   pub new:       usize,
-   pub into_any:  usize,
+   pub element:   Element,
+   pub state:     SliderState,
    pub marks:     usize,
    pub percent:   usize,
    pub no_bubble: usize,
-   pub size:      usize,
-   pub state_new: usize,
-   pub state:     StateLayout,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct SliderState {
+   pub make:   usize,
+   pub places: StateLayout,
+}
+
+#[derive(
+   Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StateLayout {
-   pub tag:   usize,
+   pub kind:  usize,
    pub value: usize,
-   pub min:   usize,
-   pub max:   usize,
+   pub least: usize,
+   pub most:  usize,
    pub step:  usize,
 }
 
 pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
-   let mut misses = Vec::new();
-   let mut inlines = false;
-   let mut news = Vec::new();
+   const ANCHORS: [&str; 3] = ["menu-saturation", "image-crop-zoom", "checkpoint-volume"];
+   let (mut misses, mut inlined, mut news) = (Vec::new(), false, Vec::new());
    for anchor in ANCHORS {
-      match news_at(ix, anchor) {
-         Ok(found) if found.is_empty() => inlines = true,
-         Ok(found) => news.extend(found),
-         Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
+      match made_on(ix, anchor.as_bytes()) {
+         Ok(None) => inlined = true,
+         Ok(Some(found)) => news.extend(found),
+         Err(err) => misses.push(format!("{anchor}: {err}")),
       }
    }
-   news.sort_unstable();
-   news.dedup();
    if news.is_empty() {
-      return if inlines {
+      return if inlined {
          Ok(None)
       } else {
          Err(misses.join("; "))
       };
    }
-   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
+   let (finish, bytes) = fields::into_any(ix, "slider::Slider")?;
    let mut built = Vec::new();
-   for new in news {
-      match built_by(ix, new, size) {
-         Ok(found) => built.push(found),
+   for new in news.into_iter().settled() {
+      match Filled::by(ix, new, bytes) {
+         Ok(filled) => built.push((new, filled)),
          Err(err) => misses.push(format!("{new:#x}: {err}")),
       }
    }
-   let [(new, marks, percent, no_bubble)] = built[..] else {
-      return Err(if built.is_empty() {
-         misses.join("; ")
-      } else {
-         format!("Slider::new matched {} times", built.len())
-      });
-   };
-   let (state_new, state) = state_new(ix)?;
+   if built.is_empty() {
+      return Err(misses.join("; "));
+   }
+   let (make, filled) = built.into_iter().single("Slider::new")?;
    Ok(Some(Slider {
-      new,
-      into_any,
-      marks,
-      percent,
-      no_bubble,
-      size,
-      state_new,
-      state,
+      element:   Element {
+         make,
+         finish,
+         bytes,
+      },
+      state:     state_new(ix)?,
+      marks:     filled.marks,
+      percent:   filled.percent,
+      no_bubble: filled.no_bubble,
    }))
 }
 
-fn built_by(ix: &Index<'_>, new: usize, size: usize) -> Found<(usize, usize, usize, usize)> {
-   let built = extent(ix, new, 8)?;
-   if built > size {
-      return Err(format!(
-         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
-      ));
-   }
-   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
-   let (percent, no_bubble) = flags(ix, new)?;
-   Ok((new, marks, percent, no_bubble))
-}
-
-fn news_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Vec<usize>> {
-   let hits = ix.text(anchor);
-   if hits.is_empty() {
-      return Err(format!(
-         "{} matched 0 times",
-         String::from_utf8_lossy(anchor)
-      ));
-   }
-   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
-   let mut found = Vec::new();
-   let mut inline = false;
-   for hit in hits {
-      for page in ix.loaders(hit..hit + 1).iter() {
-         if inlined(ix, page, hit) {
-            inline = true;
-            continue;
-         }
-         let Ok(calls) = calls_from(ix, page, hit) else {
-            continue;
-         };
-         found.extend(
-            calls
-               .iter()
-               .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-               .map(|call| call.callee),
-         );
-      }
-   }
-   if found.is_empty() && !inline {
-      return Err("no page makes a Slider".to_owned());
-   }
-   Ok(found)
-}
-
-fn flags(ix: &Index<'_>, new: usize) -> Found<(usize, usize)> {
-   let stored = slot_stores(ix, new)?;
-   let percent = stored
-      .iter()
-      .filter(|store| store.size == 1 && store.value == Some(1))
-      .filter_map(|store| usize::try_from(store.offset).ok())
-      .collect::<Vec<usize>>();
-   let [percent] = percent[..] else {
-      return Err(format!("Slider::new sets {} bytes to true", percent.len()));
-   };
-   let no_bubble = percent
-      .checked_sub(7)
-      .ok_or_else(|| format!("Slider flag at {percent:#x}"))?;
-   let sp = ix.isa.sp();
-   let anded = ix
-      .func(new)?
-      .steps()
-      .iter()
-      .filter_map(|step| crate::locate::clears(ix, step))
-      .filter(|&(base, _, size)| base != sp && size <= 4)
-      .filter_map(|(_, offset, size)| Some((usize::try_from(offset).ok()?, usize::from(size))))
-      .collect::<Vec<_>>();
-   let cleared = (no_bubble..percent).all(|at| {
-      let zeroes = stored
-         .iter()
-         .filter(|store| store.size <= 4 && store.value == Some(0))
-         .filter_map(|store| Some((usize::try_from(store.offset).ok()?, store.size)));
-      zeroes
-         .chain(anded.iter().copied())
-         .any(|(start, size)| (start..start + size).contains(&at))
-   });
-   if !cleared {
-      return Err(format!(
-         "Slider::new doesn't clear the flags before {percent:#x}"
-      ));
-   }
-   Ok((percent, no_bubble))
-}
-
-fn dangling(ix: &Index<'_>, new: usize) -> Found<usize> {
-   let stored = slot_stores(ix, new)?;
-   let word = |offset: isize, value: u64| {
-      stored
-         .iter()
-         .any(|store| store.offset == offset && store.size == 8 && store.value == Some(value))
-   };
-   let found = stored
-      .iter()
-      .filter(|store| store.size == 8 && store.value == Some(MARK_ALIGN))
-      .filter(|store| word(store.offset - 8, 0))
-      .map(|store| store.offset - 8)
-      .collect::<Vec<isize>>();
-   let [offset] = found[..] else {
-      return Err(format!("Slider::new {new:#x} opens {} Vecs", found.len()));
-   };
-   usize::try_from(offset).map_err(|_| format!("Slider::new opens a Vec at {offset}"))
-}
-
-fn state_new(ix: &Index<'_>) -> Found<(usize, StateLayout)> {
-   let (Some(app), Some(value), Some(extra)) =
-      (ix.isa.slot_arg(0), ix.isa.slot_arg(1), ix.isa.slot_arg(2))
-   else {
-      return Err("no cx.new argument registers".to_owned());
-   };
-   let mut holders = ix
-      .text(STATE)
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit.saturating_sub(REACH)..hit + 1))
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   holders.sort_unstable();
-   holders.dedup();
-   let mut news = holders
-      .iter()
-      .filter_map(|&holder| ix.func(holder).ok())
-      .flat_map(|holder| holder.calls())
-      .collect::<Vec<_>>();
-   news.sort_unstable();
-   news.dedup();
-
-   let mut found = news
-      .into_iter()
-      .filter_map(|func| {
-         let func = ix.func(func).ok()?;
-         if func.size() > MOST {
-            return None;
-         }
-         let steps = func.flat_steps();
-         if !fields::bumps(ix, &steps[..steps.len().min(24)], app)
-            || !reads_only_value(ix, &steps, value)
-            || !untouched(ix, &steps, extra)
-         {
-            return None;
-         }
-         let layout = func
-            .calls()
-            .into_iter()
-            .find_map(|callee| layout(ix, callee))?;
-         Some((func.size(), func.start, layout))
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|&(size, start, _)| (size, start));
-   let &(_, func, layout) = found.first().ok_or("cx.new(SliderState::new) not found")?;
-   if found
-      .iter()
-      .any(|&(.., other)| other.step != layout.step || other.min != layout.min)
-   {
-      return Err("the SliderState::new calls disagree on its layout".to_owned());
-   }
-   Ok((func, layout))
-}
-
-fn untouched(ix: &Index<'_>, steps: &[crate::index::Step], reg: Reg) -> bool {
-   let held = holders(ix.isa, steps, reg);
-   steps.iter().zip(held).all(|(step, mask)| {
-      let mut used = floats(ix, step)
-         .into_iter()
-         .map(|(base, _)| base)
-         .collect::<Vec<Reg>>();
-      match step.op {
-         Op::Load { base, .. } | Op::Offset { base, .. } => used.push(base),
-         Op::Store { value, base, .. } => {
-            used.push(base);
-            if let Value::Reg(value) = value {
-               used.push(value);
-            }
+fn made_on(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Vec<usize>>> {
+   let texts = ix.text(anchor);
+   let (mut news, mut inlined) = (Vec::new(), false);
+   for (text, func) in texts.iter().flat_map(|&text| {
+      let users = ix.funcs(ix.uses(text)).into_iter();
+      users.map(move |func| (text, func))
+   }) {
+      match Page::loading(func, text, anchor.len()) {
+         Ok(None) => inlined = true,
+         Ok(Some(page)) => {
+            news.extend(page.builder("a Slider").map(|at| page.calls[at].callee));
          },
-         Op::Move { src, .. } => used.push(src),
-         _ => {},
+         Err(_) => {},
       }
-      used.iter().all(|&base| mask & 1 << base == 0)
+   }
+   match news.is_empty() {
+      false => Ok(Some(news)),
+      true if inlined => Ok(None),
+      true if texts.is_empty() => Err("the text is gone".to_owned()),
+      true => Err("no page makes a Slider".to_owned()),
+   }
+}
+
+struct Filled {
+   marks:     usize,
+   percent:   usize,
+   no_bubble: usize,
+}
+
+impl Filled {
+   fn by(ix: &Index<'_>, new: usize, size: usize) -> Found<Self> {
+      const MARK_ALIGN: u64 = 8;
+      const FLAGS: usize = 7;
+      let built = Built::by(ix, new)?;
+      let filled = built.extent(8)?;
+      if filled > size {
+         return Err(format!(
+            "Slider::new fills {filled:#x} of a {size:#x}-byte Slider"
+         ));
+      }
+      let marks = built.empty_vec(MARK_ALIGN);
+      let marks = marks.or_else(|_| built.dangling_vec(MARK_ALIGN).single("Vec of a Slider"))?;
+      let percent = built.with(1, 1).single("true flag of a Slider")?;
+      let no_bubble = percent
+         .checked_sub(FLAGS)
+         .ok_or("a Slider opens with its flags")?;
+      let zeroes = [1, 2, 4].map(|size| built.with(size, 0).map(move |at| at..at + size));
+      let mut zeroes = zeroes.into_iter().flatten().collect::<Vec<_>>();
+      let steps = ix.func(new)?.steps();
+      let cleared = steps.iter().filter_map(|step| ix.cleared(step));
+      let cleared = cleared.filter(|place| place.base != ix.isa.sp() && place.size <= 4);
+      zeroes.extend(cleared.filter_map(|place| {
+         let at = place.field()?;
+         Some(at..at + usize::from(place.size))
+      }));
+      let mut flags = no_bubble..percent;
+      if !flags.all(|at| zeroes.iter().any(|zeroes| zeroes.contains(&at))) {
+         return Err(format!(
+            "Slider::new doesn't clear the flags before {percent:#x}"
+         ));
+      }
+      Ok(Self {
+         marks,
+         percent,
+         no_bubble,
+      })
+   }
+}
+
+fn state_new(ix: &Index<'_>) -> Found<SliderState> {
+   const REACH: usize = 48;
+   let texts = ix.text(b"::SliderState").into_iter();
+   let holders = texts.flat_map(|text| ix.flat_loaders(text.saturating_sub(REACH)..text + 1));
+   let holders = ix.funcs(holders.map(|func| func.start).collect::<Vec<_>>());
+   let news = holders.iter().flat_map(Func::calls).settled();
+   let news = news.into_iter().filter_map(|new| ix.func(new).ok());
+   let found = news.filter_map(|new| Some((new.size(), new.start, creates_state(ix, &new)?)));
+   let found = found.settled();
+   let &(_, make, places) = found.first().ok_or("cx.new(SliderState::new) not found")?;
+   let agree = found
+      .iter()
+      .all(|(.., other)| (other.least, other.step) == (places.least, places.step));
+   if agree {
+      return Ok(SliderState { make, places });
+   }
+   Err("the SliderState::new calls disagree on its layout".to_owned())
+}
+
+fn creates_state(ix: &Index<'_>, new: &Func<'_>) -> Option<StateLayout> {
+   const MOST: usize = 0x400;
+   const HEAD: usize = 24;
+   let [app, value, unused] = [
+      ix.isa.slot_arg(0)?,
+      ix.isa.slot_arg(1)?,
+      ix.isa.slot_arg(2)?,
+   ];
+   if new.size() > MOST {
+      return None;
+   }
+   let steps = new.flat_steps();
+   let fits = fields::bumps(ix, &steps[..steps.len().min(HEAD)], app)
+      && reads_once(ix, &steps, value)
+      && ignores(ix, &steps, unused);
+   let mut callees = new.calls().into_iter().filter(|_| fits);
+   callees.find_map(|callee| state_layout(ix, callee))
+}
+
+fn ignores(ix: &Index<'_>, steps: &[Step], reg: Reg) -> bool {
+   let held = RegSet::along(ix.isa, steps, reg);
+   steps.iter().zip(held).all(|(step, held)| {
+      let named = match step.op {
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            ..
+         } => [Some(base), Some(value)],
+         Op::Load { base, .. } | Op::Offset { base, .. } | Op::Store { base, .. } => {
+            [Some(base), None]
+         },
+         Op::Move { src, .. } => [Some(src), None],
+         _ => [None, None],
+      };
+      let floats = floats(ix, step).into_iter().map(|place| place.base);
+      let mut used = named.into_iter().flatten().chain(floats);
+      !used.any(|reg| held.has(reg))
    })
 }
 
-fn reads_only_value(ix: &Index<'_>, steps: &[crate::index::Step], value: Reg) -> bool {
-   let mut held = 1u32 << value;
-   let mut reads = 0;
+fn reads_once(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
+   let mut held = RegSet::of(value);
+   let mut reads = Vec::new();
    for step in steps {
-      let mut uses = floats(ix, step);
-      if let Op::Load { base, offset, .. } | Op::Store { base, offset, .. } = step.op {
-         uses.push((base, offset));
-      }
-      for (base, offset) in uses {
-         if held & 1 << base == 0 {
-            continue;
-         }
-         if offset != 0 {
-            return false;
-         }
-         reads += 1;
-      }
-      if let Op::Move { dst, src } = step.op
-         && held & 1 << src != 0
-      {
-         held |= 1 << dst;
-         continue;
-      }
-      if flow::calls(step) {
-         held &= !ix.isa.caller_saved();
-      }
-      held &= !step.writes;
-      if held == 0 {
-         break;
-      }
+      let load = step.op.load().map(|(_, place)| place);
+      let store = step.op.store().map(|(_, place)| place);
+      let used = floats(ix, step).into_iter().chain(load).chain(store);
+      reads.extend(
+         used
+            .filter(|place| held.has(place.base))
+            .map(|place| place.offset),
+      );
+      held.pass(ix.isa, step);
    }
-   reads == 1
+   reads == [0]
 }
 
-fn floats(ix: &Index<'_>, step: &crate::index::Step) -> Vec<(Reg, isize)> {
+fn floats(ix: &Index<'_>, step: &Step) -> Vec<Place> {
    use iced_x86::{
-      Decoder,
-      DecoderOptions,
       Mnemonic,
       OpKind,
       Register,
    };
-   let reg = |bits: u32| Reg::try_from(bits & 31).ok();
-   match step.native {
-      Native::Arm64(Insn::Other(word)) => {
-         let Some(base) = reg(word >> 5) else {
-            return Vec::new();
-         };
-         let imm9 = || isize::try_from((((word >> 12) & 0x1FF) << 23).cast_signed() >> 23).ok();
-         let imm7 = || isize::try_from((((word >> 15) & 0x7F) << 25).cast_signed() >> 25).ok();
-         match word & 0xFFC0_0000 {
-            0xBD40_0000 | 0xBD00_0000 => {
-               isize::try_from((word >> 10) & 0xFFF)
-                  .map_or_else(|_| Vec::new(), |imm| vec![(base, imm * 4)])
-            },
-            0x2D40_0000 | 0x2D00_0000 => {
-               imm7().map_or_else(Vec::new, |imm| vec![(base, imm * 4), (base, imm * 4 + 4)])
-            },
-            _ if word & 0xFFE0_0C00 == 0xBC40_0000 || word & 0xFFE0_0C00 == 0xBC00_0000 => {
-               imm9().map_or_else(Vec::new, |imm| vec![(base, imm)])
-            },
-            _ => Vec::new(),
+   const FLOAT: u8 = 4;
+   match (step.op, step.native) {
+      (
+         Op::VecLoad {
+            base,
+            offset,
+            size: FLOAT,
+            ..
          }
+         | Op::VecStore {
+            base,
+            offset,
+            size: FLOAT,
+            ..
+         },
+         _,
+      ) => {
+         vec![Place {
+            base,
+            offset,
+            size: FLOAT,
+         }]
       },
-      Native::X86(_) => {
-         let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
-            return Vec::new();
-         };
-         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
-         let base = insn.memory_base().full_register();
-         let memory = (0..insn.op_count()).any(|at| insn.op_kind(at) == OpKind::Memory);
-         if !memory
-            || insn.mnemonic() == Mnemonic::Lea
-            || insn.memory_size().size() != 4
-            || insn.memory_index() != Register::None
-            || !base.is_gpr64()
-         {
-            return Vec::new();
+      (
+         Op::VecLoadPair {
+            base,
+            offset,
+            size: FLOAT,
+            ..
          }
-         let offset = isize::try_from(insn.memory_displacement64().cast_signed()).ok();
-         u32::try_from(base.number())
-            .ok()
-            .and_then(reg)
-            .zip(offset)
-            .map_or_else(Vec::new, |found| vec![found])
+         | Op::VecStorePair {
+            base,
+            offset,
+            size: FLOAT,
+            ..
+         },
+         _,
+      ) => {
+         let first = Place {
+            base,
+            offset,
+            size: FLOAT,
+         };
+         vec![first, first.next()]
+      },
+      (_, Native::X86(mnemonic)) if mnemonic != Mnemonic::Lea => {
+         let place = || {
+            let insn = ix.x86(step)?;
+            let base = insn.memory_base().full_register();
+            let touches = (0..insn.op_count()).any(|at| insn.op_kind(at) == OpKind::Memory);
+            let direct = insn.memory_index() == Register::None && base.is_gpr64();
+            (touches && direct && insn.memory_size().size() == 4).then_some(Place {
+               base:   Reg::try_from(base.number()).ok()?,
+               offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
+               size:   FLOAT,
+            })
+         };
+         place().into_iter().collect()
       },
       _ => Vec::new(),
    }
 }
 
-fn layout(ix: &Index<'_>, func: usize) -> Option<StateLayout> {
-   let stored = slot_stores(ix, func).ok()?;
+fn state_layout(ix: &Index<'_>, func: usize) -> Option<StateLayout> {
+   const ONE: u64 = 1.0_f32.to_bits() as u64;
+   let built = Built::by(ix, func).ok()?;
    let slot = ix.isa.slot()?;
-   let fields = ix
-      .func(func)
-      .ok()?
-      .steps()
-      .iter()
-      .flat_map(|step| floats(ix, step))
-      .filter(|&(base, _)| base == slot)
-      .filter_map(|(_, offset)| usize::try_from(offset).ok())
-      .collect::<Vec<usize>>();
-   let word = |offset: usize| {
-      fields.contains(&offset)
-         || stored
-            .iter()
-            .any(|store: &Stored| usize::try_from(store.offset) == Ok(offset) && store.size == 4)
-   };
-   let step = stored
-      .iter()
-      .filter(|store| store.size == 4 && store.value == Some(ONE))
-      .map(|store| usize::try_from(store.offset).ok())
-      .collect::<Option<Vec<usize>>>()?;
-   let [step] = step[..] else {
-      return None;
-   };
+   let steps = ix.func(func).ok()?.steps();
+   let floats = steps.iter().flat_map(|step| floats(ix, step));
+   let floats = floats
+      .filter(|place| place.base == slot)
+      .filter_map(Place::field);
+   let floats = floats.collect::<Vec<_>>();
+   let word = |at: usize| floats.contains(&at) || built.sets(at, 4);
+   let step = built.with(4, ONE).lone()?;
    let (min, max) = (step.checked_sub(8)?, step.checked_sub(4)?);
-   if !word(min) || !word(max) {
-      return None;
-   }
-   let tag = stored
-      .iter()
-      .filter(|store| store.size == 4 && store.value == Some(0))
-      .filter_map(|store| usize::try_from(store.offset).ok())
-      .filter(|&tag| tag + 12 <= min && word(tag + 4))
-      .min()?;
+   let tags = built
+      .with(4, 0)
+      .filter(|tag| tag + 12 <= min && word(tag + 4));
+   let tag = tags.min().filter(|_| word(min) && word(max))?;
    Some(StateLayout {
-      tag,
+      kind: tag,
       value: tag + 4,
-      min,
-      max,
+      least: min,
+      most: max,
       step,
    })
 }

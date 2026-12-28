@@ -941,7 +941,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "phoenix-hook"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "flub",
  "iced-x86",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-inject"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-loader"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "base64",
  "libc",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-runtime"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-runtime-desktop"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "base64",
  "brotli-decompressor",
@@ -1017,11 +1017,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tar",
+ "windows-sys",
 ]
 
 [[package]]
 name = "phoenix-sigs"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "flub",
  "iced-x86",
@@ -1033,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-themes"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "flub",
  "serde",
@@ -1042,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-ui-desktop"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "flub",
  "log",
@@ -1063,10 +1064,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-harness"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "base64",
- "flub",
  "libc",
  "log",
  "misstep",
@@ -1075,7 +1075,6 @@ dependencies = [
  "phoenix-sigs",
  "rusqlite",
  "serde",
- "serde_ignored",
  "serde_json",
  "sha1_smol",
  "syn 3.0.10",
@@ -1083,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-pack"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "misstep",
  "serde",
@@ -1305,16 +1304,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_ignored"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
-dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
 name = "serde_json"
 version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1357,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "shadowhook"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "cc",
 ]
@@ -1376,7 +1365,7 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 
 [[package]]
 name = "sigscan"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "misstep",
  "phoenix-hook",
@@ -1418,7 +1407,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stand-in"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "phoenix-sigs",
  "serde",
@@ -1528,7 +1517,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "velacord-sdk"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "talc",
  "velacord-sdk-macros",
@@ -1537,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "velacord-sdk-macros"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "proc-macro2",
  "quote",

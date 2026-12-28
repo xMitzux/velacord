@@ -10,8 +10,9 @@ use iced_x86::{
 };
 
 use super::{
+   Fields,
    GifLayout,
-   ItemFields,
+   MediaItem,
    flow::{
       self,
       Abi,
@@ -29,22 +30,21 @@ use crate::{
       Index,
       Op,
    },
-   only,
+   pick::Pick,
 };
 
 const ITEM: usize = 2;
 const STRING: i64 = 24;
 const NONE: u64 = u64::MAX;
 
-pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<ItemFields> {
+pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<Fields> {
    let gif = gif_layout(ix, abi)?;
    let renders = ix
       .literal(b"media-{}")
-      .iter()
+      .into_iter()
       .filter_map(|func| {
-         let body = Body::new(ix, abi, *func)?;
-         let flow = body.flow(ix);
-         Some((*func, animations(&flow)))
+         let flow = Body::new(ix, abi, func)?.flow(ix);
+         Some((func, animations(&flow)))
       })
       .flat_map(|(func, animations)| {
          animations
@@ -54,27 +54,33 @@ pub fn fields(ix: &Index<'_>, abi: Abi) -> Found<ItemFields> {
                   .is_ok_and(|offset| renderer_abi(ix, func, offset).is_some())
             })
             .filter_map(|animation| {
-               Some((func.start, animation, source_url(ix, abi, func, animation).ok()?))
+               Some((
+                  func.start,
+                  animation,
+                  source_url(ix, abi, func, animation).ok()?,
+               ))
             })
             .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   let (render, animation, url) = only(renders, "attachment media renderers")?;
+      });
+   let (render, animation, url) = renders.agreed("attachment media renderer")?;
    let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
    let flow = body.flow(ix);
-   let favorite = only(favorites(ix, abi, &flow, &gif), "favorite fields")?;
-   let kind = only(kinds(&flow), "media kind fields")?;
+   let favorites = favorites(ix, abi, &flow, &gif).into_iter();
+   let favorite = favorites.agreed("favorite field")?;
+   let kind = kinds(&flow).into_iter().agreed("media kind field")?;
    let (build, ..) = super::media_builder(ix, abi, &gif)?;
    let size = item_stride(ix, abi, build)?;
-   let width = only(sizes(ix, abi, &body, build, size), "media size fields")?;
+   let sizes = sizes(ix, abi, &body, build, size).into_iter();
+   let width = sizes.agreed("media size field")?;
    let at = |offset: i64| usize::try_from(offset).map_err(|err| err.to_string());
-   Ok(ItemFields {
-      url: at(url)?,
-      favorite: at(favorite)?,
-      kind: at(kind)?,
-      animation: at(animation)?,
-      width: at(width)?,
-      height: at(width + 8)?,
+   Ok(Fields {
+      item: MediaItem {
+         url:       at(url)?,
+         favorite:  at(favorite)?,
+         kind:      at(kind)?,
+         animation: at(animation)?,
+         size:      [at(width)?, at(width + 8)?],
+      },
       gif,
    })
 }
@@ -210,24 +216,17 @@ fn kinds(flow: &Flow) -> Vec<i64> {
 fn source_url(ix: &Index<'_>, abi: Abi, render: Func<'_>, animation: i64) -> Found<i64> {
    const MOST: usize = 1024;
    let small = |callee: &usize| ix.function(*callee).filter(|func| func.size() <= MOST);
-   let near = render
-      .calls()
-      .iter()
-      .filter_map(small)
-      .collect::<Vec<_>>();
-   let mut starts = near
+   let near = render.calls().iter().filter_map(small).collect::<Vec<_>>();
+   let starts = near
       .iter()
       .flat_map(|func| func.calls())
       .filter(|callee| small(callee).is_some())
       .chain(near.iter().map(|func| func.start))
-      .collect::<Vec<_>>();
-   starts.sort_unstable();
-   starts.dedup();
+      .settled();
    let urls = starts
       .into_iter()
-      .filter_map(|start| fallback_url(ix, abi, start, animation))
-      .collect();
-   only(urls, "media sources")
+      .filter_map(|start| fallback_url(ix, abi, start, animation));
+   urls.agreed("media source")
 }
 
 fn fallback_url(ix: &Index<'_>, abi: Abi, func: usize, animation: i64) -> Option<i64> {
@@ -235,9 +234,7 @@ fn fallback_url(ix: &Index<'_>, abi: Abi, func: usize, animation: i64) -> Option
    let body = Body::at(ix, abi, func)?;
    let flow = body.flow(ix);
    let test = flow.compares.first()?;
-   if test.value != Some(Val::Field(SOURCE, animation))
-      || test.imm != Some(NONE)
-      || test.size != 8
+   if test.value != Some(Val::Field(SOURCE, animation)) || test.imm != Some(NONE) || test.size != 8
    {
       return None;
    }
@@ -282,12 +279,17 @@ fn fallback_url(ix: &Index<'_>, abi: Abi, func: usize, animation: i64) -> Option
 }
 
 fn sizes(ix: &Index<'_>, abi: Abi, render: &Body, build: Func<'_>, size: usize) -> Vec<i64> {
-   let Some(item) = render.code.iter().take_while(|insn| !flow::is_call(insn)).find(|insn| {
-      insn.mnemonic() == Mnemonic::Mov
-         && insn.op0_kind() == OpKind::Register
-         && insn.op1_kind() == OpKind::Register
-         && insn.op1_register() == abi.reg(ITEM)
-   }) else {
+   let Some(item) = render
+      .code
+      .iter()
+      .take_while(|insn| !flow::is_call(insn))
+      .find(|insn| {
+         insn.mnemonic() == Mnemonic::Mov
+            && insn.op0_kind() == OpKind::Register
+            && insn.op1_kind() == OpKind::Register
+            && insn.op1_register() == abi.reg(ITEM)
+      })
+   else {
       return Vec::new();
    };
    let item = item.op0_register();
@@ -340,20 +342,14 @@ fn gif_layout(ix: &Index<'_>, abi: Abi) -> Found<GifLayout> {
    const MOST: usize = 1024;
    let checks = ix
       .literal(b"gif")
-      .filter(|func| super::loads_prefix(ix, func, b"gif"));
-   let mut fills = checks
-      .callers()
-      .into_iter()
-      .chain(checks)
-      .filter(|func| func.size() <= MOST)
-      .collect::<Vec<_>>();
-   fills.sort_unstable_by_key(|func| func.start);
-   fills.dedup_by_key(|func| func.start);
+      .filter(|func| super::loads_text(func, b"gif"));
+   let callers = checks.callers();
+   let fills = ix.funcs(checks.iter().chain(callers.iter()).map(|func| func.start));
    let found = fills
       .into_iter()
-      .filter_map(|func| filled(ix, abi, func))
-      .collect();
-   let [url, src, width, height, video, gif_src] = only(found, "filled GIF favorites")?;
+      .filter(|func| func.size() <= MOST)
+      .filter_map(|func| filled(ix, abi, func));
+   let [url, src, width, height, video, gif_src] = found.agreed("filled GIF favorite")?;
    GifLayout::new([url, src, width, height, video], Some(gif_src))
 }
 
@@ -374,16 +370,14 @@ fn filled(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
       .iter()
       .filter(|store| store.base == Some(Val::Arg(OUT)) && store.size == 8 && store.value == 1)
       .map(|store| store.offset - 8)
-      .filter(|&at| holds(at, 8, 0) && holds(at + 16, 8, 0))
-      .collect();
-   let gif_src = only(empty, "empty Strings").ok()?;
+      .filter(|&at| holds(at, 8, 0) && holds(at + 16, 8, 0));
+   let gif_src = empty.agreed("empty String").ok()?;
    let flags = flow
       .stores
       .iter()
       .filter(|store| store.base == Some(Val::Arg(OUT)) && store.size == 1 && store.value == 0)
-      .map(|store| store.offset)
-      .collect();
-   let video = only(flags, "video flags").ok()?;
+      .map(|store| store.offset);
+   let video = flags.agreed("video flag").ok()?;
    let base = flow
       .stores
       .iter()
@@ -414,9 +408,10 @@ fn filled(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<[usize; 6]> {
       && height == width + 4
       && video == height + 4
       && holds(0, 8, NONE);
-   let clones = flow.calls.iter().any(|call| {
-      call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
-   });
+   let clones = flow
+      .calls
+      .iter()
+      .any(|call| call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2)));
    if !laid || !clones {
       return None;
    }

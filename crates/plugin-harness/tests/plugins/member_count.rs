@@ -1,27 +1,35 @@
 use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
-   scenario,
+   with_plugin,
 };
 
-fn tooltip(app: &App, server: u64) -> Vec<String> {
-   app.decorations(Decoration::ServerTooltip, server)
-      .iter()
-      .map(|drawn| drawn.text())
-      .collect()
+fn server_with(app: &App, members: u64, online: u64) -> u64 {
+   let server = app.world().add_server();
+   app.world().server(server).counted = (members, online);
+   server
 }
 
-scenario!(draws_who_is_online_and_how_many_members, |app| {
-   let server = app.server().population(12_345, 678);
-   let empty = app.server();
+fn tooltip(app: &App, server: u64) -> Vec<String> {
+   app.drawn(Decoration::ServerTooltip, server)
+}
 
-   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
-   assert_eq!(tooltip(app, empty.id()), ["0  0"]);
-});
+#[test]
+fn draws_who_is_online_and_how_many_members() {
+   with_plugin(|app| {
+      let servers = [server_with(app, 12_345, 678), server_with(app, 0, 0)];
+      assert_eq!(servers.map(|server| tooltip(app, server)), [
+         ["678  12,345"],
+         ["0  0"]
+      ]);
+   });
+}
 
-scenario!(groups_digits_the_way_the_language_does, |app| {
-   app.language("de");
-   let server = app.server().population(12_345, 678);
-
-   assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
-});
+#[test]
+fn groups_digits_the_way_the_language_does() {
+   with_plugin(|app| {
+      app.world().locale = Some("de".to_owned());
+      let server = server_with(app, 12_345, 678);
+      assert_eq!(tooltip(app, server), ["678  12.345"]);
+   });
+}

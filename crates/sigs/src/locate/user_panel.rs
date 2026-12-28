@@ -1,19 +1,20 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Op,
+      Place,
       Reg,
+      RegSet,
       Step,
       Value,
-      flow::{
-         self,
-         Val,
-         walk,
-      },
+      flow::Val,
+      last_write,
    },
    locate::stack_arity,
+   pick::Pick,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -26,283 +27,232 @@ pub struct UserPanel {
    pub account_pair: bool,
 }
 
-const ANCHOR: &[u8] = b"user-panels";
-const ACCOUNT_PAIR: &[u8] = b"account-input-pair";
-const MOST_ARGS: usize = 8;
-const ANCHOR_MAX: usize = 32;
+const PANELS: &str = "user-panels";
+const WIN64: Isa = Isa::X86_64 { win64: true };
 
 pub fn user_panels(ix: &Index<'_>, div_id: usize) -> Found<UserPanel> {
-   let candidates = ix.literal(ANCHOR);
-   let mut fits = Vec::new();
-   let mut misses = Vec::new();
-   for render in candidates.iter() {
-      match fit(ix, render, div_id) {
+   let (mut fits, mut misses) = (Vec::new(), Vec::new());
+   for render in ix.literal(PANELS.as_bytes()).iter() {
+      match read(ix, render, div_id) {
          Ok(found) => fits.push(found),
-         Err(err) => misses.push(err),
+         Err(err) => misses.push(format!("user panel render {render:?}: {err}")),
       }
    }
-   match &mut fits[..] {
-      [found] => {
-         found.account_pair = account_pair(ix, div_id);
-         Ok(found.clone())
-      },
-      [] if misses.is_empty() => Err("no function mentions user-panels".to_owned()),
-      [] => Err(misses.join("; ")),
-      _ => Err(format!("{} user panel renders fit, not 1", fits.len())),
+   if fits.is_empty() && !misses.is_empty() {
+      return Err(misses.join("; "));
    }
+   let found = fits.into_iter().single("render that names user-panels")?;
+   Ok(UserPanel {
+      account_pair: names_account_pair(ix, div_id),
+      ..found
+   })
 }
 
-fn fit(ix: &Index<'_>, render: &crate::index::Func<'_>, div_id: usize) -> Found<UserPanel> {
-   let count = render.callers().iter().count();
-   if count != 1 {
-      return Err(format!("user panel render {render:?} has {count} callers, not 1"));
-   }
+fn read(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<UserPanel> {
    let steps = render.flat_steps();
-   let (wrap, target) =
-      wrap_call(ix.isa, &steps).map_err(|err| format!("user panel render {render:?}: {err}"))?;
-   let wrapper = render
-      .through_outlined(target)
-      .ok_or_else(|| format!("the wrap call at {wrap:#x} reaches no function"))?;
-   let anchor = anchor(ix, &steps, div_id)
-      .map_err(|err| format!("user panel render {render:?}: {err}"))?;
-   let args = args(ix, render).map_err(|err| format!("user panel render {render:?}: {err}"))?;
+   render.callers().one("its caller")?;
+   let call = Wrap::locate(ix.isa, &steps)?;
+   let wrapper = call
+      .op
+      .callee()
+      .and_then(|target| render.through_outlined(target));
    Ok(UserPanel {
-      render: render.start,
-      wrap,
-      wrapper,
-      args,
-      anchor,
+      render:       render.start,
+      wrap:         call.at,
+      wrapper:      wrapper.ok_or_else(|| format!("the call at {:#x} reaches nothing", call.at))?,
+      args:         args(ix, render)?,
+      anchor:       anchor(ix, render, div_id)?,
       account_pair: true,
    })
 }
 
-fn anchor(ix: &Index<'_>, steps: &[Step], div_id: usize) -> Found<String> {
-   let (Some(id_arg), Some(len_arg)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let mut ids = Vec::new();
-   walk(ix.isa, steps, |_, step, regs| {
-      if let Op::Call(callee) = step.op
-         && callee == div_id
-         && let Val::Addr(text) = regs[usize::from(id_arg)]
-         && let Val::Imm(len) = regs[usize::from(len_arg)]
-         && let Ok(len) = usize::try_from(len)
-         && (ANCHOR.len()..=ANCHOR_MAX).contains(&len)
-         && let Some(bytes) = ix.image.read(text, len)
-         && bytes.starts_with(ANCHOR)
-         && bytes.iter().all(|byte| byte.is_ascii_lowercase() || *byte == b'-')
-         && let Ok(id) = std::str::from_utf8(bytes)
-         && !ids.iter().any(|known| known == id)
-      {
-         ids.push(id.to_owned());
-      }
-   });
-   match &ids[..] {
-      [id] => Ok(id.clone()),
-      _ => Err(format!("{} Div::id calls name the panel stack, not 1", ids.len())),
-   }
+fn anchor(ix: &Index<'_>, render: &Func<'_>, div_id: usize) -> Found<String> {
+   const LONGEST: u64 = 32;
+   let body = render.flat_body();
+   let named = body
+      .lines()
+      .filter(|line| line.op() == Op::Call(div_id))
+      .filter_map(|line| {
+         let (Val::Addr(text), Val::Imm(len @ ..=LONGEST)) =
+            (line.after_slot(1), line.after_slot(2))
+         else {
+            return None;
+         };
+         let id = str::from_utf8(ix.image.read(text, usize::try_from(len).ok()?)?).ok()?;
+         let plain = id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-');
+         (plain && id.starts_with(PANELS)).then(|| id.to_owned())
+      });
+   named.alike("id of the panel stack")
 }
 
-fn args(ix: &Index<'_>, render: &crate::index::Func<'_>) -> Found<usize> {
-   const STACK_ARGS: isize = 0x20;
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Ok(5);
+fn args(ix: &Index<'_>, render: &Func<'_>) -> Found<usize> {
+   const IN_REGS: usize = 4;
+   const MOST: usize = 8;
+   const HOMES: isize = 0x20;
+   if ix.isa != WIN64 {
+      return Ok(IN_REGS + 1);
    }
    let arity = stack_arity(ix, render).ok_or("the render reads no stack argument")?;
-   if !(5..=MOST_ARGS).contains(&arity) {
-      return Err(format!("the render takes {arity} arguments, not 5 to {MOST_ARGS}"));
+   if arity <= IN_REGS || arity > MOST {
+      return Err(format!("the render takes {arity} arguments"));
    }
-   let [site] = ix.call_sites(render.start)[..] else {
-      return Err("the render has no single call site".to_owned());
-   };
+   let site = ix
+      .call_sites(render.start)
+      .into_iter()
+      .single("call of the render")?;
    let caller = ix
       .function(site)
-      .ok_or_else(|| format!("the call at {site:#x} is in no function"))?;
+      .ok_or("the render's call is in no function")?;
    let steps = caller.steps();
    let at = steps
       .iter()
       .position(|step| step.at == site)
-      .ok_or_else(|| format!("no step at the call {site:#x}"))?;
+      .ok_or("the render's call is no step")?;
    let from = steps[..at]
       .iter()
-      .rposition(|step| matches!(step.op, Op::Call(_)))
-      .map_or(0, |call| call + 1);
-   let mut slots = Vec::new();
-   for (index, step) in steps[from..at].iter().enumerate() {
-      if let Op::Store {
-         value: Value::Reg(reg),
-         base,
-         offset,
-         size: 8,
-      } = step.op
-         && base == ix.isa.sp()
-         && offset >= STACK_ARGS
-         && !slots.iter().any(|&(known, _)| known == offset)
-      {
-         slots.push((offset, (from + index, reg)));
-      }
-   }
-   slots.sort_unstable_by_key(|&(offset, _)| offset);
-   let in_order = slots
-      .iter()
-      .enumerate()
-      .all(|(n, &(offset, _))| offset == STACK_ARGS + 8 * n as isize);
-   if !in_order || slots.len() + 4 != arity {
+      .rposition(|step| step.op.callee().is_some());
+   let from = from.map_or(0, |call| call + 1);
+   let passed = (from..at).filter_map(|at| {
+      let (Value::Reg(reg), place) = steps[at].op.store()? else {
+         return None;
+      };
+      let is_arg = place == Place::word(ix.isa.sp(), place.offset) && place.offset >= HOMES;
+      is_arg.then_some((place.offset, at, reg))
+   });
+   let mut passed = passed.collect::<Vec<_>>();
+   passed.sort_unstable();
+   passed.dedup_by_key(|&mut (slot, ..)| slot);
+   let slots = passed.iter().map(|&(slot, ..)| slot);
+   let expected = (0..)
+      .map(|spilled| HOMES + 8 * spilled)
+      .take(arity - IN_REGS);
+   if !slots.eq(expected) {
       return Err(format!(
-         "the caller passes {} stack arguments, the render reads {arity}",
-         slots.len() + 4
+         "the caller passes {passed:x?} for {arity} arguments"
       ));
    }
-   let Some(&(_, (store, reg))) = slots.last() else {
-      return Err("the caller passes no stack argument".to_owned());
-   };
-   let writes = |range: &[Step]| {
-      range
-         .iter()
-         .filter(|step| step.writes & 1 << reg != 0 && step.op != Op::Other)
-         .map(|step| step.op)
-         .collect::<Vec<_>>()
-   };
-   let loaded = match writes(&steps[from..store])[..] {
-      [.., last] => Some(last),
-      [] => {
-         match writes(&steps[..from])[..] {
-            [only] => Some(only),
+   let &(_, store, reg) = passed.last().ok_or("the caller passes no stack argument")?;
+   let sets = |step: &&Step| step.sets(reg) && step.op != Op::Other;
+   let near = steps[from..store].iter().rfind(sets);
+   let loaded = near.or_else(|| steps[..from].iter().filter(sets).lone());
+   let load = loaded.and_then(|step| step.op.load());
+   if load.is_some_and(|(_, place)| place == Place::word(place.base, 0)) {
+      return Ok(arity);
+   }
+   Err("the last render argument is not read out of the context".to_owned())
+}
+
+fn names_account_pair(ix: &Index<'_>, div_id: usize) -> bool {
+   const PAIR: &[u8] = b"account-input-pair";
+   ix.text(PAIR).into_iter().any(|text| {
+      let id = (Val::Addr(text), Val::Imm(PAIR.len() as u64));
+      ix.funcs(ix.uses(text)).iter().any(|func| {
+         let body = func.flat_body();
+         let mut calls = body.lines().filter(|line| line.op() == Op::Call(div_id));
+         calls.any(|line| (line.after_slot(1), line.after_slot(2)) == id)
+      })
+   })
+}
+
+struct Wrap<'s> {
+   isa:   Isa,
+   frame: Reg,
+   slot:  Place,
+   steps: &'s [Step],
+}
+
+impl<'s> Wrap<'s> {
+   fn locate(isa: Isa, steps: &'s [Step]) -> Found<&'s Step> {
+      const PROLOGUE: usize = 1024;
+      const RBP: Reg = 5;
+      let regs = [
+         isa.returns_through()?,
+         isa.takes_after_slot(0)?,
+         isa.takes_after_slot(1)?,
+      ];
+      let prologue = &steps[..steps.len().min(PROLOGUE)];
+      let mut frames = RegSet::of(isa.sp());
+      if isa == WIN64 {
+         frames.add(RBP);
+      }
+      let copies = prologue.iter().filter_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if src == isa.sp() && isa == Isa::Aarch64 => Some(dst),
             _ => None,
          }
-      },
-   };
-   match loaded {
-      Some(Op::Load {
-         offset: 0,
-         size: 8,
-         ..
-      }) => Ok(arity),
-      _ => Err("the last render argument is not read out of the context".to_owned()),
+      });
+      copies.take(1).for_each(|reg| frames.add(reg));
+      let held = RegSet::along(isa, prologue, regs[0]);
+      let saves = prologue.iter().zip(held).filter_map(|(step, held)| {
+         let (value, place) = step.op.store()?;
+         (place.size == 8 && held.holds(value) && frames.has(place.base)).then_some(place)
+      });
+      let slot = saves.single("save of the return slot")?;
+      let wrap = Self {
+         isa,
+         frame: slot.base,
+         slot,
+         steps,
+      };
+      let calls = (0..steps.len()).filter(|&at| wrap.is_wrapped(at, regs));
+      calls.single("wrap call").map(|at| &steps[at])
    }
-}
 
-fn account_pair(ix: &Index<'_>, div_id: usize) -> bool {
-   let (Some(id_arg), Some(len_arg)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
-      return true;
-   };
-   let mut named = false;
-   for hit in ix.text(ACCOUNT_PAIR) {
-      for func in ix.loaders(hit..hit + 1).iter() {
-         walk(ix.isa, &func.flat_steps(), |_, step, regs| {
-            named |= step.op == Op::Call(div_id)
-               && regs[usize::from(id_arg)] == Val::Addr(hit)
-               && regs[usize::from(len_arg)] == Val::Imm(ACCOUNT_PAIR.len() as u64);
-         });
+   fn is_wrapped(&self, at: usize, [slot, div, rc]: [Reg; 3]) -> bool {
+      const SETUP: usize = 16;
+      const CALL_LENS: [u8; 2] = [5, 6];
+      let call = &self.steps[at];
+      if call.op.callee().is_none() || self.isa != Isa::Aarch64 && !CALL_LENS.contains(&call.len) {
+         return false;
       }
+      let near = at.saturating_sub(SETUP);
+      let last = self.steps[near..at]
+         .iter()
+         .rposition(|step| step.op.callee().is_some());
+      let setup = last.map_or(near, |last| near + last + 1)..at;
+      let setup = &self.steps[setup];
+      let before = &self.steps[..at];
+      self.reloads(before, setup, slot)
+         && [div, rc].iter().all(|&reg| self.local(before, setup, reg))
    }
-   named
-}
 
-const RBP: Reg = 5;
-const PROLOGUE: usize = 1024;
-const CALL_LENS: [u8; 2] = [5, 6];
-const SETUP: usize = 16;
+   const fn survives(&self, reg: Reg) -> bool {
+      self.isa.caller_saved() & 1 << reg == 0
+   }
 
-fn wrap_call(isa: Isa, steps: &[Step]) -> Result<(usize, usize), String> {
-   let (Some(slot_reg), Some(div_reg), Some(rc_reg)) =
-      (isa.slot(), isa.slot_arg(0), isa.slot_arg(1))
-   else {
-      return Err("no argument registers".to_owned());
-   };
-   let prologue = &steps[..steps.len().min(PROLOGUE)];
-   let sp_copy = prologue.iter().find_map(|step| {
-      match step.op {
-         Op::Move { dst, src } if src == isa.sp() && isa == Isa::Aarch64 => Some(dst),
-         _ => None,
-      }
-   });
-   let mut saves = Vec::new();
-   flow::follow(isa, prologue, slot_reg, |step, holds| {
-      if let Op::Store {
-         value: Value::Reg(reg),
-         base,
-         offset,
-         size: 8,
-      } = step.op
-         && holds(reg)
-         && (base == isa.sp()
-            || Some(base) == sp_copy
-            || isa == (Isa::X86_64 { win64: true }) && base == RBP)
-      {
-         saves.push((base, offset));
-      }
-   });
-   let [(frame, slot)] = saves[..] else {
-      return Err(format!("{} saves of the return slot, not 1", saves.len()));
-   };
-   let setup = |at: usize| {
-      let from = at.saturating_sub(SETUP);
-      let after = steps[from..at]
-         .iter()
-         .rposition(|step| matches!(step.op, Op::Call(_)))
-         .map_or(from, |call| from + call + 1);
-      &steps[after..at]
-   };
-   let last_write = |steps: &[Step], reg: Reg| {
-      steps
-         .iter()
-         .rposition(|step| step.writes & 1 << reg != 0)
-         .map(|at| (at, steps[at].op))
-   };
-   let framed = |steps: &[Step], reg: Reg| {
-      let mut steps = steps;
-      loop {
-         match last_write(steps, reg) {
-            Some((_, Op::Offset { base, .. })) if base == frame => return true,
-            Some((at, Op::Offset { base, .. })) if base == reg => steps = &steps[..at],
+   fn framed(&self, mut steps: &[Step], reg: Reg) -> bool {
+      while let Some(at) = last_write(steps, reg) {
+         match steps[at].op {
+            Op::Offset { base, .. } if base == self.frame => return true,
+            Op::Offset { base, .. } if base == reg => steps = &steps[..at],
             _ => return false,
          }
       }
-   };
-   let local = |before: &[Step], setup: &[Step], reg: Reg| {
-      match last_write(setup, reg).map(|(_, op)| op) {
-         Some(Op::Move { src, .. }) if isa.caller_saved() & 1 << src == 0 => framed(before, src),
-         _ => framed(setup, reg),
+      false
+   }
+
+   fn local(&self, before: &[Step], setup: &[Step], reg: Reg) -> bool {
+      match last_write(setup, reg).map(|at| setup[at].op) {
+         Some(Op::Move { src, .. }) if self.survives(src) => self.framed(before, src),
+         _ => self.framed(setup, reg),
       }
-   };
-   let reloads = |before: &[Step], setup: &[Step], reg: Reg| {
-      let reload = |reg| {
-         Op::Load {
-            reg,
-            base: frame,
-            offset: slot,
-            size: 8,
-         }
+   }
+
+   fn reloads(&self, before: &[Step], setup: &[Step], reg: Reg) -> bool {
+      let loads = |steps: &[Step], reg: Reg| {
+         let last = last_write(steps, reg).and_then(|at| steps[at].op.load());
+         last == Some((reg, self.slot))
       };
-      match last_write(setup, reg).map(|(_, op)| op) {
-         Some(op) if op == reload(reg) => true,
-         Some(Op::Move { src, .. }) if isa == Isa::Aarch64 || isa.caller_saved() & 1 << src == 0 => {
-            last_write(before, src).map(|(_, op)| op) == Some(reload(src))
+      if loads(setup, reg) {
+         return true;
+      }
+      match last_write(setup, reg).map(|at| setup[at].op) {
+         Some(Op::Move { src, .. }) => {
+            (self.isa == Isa::Aarch64 || self.survives(src)) && loads(before, src)
          },
          _ => false,
       }
-   };
-   let sites = steps
-      .iter()
-      .enumerate()
-      .filter(|&(at, call)| {
-         let setup = setup(at);
-         matches!(call.op, Op::Call(_))
-            && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
-            && reloads(&steps[..at], setup, slot_reg)
-            && local(&steps[..at], setup, div_reg)
-            && local(&steps[..at], setup, rc_reg)
-      })
-      .filter_map(|(_, call)| {
-         match call.op {
-            Op::Call(target) => Some((call.at, target)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   match sites[..] {
-      [site] => Ok(site),
-      _ => Err(format!("{} wrap calls, not 1", sites.len())),
    }
 }

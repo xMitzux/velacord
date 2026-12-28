@@ -1,36 +1,33 @@
-use std::path::{
-   Path,
-   PathBuf,
+use std::{
+   fs,
+   path::Path,
+   process::Command,
 };
 
-use phoenix_hook::image::Image;
+use phoenix_themes::{
+   InstalledTheme,
+   list_themes,
+};
+
+use crate::mana_theme;
 
 mod geometry;
 mod radius;
 mod windows;
 
+pub use mana_theme::{
+   is_supported,
+   set_css,
+};
+pub use radius::{
+   draw_hooked,
+   install,
+};
 pub use windows::card_mark;
 
-pub fn draw_hooked() -> bool {
-   radius::DRAW_HOOKED.load(std::sync::atomic::Ordering::Acquire)
-}
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   radius::install(image, ix);
-}
-
-#[must_use]
-pub fn is_supported() -> bool {
-   crate::mana_theme::is_supported()
-}
-
-pub fn set_css(css: &str) -> bool {
-   crate::mana_theme::set_css(css)
-}
-
 pub fn clear() {
-   crate::mana_theme::forget_saved();
-   crate::mana_theme::restore_persisted();
+   mana_theme::forget_saved();
+   mana_theme::restore_persisted();
 }
 
 pub struct ThemeFile {
@@ -41,32 +38,77 @@ pub struct ThemeFile {
    pub settings:    bool,
 }
 
+impl From<InstalledTheme> for ThemeFile {
+   fn from(InstalledTheme { file, meta }: InstalledTheme) -> Self {
+      Self {
+         file,
+         settings: !meta.params.is_empty(),
+         name: meta.name,
+         description: meta.description,
+         author: meta.author,
+      }
+   }
+}
+
 #[must_use]
 pub fn list(dir: &Path) -> Vec<ThemeFile> {
-   phoenix_themes::list_themes(dir)
-      .into_iter()
-      .map(|entry| {
-         ThemeFile {
-            file:        entry.file,
-            name:        entry.meta.name,
-            description: entry.meta.description,
-            author:      entry.meta.author,
-            settings:    !entry.meta.params.is_empty(),
-         }
-      })
-      .collect()
+   list_themes(dir).into_iter().map(ThemeFile::from).collect()
 }
 
 pub fn open_dir(dir: &Path) {
-   let _ = std::fs::create_dir_all(dir);
-   let opener = if cfg!(windows) {
+   const FILE_MANAGER: &str = if cfg!(windows) {
       "explorer"
    } else if cfg!(target_os = "macos") {
       "open"
    } else {
       "xdg-open"
    };
-   let _ = std::process::Command::new(opener)
-      .arg(PathBuf::from(dir))
-      .status();
+   let opened = fs::create_dir_all(dir).and_then(|()| Command::new(FILE_MANAGER).arg(dir).status());
+   if let Err(err) = opened {
+      log::warn!("opening {}: {err}", dir.display());
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_themes::{
+      ThemeMeta,
+      params::{
+         Param,
+         ParamKind,
+      },
+   };
+
+   use super::*;
+
+   #[test]
+   fn a_theme_tells_whether_it_has_settings() {
+      let theme = |params| {
+         ThemeFile::from(InstalledTheme {
+            file: "a.theme.css".to_owned(),
+            meta: ThemeMeta {
+               name: "A".to_owned(),
+               author: Some("B".to_owned()),
+               params,
+               ..ThemeMeta::default()
+            },
+         })
+      };
+      let plain = theme(Vec::new());
+      assert_eq!(
+         (plain.name.as_str(), plain.author.as_deref()),
+         ("A", Some("B"))
+      );
+      assert!(!plain.settings);
+      let speed = Param {
+         name:  "speed".to_owned(),
+         label: "Speed".to_owned(),
+         kind:  ParamKind::Number {
+            default: 1.0,
+            min:     None,
+            max:     None,
+         },
+      };
+      assert!(theme(vec![speed]).settings);
+   }
 }

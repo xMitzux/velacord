@@ -15,27 +15,26 @@ use iced_x86::{
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
+      Line,
       Native,
       Op,
       Reg,
       Step,
-      Value,
       flow::{
          self,
          Val,
       },
+      last_write,
    },
    locate::{
-      arg_offset,
-      copies,
-      regs_of,
-      seeded_steps,
       serde_layout,
+      stack_arity,
+      terms::gpr,
    },
-   one,
-   only,
+   pick::Pick,
 };
 
 const STRING: usize = 3 * size_of::<u64>();
@@ -43,133 +42,105 @@ pub const BUILD_ARGS: usize = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Autocomplete {
-   pub build:      usize,
-   pub state_size: usize,
-   pub none:       u32,
-   pub trigger:    usize,
-   pub query:      usize,
-   pub items:      usize,
-   pub item_size:  usize,
-   pub label:      usize,
-   pub insert:     usize,
-   pub absent:     Vec<usize>,
+   pub build: usize,
+   pub state: StateLayout,
+   pub item:  ItemLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateLayout {
+   pub none:    u32,
+   pub trigger: usize,
+   pub query:   usize,
+   pub items:   usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ItemLayout {
+   pub bytes:    usize,
+   pub name:     usize,
+   pub insert:   usize,
+   pub optional: Vec<usize>,
 }
 
 fn ranges(size: usize, fields: &mut [(usize, usize)]) -> Found<()> {
    fields.sort_unstable();
-   let mut end = 0;
-   for &(at, len) in fields.iter() {
-      if at < end || at.checked_add(len).is_none_or(|next| next > size) {
-         return Err(format!(
-            "autocomplete: invalid {len}-byte field at {at} in {size} bytes"
-         ));
-      }
-      end = at + len;
-   }
-   Ok(())
+   let mut fields = fields.iter();
+   let last = fields.try_fold(0, |free, &(at, len)| {
+      let end = at.checked_add(len);
+      let end = end.filter(|&end| free <= at && end <= size);
+      end.ok_or_else(|| format!("{len} bytes at {at} have no room in {size} bytes"))
+   });
+   last.map(drop)
 }
 
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
-   let build = func.start;
-   if !crate::locate::stack_arity(ix, &func).is_some_and(|args| args <= BUILD_ARGS) {
-      return Err("autocomplete builder argument count changed".into());
+   if stack_arity(ix, &func).is_none_or(|args| args > BUILD_ARGS) {
+      return Err("the autocomplete builder takes other arguments".to_owned());
    }
-   let first = ix.isa.arg(0).ok_or("no return slot")?;
-   let steps = seeded_steps(ix, func.flat_steps(), &[(first, 0)]);
-   let regs = regs_of(ix, &steps);
-   let saved_out = steps
-      .iter()
-      .zip(&regs)
-      .filter_map(|(step, regs)| {
-         let Op::Store {
-            value: Value::Reg(src),
-            base,
-            offset,
-            size: 8,
-         } = step.op
-         else {
-            return None;
-         };
-         let Val::Stack(base) = regs[usize::from(base)] else {
-            return None;
-         };
-         (arg_offset(regs[usize::from(src)]) == Some(0)).then_some(base + offset)
-      })
-      .collect::<BTreeSet<_>>();
-   let (state_size, src) = only(
-      copies(ix, &steps, &regs)
-         .into_iter()
-         .filter_map(|copy| {
-            let Val::Stack(src) = copy.src else {
-               return None;
-            };
-            let out = match copy.dest {
-               Val::Spilled { slot, bias: 0 } => saved_out.contains(&slot),
-               Val::Unknown => returned(ix, &steps, copy.step),
-               _ => false,
-            };
-            out.then_some((copy.len, src))
-         })
-         .collect(),
-      "autocomplete return copy",
-   )?;
-   let none = only(
-      steps
-         .iter()
-         .zip(&regs)
-         .filter_map(|(step, regs)| {
-            let Op::CmpMem {
-               base,
-               offset,
-               size: 4,
-               value,
-            } = step.op
-            else {
-               return None;
-            };
-            (regs[usize::from(base)] == Val::Stack(src.checked_sub(offset)?)).then_some(value)
-         })
-         .collect(),
-      "autocomplete empty discriminant",
-   )?;
-   let callees = func.calls().into_iter().collect::<BTreeSet<_>>();
-   let (trigger, query, items, item_size) = only(
-      callees
-         .into_iter()
-         .filter_map(|at| selection(ix, &ix.func(at).ok()?))
-         .collect(),
-      "autocomplete selection",
-   )?;
+   let body = Body::given(ix, func.flat_steps(), &[(ix.isa.takes(0)?, 0)]);
+   let (state_size, state) = returned_state(ix, &body)?;
+   let empty = body.lines().filter_map(|line| {
+      let (place, value) = line.op().compares()?;
+      (place.size == 4 && line.on_stack(place) == Some(state)).then_some(value)
+   });
+   let none = empty.agreed("autocomplete state without a selection")?;
+   let callees = func.calls().into_iter().settled().into_iter();
+   let selection = callees
+      .filter_map(|callee| Selection::read(ix, &ix.func(callee).ok()?))
+      .agreed("autocomplete selection")?;
+   let Selection {
+      trigger,
+      query,
+      items,
+      item_size,
+   } = selection;
    ranges(state_size, &mut [
       (0, 4),
       (trigger, 4),
       (query, STRING),
       (items, STRING),
    ])?;
-   let (label, insert, absent) = match mention(ix, item_size) {
-      Ok(found) => {
-         if !rewrites_mention(ix, &steps, found.1) {
-            return Err("zero item is not a mention suggestion".into());
-         }
-         found
-      },
+   let item = match mention(ix, item_size) {
+      Ok(item) if rewrites_mention(ix, &body.steps, item.insert) => item,
+      Ok(_) => return Err("no suggestion that mentions a user is rewritten".to_owned()),
       Err(serde) => {
-         dropped(ix, &func, &steps, item_size).map_err(|drop| format!("{serde}; {drop}"))?
+         dropped(ix, &func, &body.steps, item_size).map_err(|drop| format!("{serde}; {drop}"))?
       },
    };
+   let none = u32::try_from(none).map_err(|err| format!("empty state {none:#x}: {err}"))?;
    Ok(Autocomplete {
-      build,
-      state_size,
-      none: u32::try_from(none).map_err(|e| e.to_string())?,
-      trigger,
-      query,
-      items,
-      item_size,
-      label,
-      insert,
-      absent,
+      build: func.start,
+      state: StateLayout {
+         none,
+         trigger,
+         query,
+         items,
+      },
+      item,
    })
+}
+
+fn returned_state(ix: &Index<'_>, body: &Body) -> Found<(usize, isize)> {
+   let spills = body.lines().filter_map(|line| {
+      let (value, into) = line.op().store()?;
+      let is_out = into.size == 8 && line.value(value).given() == Some(0);
+      line.on_stack(into).filter(|_| is_out)
+   });
+   let spills = spills.collect::<BTreeSet<_>>();
+   let copies = body.copies(ix).filter_map(|copy| {
+      let goes_out = match copy.to {
+         Val::Spilled { slot, bias: 0 } => spills.contains(&slot),
+         Val::Unknown => returned(ix, &body.steps, copy.at),
+         _ => false,
+      };
+      match copy.from {
+         Val::Stack(from) if goes_out => Some((copy.len, from)),
+         _ => None,
+      }
+   });
+   copies.agreed("autocomplete state copied out")
 }
 
 fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
@@ -181,9 +152,11 @@ fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
       .iter()
       .rev()
       .find(|step| step.writes & 1 << first != 0)
-      .and_then(|step| match step.op {
-         Op::Move { dst, src } if dst == first => Some(src),
-         _ => None,
+      .and_then(|step| {
+         match step.op {
+            Op::Move { dst, src } if dst == first => Some(src),
+            _ => None,
+         }
       })
    else {
       return false;
@@ -205,206 +178,197 @@ fn returned(ix: &Index<'_>, steps: &[Step], copy: usize) -> bool {
       .is_some_and(|step| step.op == Op::Ret)
 }
 
-fn builder<'a>(ix: &'a Index<'a>) -> Found<Func<'a>> {
-   let candidates = ix
-      .source("autocomplete_query.rs")
-      .iter()
-      .filter_map(|func| {
-         let triggers: BTreeSet<_> = func
-            .steps()
-            .iter()
-            .filter_map(|step| {
-               match step.op {
-                  Op::Cmp { value, .. } | Op::CmpMem { value, .. } => Some(value),
-                  _ => None,
-               }
-            })
-            .collect();
-         b"#:@"
-            .iter()
-            .all(|&c| triggers.contains(&u64::from(c)))
-            .then_some(func.start)
-      })
-      .collect::<Vec<_>>();
-   ix.func(one("autocomplete builder", &candidates)?)
+fn builder<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+   const TRIGGERS: &[u8] = b"#:@";
+   let knows_triggers = |func: &Func<'_>| {
+      let steps = func.steps();
+      let compared = steps.iter().filter_map(|step| {
+         match step.op {
+            Op::Cmp { value, .. } | Op::CmpMem { value, .. } => Some(value),
+            _ => None,
+         }
+      });
+      let compared = compared.collect::<BTreeSet<_>>();
+      TRIGGERS
+         .iter()
+         .all(|&trigger| compared.contains(&u64::from(trigger)))
+   };
+   ix.source("autocomplete_query.rs")
+      .filter(knows_triggers)
+      .one("autocomplete builder")
 }
 
-fn selection(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize, usize)> {
-   let (prev, trigger) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
-   let steps = seeded_steps(ix, func.head(48), &[(prev, 0)]);
-   let regs = regs_of(ix, &steps);
-   let field = |i: usize, base: Reg, offset: isize| {
-      usize::try_from(arg_offset(regs[i][usize::from(base)])?.checked_add(offset)?).ok()
-   };
-   let loads = |before: &[Step], at: usize| {
-      before.iter().enumerate().any(|(j, step)| {
-         matches!(step.op,
-         Op::Load {base, offset, size: 8, ..} if field(j, base, offset) == Some(at))
-      })
-   };
-   let mut trigger_field = None;
-   let mut compared: Option<usize> = None;
-   let mut query = None;
-   for (i, step) in steps.iter().enumerate().skip(1) {
-      if trigger_field.is_some() && query.is_none() && flow::calls(step) {
-         query = field(i, prev, 0).or_else(|| {
-            let len = compared?;
-            let ptr = len.checked_sub(8)?;
-            loads(&steps[..i], ptr).then_some(ptr.checked_sub(8)?)
-         });
-         query?;
-      } else if matches!(step.native, Native::X86(Mnemonic::Cmp | Mnemonic::Imul)) {
-         let code = ix.image.read(step.at, usize::from(step.len))?;
-         let ins = Decoder::new(64, code, DecoderOptions::NONE).decode();
-         if ins.mnemonic() == Mnemonic::Cmp
-            && ins.op0_kind() == OpKind::Memory
-            && ins.memory_index() == Register::None
-            && ins.op1_kind() == OpKind::Register
-            && query.is_none()
-         {
-            let read = field(
-               i,
-               Reg::try_from(ins.memory_base().number()).ok()?,
-               isize::try_from(ins.memory_displacement64().cast_signed()).ok()?,
-            );
-            let with = ins.op1_register();
-            if with.is_gpr32() && with.number() == usize::from(trigger) {
-               trigger_field = read;
-            } else if with.is_gpr64() && trigger_field.is_some() {
-               compared = read;
-            }
-         } else if ins.mnemonic() == Mnemonic::Imul
-            && query.is_some()
-            && ins.op_count() == 3
-            && ins.op1_kind() == OpKind::Register
-            && ins.op1_register().is_gpr64()
-         {
-            let Val::Spilled { slot, bias: 0 } = regs[i][ins.op1_register().number()] else {
-               return None;
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Selection {
+   trigger:   usize,
+   query:     usize,
+   items:     usize,
+   item_size: usize,
+}
+
+impl Selection {
+   fn read(ix: &Index<'_>, func: &Func<'_>) -> Option<Self> {
+      const HEAD: usize = 48;
+      let (state, chosen) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+      let body = Body::given(ix, func.head(HEAD), &[(state, 0)]);
+      let (mut trigger, mut query, mut query_len) = (None, None, None);
+      for line in body.lines().skip(1) {
+         if trigger.is_some() && query.is_none() && flow::calls(line.step) {
+            let passed = line.reg(state).given().map(usize::try_from);
+            query = match passed {
+               Some(Ok(at)) => Some(at),
+               _ => Some(string_with_len(&body, line, query_len?)?),
             };
-            let len = usize::try_from(arg_offset(Val::Stack(slot))?).ok()?;
-            let ptr = len.checked_sub(8)?;
-            if !loads(&steps[..i], ptr) {
-               return None;
-            }
-            return Some((
-               trigger_field?,
-               query?,
-               ptr.checked_sub(8)?,
-               usize::try_from(ins.immediate(2)).ok()?,
-            ));
+            continue;
+         }
+         match line.step.native {
+            Native::X86(Mnemonic::Cmp) if query.is_none() => {
+               let insn = ix.x86(line.step)?;
+               let with = insn.op1_register();
+               let Some(place) = ix.changed(line.step) else {
+                  continue;
+               };
+               let field = line.in_given(place).and_then(|at| usize::try_from(at).ok());
+               if with.is_gpr32() && gpr(with) == Some(chosen) {
+                  trigger = field;
+               } else if with.is_gpr64() && trigger.is_some() {
+                  query_len = field;
+               }
+            },
+            Native::X86(Mnemonic::Imul) if query.is_some() => {
+               let insn = ix.x86(line.step)?;
+               let count = insn.op1_register();
+               if insn.op_count() != 3 || !count.is_gpr64() {
+                  continue;
+               }
+               let (len, 0) = line.reg(gpr(count)?).read_from_given()? else {
+                  return None;
+               };
+               return Some(Self {
+                  trigger:   trigger?,
+                  query:     query?,
+                  items:     string_with_len(&body, line, usize::try_from(len).ok()?)?,
+                  item_size: usize::try_from(insn.immediate(2)).ok()?,
+               });
+            },
+            _ => {},
          }
       }
+      None
    }
-   None
 }
 
-fn mention(ix: &Index<'_>, size: usize) -> Found<(usize, usize, Vec<usize>)> {
-   const OPTIONS: [&[u8]; 8] = [
-      b"secondary",
-      b"avatar",
-      b"surrogate",
-      b"section",
-      b"mention",
-      b"discriminator",
-      b"static_route",
-      b"avatar_discriminator",
-   ];
-   let func = serde_layout::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
-   let steps = func.steps();
-   let offset = |name| serde_layout::offset(ix, &steps, name);
-   let ser = |name| serde_layout::field_serializer(ix, &steps, name);
-   let (label, insert) = (offset(b"name")?, offset(b"insert")?);
-   let string = ser(b"name")?;
-   if string != ser(b"insert")? || !serde_layout::serializes_string(ix, string)? {
-      return Err("autocomplete name or insert String changed".into());
-   }
-   let option = ser(b"secondary")?;
-   let compared = |serializer, disp, width, imm| -> Found<()> {
-      let value = ix.isa.arg(3).ok_or("no serde value register")?;
-      let steps = seeded_steps(ix, ix.func(serializer)?.steps(), &[(value, 0)]);
-      if steps.iter().zip(regs_of(ix, &steps)).any(|(step, regs)| matches!(step.op,
-         Op::CmpMem {base, offset, size, value}
-         if size == width && value == imm && arg_offset(regs[usize::from(base)]).and_then(|base| base.checked_add(offset)) == Some(disp))) {
-         Ok(())
-      } else { Err("autocomplete optional field niche changed".into()) }
+fn string_with_len(body: &Body, before: Line<'_>, len: usize) -> Option<usize> {
+   let ptr = len.checked_sub(size_of::<u64>())?;
+   let reads_ptr = |line: Line<'_>| {
+      let from = line.op().load().map(|(_, from)| from);
+      let at = from
+         .filter(|from| from.size == 8)
+         .and_then(|from| line.in_given(from));
+      at.is_some_and(|at| usize::try_from(at) == Ok(ptr))
    };
-   compared(option, 0, 8, u64::MAX)?;
-   compared(ser(b"id")?, 0, 4, 1)?;
-   compared(ser(b"color")?, 0, 4, 1)?;
-   compared(ser(b"bot")?, 0, 1, 2)?;
-   let kind = ix
-      .func(ser(b"kind")?)?
-      .calls()
-      .into_iter()
-      .filter_map(|at| ix.func(at).ok())
-      .any(|kind| serde_layout::variant(ix, kind, b"user") == Ok(0));
-   if !kind {
-      return Err("autocomplete user kind changed".into());
-   }
-   let id = offset(b"id")?;
-   let mut fields = vec![
-      (id, 16),
-      (label, STRING),
-      (insert, STRING),
-      (offset(b"color")?, 8),
-      (offset(b"animated")?, 1),
-      (offset(b"bot")?, 1),
-      (offset(b"kind")?, 1),
+   let mut lines = body.lines().take(before.at);
+   lines
+      .any(reads_ptr)
+      .then(|| ptr.checked_sub(size_of::<u64>()))
+      .flatten()
+}
+
+fn mention(ix: &Index<'_>, size: usize) -> Found<ItemLayout> {
+   const WORD: usize = size_of::<u64>();
+   const PLAIN: [(&[u8], usize); 7] = [
+      (b"id", 16),
+      (b"name", STRING),
+      (b"insert", STRING),
+      (b"color", 8),
+      (b"animated", 1),
+      (b"bot", 1),
+      (b"kind", 1),
    ];
-   let mut absent = Vec::new();
-   for key in OPTIONS {
-      if ser(key)? != option {
-         return Err("autocomplete optional String changed".into());
+   const OPTIONS: [&[u8]; 8] = [
+      b"avatar",
+      b"avatar_discriminator",
+      b"discriminator",
+      b"mention",
+      b"secondary",
+      b"section",
+      b"static_route",
+      b"surrogate",
+   ];
+   let item = serde_layout::serializer(ix, b"AutocompleteItem", &[b"name", b"insert"])?;
+   let shows = |key: &[u8]| String::from_utf8_lossy(key).into_owned();
+   let absent_when = |key: &[u8], offset: isize, size: u8, none: u64| {
+      let writer = ix.func(item.writer(key)?)?;
+      let body = Body::given(ix, writer.steps(), &[(ix.isa.takes(3)?, 0)]);
+      let checks = |line: Line<'_>| {
+         let compared = line.op().compares();
+         compared.is_some_and(|(place, value)| {
+            (place.size, value) == (size, none) && line.in_given(place) == Some(offset)
+         })
+      };
+      if body.lines().any(checks) {
+         return Ok(());
       }
-      let at = offset(key)?;
-      fields.push((at, STRING));
-      absent.push(at);
+      Err(format!("{} is not left out for {none:#x}", shows(key)))
+   };
+   let string = item.writer(b"name")?;
+   if string != item.writer(b"insert")? || !serde_layout::serializes_string(ix, string)? {
+      return Err("name and insert are not both written as text".to_owned());
    }
-   if let Ok(server) = offset(b"server_avatar") {
-      compared(ser(b"server_avatar")?, 8, 8, u64::MAX)?;
-      fields.push((server, 32));
-      absent.push(server.checked_add(8).ok_or("invalid server avatar")?);
+   absent_when(b"secondary", 0, 8, u64::MAX)?;
+   absent_when(b"id", 0, 4, 1)?;
+   absent_when(b"color", 0, 4, 1)?;
+   absent_when(b"bot", 0, 1, 2)?;
+   let kinds = ix.func(item.writer(b"kind")?)?.calls().into_iter();
+   let mut kinds = kinds.filter_map(|callee| ix.func(callee).ok());
+   if !kinds.any(|kind| serde_layout::variant(ix, kind, b"user") == Ok(0)) {
+      return Err("a user is not the first kind of suggestion".to_owned());
    }
-   let count = ix.isa.arg(3).ok_or("no serde field count")?;
-   let regs = regs_of(ix, &steps);
-   let declared = steps
-      .iter()
-      .position(flow::calls)
-      .ok_or("no struct serialization")?;
-   if id != 0 || regs[declared][usize::from(count)] != Val::Imm(fields.len() as u64) {
-      return Err("autocomplete item has an unknown field or ID niche".into());
+
+   let mut fields = Vec::new();
+   for (key, len) in PLAIN {
+      fields.push((item.offset(key)?, len));
+   }
+   let [(id, _), (name, _), (insert, _), ..] = fields[..] else {
+      return Err("the suggestion has no text".to_owned());
+   };
+   let option = item.writer(b"secondary")?;
+   let mut optional = Vec::new();
+   for key in OPTIONS {
+      if item.writer(key)? != option {
+         return Err(format!("{} is not written as optional text", shows(key)));
+      }
+      optional.push(item.offset(key)?);
+   }
+   fields.extend(optional.iter().map(|&at| (at, STRING)));
+   if let Ok(server) = item.offset(b"server_avatar") {
+      absent_when(b"server_avatar", 8, 8, u64::MAX)?;
+      fields.push((server, SERVER_AVATAR));
+      optional.push(server + WORD);
+   }
+
+   let body = item.func.body();
+   let mut calls = body.lines().filter(|line| flow::calls(line.step));
+   let begins = calls.next().ok_or("the suggestion is never written")?;
+   if id != 0 || begins.arg(3) != Val::Imm(fields.len() as u64) {
+      return Err(format!("the suggestion has other fields than {fields:?}"));
    }
    ranges(size, &mut fields)?;
-   if !size.is_multiple_of(8)
-      || fields.windows(2).any(|f| f[0].0 + f[0].1 != f[1].0)
-      || fields
-         .last()
-         .is_none_or(|&(at, len)| size - (at + len) >= 8)
-   {
-      return Err("autocomplete item contains unaccounted storage".into());
+   let gaps = fields
+      .windows(2)
+      .any(|pair| pair[0].0 + pair[0].1 != pair[1].0);
+   let end = fields.last().map_or(0, |&(at, len)| at + len);
+   if gaps || !size.is_multiple_of(WORD) || size - end >= WORD {
+      return Err(format!("{fields:?} leave room in {size} bytes"));
    }
-   Ok((label, insert, absent))
+   Ok(ItemLayout {
+      bytes: size,
+      name,
+      insert,
+      optional,
+   })
 }
 
-const GPR: [Register; 16] = [
-   Register::RAX,
-   Register::RCX,
-   Register::RDX,
-   Register::RBX,
-   Register::RSP,
-   Register::RBP,
-   Register::RSI,
-   Register::RDI,
-   Register::R8,
-   Register::R9,
-   Register::R10,
-   Register::R11,
-   Register::R12,
-   Register::R13,
-   Register::R14,
-   Register::R15,
-];
 const VOLATILE: [Register; 7] = [
    Register::RAX,
    Register::RCX,
@@ -437,7 +401,8 @@ fn target_of(insn: &Instruction) -> Option<usize> {
 }
 
 fn first_arg(ix: &Index<'_>) -> Option<Register> {
-   GPR.get(usize::from(ix.isa.arg(0)?)).copied()
+   let first = ix.isa.arg(0)?;
+   Register::values().find(|&reg| reg.is_gpr64() && gpr(reg) == Some(first))
 }
 
 struct Passed {
@@ -678,7 +643,10 @@ fn item_layout(ix: &Index<'_>, drop: usize, arg: Register, size: usize) -> Optio
    }
    guarded.sort_unstable();
    for at in guarded {
-      let follows = strings.iter().chain(&options).any(|&known| known + STRING == at);
+      let follows = strings
+         .iter()
+         .chain(&options)
+         .any(|&known| known + STRING == at);
       if follows {
          options.push(at);
       } else {
@@ -755,135 +723,121 @@ fn item_drop(ix: &Index<'_>, build: &Func<'_>, arg: Register, size: usize) -> Fo
    }
 }
 
-fn dropped(
-   ix: &Index<'_>,
-   build: &Func<'_>,
-   steps: &[crate::index::Step],
-   size: usize,
-) -> Found<(usize, usize, Vec<usize>)> {
+fn dropped(ix: &Index<'_>, build: &Func<'_>, steps: &[Step], size: usize) -> Found<ItemLayout> {
    let arg = first_arg(ix).ok_or("no first argument register")?;
    let layout = item_drop(ix, build, arg, size)?;
-   let inserts = layout
-      .strings
-      .iter()
-      .copied()
+   let strings = || layout.strings.iter().copied();
+   let insert = strings()
       .filter(|&at| rewrites_mention(ix, steps, at))
-      .collect::<Vec<_>>();
-   let insert = crate::one("mention insert Strings", &inserts)?;
-   let label = layout
-      .strings
-      .iter()
-      .copied()
+      .single("mention insert Strings")?;
+   let name = strings()
       .find(|&at| at != insert)
       .ok_or("no autocomplete label String")?;
-   let mut absent = layout.options;
-   absent.extend(layout.nested.map(|at| at + size_of::<u64>()));
-   Ok((label, insert, absent))
+   let mut optional = layout.options;
+   optional.extend(layout.nested.map(|at| at + size_of::<u64>()));
+   Ok(ItemLayout {
+      bytes: size,
+      name,
+      insert,
+      optional,
+   })
 }
 
-fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize) -> bool {
+fn rewrites_mention(ix: &Index<'_>, steps: &[Step], insert: usize) -> bool {
+   const ARM: usize = 36;
+   const REACH: usize = 5;
    let Some(first) = ix.isa.arg(0) else {
       return false;
    };
-   (0..steps.len()).any(|je| {
-      let Some(target) = tag_arm(ix, steps, je) else {
-         return false;
+   let passes = |(at, step): (usize, &Step), arm: &[Step]| {
+      let reg = insert_address(ix, step, insert)?;
+      let next = &arm[at + 1..];
+      let call = next.iter().take(REACH).position(flow::calls)?;
+      let moves = Op::Move {
+         dst: first,
+         src: reg,
       };
-      let Ok(start) = steps.binary_search_by_key(&target, |step| step.at) else {
-         return false;
-      };
-      steps[start..].iter().take(36).enumerate().any(|(n, step)| {
-         let Some(reg) = insert_address(ix, step, insert) else {
-            return false;
-         };
-         let mut arg = reg == first;
-         for next in steps.iter().skip(start + n + 1).take(5) {
-            if flow::calls(next) {
-               return arg;
-            }
-            if next.writes & (1 << first) != 0 {
-               arg = matches!(next.op, Op::Move {dst, src} if dst == first && src == reg);
-            }
-         }
-         false
+      let write = last_write(&next[..call], first);
+      let passed = write.map_or(reg == first, |write| next[write].op == moves);
+      passed.then_some(())
+   };
+   (0..steps.len()).any(|branch| {
+      let arm = tag_arm(ix, steps, branch);
+      let start = arm.and_then(|arm| steps.iter().position(|step| step.at == arm));
+      start.is_some_and(|start| {
+         let arm = &steps[start..];
+         let mut lines = arm.iter().take(ARM).enumerate();
+         lines.any(|line| passes(line, arm).is_some())
       })
    })
 }
 
-fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<usize> {
-   let Op::Branch(target) = steps[je].op else {
+fn tag_arm(ix: &Index<'_>, steps: &[Step], branch: usize) -> Option<usize> {
+   const WINDOW: usize = 4;
+   let Op::Branch(arm) = steps[branch].op else {
       return None;
    };
-   if !matches!(steps[je].native, Native::X86(Mnemonic::Je)) {
+   if !matches!(steps[branch].native, Native::X86(Mnemonic::Je)) {
       return None;
    }
-   let decode = |step: &crate::index::Step| {
-      let code = ix.image.read(step.at, usize::from(step.len))?;
-      Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
-   };
-   let loads = |at: usize, tag: Reg| {
-      matches!(steps[at].op,
-         Op::Load { reg, offset: 0, size: 8, .. } | Op::LoadIndexed { reg, offset: 0, size: 8, .. }
-         if reg == tag)
-   };
-   let reg = |r: Register| Reg::try_from(r.number()).ok();
-   let prev = je.checked_sub(1)?;
-   let last = decode(&steps[prev])?;
-   if last.mnemonic() == Mnemonic::Adc {
-      let tag = reg(last.op0_register())?;
-      let cmp = prev.checked_sub(1)?;
-      let load = cmp.checked_sub(1)?;
-      return (last.op1_kind() == OpKind::Immediate8to64
-         && last.immediate(1) == u64::MAX
-         && matches!(steps[cmp].op, Op::Cmp { reg, value: 1 } if reg == tag)
-         && loads(load, tag))
-      .then_some(target);
-   }
-   if last.mnemonic() != Mnemonic::Test
-      || last.op0_kind() != OpKind::Register
-      || last.op0_register() != last.op1_register()
-   {
-      return None;
-   }
-   let folded = reg(last.op0_register())?;
-   let window = prev.saturating_sub(4)..prev;
-   let cmov = window.clone().rev().find(|&at| {
-      decode(&steps[at]).is_some_and(|ins| {
-         matches!(ins.mnemonic(), Mnemonic::Cmovae | Mnemonic::Cmovb)
-            && reg(ins.op0_register()) == Some(folded)
+   let reads = |before: &[Step], tag: Reg| {
+      before.last().is_some_and(|step| {
+         matches!(
+            step.op,
+            Op::Load { reg, offset: 0, size: 8, .. } | Op::LoadIndexed { reg, offset: 0, size: 8, .. }
+               if reg == tag
+         )
       })
-   })?;
-   (window.start..cmov)
-      .any(|at| {
-         decode(&steps[at]).is_some_and(|ins| {
-            let Some(tag) = reg(ins.op0_register()) else {
-               return false;
-            };
-            ins.mnemonic() == Mnemonic::Sub
-               && ins.op1_kind() == OpKind::Immediate8to64
-               && ins.immediate(1) == 1
-               && at > 0
-               && loads(at - 1, tag)
+   };
+   let subtracts = |insn: &Instruction, by: u64| {
+      insn.op1_kind() == OpKind::Immediate8to64 && insn.immediate(1) == by
+   };
+   let (last, before) = steps[..branch].split_last()?;
+   let insn = ix.x86(last)?;
+   let result = gpr(insn.op0_register())?;
+   let is_tag = match insn.mnemonic() {
+      Mnemonic::Adc => {
+         let (compare, before) = before.split_last()?;
+         let carries = Op::Cmp {
+            reg:   result,
+            value: 1,
+         };
+         subtracts(&insn, u64::MAX) && compare.op == carries && reads(before, result)
+      },
+      Mnemonic::Test if insn.op0_register() == insn.op1_register() => {
+         let from = before.len().saturating_sub(WINDOW);
+         let decoded = |at: usize| Some((at, ix.x86(&before[at])?));
+         let mut folds = (from..before.len()).rev().filter_map(decoded);
+         let (fold, _) = folds.find(|(_, insn)| {
+            let selects = matches!(insn.mnemonic(), Mnemonic::Cmovae | Mnemonic::Cmovb);
+            selects && gpr(insn.op0_register()) == Some(result)
+         })?;
+         let mut before_fold = (from..fold).filter_map(decoded);
+         before_fold.any(|(at, insn)| {
+            let tag = gpr(insn.op0_register());
+            insn.mnemonic() == Mnemonic::Sub
+               && subtracts(&insn, 1)
+               && tag.is_some_and(|tag| reads(&before[..at], tag))
          })
-      })
-      .then_some(target)
+      },
+      _ => false,
+   };
+   is_tag.then_some(arm)
 }
 
-fn insert_address(ix: &Index<'_>, step: &crate::index::Step, insert: usize) -> Option<Reg> {
-   if let Op::Offset { reg, base, offset } = step.op {
-      return (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg);
+fn insert_address(ix: &Index<'_>, step: &Step, insert: usize) -> Option<Reg> {
+   match (step.op, step.native) {
+      (Op::Offset { reg, base, offset }, _) => {
+         (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg)
+      },
+      (_, Native::X86(Mnemonic::Lea)) => {
+         let lea = ix.x86(step)?;
+         let is_field = lea.memory_index() != Register::None
+            && usize::try_from(lea.memory_displacement64()) == Ok(insert);
+         gpr(lea.op0_register()).filter(|_| is_field)
+      },
+      _ => None,
    }
-   if !matches!(step.native, Native::X86(Mnemonic::Lea)) {
-      return None;
-   }
-   let bytes = ix.image.read(step.at, usize::from(step.len))?;
-   let lea = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
-   if lea.memory_index() == Register::None
-      || lea.memory_displacement64() != u64::try_from(insert).ok()?
-   {
-      return None;
-   }
-   Reg::try_from(lea.op0_register().full_register().number()).ok()
 }
 
 #[cfg(test)]
@@ -891,11 +845,16 @@ mod tests {
    use super::ranges;
 
    #[test]
-   fn complete_fields_fit_without_aliasing() {
-      assert!(ranges(32, &mut [(8, 24), (0, 4)]).is_ok());
-      assert!(ranges(3, &mut [(0, 4)]).is_err());
-      assert!(ranges(32, &mut [(9, 24)]).is_err());
-      assert!(ranges(64, &mut [(8, 24), (16, 24)]).is_err());
-      assert!(ranges(usize::MAX, &mut [(usize::MAX - 1, 24)]).is_err());
+   fn fields_need_their_own_room() {
+      let fits = |size: usize, mut fields: Vec<(usize, usize)>| ranges(size, &mut fields).is_ok();
+      assert!(fits(32, vec![(8, 24), (0, 4)]));
+      for (size, fields) in [
+         (3, vec![(0, 4)]),
+         (32, vec![(9, 24)]),
+         (64, vec![(8, 24), (16, 24)]),
+         (usize::MAX, vec![(usize::MAX - 1, 24)]),
+      ] {
+         assert!(!fits(size, fields.clone()), "{fields:?} in {size}");
+      }
    }
 }

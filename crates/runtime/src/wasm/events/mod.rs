@@ -1,9 +1,11 @@
+mod keepers;
 mod kept;
 mod latest;
 mod rewriting;
 
 use std::sync::Arc;
 
+use keepers::KEEPERS;
 use kept::Kind;
 pub use kept::{
    KEPT_EVENT,
@@ -322,15 +324,19 @@ impl rewrite::Host for Guest {
 
    fn enqueue(&mut self, event: String, json: String) -> Result<(), GatewayError> {
       let id = crate::gateway::event(&event).ok_or(GatewayError::NotInThisBuild)?;
-      if serde_json::from_str::<Json>(&json).is_err() {
-         return Err(GatewayError::BadJson);
-      }
+      let parsed = serde_json::from_str::<Json>(&json).map_err(|_| GatewayError::BadJson)?;
       let stranger = self
          .plugin
          .permissions
          .foreign(&Links::scan(&json), |_| false);
       if stranger.is_some() {
          return Err(GatewayError::Refused);
+      }
+      if let Some(message) = keepers::deleted(&event, &parsed)
+         && KEEPERS.others_keep(message, &self.session)
+      {
+         log::debug!("[{}] lets go of a message others keep", self.plugin.name);
+         return Ok(());
       }
       let account = if event.starts_with("CHANNEL_") {
          crate::account::current_user()

@@ -1,12 +1,9 @@
 use std::collections::{
    BTreeSet,
-   HashMap,
    HashSet,
-   VecDeque,
 };
 
 use iced_x86::{
-   Decoder,
    FlowControl,
    Mnemonic,
 };
@@ -20,50 +17,57 @@ use crate::{
       Isa,
       Native,
       Op,
+      Place,
       Reg,
+      RegSet,
       Step,
       Value,
-      flow::{
-         self,
-         Val,
-         walk,
-      },
+      flow::Val,
+      last_write,
    },
    layout,
    locate::{
-      clear_winner,
       entry_hookable,
+      fields,
       gpui_layout::DivLayout,
-      scroll::VecPush,
+      hosted_type,
+      scroll::{
+         Listeners,
+         VecPush,
+         grows_elements,
+         pair_push,
+      },
       stack_arity,
+      terms::gpr,
    },
-   one,
+   pick::Pick,
 };
 
 const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
+const MOST_SETTER: usize = 0x180;
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct WindowCalls {
+   pub make:   usize,
+   pub hold:   usize,
+   pub add:    usize,
+   pub finish: usize,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Modal {
-   pub overlay_render:      usize,
-   pub overlay_args:        usize,
-   pub overlay_scope:       Option<Scope>,
-   pub vec_push_any:        VecPush,
-   pub modal_new:           usize,
-   pub modal_into_any:      usize,
-   pub modal_child_div:     usize,
-   pub modal_footer_button: usize,
-   pub div_id:              usize,
-   pub dismiss:             Dismiss,
-   pub layout:              ModalLayout,
+   pub overlay:  Overlay,
+   pub push:     VecPush,
+   pub window:   WindowCalls,
+   pub name_div: usize,
+   pub dismiss:  Dismiss,
+   pub places:   ModalLayout,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ModalLayout {
-   pub size:     usize,
-   pub children: usize,
-   pub footer:   usize,
    pub subtitle: usize,
-   pub on_close: usize,
+   pub closed:   usize,
    pub scale:    usize,
 }
 
@@ -75,11 +79,10 @@ pub struct Scope {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Dismiss {
-   pub mouse_down_listeners: usize,
-   pub listener_push:        VecPush,
-   pub hitbox_is_hovered:    usize,
-   pub propagate_event:      usize,
-   pub button:               usize,
+   pub listeners: Listeners,
+   pub hovered:   usize,
+   pub passes_on: usize,
+   pub button:    usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -118,7 +121,7 @@ pub fn hitbox_behavior(
       };
       usize::try_from(offset)
          .ok()
-         .filter(|&offset| offset > mouse_down_listeners && offset < div.interactivity_size)
+         .filter(|&offset| offset > mouse_down_listeners && offset < div.interactivity.bytes)
    };
    let listener_len = mouse_down_listeners..mouse_down_listeners + 0x18;
    let checks_listeners = |steps: &[Step]| {
@@ -139,7 +142,7 @@ pub fn hitbox_behavior(
          } = step.op
             && base == first
             && let Ok(offset) = usize::try_from(offset)
-            && offset < div.interactivity_size
+            && offset < div.interactivity.bytes
          {
             down |= listener_len.contains(&offset);
             wide.insert(offset);
@@ -171,7 +174,7 @@ pub fn hitbox_behavior(
             let Some(load) = window.iter().position(|step| {
                matches!(step.op, Op::Load { reg, offset: read, size: 1, .. }
                   if usize::try_from(read) == Ok(offset)
-                     && (0..8).any(|n| ix.isa.arg(n) == Some(reg)))
+                     && ix.isa.position(reg).is_some())
             }) else {
                continue;
             };
@@ -210,59 +213,44 @@ pub fn hitbox_behavior(
 
 pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
    let modal_new = modal_new(ix)?;
-   let (modal_into_any, size) = into_any(ix, super::hosted_type(ix, "modal::Modal"), "Modal")?;
-   let (button_into_any, _) = into_any(ix, ix.text(BUTTON_TYPE), "Button")?;
-   let most_called = |what: &str, found: &[(usize, VecPush, usize)]| {
-      let counts = found
-         .iter()
-         .enumerate()
-         .map(|(at, &(func, ..))| (ix.call_sites(func).len(), at));
-      clear_winner(what, counts, 4).map(|at| found[at])
+   let (modal_into_any, size) = fields::boxed(ix, &hosted_type(ix, "modal::Modal"), "Modal")?;
+   let (button_into_any, _) = fields::boxed(ix, &ix.text(BUTTON_TYPE), "Button")?;
+   let most_called = |what: &str, found: Vec<Pusher>| {
+      let found = found.into_iter();
+      let counted = found.map(|pusher| (ix.call_sites(pusher.0).len(), pusher));
+      counted.ahead(what, 4)
    };
-   let footers = pushers(ix, button_into_any, size);
-   let (modal_footer_button, vec_push_any, footer) = most_called("Modal::footer_button", &footers)?;
-   let children = pushers(ix, div_into_any, size)
-      .into_iter()
-      .filter(|&(func, push, vec)| {
-         func != modal_footer_button && push == vec_push_any && vec != footer
-      })
-      .collect::<Vec<_>>();
-   let (modal_child_div, _, children) = most_called("Modal::child<Div>", &children)?;
-   let setters = ix
-      .func(modal_new)?
-      .callers()
-      .into_iter()
-      .flat_map(|caller| caller.calls())
-      .filter(|&setter| setter != modal_new)
-      .collect::<BTreeSet<_>>()
-      .into_iter()
-      .filter_map(|setter| ix.func(setter).ok())
-      .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
-      .collect::<Vec<_>>();
-   let (overlay, overlay_args, overlay_scope) = overlay_render(ix)?;
-   if !OVERLAY_ARGS.contains(&overlay_args) {
-      return Err(format!(
-         "Workspace::render_overlays takes {overlay_args} arguments"
-      ));
-   }
+   let buttons = pushers(ix, button_into_any, size);
+   let (modal_footer_button, vec_push_any, footer) = most_called("Modal::footer_button", buttons)?;
+   let mut divs = pushers(ix, div_into_any, size);
+   divs.retain(|&(func, push, vec)| {
+      func != modal_footer_button && push == vec_push_any && vec != footer
+   });
+   let (modal_child_div, _, _) = most_called("Modal::child<Div>", divs)?;
+   let builders = ix.func(modal_new)?.callers();
+   let called = builders.iter().flat_map(Func::calls).settled();
+   let setters = called.into_iter().filter_map(|callee| {
+      let setter = ix.func(callee).ok()?;
+      let fits = callee != modal_new && setter.size() <= MOST_SETTER;
+      (fits && copies(ix.isa, &setter.flat_steps(), size)).then_some(setter)
+   });
+   let setters = setters.collect::<Vec<_>>();
+   let overlay = Overlay::find(ix)?;
    Ok(Modal {
-      overlay_render: overlay.start,
-      overlay_args,
-      overlay_scope,
-      vec_push_any,
-      modal_new,
-      modal_into_any,
-      modal_child_div,
-      modal_footer_button,
-      div_id: div_id(ix)?,
+      name_div: div_id(ix)?,
       dismiss: dismiss(ix, div)?,
-      layout: ModalLayout {
-         size,
-         children,
-         footer,
+      places: ModalLayout {
          subtitle: subtitle(ix, &setters, size)?,
-         on_close: on_close(ix, &setters, size)?,
-         scale: scale(ix, modal_new, size)?,
+         closed:   on_close(&setters, size, ix.isa.sp())?,
+         scale:    scale(ix, modal_new, size)?,
+      },
+      overlay,
+      push: vec_push_any,
+      window: WindowCalls {
+         make:   modal_new,
+         hold:   modal_child_div,
+         add:    modal_footer_button,
+         finish: modal_into_any,
       },
    })
 }
@@ -313,215 +301,207 @@ pub fn deferred(ix: &Index<'_>) -> Found<Deferred> {
          }
       }
    }
-   let found = found.into_iter().collect::<Vec<_>>();
-   let (into_any, priority) = one("deferred element", &found)?;
+   let (into_any, priority) = found.into_iter().single("deferred element")?;
    if priority != layout::ANY_ELEMENT {
-      return Err(format!("deferred element keeps its priority at {priority:#x}"));
+      return Err(format!(
+         "deferred element keeps its priority at {priority:#x}"
+      ));
    }
    Ok(Deferred { into_any, priority })
 }
 
 pub fn dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Dismiss> {
-   let backdrop =
-      |outlined| overlay_draw(ix).and_then(|draw| backdrop_dismiss(ix, &draw, div, outlined));
-   backdrop(false)
-      .or_else(|err| interactivity_dismiss(ix, div)?.ok_or(err))
-      .or_else(|err| backdrop(true).map_err(|_| err))
+   let of_backdrop = |outlined: bool| {
+      let draw = overlay_draw(ix)?;
+      backdrop_dismiss(ix, &draw, div, outlined)
+   };
+   let of_div = |err: String| interactivity_dismiss(ix, div)?.ok_or(err);
+   of_backdrop(false)
+      .or_else(of_div)
+      .or_else(|err| of_backdrop(true).map_err(|_| err))
 }
 
 fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismiss>> {
-   const ARENA_PANIC: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
-   const AFTER: usize = 5;
-   let first = ix.isa.arg(0).ok_or("no argument registers")?;
-   let reads = |steps: &[Step]| {
-      matches!(steps[0].op, Op::Load { reg, base, offset, size: 8 }
-         if reg == ix.isa.ret()
-            && base == first
-            && usize::try_from(offset) == Ok(div.interactivity))
-         && steps[1..]
-            .iter()
-            .find(|step| {
-               !matches!(step.op, Op::LoadPair {
-                  regs: [29, 30],
-                  base: 31,
-                  ..
-               })
-            })
-            .is_some_and(|step| step.op == Op::Ret)
-   };
-   let accessors = ix
-      .text(ARENA_PANIC)
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-      .filter(|func| {
-         let steps = func.steps();
-         steps.len() <= 24 && (0..steps.len()).any(|at| reads(&steps[at..]))
-      })
-      .map(|func| func.start)
-      .collect::<BTreeSet<_>>();
-   let mut by_vec = Vec::<(usize, Dismiss)>::new();
-   for site in accessors
-      .into_iter()
-      .flat_map(|accessor| ix.call_sites(accessor))
-   {
-      let Some(parent) = ix.function(site) else {
-         continue;
-      };
-      let steps = parent.steps();
-      let Some(found) = steps
-         .iter()
-         .skip_while(|step| step.at != site)
-         .skip(1)
-         .take(AFTER)
-         .find_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
+   const CLEARED_ARENA: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
+   const SHORT: usize = 24;
+   const REACH: usize = 5;
+   let element = ix.isa.takes(0)?;
+   let ends_with_interactivity = |steps: &[Step]| {
+      let read = steps[0].op.load();
+      let is_field = read.is_some_and(|(reg, field)| {
+         reg == ix.isa.ret()
+            && field == Place::word(element, field.offset)
+            && field.field() == Some(div.interactivity.at)
+      });
+      let unframes = |step: &&Step| {
+         matches!(step.op, Op::LoadPair {
+            regs: [29, 30],
+            base: 31,
+            ..
          })
-         .and_then(|callee| ix.func(callee).ok())
-         .filter(|func| func.steps().len() <= 24)
-         .and_then(|func| on_mouse_down(ix, &func, div.interactivity_size, false))
-      else {
-         continue;
       };
-      match by_vec
-         .iter_mut()
-         .find(|(_, seen)| seen.mouse_down_listeners == found.mouse_down_listeners)
-      {
-         Some((count, _)) => *count += 1,
-         None => by_vec.push((1, found)),
-      }
-   }
-   by_vec.sort_by_key(|&(count, _)| std::cmp::Reverse(count));
-   let Some(&(top, best)) = by_vec.first() else {
+      let mut rest = steps[1..].iter().skip_while(unframes);
+      is_field && rest.next().is_some_and(|step| step.op == Op::Ret)
+   };
+   let getters = ix.text_users(CLEARED_ARENA).filter(|func| {
+      let steps = func.steps();
+      let mut tails = (0..steps.len()).map(|at| &steps[at..]);
+      steps.len() <= SHORT && tails.any(ends_with_interactivity)
+   });
+   let sites = getters
+      .iter()
+      .flat_map(|getter| ix.call_sites(getter.start));
+   let listening = sites.filter_map(|site| {
+      let steps = ix.function(site)?.steps();
+      let behind = steps.iter().skip_while(|step| step.at != site).skip(1);
+      let callee = behind.take(REACH).find_map(|step| step.op.callee())?;
+      let func = ix.func(callee).ok()?;
+      let is_short = func.steps().len() <= SHORT;
+      is_short
+         .then(|| on_mouse_down(ix, &func, div.interactivity.bytes, false))
+         .flatten()
+   });
+   let listening = listening.collect::<Vec<_>>();
+   let ranked = listening.iter().map(|found| found.listeners.at).tally();
+   let firsts = ranked.iter().filter_map(|&(count, list)| {
+      let mut same = listening.iter().filter(|found| found.listeners.at == list);
+      Some((count, *same.next()?))
+   });
+   let firsts = firsts.collect::<Vec<_>>();
+   let Some(&(top, best)) = firsts.first() else {
       return Ok(None);
    };
-   if by_vec.iter().any(|(_, found)| {
-      found.hitbox_is_hovered != best.hitbox_is_hovered
-         || found.propagate_event != best.propagate_event
-   }) {
-      return Err(format!("on_mouse_down helpers disagree: {by_vec:x?}"));
-   }
-   let lowest = by_vec
+   let helpers = |found: &Dismiss| (found.hovered, found.passes_on);
+   let agree = firsts
       .iter()
-      .all(|(_, found)| found.mouse_down_listeners >= best.mouse_down_listeners);
-   if by_vec
+      .all(|(_, found)| helpers(found) == helpers(&best));
+   let is_lowest = ranked.iter().all(|&(_, list)| best.listeners.at <= list);
+   let is_ahead = ranked
       .get(1)
-      .is_some_and(|&(next, _)| top < 3 * next && !(lowest && top > next))
-   {
-      return Err(format!("on_mouse_down is ambiguous: {by_vec:x?}"));
+      .is_none_or(|&(next, _)| top >= 3 * next || is_lowest && top > next);
+   if agree && is_ahead {
+      return Ok(Some(best));
    }
-   Ok(Some(best))
+   Err(format!("no single on_mouse_down among {firsts:x?}"))
 }
 
-const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
-
-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<Scope>)> {
-   const THUNK: usize = 0x40;
-   let draw = overlay_draw(ix)?;
-   let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
-   let dialogs = ix.text(b"overlay-dialog");
-   let lists = draw
-      .callers()
-      .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
-   if lists.is_empty() {
-      return Ok((draw, arity(&draw), None));
-   }
-   let list = lists.one("overlay list render")?;
-   let thunk = list
-      .callers()
-      .filter(|caller| caller.size() <= THUNK)
-      .one("main window overlay render")?;
-   let args = stack_arity(ix, &list)
-      .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
-      .ok_or("overlay list render's arguments did not decode")?;
-   if let Some(scope) = thunk_scope(ix, &thunk)
-      && entry_hookable(ix, list.start).is_ok()
-   {
-      return Ok((list, args + 1, Some(scope)));
-   }
-   if ix.call_sites(list.start).len() > 2 {
-      return Err("the main window overlay thunk is inlined and sets no scope".to_owned());
-   }
-   entry_hookable(ix, thunk.start)?;
-   Ok((thunk, args, None))
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Overlay {
+   pub draw:  usize,
+   pub args:  usize,
+   pub scope: Option<Scope>,
 }
 
-fn thunk_scope(ix: &Index<'_>, thunk: &Func<'_>) -> Option<Scope> {
-   let sret = usize::from(ix.isa == Isa::Aarch64);
-   let steps = thunk.steps();
-   let mut scopes = steps
-      .iter()
-      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
-      .filter_map(|step| {
-         let Op::Imm { reg, value } = step.op else {
-            return None;
-         };
-         let arg = (0..8).find(|&n| ix.isa.arg(n) == Some(reg))?;
-         Some(Scope {
-            arg:   arg + sret,
-            value: u8::try_from(value).or_else(|_| i8::try_from(value).map(i8::cast_unsigned)).ok()?,
-         })
-      });
-   let scope = scopes.next()?;
-   scopes.next().is_none().then_some(scope)
-}
+impl Overlay {
+   fn find(ix: &Index<'_>) -> Found<Self> {
+      const ARGS: std::ops::RangeInclusive<usize> = 4..=12;
+      let overlay = Self::of_main_window(ix)?;
+      if ARGS.contains(&overlay.args) {
+         return Ok(overlay);
+      }
+      Err(format!(
+         "the overlay is rendered from {} arguments",
+         overlay.args
+      ))
+   }
 
-fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
-   let index = |reg| (0..8).find(|&n| ix.isa.arg(n) == Some(reg));
-   let mut shifted = thunk
-      .steps()
-      .iter()
-      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
-      .filter_map(|step| {
-         match step.op {
-            Op::Move { dst, src } => {
-               let (to, from) = (index(dst)?, index(src)?);
-               (to == from + 1).then_some(to)
-            },
-            _ => None,
-         }
+   fn of_main_window(ix: &Index<'_>) -> Found<Self> {
+      const THUNK: usize = 0x40;
+      const UNSPILLED: usize = 5;
+      let draw = overlay_draw(ix)?;
+      let dialogs = ix.text(b"overlay-dialog");
+      let names_dialog = |func: &Func<'_>| {
+         let loads = func.loads();
+         loads.iter().any(|text| dialogs.contains(text))
+      };
+      let lists = draw.callers().filter(names_dialog);
+      if lists.is_empty() {
+         return Ok(Self {
+            draw:  draw.start,
+            args:  stack_arity(ix, &draw).unwrap_or(UNSPILLED),
+            scope: None,
+         });
+      }
+      let list = lists.one("overlay list")?;
+      let thunks = list.callers().filter(|func| func.size() <= THUNK);
+      let thunk = thunks.one("overlay thunk of the main window")?;
+      let setup = thunk.steps();
+      let leaves = setup.iter().position(|step| step.op.goes_to().is_some());
+      let setup = &setup[..leaves.unwrap_or(setup.len())];
+      let args = stack_arity(ix, &list).map(|arity| arity.checked_sub(1));
+      let args = args.unwrap_or_else(|| shifted_args(ix.isa, setup));
+      let args = args.ok_or("the overlay list takes unknown arguments")?;
+      if let Some(scope) = thunk_scope(ix.isa, setup)
+         && entry_hookable(ix, list.start).is_ok()
+      {
+         return Ok(Self {
+            draw:  list.start,
+            args:  args + 1,
+            scope: Some(scope),
+         });
+      }
+      if ix.call_sites(list.start).len() > 2 {
+         return Err("the main window overlay thunk is inlined and sets no scope".to_owned());
+      }
+      entry_hookable(ix, thunk.start)?;
+      Ok(Self {
+         draw: thunk.start,
+         args,
+         scope: None,
       })
-      .collect::<Vec<_>>();
+   }
+}
+
+fn thunk_scope(isa: Isa, setup: &[Step]) -> Option<Scope> {
+   let behind_slot = usize::from(isa == Isa::Aarch64);
+   let constants = setup.iter().filter_map(|step| step.op.constant());
+   let scopes = constants.filter_map(|(reg, value)| {
+      let negative = || i8::try_from(value).map(i8::cast_unsigned);
+      Some(Scope {
+         arg:   isa.position(reg)? + behind_slot,
+         value: u8::try_from(value).or_else(|_| negative()).ok()?,
+      })
+   });
+   scopes.lone()
+}
+
+fn shifted_args(isa: Isa, setup: &[Step]) -> Option<usize> {
+   let shifted = setup.iter().filter_map(|step| {
+      let Op::Move { dst, src } = step.op else {
+         return None;
+      };
+      let to = isa.position(dst)?;
+      (isa.position(src)? + 1 == to).then_some(to)
+   });
+   let mut shifted = shifted.collect::<Vec<_>>();
    shifted.sort_unstable();
-   let (&low, &high) = (shifted.first()?, shifted.last()?);
-   let sret = usize::from(ix.isa != Isa::Aarch64);
-   (shifted.len() == high - low + 1).then_some(high + 1 - sret)
+   let in_turn = shifted.windows(2).all(|pair| pair[0] + 1 == pair[1]);
+   let args = shifted.last()? + usize::from(isa == Isa::Aarch64);
+   in_turn.then_some(args)
 }
 
 fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
-   let text = one(
-      "nav-overlay-popout-layer",
-      &ix.text(b"nav-overlay-popout-layer"),
-   )?;
-   ix.loaders(text..text + 1).one("overlay draw")
+   const LAYER: &[u8] = b"nav-overlay-popout-layer";
+   let layer = ix.text(LAYER).into_iter().single("overlay layer")?;
+   ix.loaders(layer..layer + 1).one("overlay draw")
 }
 
 fn modal_new(ix: &Index<'_>) -> Found<usize> {
    const ID: &[u8] = b"mana-modal";
-   let mut ranked = BTreeSet::new();
-   for hit in ix.text(ID) {
-      if ix.image.read(hit + ID.len(), 1) == Some(b"-") {
-         continue;
-      }
-      let loaders = ix.loaders(hit..hit + 1);
-      if loaders.iter().any(|func| func.size() > 0x4000) {
-         ranked.extend(
-            loaders
-               .iter()
-               .filter(|func| func.size() <= 0x800)
-               .map(|func| (ix.call_sites(func.start).len(), func.start)),
-         );
-      }
+   const CTOR: usize = 0x800;
+   const PAGE: usize = 0x4000;
+   let ids = ix.text(ID).into_iter();
+   let whole = ids.filter(|at| ix.image.read(at + ID.len(), 1) != Some(b"-"));
+   let users = whole.map(|at| ix.loaders(at..at + 1));
+   let shown = users.filter(|users| users.iter().any(|func| func.size() > PAGE));
+   let ctors = shown.flat_map(|users| users.filter(|func| func.size() <= CTOR).starts());
+   let ctors = ctors.settled().into_iter();
+   let ranked = ctors.map(|ctor| (ix.call_sites(ctor).len(), ctor));
+   let modal_new = ranked.ahead("Modal::new", 4)?;
+   if takes_shared_title(ix, modal_new)? {
+      return Ok(modal_new);
    }
-   let modal_new = clear_winner("Modal::new", ranked, 4)?;
-   if !takes_shared_title(ix, modal_new)? {
-      return Err(format!(
-         "Modal::new {modal_new:#x} takes no SharedString title"
-      ));
-   }
-   Ok(modal_new)
+   Err(format!("Modal::new {modal_new:#x} takes no shared title"))
 }
 
 fn takes_shared_title(ix: &Index<'_>, modal_new: usize) -> Found<bool> {
@@ -529,345 +509,223 @@ fn takes_shared_title(ix: &Index<'_>, modal_new: usize) -> Found<bool> {
       return Ok(false);
    };
    let steps = ix.func(modal_new)?.flat_steps();
-   let titles = super::selectable::holders(ix.isa, &steps, title);
+   let titles = RegSet::along(ix.isa, &steps, title);
    Ok(steps
       .iter()
       .zip(&titles)
       .take_while(|(step, _)| !matches!(step.op, Op::Call(_)))
-      .any(|(step, mask)| {
-         matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if mask & 1 << base != 0)
+      .any(|(step, held)| {
+         matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if held.has(base))
       }))
 }
 
 fn copies(isa: Isa, steps: &[Step], size: usize) -> bool {
-   let movsb = matches!(isa, Isa::X86_64 { .. }).then_some(1);
-   steps.iter().any(|step| {
-      matches!(step.op, Op::Imm { reg, value }
-         if (Some(reg) == isa.arg(2) || Some(reg) == movsb) && usize::try_from(value) == Ok(size))
-   })
+   const RCX: Reg = 1;
+   let counts =
+      |reg: Reg| isa.arg(2) == Some(reg) || matches!(isa, Isa::X86_64 { .. }) && reg == RCX;
+   let mut constants = steps.iter().filter_map(|step| step.op.constant());
+   constants.any(|(reg, value)| counts(reg) && value == size as u64)
 }
 
-fn into_any(ix: &Index<'_>, names: Vec<usize>, label: &str) -> Found<(usize, usize)> {
-   let length = ix.isa.arg(2).ok_or("no argument registers")?;
-   let mut found = Vec::new();
-   for func in names.into_iter().flat_map(|hit| ix.loaders(hit..hit + 1)) {
-      if func.size() >= 0x100 || found.iter().any(|&(start, _)| start == func.start) {
-         continue;
-      }
-      let sizes = func
-         .flat_steps()
-         .iter()
-         .filter_map(|step| {
-            match step.op {
-               Op::Imm { reg, value } if reg == length => usize::try_from(value).ok(),
-               _ => None,
-            }
-         })
-         .filter(|size| (0x40..0x2000).contains(size))
-         .collect::<Vec<_>>();
-      if let [size] = sizes[..] {
-         found.push((func.start, size));
-      }
-   }
-   let (func, size) = one(label, &found)?;
-   if size > layout::SCRATCH_CAP {
-      return Err(format!(
-         "{label} is {size:#x} bytes, the runtime reserves {:#x}",
-         layout::SCRATCH_CAP
-      ));
-   }
-   Ok((func, size))
-}
+type Pusher = (usize, VecPush, usize);
 
-fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, VecPush, usize)> {
-   let (Some(vec_arg), Some(element_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return Vec::new();
+fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<Pusher> {
+   let func = ix.func(element_into_any).ok();
+   let steps = func.map_or_else(Vec::new, |func| func.steps());
+   let thunked = match steps[..] {
+      [
+         Step {
+            op: Op::Jump(target),
+            ..
+         },
+      ] => Some(target),
+      _ => None,
    };
-   let mut entries = vec![element_into_any];
-   if let Ok(func) = ix.func(element_into_any)
-      && let [step] = func.steps()[..]
-      && let Op::Jump(target) = step.op
-   {
-      entries.push(target);
-   }
+   let entries = std::iter::once(element_into_any).chain(thunked);
+   let entries = entries.collect::<Vec<_>>();
    let callers = entries
       .iter()
       .filter_map(|&entry| ix.func(entry).ok())
       .flat_map(|entry| entry.flat_callers())
-      .filter(|func| func.size() <= 0x180)
+      .filter(|func| func.size() <= MOST_SETTER && copies(ix.isa, &func.flat_steps(), size))
       .collect::<Vec<_>>();
-   let shared = callers
-      .iter()
-      .filter_map(|func| {
-         let steps = func.flat_steps();
-         if !copies(ix.isa, &steps, size) {
-            return None;
-         }
-         let mut push = None;
-         walk(ix.isa, &steps, |index, step, regs| {
-            let (Op::Call(target) | Op::Jump(target)) = step.op else {
-               return;
-            };
-            if push.is_some() || !matches!(regs[usize::from(element_arg)], Val::Stack(_)) {
-               return;
-            }
-            let vec = steps[..index]
-               .iter()
-               .rev()
-               .take(6)
-               .find(|before| before.writes & 1 << vec_arg != 0)
-               .and_then(|before| {
-                  match before.op {
-                     Op::Offset { reg, base, offset }
-                        if reg == vec_arg
-                           && base != ix.isa.sp()
-                           && !matches!(regs[usize::from(base)], Val::Stack(_)) =>
-                     {
-                        usize::try_from(offset)
-                           .ok()
-                           .filter(|vec| (1..0x100).contains(vec))
-                     },
-                     _ => None,
-                  }
-               });
-            push = vec.map(|vec| (func.start, VecPush::Call(target), vec));
-         });
-         push
-      })
-      .collect::<BTreeSet<_>>();
+   let shared = callers.iter().filter_map(shared_pusher).settled();
    if !shared.is_empty() {
-      return shared.into_iter().collect();
+      return shared;
    }
-   callers
+   let inlined = callers
       .iter()
-      .filter_map(|func| inlined_pusher(ix, func, &entries, size))
-      .collect::<BTreeSet<_>>()
-      .into_iter()
-      .collect()
+      .filter_map(|func| inlined_pusher(ix, func, &entries));
+   inlined.settled()
 }
 
-fn inlined_pusher(
-   ix: &Index<'_>,
-   func: &Func<'_>,
-   entries: &[usize],
-   size: usize,
-) -> Option<(usize, VecPush, usize)> {
+fn pushed_vec(offset: isize) -> Option<usize> {
+   let vec = usize::try_from(offset).ok();
+   vec.filter(|vec| (1..0x100).contains(vec))
+}
+
+fn shared_pusher(func: &Func<'_>) -> Option<Pusher> {
+   const REACH: usize = 6;
+   let list = func.index().isa.arg(0)?;
+   let body = func.flat_body();
+   body.lines().find_map(|line| {
+      let push = line.op().goes_to()?;
+      let before = &body.steps[line.at.saturating_sub(REACH)..line.at];
+      let Op::Offset { reg, base, offset } = before[last_write(before, list)?].op else {
+         return None;
+      };
+      let passes = matches!(line.arg(1), Val::Stack(_)) && reg == list && line.off_stack(base);
+      let vec = pushed_vec(offset).filter(|_| passes)?;
+      Some((func.start, VecPush::Call(push), vec))
+   })
+}
+
+fn inlined_pusher(ix: &Index<'_>, func: &Func<'_>, entries: &[usize]) -> Option<Pusher> {
    const ELEMENT: u64 = 32;
-   let (vec_arg, element_arg) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
+   const LEN: isize = 16;
+   let (list, element) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
    let steps = func.flat_steps();
-   if !copies(ix.isa, &steps, size) {
-      return None;
-   }
-   let elements = super::selectable::holders(ix.isa, &steps, ix.isa.slot_arg(1)?);
-   let calls = steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         match step.op {
-            Op::Call(target) => Some((at, target)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let &[(converted, into_any), (grown, grow), ..] = &calls[..] else {
-      return None;
-   };
-   if !entries.contains(&into_any) || elements[converted] & 1 << element_arg == 0 {
-      return None;
-   }
+   let elements = RegSet::along(ix.isa, &steps, ix.isa.slot_arg(1)?);
+   let calls = steps.iter().enumerate();
+   let mut calls = calls.filter_map(|(at, step)| Some((at, step.op.callee()?)));
+   let ((converted, into_any), (grown, grow)) = (calls.next()?, calls.next()?);
    let Op::Offset { reg, base, offset } = steps[grown - 1].op else {
       return None;
    };
-   let len = steps[converted..grown].iter().any(|step| {
-      matches!(step.op, Op::Load { base, offset: at, size: 8, .. }
-         if at == offset + 16 && base != ix.isa.sp())
+   let reads_len = steps[converted..grown].iter().any(|step| {
+      let read = step.op.load().map(|(_, from)| from);
+      read.is_some_and(|from| {
+         from.base != ix.isa.sp() && from == Place::word(from.base, offset + LEN)
+      })
    });
-   let vec = usize::try_from(offset)
-      .ok()
-      .filter(|vec| (1..0x100).contains(vec))?;
-   (reg == vec_arg
+   let is_pusher = entries.contains(&into_any)
+      && elements[converted].has(element)
+      && reg == list
       && base != ix.isa.sp()
-      && len
-      && super::scroll::grows_elements(ix, grow, vec_arg, ELEMENT))
-   .then_some((func.start, VecPush::Grow(grow), vec))
+      && reads_len
+      && grows_elements(ix, grow, list, ELEMENT);
+   let vec = pushed_vec(offset).filter(|_| is_pusher)?;
+   Some((func.start, VecPush::Grow(grow), vec))
 }
 
 pub fn div_id(ix: &Index<'_>) -> Found<usize> {
-   const ID: &[u8] = b"game-server-shop-carousel";
-   let (Some(id_arg), Some(len_arg)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let mut calls = BTreeSet::new();
-   for hit in ix.text(ID) {
-      for func in ix.loaders(hit..hit + 1) {
-         walk(ix.isa, &func.flat_steps(), |_, step, regs| {
-            if let Op::Call(callee) = step.op
-               && regs[usize::from(id_arg)] == Val::Addr(hit)
-               && regs[usize::from(len_arg)] == Val::Imm(ID.len() as u64)
-            {
-               calls.insert(callee);
-            }
-         });
-      }
-   }
-   let div_id = one(
-      "Div::id call with the carousel id",
-      &calls.into_iter().collect::<Vec<_>>(),
-   )?;
-   let checks_none = ix.func(div_id)?.steps().iter().any(|step| {
-      matches!(
-         step.op,
-         Op::Cmp { value: 0xFF, .. }
-            | Op::CmpMem {
-               value: 0xFF,
-               size: 1,
-               ..
-            }
-      )
+   const CAROUSEL: &[u8] = b"game-server-shop-carousel";
+   const NONE: u64 = 0xFF;
+   let texts = ix.text(CAROUSEL);
+   let users = ix.text_users(CAROUSEL).into_iter();
+   let named = users.flat_map(|func| {
+      let body = func.flat_body();
+      let calls = body.calls().filter(|(line, _)| {
+         let is_id = matches!(line.after_slot(1), Val::Addr(text) if texts.contains(&text));
+         is_id && line.after_slot(2) == Val::Imm(CAROUSEL.len() as u64)
+      });
+      calls.map(|(_, callee)| callee).collect::<Vec<_>>()
    });
-   if !checks_none {
-      return Err("Div::id element_id check failed".to_owned());
+   let div_id = named.agreed("Div::id with the id of the carousel")?;
+   let looks_for_none = ix.func(div_id)?.has(|op| {
+      match op {
+         Op::Cmp { value, .. } => value == NONE,
+         op => {
+            op.compares()
+               .is_some_and(|(place, value)| place.size == 1 && value == NONE)
+         },
+      }
+   });
+   if looks_for_none {
+      return Ok(div_id);
    }
-   Ok(div_id)
+   Err(format!(
+      "{div_id:#x} never looks for an element without an id"
+   ))
 }
 
 fn subtitle(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
-   let self_arg = ix.isa.arg(0).ok_or("no argument registers")?;
-   let checks_tag = |steps: &[Step], at: usize| -> Option<(Reg, isize)> {
-      let Op::Load {
-         reg,
-         base,
-         offset,
-         size: 1,
-      } = steps.get(at)?.op
-      else {
-         return None;
-      };
-      matches!(steps.get(at + 1)?.op, Op::Cmp { reg: tested, value: 0xFF } if tested == reg)
-         .then_some((base, offset))
-   };
+   const STRING: usize = 24;
+   let modal = ix.isa.takes(0)?;
    let ranked = setters.iter().filter_map(|setter| {
-      let steps = setter.flat_steps();
-      let field = (0..steps.len()).find_map(|at| {
-         if let Some((base, offset)) = checks_tag(&steps, at) {
-            let moved = match at.checked_sub(1).map(|before| steps[before].op) {
-               Some(Op::Offset {
-                  reg,
-                  base: from,
-                  offset,
-               }) if reg == base && from == base => offset,
-               _ => 0,
-            };
-            return Some(offset + moved);
-         }
-         match (steps[at].op, steps.get(at + 1).map(|step| step.op)) {
-            (Op::Offset { reg, base, offset }, Some(Op::Call(helper)))
-               if reg == self_arg && base == self_arg =>
-            {
-               let head = ix.func(helper).ok()?.head(2);
-               checks_tag(&head, 0)
-                  .filter(|&(base, at)| base == self_arg && at == 0)
-                  .map(|_| offset)
-            },
-            _ => None,
-         }
-      })?;
-      let field = usize::try_from(field)
-         .ok()
-         .filter(|field| field + 24 <= size)?;
+      let field = replaced_text(ix, &setter.flat_steps(), modal)?;
+      let field = usize::try_from(field).ok();
+      let field = field.filter(|field| field + STRING <= size)?;
       Some((ix.call_sites(setter.start).len(), field))
    });
-   clear_winner("Modal subtitle setter", ranked, 2)
+   ranked.ahead("Modal subtitle setter", 2)
 }
 
-fn on_close(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
-   let mut votes = HashMap::<usize, usize>::new();
-   for setter in setters.iter().filter(|setter| setter.size() <= 0x140) {
-      let mut stores = Vec::<(Reg, isize, Val)>::new();
-      walk(ix.isa, &setter.flat_steps(), |_, step, regs| {
-         match step.op {
-            Op::Store {
-               value: Value::Reg(value),
-               base,
-               offset,
-               size: 8,
-            } => stores.push((base, offset, regs[usize::from(value)])),
-            Op::StorePair {
-               values: [first, second],
-               base,
-               offset,
-               size: 8,
-            } => {
-               stores.push((base, offset, regs[usize::from(first)]));
-               stores.push((base, offset + 8, regs[usize::from(second)]));
-            },
-            _ => {},
-         }
-      });
-      let fields = stores
-         .iter()
-         .filter(|&&(base, offset, _)| {
-            base != ix.isa.sp()
-               && stores.iter().any(|&(other, next, vtable)| {
-                  other == base && next == offset + 8 && matches!(vtable, Val::Addr(_))
-               })
-         })
-         .filter_map(|&(_, offset, _)| usize::try_from(offset).ok())
-         .filter(|field| field + 16 <= size)
-         .collect::<BTreeSet<_>>();
-      for field in fields {
-         *votes.entry(field).or_default() += 1;
+fn replaced_text(ix: &Index<'_>, steps: &[Step], modal: Reg) -> Option<isize> {
+   (0..steps.len()).find_map(|at| {
+      if let Some(tag) = tested_tag(&steps[at..]) {
+         let moved = match steps[..at].last().map(|step| step.op) {
+            Some(Op::Offset { reg, base, offset }) if [reg, base] == [tag.base; 2] => offset,
+            _ => 0,
+         };
+         return Some(tag.offset + moved);
       }
-   }
-   clear_winner(
-      "Modal on_close store",
-      votes.into_iter().map(|(field, count)| (count, field)),
-      4,
-   )
+      let Op::Offset { reg, base, offset } = steps[at].op else {
+         return None;
+      };
+      let helper = steps.get(at + 1)?.op.callee()?;
+      let tag = tested_tag(&ix.func(helper).ok()?.head(2))?;
+      ([reg, base] == [modal; 2] && tag == Place::byte(modal, 0)).then_some(offset)
+   })
+}
+
+fn tested_tag(steps: &[Step]) -> Option<Place> {
+   const NONE: u64 = 0xFF;
+   let [read, test, ..] = steps else {
+      return None;
+   };
+   let (reg, tag) = read.op.load().filter(|(_, tag)| tag.size == 1)?;
+   (test.op == Op::Cmp { reg, value: NONE }).then_some(tag)
+}
+
+fn on_close(setters: &[Func<'_>], size: usize, sp: Reg) -> Found<usize> {
+   const SHORT: usize = 0x140;
+   const CLOSURE: usize = 16;
+   let short = setters.iter().filter(|setter| setter.size() <= SHORT);
+   let closures = short.flat_map(|setter| {
+      let body = setter.flat_body();
+      let words = body.lines().flat_map(|line| {
+         let stores = line.op().stores();
+         stores.filter_map(move |(value, place)| {
+            let is_word = matches!(value, Value::Reg(_)) && place.size == 8;
+            is_word.then(|| (place, matches!(line.value(value), Val::Addr(_))))
+         })
+      });
+      let words = words.collect::<Vec<_>>();
+      let closures = words.iter().filter(|(data, _)| {
+         let vtable = (data.next(), true);
+         data.base != sp && words.contains(&vtable)
+      });
+      let fields = closures.filter_map(|(data, _)| data.field());
+      fields.filter(|field| field + CLOSURE <= size).settled()
+   });
+   closures
+      .tally()
+      .into_iter()
+      .ahead("Modal on_close store", 4)
 }
 
 fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
-   const AFTER: usize = 12;
-   let mut counts = HashMap::<usize, usize>::new();
-   for caller in ix.func(modal_new)?.callers() {
-      let steps = caller.steps();
-      let mut regs = Vec::with_capacity(steps.len());
-      walk(ix.isa, &steps, |_, _, before| regs.push(*before));
-      for (at, step) in steps.iter().enumerate() {
-         if step.op != Op::Call(modal_new) {
-            continue;
-         }
-         let Val::Stack(out) = regs[at][usize::from(ix.isa.sret())] else {
-            continue;
-         };
-         let mut seen = HashSet::new();
-         for (index, after) in steps.iter().enumerate().skip(at + 1).take(AFTER) {
-            match after.op {
-               Op::Call(_) | Op::Jump(_) => break,
-               Op::Store {
-                  base,
-                  offset,
-                  size: 1,
-                  ..
-               } => {
-                  if let Val::Stack(stored) = regs[index][usize::from(base)]
-                     && let Ok(field) = usize::try_from(stored + offset - out)
-                     && field < size
-                     && seen.insert(field)
-                  {
-                     *counts.entry(field).or_default() += 1;
-                  }
-               },
-               _ => {},
-            }
-         }
-      }
-   }
-   clear_winner(
-      "Modal size store",
-      counts.into_iter().map(|(field, count)| (count, field)),
-      4,
-   )
+   const REACH: usize = 12;
+   let callers = ix.func(modal_new)?.callers().into_iter();
+   let set = callers.flat_map(|caller| {
+      let body = caller.body();
+      let built = body.calls().filter(|&(_, callee)| callee == modal_new);
+      let set = built.flat_map(|(call, _)| {
+         let next = body.after(call.at).take(REACH);
+         let next = next.take_while(|line| line.op().goes_to().is_none());
+         let bytes = next.filter_map(|line| {
+            let Val::Stack(modal) = call.reg(ix.isa.sret()) else {
+               return None;
+            };
+            let (_, into) = line.op().store().filter(|(_, into)| into.size == 1)?;
+            usize::try_from(line.on_stack(into)? - modal).ok()
+         });
+         bytes.filter(|&field| field < size).settled()
+      });
+      set.collect::<Vec<_>>()
+   });
+   set.tally().into_iter().ahead("Modal size store", 4)
 }
 
 fn backdrop_dismiss(
@@ -878,44 +736,41 @@ fn backdrop_dismiss(
 ) -> Found<Dismiss> {
    const REACH: usize = 0x400;
    const LEVELS: usize = 3;
-   let steps = overlay.steps();
-   let backdrops = steps
-      .iter()
-      .filter(|step| {
-         matches!(step.op, Op::Addr { target, .. }
-            if ix.image.read(target, 8) == Some(b"backdrop"))
-      })
-      .map(|step| step.at)
-      .collect::<Vec<_>>();
-   let backdrop = one("backdrop load in render_overlays", &backdrops)?;
-   let mut frontier = steps
-      .iter()
-      .filter(|step| (backdrop..backdrop + REACH).contains(&step.at))
-      .filter_map(|step| {
-         match step.op {
-            Op::Call(callee) => Some(callee),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
+   let mut level = behind_backdrop(ix, overlay, REACH)?;
    let mut seen = HashSet::new();
    for _ in 0..LEVELS {
-      let mut next = Vec::new();
-      for callee in frontier {
-         let Ok(func) = ix.func(callee) else {
+      let mut deeper = Vec::new();
+      for callee in level {
+         if !seen.insert(callee) {
+            continue;
+         }
+         let small = ix.func(callee).ok().filter(|func| func.size() <= REACH);
+         let Some(func) = small else {
             continue;
          };
-         if func.size() > REACH || !seen.insert(callee) {
-            continue;
-         }
-         if let Some(found) = on_mouse_down(ix, &func, div.interactivity_size, outlined) {
+         if let Some(found) = on_mouse_down(ix, &func, div.interactivity.bytes, outlined) {
             return Ok(found);
          }
-         next.extend(func.calls());
+         deeper.extend(func.calls());
       }
-      frontier = next;
+      level = deeper;
    }
-   Err("backdrop on_mouse_down not found".to_owned())
+   Err("no on_mouse_down behind the backdrop".to_owned())
+}
+
+fn behind_backdrop(ix: &Index<'_>, overlay: &Func<'_>, reach: usize) -> Found<Vec<usize>> {
+   const BACKDROP: &[u8] = b"backdrop";
+   let steps = overlay.steps();
+   let names_backdrop = |step: &&Step| {
+      let address = step.op.address();
+      address.is_some_and(|(_, text)| ix.image.read(text, BACKDROP.len()) == Some(BACKDROP))
+   };
+   let named = steps.iter().filter(names_backdrop).map(|step| step.at);
+   let from = named.single("backdrop in the overlay")?;
+   let near = steps
+      .iter()
+      .filter(|step| (from..from + reach).contains(&step.at));
+   Ok(near.filter_map(|step| step.op.callee()).collect())
 }
 
 fn on_mouse_down(
@@ -924,177 +779,175 @@ fn on_mouse_down(
    interactivity_size: usize,
    outlined: bool,
 ) -> Option<Dismiss> {
-   let isa = ix.isa;
-   let [first, event, phase, hitbox] = [0, 1, 2, 3].map(|index| isa.arg(index));
-   let (first, event, phase, hitbox) = (first?, event?, phase?, hitbox?);
-   let steps = func.flat_steps();
-   let (vtable, listeners, listener_push) =
-      shared_push(ix, func, &steps, [first, phase], interactivity_size)
-         .or_else(|| inlined_push(ix, &steps, first, interactivity_size))?;
-
-   let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
-   let wrapper = if outlined {
-      wrapper.flat_steps()
+   let (vtable, listeners) = registration(ix, func, interactivity_size)?;
+   let listener = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
+   let code = if outlined {
+      listener.flat_steps()
    } else {
-      wrapper.steps()
+      listener.steps()
    };
-   let tests_phase = |step: &Step| {
-      match step.native {
-         Native::X86(Mnemonic::Test) => {
-            ix.image
-               .read(step.at, usize::from(step.len))
-               .is_some_and(|code| {
-                  let insn = Decoder::with_ip(64, code, step.at as u64, 0).decode();
-                  let tested = insn.op0_register().full_register();
-                  insn.op1_register().full_register() == tested
-                     && tested.is_gpr64()
-                     && usize::from(phase) == tested.number()
-               })
-         },
-         Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, bit: 0, .. }) => rt == phase,
-         _ => false,
-      }
-   };
-   if !wrapper.iter().take(6).any(tests_phase) {
+   heard_by(ix, &code, listeners)
+}
+
+fn registration(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   interactivity_size: usize,
+) -> Option<(usize, Listeners)> {
+   let (element, phase) = (ix.isa.arg(0)?, ix.isa.arg(2)?);
+   ix.isa.arg(1)?;
+   ix.isa.arg(3)?;
+   let steps = func.flat_steps();
+   shared_push(ix, func, &steps, [element, phase], interactivity_size)
+      .or_else(|| inlined_push(ix, &steps, element, interactivity_size))
+}
+
+fn heard_by(ix: &Index<'_>, code: &[Step], listeners: Listeners) -> Option<Dismiss> {
+   const HEAD: usize = 6;
+   const NEAR: usize = 3;
+   const REACH: usize = 6;
+   let isa = ix.isa;
+   let (element, event) = (isa.arg(0)?, isa.arg(1)?);
+   let (phase, hitbox) = (isa.arg(2)?, isa.arg(3)?);
+   if !code
+      .iter()
+      .take(HEAD)
+      .any(|step| tests_register(ix, step, phase))
+   {
       return None;
    }
-   let hovered = wrapper
-      .iter()
-      .position(|step| matches!(step.op, Op::Move { dst, src } if dst == first && src == hitbox))?;
-   let (at, hitbox_is_hovered) =
-      wrapper
-         .iter()
-         .enumerate()
-         .skip(hovered)
-         .take(3)
-         .find_map(|(at, step)| {
-            match step.op {
-               Op::Call(target) => Some((at, target)),
-               _ => None,
-            }
-         })?;
-   let button = wrapper[..at].iter().find_map(|step| {
-      match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 1,
-            ..
-         } if base == event => usize::try_from(offset).ok(),
-         _ => None,
-      }
-   })?;
-   if !ix.image.is_code(hitbox_is_hovered) {
-      return None;
-   }
-   let after = &wrapper[at + 1..wrapper.len().min(at + 7)];
-   let branch = after
-      .iter()
-      .position(|step| matches!(step.op, Op::Branch(_)))?;
-   let cleared = |index: usize, value: Value| {
-      match value {
-         Value::Imm(imm) => imm == 0,
-         Value::Reg(reg) => {
-            isa.zero() == Some(reg)
-               || after[branch + 1..index]
-                  .iter()
-                  .rev()
-                  .find(|step| step.writes & 1 << reg != 0)
-                  .is_some_and(|step| matches!(step.op, Op::Imm { value: 0, .. }))
-         },
-      }
+   let passes_hitbox = Op::Move {
+      dst: element,
+      src: hitbox,
    };
-   let propagate_event = after
+   let passed = code.iter().position(|step| step.op == passes_hitbox)?;
+   let (at, hovered) = code
       .iter()
       .enumerate()
-      .skip(branch + 1)
-      .find_map(|(index, step)| {
-         match step.op {
-            Op::Store {
-               value,
-               offset,
-               size: 1,
-               ..
-            } if cleared(index, value) => {
-               usize::try_from(offset)
-                  .ok()
-                  .filter(|&offset| offset < 0x10000)
-            },
-            _ => None,
-         }
-      })?;
+      .skip(passed)
+      .take(NEAR)
+      .find_map(|(at, step)| Some((at, step.op.callee()?)))?;
+   let button = code[..at].iter().find_map(|step| {
+      let (_, from) = step.op.load()?;
+      from
+         .field()
+         .filter(|_| from.base == event && from.size == 1)
+   })?;
+   if !ix.image.is_code(hovered) {
+      return None;
+   }
+   let after = &code[at + 1..code.len().min(at + 1 + REACH)];
+   let branch = after.iter().position(|step| step.op.is_branch())?;
+   let passes_on = cleared_byte(isa, &after[branch + 1..])?;
    Some(Dismiss {
-      mouse_down_listeners: listeners,
-      listener_push,
-      hitbox_is_hovered,
-      propagate_event,
+      listeners,
+      hovered,
+      passes_on,
       button,
    })
+}
+
+fn tests_register(ix: &Index<'_>, step: &Step, wanted: Reg) -> bool {
+   match step.native {
+      Native::X86(Mnemonic::Test) => {
+         ix.x86(step).is_some_and(|insn| {
+            let tested = [insn.op0_register(), insn.op1_register()];
+            tested.map(gpr) == [Some(wanted); 2]
+         })
+      },
+      Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, bit: 0, .. }) => rt == wanted,
+      _ => false,
+   }
+}
+
+fn cleared_byte(isa: Isa, steps: &[Step]) -> Option<usize> {
+   const MOST_WINDOW: usize = 0x10000;
+   let mut zeroed = RegSet::default();
+   for step in steps {
+      if let Some((value, flag)) = step.op.store()
+         && flag.size == 1
+         && (isa.is_zero(value) || zeroed.holds(value))
+         && let Some(field) = flag.field().filter(|&field| field < MOST_WINDOW)
+      {
+         return Some(field);
+      }
+      zeroed.lose(isa, step);
+      if let Op::Imm { reg, value: 0 } = step.op {
+         zeroed.add(reg);
+      }
+   }
+   None
+}
+
+fn listeners_at(offset: isize, interactivity_size: usize) -> Option<usize> {
+   const VEC: usize = 0x18;
+   let list = usize::try_from(offset).ok();
+   list.filter(|&list| list > 0 && list + VEC <= interactivity_size)
 }
 
 fn shared_push(
    ix: &Index<'_>,
    func: &Func<'_>,
    steps: &[Step],
-   [first, phase]: [Reg; 2],
+   [element, phase]: [Reg; 2],
    interactivity_size: usize,
-) -> Option<(usize, usize, VecPush)> {
-   let lea = steps
+) -> Option<(usize, Listeners)> {
+   let passes_vtable = |step: &Step| step.op.address().filter(|&(reg, _)| reg == phase);
+   let at = steps
       .iter()
-      .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
-   let Op::Addr { target: vtable, .. } = steps[lea].op else {
-      return None;
-   };
-   let mut listeners = None;
-   flow::follow(ix.isa, steps, first, |step, holds| {
-      if let Op::Offset { base, offset, .. } = step.op
-         && holds(base)
-         && listeners.is_none()
-      {
-         listeners = usize::try_from(offset)
-            .ok()
-            .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size);
-      }
-   });
-   let push = steps[lea + 1..].iter().find_map(|step| {
+      .rposition(|step| passes_vtable(step).is_some())?;
+   let (_, vtable) = passes_vtable(&steps[at])?;
+   let held = RegSet::along(ix.isa, steps, element);
+   let listeners = steps.iter().zip(held).find_map(|(step, held)| {
       match step.op {
-         Op::Call(target) => Some(target),
-         Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
+         Op::Offset { base, offset, .. } if held.has(base) => {
+            listeners_at(offset, interactivity_size)
+         },
          _ => None,
       }
    })?;
-   ix.image
-      .is_code(push)
-      .then_some((vtable, listeners?, VecPush::Call(push)))
+   let push = steps[at + 1..].iter().find_map(|step| {
+      match step.op {
+         Op::Jump(target) if func.holds(target) => None,
+         op => op.goes_to(),
+      }
+   })?;
+   let listeners = Listeners {
+      at:   listeners,
+      push: VecPush::Call(push),
+   };
+   ix.image.is_code(push).then_some((vtable, listeners))
 }
 
 fn inlined_push(
    ix: &Index<'_>,
    steps: &[Step],
-   first: Reg,
+   element: Reg,
    interactivity_size: usize,
-) -> Option<(usize, usize, VecPush)> {
-   let holds = super::selectable::holders(ix.isa, steps, first);
-   let (at, vec, grow) = steps.windows(2).enumerate().find_map(|(at, pair)| {
-      let (Op::Offset { reg, base, offset }, Op::Call(grow)) = (pair[0].op, pair[1].op) else {
+) -> Option<(usize, Listeners)> {
+   const LEN: isize = 16;
+   let held = RegSet::along(ix.isa, steps, element);
+   let (at, listeners, grow) = (1..steps.len()).find_map(|at| {
+      let grow = steps[at].op.callee()?;
+      let Op::Offset { reg, base, offset } = steps[at - 1].op else {
          return None;
       };
-      let vec = usize::try_from(offset)
-         .ok()
-         .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size)?;
-      let counted = steps[..at].iter().zip(&holds).any(|(step, mask)| {
-         matches!(step.op, Op::Load { base, offset: len, size: 8, .. }
-            if mask & 1 << base != 0 && len == offset + 16)
+      let listeners = listeners_at(offset, interactivity_size)?;
+      let mut before = steps[..at - 1].iter().zip(&held);
+      let reads_len = before.any(|(step, held)| {
+         let read = step.op.load().map(|(_, from)| from);
+         read
+            .is_some_and(|from| held.has(from.base) && from == Place::word(from.base, offset + LEN))
       });
-      (reg == first && holds[at] & 1 << base != 0 && counted).then_some((at, vec, grow))
+      (reg == element && held[at - 1].has(base) && reads_len).then_some((at, listeners, grow))
    })?;
-   let vtable = steps[..at].iter().rev().find_map(|step| {
-      match step.op {
-         Op::Addr { target, .. } => Some(target),
-         _ => None,
-      }
-   })?;
-   Some((vtable, vec, super::scroll::pair_push(ix, grow)?))
+   let mut before = steps[..at].iter().rev();
+   let (_, vtable) = before.find_map(|step| step.op.address())?;
+   let listeners = Listeners {
+      at:   listeners,
+      push: pair_push(ix, grow)?,
+   };
+   Some((vtable, listeners))
 }
 
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
@@ -1105,128 +958,95 @@ pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
 }
 
 fn animation_frame_within(ix: &Index<'_>, root_steps: usize) -> Found<usize> {
-   const DEPTH: usize = 4;
-   const VISITS: usize = 96;
-   let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
-   let roots = ix
-      .loads_of(scrim..scrim + 1)
+   const LEVELS: usize = 4;
+   const MOST_SEEN: usize = 96;
+   const MOST_FRAME: usize = 260;
+   let scrim = ix
+      .text(b"modal-layer-scrim")
       .into_iter()
-      .filter_map(|(site, _)| Some((ix.function(site)?.steps(), site)))
-      .flat_map(|(steps, site)| {
-         let after = steps
-            .into_iter()
-            .skip_while(move |step| step.at != site)
-            .skip(1);
-         after.take(root_steps).filter_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
-         })
-      })
-      .filter(|&callee| ix.func(callee).is_ok())
-      .collect::<BTreeSet<usize>>();
-   let targets = |start: usize| {
-      let mut calls = ix
-         .func(start)
+      .single("scrim of a modal")?;
+   let is_func = |&callee: &usize| ix.func(callee).is_ok();
+   let callees = |caller: usize| {
+      let calls = ix
+         .func(caller)
          .map_or_else(|_| Vec::new(), |func| func.calls());
-      calls.retain(|&callee| callee != start && ix.func(callee).is_ok());
-      calls.sort_unstable();
-      calls.dedup();
-      calls
+      let calls = calls.into_iter().filter(|&callee| callee != caller);
+      calls.filter(is_func).settled()
    };
-
-   let mut queue = roots.iter().map(|&root| (root, 0)).collect::<VecDeque<_>>();
-   let mut visited = roots.into_iter().collect::<HashSet<usize>>();
-   let mut edges = Vec::new();
-   while let Some((func, depth)) = queue.pop_front() {
-      if depth >= DEPTH || visited.len() > VISITS {
-         continue;
-      }
-      for callee in targets(func) {
-         if notifies(ix, callee) {
-            edges.push((func, callee));
-         } else if visited.insert(callee) {
-            queue.push_back((callee, depth + 1));
+   let near_scrim = ix.uses(scrim).flat_map(|site| {
+      let steps = ix.function(site).map_or_else(Vec::new, |func| func.steps());
+      let behind = steps.into_iter().skip_while(move |step| step.at != site);
+      behind.skip(1).take(root_steps)
+   });
+   let mut level = near_scrim
+      .filter_map(|step| step.op.callee())
+      .filter(is_func)
+      .settled();
+   let mut seen = level.iter().copied().collect::<HashSet<_>>();
+   let mut notifying = Vec::new();
+   for _ in 0..LEVELS {
+      let mut next = Vec::new();
+      for caller in level {
+         if seen.len() > MOST_SEEN {
+            break;
          }
+         let (notifiers, others): (Vec<_>, Vec<_>) = callees(caller)
+            .into_iter()
+            .partition(|&callee| notifies(ix, callee));
+         notifying.extend(notifiers.into_iter().map(|callee| (caller, callee)));
+         next.extend(others.into_iter().filter(|&callee| seen.insert(callee)));
       }
+      level = next;
    }
-   let notifiers = edges
+   let notify = notifying
       .iter()
       .map(|&(_, callee)| callee)
-      .collect::<BTreeSet<_>>();
-   let notify = one(
-      "on_next_frame_notify",
-      &notifiers.into_iter().collect::<Vec<_>>(),
-   )?;
-   let parents = edges
-      .iter()
-      .filter(|&&(_, callee)| callee == notify)
-      .map(|&(parent, _)| parent)
-      .collect::<HashSet<usize>>();
+      .agreed("on_next_frame_notify")?;
+   let parents = notifying.iter().map(|&(caller, _)| caller).settled();
    let siblings = parents
       .iter()
-      .flat_map(|&parent| targets(parent))
-      .collect::<HashSet<usize>>();
-   let frames = ix
-      .func(notify)?
-      .callers()
-      .filter(|caller| {
-         let calls = targets(caller.start);
-         !parents.contains(&caller.start)
-            && caller.size() <= 260
-            && (3..=5).contains(&calls.len())
-            && calls.contains(&notify)
-            && calls.iter().all(|callee| siblings.contains(callee))
-            && passes_window(ix, caller, notify)
-      })
-      .into_iter()
-      .map(|caller| caller.start)
-      .collect::<Vec<_>>();
-   one("animation_frame", &frames)
+      .flat_map(|&parent| callees(parent))
+      .collect::<HashSet<_>>();
+   let frames = ix.func(notify)?.callers().filter(|func| {
+      let calls = callees(func.start);
+      !parents.contains(&func.start)
+         && func.size() <= MOST_FRAME
+         && (3..=5).contains(&calls.len())
+         && calls.contains(&notify)
+         && calls.iter().all(|callee| siblings.contains(callee))
+         && passes_window(func, notify)
+   });
+   Ok(frames.one("animation_frame")?.start)
 }
 
-fn passes_window(ix: &Index<'_>, func: &Func<'_>, notify: usize) -> bool {
-   let Some(window) = ix.isa.arg(0) else {
-      return false;
-   };
-   let mut passes = false;
-   flow::follow(ix.isa, &func.steps(), window, |step, holds| {
-      passes |= matches!(step.op, Op::Call(to) | Op::Jump(to) if to == notify) && holds(window);
-   });
-   passes
+fn passes_window(func: &Func<'_>, notify: usize) -> bool {
+   let isa = func.index().isa;
+   let steps = func.steps();
+   isa.arg(0).is_some_and(|window| {
+      let held = RegSet::along(isa, &steps, window);
+      let mut lines = steps.iter().zip(held);
+      lines.any(|(step, held)| step.op.goes_to() == Some(notify) && held.has(window))
+   })
 }
 
 pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
-   let (Some(size_arg), Some(align_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+   const SIZES: std::ops::RangeInclusive<usize> = 80..=640;
+   const ENTITY: [Val; 2] = [Val::Imm(12), Val::Imm(4)];
+   let func = ix.func(start).ok();
+   let Some(func) = func.filter(|func| SIZES.contains(&func.size())) else {
       return false;
    };
-   let Ok(func) = ix.func(start) else {
-      return false;
-   };
-   if !(80..=640).contains(&func.size()) {
-      return false;
-   }
-   let steps = func.flat_steps();
-   let mut boxes = false;
-   walk(ix.isa, &steps, |_, step, regs| {
-      boxes |= matches!(step.op, Op::Call(_))
-         && regs[usize::from(size_arg)] == Val::Imm(12)
-         && regs[usize::from(align_arg)] == Val::Imm(4);
-   });
-   let indirect = |step: &Step| {
+   let body = func.flat_body();
+   let is_indirect = |step: &Step| {
       match step.native {
          Native::X86(Mnemonic::Call) => {
-            ix.image
-               .read(step.at, usize::from(step.len))
-               .is_some_and(|code| {
-                  let insn = Decoder::with_ip(64, code, step.at as u64, 0).decode();
-                  insn.flow_control() == FlowControl::IndirectCall
-               })
+            let insn = ix.x86(step);
+            insn.is_some_and(|insn| insn.flow_control() == FlowControl::IndirectCall)
          },
-         Native::Arm64(Insn::Blr { .. }) => true,
+         Native::Arm64(insn) => matches!(insn, Insn::Blr { .. }),
          _ => false,
       }
    };
-   boxes && steps.iter().any(indirect)
+   let mut calls = body.calls();
+   calls.any(|(line, _)| [line.arg(0), line.arg(1)] == ENTITY) && body.steps.iter().any(is_indirect)
 }

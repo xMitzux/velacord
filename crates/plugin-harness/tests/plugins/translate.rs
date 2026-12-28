@@ -6,6 +6,7 @@ use log::{
 };
 use phoenix_runtime::{
    Decoration,
+   MenuTarget,
    console::{
       self,
       Tee,
@@ -14,112 +15,95 @@ use phoenix_runtime::{
 use plugin_harness::{
    App,
    Message,
-   scenario,
+   with_plugin,
 };
-use serde::Serialize;
+use serde_json::json;
 
 const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate";
 const LANGUAGES: &str = "https://translate-pa.googleapis.com/v1/supportedLanguages";
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Translated {
-   translation:     &'static str,
-   source_language: &'static str,
+fn google_reads(app: &App, language: &str) {
+   app.answers(
+      TRANSLATE,
+      json!({ "translation": "hello", "sourceLanguage": language }),
+   );
+   app.answers(
+      LANGUAGES,
+      json!({ "sourceLanguages": [
+      { "language": "es", "name": "Spanish" },
+      { "language": "en", "name": "English" },
+   ] }),
+   );
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Languages {
-   source_languages: [Language; 2],
+fn translate(app: &App, text: &str) -> Vec<String> {
+   app.row(MenuTarget::Message)
+      .press(&Message::new(900).text(text));
+   app.drawn(Decoration::MessageContent, 900)
 }
 
-#[derive(Serialize)]
-struct Language {
-   language: &'static str,
-   name:     &'static str,
-}
-
-fn google(app: &App, translation: &'static str, source_language: &'static str) {
-   app.web(TRANSLATE, 200, &Translated {
-      translation,
-      source_language,
-   });
-   app.web(LANGUAGES, 200, &Languages {
-      source_languages: [
-         Language {
-            language: "es",
-            name:     "Spanish",
-         },
-         Language {
-            language: "en",
-            name:     "English",
-         },
-      ],
+#[test]
+fn shows_only_on_a_message_with_text() {
+   with_plugin(|app| {
+      let row = app.row(MenuTarget::Message);
+      assert!(row.shows_on(&Message::new(900).text("hola")));
+      assert!(!row.shows_on(&Message::new(901)));
    });
 }
 
-fn under(app: &App, message: u64) -> Vec<String> {
-   app.decorations(Decoration::MessageContent, message)
-      .iter()
-      .map(|drawn| drawn.text())
-      .collect()
+#[test]
+fn draws_the_translation_under_the_message() {
+   with_plugin(|app| {
+      google_reads(app, "es");
+      assert_eq!(translate(app, "hola"), ["hello (Spanish)"]);
+   });
 }
 
-scenario!(shows_only_on_a_message_with_text, |app| {
-   let row = app.action();
-   assert!(row.shown_on(&Message::new(900).saying("hola")));
-   assert!(!row.shown_on(&Message::new(901)));
-});
+#[test]
+fn says_when_the_message_is_in_the_target_language() {
+   with_plugin(|app| {
+      google_reads(app, "en");
+      assert_eq!(translate(app, "hello"), ["Already in English"]);
+   });
+}
 
-scenario!(draws_the_translation_under_the_message, |app| {
-   google(app, "hello", "es");
-
-   app.action().press(&Message::new(900).saying("hola"));
-
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
-});
-
-scenario!(says_when_the_message_is_in_the_target_language, |app| {
-   google(app, "hello", "en");
-
-   app.action().press(&Message::new(900).saying("hello"));
-
-   assert_eq!(under(app, 900), ["Already in English"]);
-});
-
-scenario!(says_when_google_fails, |app| {
-   app.web(TRANSLATE, 500, &());
-
-   app.action().press(&Message::new(900).saying("hola"));
-
-   assert_eq!(under(app, 900), [
-      "Couldn't translate this message right now. Try again later."
-   ]);
-});
+#[test]
+fn says_when_google_fails() {
+   with_plugin(|app| {
+      app.returns(TRANSLATE, 500);
+      let failed = "Couldn't translate this message right now. Try again later.";
+      assert_eq!(translate(app, "hola"), [failed]);
+   });
+}
 
 struct Quiet;
 
 impl Log for Quiet {
-   fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+   fn enabled(&self, _: &Metadata<'_>) -> bool {
       true
    }
 
-   fn flush(&self) {}
+   fn log(&self, _: &Record<'_>) {}
 
-   fn log(&self, _record: &Record<'_>) {}
+   fn flush(&self) {}
 }
 
-scenario!(a_token_never_reaches_the_log, |app| {
-   let written = |text: &str| {
-      let mut record = Record::builder();
-      let record = record.level(Level::Info);
-      Tee(Quiet).log(&record.args(format_args!("asked with {text}")).build());
-      console::lines()[0].text.clone()
-   };
-   app.setting("kagiToken").text("abc123/xyz");
-   assert_eq!(written("abc123/xyz"), "asked with [redacted]");
-   assert_eq!(written("abc123%2Fxyz"), "asked with [redacted]");
-   app.setting("kagiToken").text("");
-   assert_eq!(written("abc123/xyz"), "asked with abc123/xyz");
-});
+fn logged(token: &str) -> String {
+   let mut record = Record::builder();
+   record.level(Level::Info);
+   Tee(Quiet).log(&record.args(format_args!("asked with {token}")).build());
+   console::lines()[0].text.clone()
+}
+
+#[test]
+fn a_token_never_reaches_the_log() {
+   with_plugin(|app| {
+      app.set("kagiToken", "abc123/xyz");
+      for written in ["abc123/xyz", "abc123%2Fxyz"] {
+         assert_eq!(logged(written), "asked with [redacted]");
+      }
+
+      app.set("kagiToken", "");
+      assert_eq!(logged("abc123/xyz"), "asked with abc123/xyz");
+   });
+}

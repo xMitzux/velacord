@@ -8,10 +8,13 @@ use phoenix_hook::{
 use crate::{
    Found,
    index::{
+      Body,
+      Func,
       Index,
       Isa,
       Native,
       Op,
+      Place,
       Reg,
       Step,
       Value,
@@ -20,36 +23,35 @@ use crate::{
          Val,
       },
    },
-   locate::gpui::AppBorrow,
+   locate::{
+      gpui::AppBorrow,
+      parts::Element,
+      terms::gpr,
+   },
+   pick::Pick,
 };
-
-const MIN_PATH_SITES: usize = 8;
-
-const MIN_ANY_SITES: usize = 1;
-
-const MAX_PATH: usize = 200;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ImgBuilders {
-   pub new:       usize,
-   pub into_any:  usize,
-   pub size:      usize,
-   pub style_box: usize,
-   #[serde(default)]
-   pub takes_cx:  bool,
-   #[serde(default)]
+   pub element:   Element,
+   pub style:     usize,
+   pub takes_app: bool,
    pub fit:       Option<usize>,
 }
 
 #[cfg(desktop_locators)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum ForgetMedia {
    Whole(usize),
    Inlined(ForgetSteps),
 }
 
 #[cfg(desktop_locators)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ForgetSteps {
    pub decoded:   usize,
    pub empty_set: Option<usize>,
@@ -71,10 +73,15 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
          if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Inc)) {
             continue;
          }
-         let Some((owner, offset, 8)) = super::x86_memory(ix, step) else {
+         let Some(Place {
+            base: owner,
+            offset,
+            size: 8,
+         }) = ix.changed(step)
+         else {
             continue;
          };
-         if usize::try_from(offset) != Ok(app.update_depth) {
+         if usize::try_from(offset) != Ok(app.depth) {
             continue;
          }
          let (mut list, mut length, mut given) = (None, None, false);
@@ -82,10 +89,20 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
          for step in steps[at + 1..].iter().take(REACH) {
             match step.op {
                Op::Call(to) => calls.push(to),
-               Op::Load { reg, base, offset, size: 8 } if calls.is_empty() && reg == urls => {
+               Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 8,
+               } if calls.is_empty() && reg == urls => {
                   list = Some((base, offset));
                },
-               Op::Load { reg, base, offset, size: 8 } if calls.is_empty() && reg == count => {
+               Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size: 8,
+               } if calls.is_empty() && reg == count => {
                   length = Some((base, offset - 8));
                },
                Op::Move { dst, src } if calls.is_empty() && dst == cx => given = src == owner,
@@ -96,7 +113,7 @@ pub fn forget_media(ix: &Index<'_>, app: &AppBorrow) -> Found<ForgetMedia> {
             && given
             && list.is_some()
             && list == length
-            && finish == app.finish_update
+            && finish == app.finish
          {
             found.push(ForgetMedia::Whole(forget));
          } else {
@@ -133,32 +150,38 @@ fn forget_steps(
    let moved_to = steps[entered.saturating_sub(BEFORE)..entered]
       .iter()
       .rev()
-      .find_map(|step| match step.op {
-         Op::Move { dst, src } if src == owner => Some(Kept::Reg(dst)),
-         _ => None,
+      .find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if src == owner => Some(Kept::Reg(dst)),
+            _ => None,
+         }
       });
    let window = entered..steps.len().min(entered + REACH);
-   let framed = super::regs_of(ix, &steps[..window.end]);
+   let framed = Body::new(ix, steps[..window.end].to_vec()).regs;
    let steps = &steps[window.clone()];
-   let spilled = steps.iter().skip(1).take(BEFORE).find_map(|step| match step.op {
-      Op::Store {
-         value: Value::Reg(value),
-         base,
-         offset,
-         size: 8,
-      } if value == owner && base != owner => Some(Kept::Slot(base, offset)),
-      _ => None,
+   let spilled = steps.iter().skip(1).take(BEFORE).find_map(|step| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } if value == owner && base != owner => Some(Kept::Slot(base, offset)),
+         _ => None,
+      }
    });
-   let local = super::regs_of(ix, steps);
+   let local = Body::new(ix, steps.to_vec()).regs;
    let calls = steps
       .iter()
       .enumerate()
-      .filter_map(|(at, step)| match step.op {
-         Op::Call(to) => Some((at, to)),
-         _ => None,
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Call(to) => Some((at, to)),
+            _ => None,
+         }
       })
       .collect::<Vec<_>>();
-   let last = calls.iter().position(|&(_, to)| to == app.finish_update)?;
+   let last = calls.iter().position(|&(_, to)| to == app.finish)?;
    let (&(decoded_at, decoded), seed_at, rest) = match &calls[..=last] {
       [decoded, rest @ ..] if rest.len() == 5 => (decoded, None, rest),
       [decoded, (seed, _), rest @ ..] if rest.len() == 5 => (decoded, Some(*seed), rest),
@@ -174,9 +197,11 @@ fn forget_steps(
    else {
       return None;
    };
-   let on_stack = |regs: &[flow::Regs], at: usize| match regs[at][usize::from(first)] {
-      Val::Stack(slot) => Some(slot),
-      _ => None,
+   let on_stack = |regs: &[flow::Regs], at: usize| {
+      match regs[at][usize::from(first)] {
+         Val::Stack(slot) => Some(slot),
+         _ => None,
+      }
    };
    let regs = if on_stack(&local, fill_at).is_some() {
       &local[..]
@@ -206,15 +231,17 @@ fn forget_steps(
             }
          })
    };
-   let overwritten = |kept: Kept, upto: usize| match kept {
-      Kept::Reg(reg) => steps[..upto].iter().any(|step| step.writes & 1 << reg != 0),
-      Kept::Slot(base, offset) => {
-         steps[1..upto].iter().any(|step| {
-            step.writes & 1 << base != 0
-               || matches!(step.op, Op::Store { base: to, offset: at, value, .. }
+   let overwritten = |kept: Kept, upto: usize| {
+      match kept {
+         Kept::Reg(reg) => steps[..upto].iter().any(|step| step.writes & 1 << reg != 0),
+         Kept::Slot(base, offset) => {
+            steps[1..upto].iter().any(|step| {
+               step.writes & 1 << base != 0
+                  || matches!(step.op, Op::Store { base: to, offset: at, value, .. }
                   if to == base && at == offset && value != Value::Reg(owner))
-         })
-      },
+            })
+         },
+      }
    };
    let fits = |kept: Kept| {
       hands(fetched_at, second, kept)
@@ -238,17 +265,24 @@ fn forget_steps(
       held.extend(origin);
    }
    let list = held.get(&first)?;
-   let length = held.get(&second)?;
+   let count = held.get(&second)?;
    if stack(tell_at)? != moved
       || stack(drop_at)? != moved
-      || (list.0, list.1 + 8) != *length
+      || (list.0, list.1 + 8) != *count
       || !hands(decoded_at, third, Kept::Reg(owner))
       || ![moved_to, spilled].into_iter().flatten().any(fits)
    {
       return None;
    }
    let empty_set = match seed_at {
-      Some(seed_at) => Some(empty_set(ix, &steps[seed_at..fill_at], &regs[seed_at..fill_at], set)?),
+      Some(seed_at) => {
+         Some(empty_set(
+            ix,
+            &steps[seed_at..fill_at],
+            &regs[seed_at..fill_at],
+            set,
+         )?)
+      },
       None => None,
    };
    Some(ForgetSteps {
@@ -267,17 +301,21 @@ fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) ->
    let keyed = steps
       .iter()
       .zip(regs)
-      .filter_map(|(step, regs)| match step.op {
-         Op::Store {
-            base,
-            offset,
-            size: 8,
-            ..
-         } => match regs[usize::from(base)] {
-            Val::Stack(slot) => Some(slot + offset - set),
+      .filter_map(|(step, regs)| {
+         match step.op {
+            Op::Store {
+               base,
+               offset,
+               size: 8,
+               ..
+            } => {
+               match regs[usize::from(base)] {
+                  Val::Stack(slot) => Some(slot + offset - set),
+                  _ => None,
+               }
+            },
             _ => None,
-         },
-         _ => None,
+         }
       })
       .collect::<Vec<_>>();
    if keyed != [KEYS, KEYS + 8] {
@@ -285,13 +323,15 @@ fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) ->
    }
    let mut blank = steps
       .iter()
-      .filter_map(|step| match step.op {
-         Op::Global {
-            target,
-            store: false,
+      .filter_map(|step| {
+         match step.op {
+            Op::Global {
+               target,
+               store: false,
+            }
+            | Op::VecGlobal { target, .. } => Some(target),
+            _ => None,
          }
-         | Op::VecGlobal { target, .. } => Some(target),
-         _ => None,
       })
       .collect::<Vec<_>>();
    blank.sort_unstable();
@@ -306,275 +346,270 @@ fn empty_set(ix: &Index<'_>, steps: &[Step], regs: &[flow::Regs], set: isize) ->
 }
 
 pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> {
-   let isa = ix.isa;
-   let out = isa.slot().ok_or("no return slot register")?;
-   let ptr = isa.slot_arg(0).ok_or("no first argument register")?;
-   let second = isa.slot_arg(1).ok_or("no second argument register")?;
-   let (new, callers) = img_new(ix, interactivity)?;
+   let (new, callers) = image_new(ix, interactivity)?;
+   let journeys = callers
+      .into_iter()
+      .map(|caller| Ok(Journey::of(&ix.func(caller)?, new)))
+      .collect::<Found<Vec<_>>>()?;
+   let sized =
+      |callee: usize| Some(callee).filter(|&at| element_size(ix, at, interactivity).is_some());
+   let ends = journeys
+      .iter()
+      .flat_map(|journey| journey.ends.iter().copied().settled());
+   let mut into_any = ends.filter_map(sized).collect::<Vec<_>>();
+   if into_any.is_empty() {
+      let takers = journeys
+         .iter()
+         .flat_map(|journey| journey.takers.iter().copied())
+         .settled();
+      let inlined = takers
+         .into_iter()
+         .filter_map(|taker| outlined_twin(ix, taker, interactivity));
+      into_any.extend(inlined);
+   }
+   let into_any = into_any.into_iter().leading("Img::into_any_element", 1)?;
+   let bytes = element_size(ix, into_any, interactivity).ok_or("Img size not found")?;
+   let boxes = journeys.into_iter().flat_map(|journey| journey.boxes);
+   Ok(ImgBuilders {
+      element:   Element {
+         make: new,
+         finish: into_any,
+         bytes,
+      },
+      style:     style_box(ix, &boxes.filter(|&field| field + 8 <= bytes).tally())?,
+      takes_app: takes_cx(ix, new)?,
+      fit:       fit(ix, new, interactivity, bytes),
+   })
+}
 
-   let mut votes = HashMap::<usize, usize>::new();
-   let mut boxes = HashMap::<usize, usize>::new();
-   let mut takers = Vec::new();
-   for caller in callers {
-      let steps = ix.func(caller)?.flat_steps();
-      let mut held = Vec::<isize>::new();
-      let mut ended = Vec::new();
-      let mut loaded = Vec::<(Reg, usize)>::new();
-      flow::walk(isa, &steps, |_, step, regs| {
-         if let Op::Store { base, .. } | Op::StorePair { base, .. } = step.op
-            && let Some(at) = loaded.iter().position(|&(reg, _)| reg == base)
+fn style_box(ix: &Index<'_>, votes: &[(usize, usize)]) -> Found<usize> {
+   let svg = super::svg::svg_builders(ix).map(|svg| svg.style);
+   let named = votes.iter().find(|&&(_, field)| Ok(field) == svg);
+   match (votes, named) {
+      (&[(_, only)], _) => Ok(only),
+      (_, Some(&(_, same))) => Ok(same),
+      (&[(most, field), (next, _), ..], _) if most > 2 * next => Ok(field),
+      _ => Err(format!("Img style box votes: {votes:x?}")),
+   }
+}
+
+const fn stacked(value: Val) -> Option<isize> {
+   if let Val::Stack(at) = value {
+      Some(at)
+   } else {
+      None
+   }
+}
+
+#[derive(Default)]
+struct Journey {
+   boxes:  Vec<usize>,
+   ends:   Vec<usize>,
+   takers: Vec<usize>,
+}
+
+impl Journey {
+   fn of(caller: &Func<'_>, new: usize) -> Self {
+      const STYLE_FIELDS: std::ops::Range<usize> = 0x100..0x800;
+      let isa = caller.index().isa;
+      let body = caller.flat_body();
+      let mut journey = Self::default();
+      let mut images = Vec::<isize>::new();
+      let mut pointers = HashMap::<Reg, usize>::new();
+      for line in body.lines() {
+         let on_stack = |place: Place| Some(stacked(line.reg(place.base))? + place.offset);
+         let stored = line.op().stores().next().map(|(_, place)| place);
+         journey
+            .boxes
+            .extend(stored.and_then(|place| pointers.remove(&place.base)));
+         if line.op().callee().is_some() {
+            pointers.clear();
+         }
+         pointers.retain(|&reg, _| !line.step.sets(reg));
+         if let Some((reg, place)) = line.op().load()
+            && place.size == 8
+            && let Some(at) = on_stack(place)
          {
-            *boxes.entry(loaded.swap_remove(at).1).or_default() += 1;
+            let fields = images
+               .iter()
+               .filter_map(|image| usize::try_from(at - image).ok());
+            let mut fields = fields.filter(|field| STYLE_FIELDS.contains(field));
+            pointers.extend(fields.next().map(|field| (reg, field)));
          }
-         if matches!(step.op, Op::Call(_)) {
-            loaded.clear();
+         if let Some(at) = stored.and_then(on_stack) {
+            images.retain(|&image| image != at);
          }
-         loaded.retain(|&(reg, _)| step.writes & 1 << reg == 0);
-         if let Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } = step.op
-            && let Val::Stack(at) = regs[usize::from(base)]
-         {
-            loaded.extend(held.iter().find_map(|&slot| {
-               let field = usize::try_from(at + offset - slot).ok()?;
-               (0x100..0x800).contains(&field).then_some((reg, field))
-            }));
-         }
-         if let Op::Store { base, offset, .. } | Op::StorePair { base, offset, .. } = step.op
-            && let Val::Stack(at) = regs[usize::from(base)]
-         {
-            held.retain(|&slot| slot != at + offset);
-         }
-         let Op::Call(callee) = step.op else {
-            return;
+         let Some(target) = line.op().callee() else {
+            continue;
          };
-         match (regs[usize::from(out)], regs[usize::from(ptr)]) {
-            (Val::Stack(slot), _) if callee == new => held.push(slot),
-            (Val::Stack(slot), Val::Stack(from)) if held.contains(&from) => held.push(slot),
-            (Val::Stack(slot), _) if isa.arg(0) != Some(out) => held.retain(|&at| at != slot),
-            (Val::Stack(_), _) => {},
-            (_, Val::Stack(from)) if held.contains(&from) => ended.push(callee),
+         let moves = stacked(line.after_slot(0)).is_some_and(|from| images.contains(&from));
+         match stacked(line.slot()) {
+            Some(slot) if moves || target == new => images.push(slot),
+            Some(slot) if isa.arg(0) != isa.slot() => images.retain(|&image| image != slot),
+            None if moves => journey.ends.push(target),
             _ => {},
          }
-         if let Val::Stack(from) = regs[usize::from(second)]
-            && held.contains(&from)
-         {
-            takers.push(callee);
-         }
-      });
-      ended.sort_unstable();
-      ended.dedup();
-      for callee in ended {
-         if copies_element(ix, callee, interactivity).is_some() {
-            *votes.entry(callee).or_default() += 1;
+         if stacked(line.after_slot(1)).is_some_and(|from| images.contains(&from)) {
+            journey.takers.push(target);
          }
       }
+      journey
    }
-   if votes.is_empty() {
-      takers.sort_unstable();
-      takers.dedup();
-      for into_any in takers
-         .into_iter()
-         .filter_map(|taker| inlined_into_any(ix, taker, interactivity))
-      {
-         *votes.entry(into_any).or_default() += 1;
-      }
-   }
-   let mut ranked = votes.into_iter().collect::<Vec<_>>();
-   ranked.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
-   let (into_any, count) = *ranked.first().ok_or("no caller moves the Img out")?;
-   if count < MIN_ANY_SITES || ranked.get(1).is_some_and(|&(_, next)| next == count) {
-      return Err(format!("Img::into_any_element votes: {ranked:x?}"));
-   }
-   let size = copies_element(ix, into_any, interactivity).ok_or("Img size not found")?;
-   let mut box_votes = boxes
-      .into_iter()
-      .filter(|&(offset, _)| offset + 8 <= size)
-      .collect::<Vec<_>>();
-   box_votes.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
-   let svg_box = super::svg::svg_builders(ix).ok().map(|svg| svg.style_box);
-   let style_box = match box_votes[..] {
-      [(offset, _)] => offset,
-      _ if let Some(offset) = svg_box.filter(|svg| box_votes.iter().any(|&(offset, _)| offset == *svg)) => offset,
-      [(offset, count), (_, next), ..] if count > 2 * next => offset,
-      _ => return Err(format!("Img style box votes: {box_votes:x?}")),
-   };
-   Ok(ImgBuilders {
-      new,
-      into_any,
-      size,
-      style_box,
-      takes_cx: takes_cx(ix, new)?,
-      fit: fit(ix, new, interactivity, size),
-   })
 }
 
 fn fit(ix: &Index<'_>, new: usize, interactivity: usize, size: usize) -> Option<usize> {
    const CONTAIN: u64 = 1;
-   let isa = ix.isa;
-   let mut starts = Vec::new();
-   let mut ones = Vec::new();
-   flow::walk(isa, &ix.func(new).ok()?.flat_steps(), |_, step, regs| {
-      let reg = |index: usize| isa.arg(index).map(|reg| regs[usize::from(reg)]);
-      match step.op {
-         Op::Call(_) | Op::Other if reg(2) == Some(Val::Imm(interactivity as u64)) => {
-            if let Some(Val::Stack(at)) = reg(0) {
-               starts.push(at);
-            }
-         },
-         Op::Store { base, offset, value, size: width @ (1 | 2) } => {
-            let one = match value {
-               Value::Imm(value) => value == CONTAIN,
-               Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(CONTAIN),
-            };
-            if one && let Val::Stack(at) = regs[usize::from(base)] {
-               ones.push((at + offset, width));
-            }
-         },
-         _ => {},
+   let body = ix.func(new).ok()?.flat_body();
+   let copied = Val::Imm(interactivity as u64);
+   let (mut starts, mut ones) = (Vec::new(), Vec::new());
+   for line in body.lines() {
+      if matches!(line.op(), Op::Call(_) | Op::Other) && line.arg(2) == copied {
+         starts.extend(stacked(line.arg(0)));
       }
-   });
-   let mut found = starts
-      .iter()
-      .flat_map(|start| ones.iter().map(move |(at, _)| at - start))
-      .filter_map(|field| usize::try_from(field).ok())
-      .filter(|field| (interactivity..size).contains(field))
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   match found[..] {
-      [field] => Some(field),
-      _ => None,
+      if let Some((value, place)) = line.op().store()
+         && place.size <= 2
+         && line.number(value) == Some(CONTAIN)
+      {
+         ones.extend(stacked(line.reg(place.base)).map(|at| at + place.offset));
+      }
    }
-}
-
-fn copies_element(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<usize> {
-   let isa = ix.isa;
-   let ptr = isa.slot_arg(0)?;
-   let head = ix.func(callee).ok()?.head(16);
-   let mut size = None;
-   let mut handed_on = false;
-   flow::walk(isa, &head, |_, step, regs| {
-      match step.op {
-         Op::Imm { reg, value } if Some(reg) == isa.arg(2) && size.is_none() => {
-            size = usize::try_from(value).ok();
-         },
-         Op::Call(_) if size.is_some() => {
-            handed_on |= matches!(regs[usize::from(ptr)], Val::Stack(_));
-         },
-         _ => {},
-      }
-   });
-   size.filter(|size| handed_on && (interactivity..interactivity + 0x400).contains(size))
-}
-
-fn inlined_into_any(ix: &Index<'_>, taker: usize, interactivity: usize) -> Option<usize> {
-   let isa = ix.isa;
-   let (len, ptr) = (isa.arg(2)?, isa.slot_arg(0)?);
-   let mut size = None;
-   let mut copied = false;
-   let mut inner = None;
-   flow::walk(isa, &ix.func(taker).ok()?.head(24), |_, step, regs| {
-      match step.op {
-         Op::Imm { reg, value } if reg == len => size = usize::try_from(value).ok(),
-         Op::Call(callee)
-            if inner.is_none() && matches!(regs[usize::from(ptr)], Val::Stack(_)) =>
-         {
-            if copied {
-               inner = Some(callee);
-            }
-            copied |= size.is_some();
-         },
-         _ => {},
-      }
-   });
-   let (inner, size) = (inner?, size?);
-   let mut found = ix
-      .func(inner)
-      .ok()?
-      .callers()
+   let fields = starts
+      .iter()
+      .flat_map(|start| ones.iter().map(move |one| one - start));
+   let fields = fields.filter_map(|field| usize::try_from(field).ok());
+   fields
+      .filter(|field| (interactivity..size).contains(field))
+      .settled()
       .into_iter()
-      .map(|func| func.start)
-      .filter(|&start| {
-         start != taker
-            && copies_element(ix, start, interactivity) == Some(size)
-            && ix
-               .func(start)
-               .is_ok_and(|func| func.head(16).iter().any(|step| step.op == Op::Call(inner)))
-      });
-   let first = found.next()?;
-   found.next().is_none().then_some(first)
+      .lone()
+}
+
+fn element_size(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<usize> {
+   const HEAD: usize = 16;
+   const LARGEST_EXTRA: usize = 0x400;
+   let len = ix.isa.arg(2)?;
+   let body = Body::new(ix, ix.func(callee).ok()?.head(HEAD));
+   let mut constants = body
+      .lines()
+      .filter_map(|line| Some((line.at, line.op().constant()?)));
+   let (set, (_, size)) = constants.find(|&(_, (reg, _))| reg == len)?;
+   let size = usize::try_from(size).ok()?;
+   let hands_on = body
+      .calls()
+      .any(|(line, _)| line.at > set && stacked(line.after_slot(0)).is_some());
+   let fits = (interactivity..interactivity + LARGEST_EXTRA).contains(&size);
+   (hands_on && fits).then_some(size)
+}
+
+fn outlined_twin(ix: &Index<'_>, taker: usize, interactivity: usize) -> Option<usize> {
+   const HEAD: usize = 24;
+   const TWIN_HEAD: usize = 16;
+   let len = ix.isa.arg(2)?;
+   let body = Body::new(ix, ix.func(taker).ok()?.head(HEAD));
+   let lens = body.lines().filter_map(|line| {
+      let (_, value) = line.op().constant().filter(|&(reg, _)| reg == len)?;
+      Some((line.at, usize::try_from(value).ok()?))
+   });
+   let lens = lens.collect::<Vec<_>>();
+   let (&(first, _), &(_, size)) = (lens.first()?, lens.last()?);
+   let mut handed = body
+      .calls()
+      .filter(|(line, _)| line.at > first && stacked(line.after_slot(0)).is_some());
+   let (_, inner) = handed.nth(1)?;
+   let twins = ix.func(inner).ok()?.callers().into_iter().filter(|func| {
+      func.start != taker
+         && element_size(ix, func.start, interactivity) == Some(size)
+         && func
+            .head(TWIN_HEAD)
+            .iter()
+            .any(|step| step.op == Op::Call(inner))
+   });
+   twins.lone().map(|twin| twin.start)
+}
+
+fn image_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
+   const LEAST_USERS: usize = 8;
+   let paths = [&b".svg"[..], b".png"]
+      .into_iter()
+      .flat_map(|end| ix.literal(end));
+   let sites = paths.flat_map(|user| {
+      let body = user.flat_body();
+      let calls = body
+         .calls()
+         .filter(|(line, _)| is_asset_path(ix, line.after_slot(0), line.after_slot(1)));
+      calls
+         .map(|(_, callee)| (callee, user.start))
+         .collect::<Vec<_>>()
+   });
+   let sites = sites.settled();
+   let copies_interactivity = |callee: usize| {
+      let copied = ix.isa.arg(2).map(|len| (len, interactivity as u64));
+      let func = ix.func(callee);
+      func.is_ok_and(|func| copied.is_some() && func.has(|op| op.constant() == copied))
+   };
+   let builders = sites
+      .chunk_by(|one, other| one.0 == other.0)
+      .filter(|users| users.len() >= LEAST_USERS && copies_interactivity(users[0].0));
+   let users = builders
+      .max_by_key(|users| users.len())
+      .ok_or("no element builder takes asset paths")?;
+   Ok((users[0].0, users.iter().map(|&(_, user)| user).collect()))
+}
+
+fn is_asset_path(ix: &Index<'_>, text: Val, len: Val) -> bool {
+   const LENS: std::ops::RangeInclusive<u64> = 5..=200;
+   let (Val::Addr(at), Val::Imm(len)) = (text, len) else {
+      return false;
+   };
+   let path = usize::try_from(len).ok().filter(|_| LENS.contains(&len));
+   path
+      .and_then(|len| ix.image.read(at, len))
+      .is_some_and(|path| {
+         let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b"/._-".contains(byte);
+         (path.ends_with(b".svg") || path.ends_with(b".png")) && path.iter().all(plain)
+      })
 }
 
 fn takes_cx(ix: &Index<'_>, new: usize) -> Found<bool> {
-   let cx = ix.isa.slot_arg(2).ok_or("no third argument register")?;
-   Ok(reads_before_writing(
-      ix.isa,
-      Some(ix.image),
-      &ix.func(new)?.flat_steps(),
-      cx,
-   ))
+   let cx = ix.isa.takes_after_slot(2)?;
+   let steps = ix.func(new)?.flat_steps();
+   Ok(reads_before_writing(ix.isa, Some(ix.image), &steps, cx))
 }
 
 fn reads_before_writing(isa: Isa, image: Option<&Image<'_>>, steps: &[Step], reg: Reg) -> bool {
-   for (index, step) in steps.iter().enumerate() {
-      let reads = match step.op {
-         Op::Move { src, .. } => src == reg,
-         Op::Cmp { reg: tested, .. } => tested == reg,
-         Op::Load { base, .. }
-         | Op::LoadPair { base, .. }
-         | Op::Offset { base, .. }
-         | Op::CmpMem { base, .. }
-         | Op::TestMem { base, .. }
-         | Op::Atomic { base, .. }
-         | Op::VecLoad { base, .. }
-         | Op::VecStore { base, .. }
-         | Op::VecLoadPair { base, .. }
-         | Op::VecStorePair { base, .. } => base == reg,
-         Op::LoadIndexed { base, index, .. } => base == reg || index == reg,
-         Op::Store { value, base, .. } => base == reg || value == Value::Reg(reg),
-         Op::StorePair { values, base, .. } => base == reg || values.contains(&reg),
-         Op::Branch(_) => {
-            matches!(
-               step.native,
-               Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
-            )
-         },
-         Op::Other => {
-            step.writeback.is_some_and(|(base, _)| base == reg)
-               || image
-                  .and_then(|img| x86_reads_reg(img, step, reg))
-                  .unwrap_or_else(|| step.writes & 1 << reg != 0)
-         },
-         Op::Call(_)
-         | Op::Jump(_)
-         | Op::Addr { .. }
-         | Op::Global { .. }
-         | Op::VecGlobal { .. }
-         | Op::Imm { .. }
-         | Op::Ret => false,
-      };
-      if reads {
-         return true;
-      }
-      if step.writes & 1 << reg != 0
-         || (flow::calls(step) && !flow::probes_stack(isa, steps, index))
-      {
-         return false;
-      }
-   }
-   false
+   let ends = |at: usize, step: &Step| {
+      step.sets(reg) || flow::calls(step) && !flow::probes_stack(isa, steps, at)
+   };
+   let mut uses = steps.iter().enumerate().filter_map(|(at, step)| {
+      let reads = reads(image, step, reg);
+      (reads || ends(at, step)).then_some(reads)
+   });
+   uses.next() == Some(true)
 }
 
-fn x86_reads_reg(image: &Image<'_>, step: &Step, reg: Reg) -> Option<bool> {
-   if !matches!(step.native, Native::X86(_)) {
-      return None;
-   }
-   let code = image.read(step.at, usize::from(step.len))?;
-   Some(x86_bytes_read_reg(code, step.at as u64, reg))
+fn reads(image: Option<&Image<'_>>, step: &Step, reg: Reg) -> bool {
+   let named = match step.op {
+      Op::Move { src, .. } => src == reg,
+      Op::Cmp { reg: tested, .. } => tested == reg,
+      Op::LoadIndexed { index, .. } => index == reg,
+      Op::Branch(_) => {
+         matches!(
+            step.native,
+            Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }) if rt == reg
+         )
+      },
+      Op::Other => {
+         let is_x86 = matches!(step.native, Native::X86(_));
+         let code = image.filter(|_| is_x86);
+         let code = code.and_then(|image| image.read(step.at, usize::from(step.len)));
+         let read = code.map(|code| x86_bytes_read_reg(code, step.at as u64, reg));
+         step.writeback.is_some_and(|(base, _)| base == reg)
+            || read.unwrap_or_else(|| step.sets(reg))
+      },
+      _ => false,
+   };
+   let stored = step.op.stores().any(|(value, _)| value == Value::Reg(reg));
+   named || stored || step.op.base() == Some(reg)
 }
 
 fn x86_bytes_read_reg(code: &[u8], ip: u64, reg: Reg) -> bool {
@@ -582,285 +617,192 @@ fn x86_bytes_read_reg(code: &[u8], ip: u64, reg: Reg) -> bool {
       Decoder,
       DecoderOptions,
       InstructionInfoFactory,
-      InstructionInfoOptions,
-      OpAccess,
+      OpAccess::{
+         CondRead,
+         Read,
+         ReadCondWrite,
+         ReadWrite,
+      },
    };
-
    let insn = Decoder::with_ip(64, code, ip, DecoderOptions::NONE).decode();
-   if insn.is_invalid() {
-      return false;
-   }
    let mut factory = InstructionInfoFactory::new();
-   factory
-      .info_options(&insn, InstructionInfoOptions::NO_MEMORY_USAGE)
-      .used_registers()
+   let used = factory.info(&insn).used_registers();
+   let mut read = used
       .iter()
-      .any(|used| {
-         matches!(
-            used.access(),
-            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-         ) && {
-            let full = used.register().full_register();
-            full.is_gpr64() && u8::try_from(full.number()) == Ok(reg)
-         }
-      })
-}
-
-fn img_new(ix: &Index<'_>, interactivity: usize) -> Found<(usize, Vec<usize>)> {
-   let isa = ix.isa;
-   let ptr = isa.slot_arg(0).ok_or("no first argument register")?;
-   let len = isa.slot_arg(1).ok_or("no second argument register")?;
-   let asset_path = |target: usize, size: u64| {
-      let Ok(size) = usize::try_from(size) else {
-         return false;
-      };
-      (5..=MAX_PATH).contains(&size)
-         && ix.image.read(target, size).is_some_and(|path| {
-            (path.ends_with(b".svg") || path.ends_with(b".png"))
-               && path
-                  .iter()
-                  .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
-         })
-   };
-   let mut path_sites = HashMap::<usize, Vec<usize>>::new();
-   for needle in [&b".svg"[..], b".png"] {
-      for func in ix.literal(needle).iter() {
-         let steps = func.flat_steps();
-         flow::walk(isa, &steps, |_, step, regs| {
-            if let Op::Call(callee) = step.op
-               && let (Val::Addr(target), Val::Imm(size)) =
-                  (regs[usize::from(ptr)], regs[usize::from(len)])
-               && asset_path(target, size)
-            {
-               path_sites.entry(callee).or_default().push(func.start);
-            }
-         });
-      }
-   }
-   let copies_interactivity = |callee: usize| {
-      ix.func(callee).is_ok_and(|func| {
-         func.steps().iter().any(|step| {
-            matches!(step.op, Op::Imm { reg, value }
-               if Some(reg) == isa.arg(2) && value == interactivity as u64)
-         })
-      })
-   };
-   path_sites
-      .into_iter()
-      .map(|(callee, mut callers)| {
-         callers.sort_unstable();
-         callers.dedup();
-         (callee, callers)
-      })
-      .filter(|(callee, callers)| callers.len() >= MIN_PATH_SITES && copies_interactivity(*callee))
-      .max_by_key(|(_, callers)| callers.len())
-      .ok_or_else(|| "no element builder takes asset paths".to_owned())
+      .filter(|used| matches!(used.access(), Read | CondRead | ReadWrite | ReadCondWrite));
+   !insn.is_invalid() && read.any(|used| gpr(used.register()) == Some(reg))
 }
 
 #[cfg(test)]
 mod tests {
-   use phoenix_hook::arm64::Insn;
+   use super::*;
 
-   use super::{
-      reads_before_writing,
-      x86_bytes_read_reg,
-   };
-   use crate::index::{
-      Isa,
-      Native,
-      Op,
-      Step,
-      Value,
-   };
+   const THIRD: Reg = 2;
+   const FOURTH: Reg = 9;
+   const WINDOWS: Isa = Isa::X86_64 { win64: true };
+   const CALL: Op = Op::Call(0x1000);
 
-   const X2: u8 = 2;
-   const R9: u8 = 9;
-   const WIN64: Isa = Isa::X86_64 { win64: true };
-
-   fn step(op: Op, writes: u32) -> Step {
+   fn plain(op: Op) -> Step {
+      let writes = match op {
+         Op::Imm { reg, .. } | Op::Addr { reg, .. } | Op::Load { reg, .. } => 1 << reg,
+         Op::Move { dst, .. } => 1 << dst,
+         _ => 0,
+      };
       Step {
          at: 0,
          len: 4,
          op,
-         writeback: None,
          writes,
          native: Native::Thumb(0),
+         writeback: None,
+      }
+   }
+
+   fn uses(isa: Isa, ops: &[Op], reg: Reg) -> bool {
+      let steps = ops.iter().copied().map(plain).collect::<Vec<_>>();
+      reads_before_writing(isa, None, &steps, reg)
+   }
+
+   fn branches_on(native: Insn) -> bool {
+      let branch = Step {
+         native: Native::Arm64(native),
+         ..plain(Op::Branch(0x2000))
+      };
+      reads_before_writing(Isa::Aarch64, None, &[branch, plain(CALL)], THIRD)
+   }
+
+   #[test]
+   fn saving_the_argument_ahead_of_a_call_reads_it() {
+      let (base, offset, size) = (31, -16, 8);
+      let saved_twice = Op::StorePair {
+         values: [THIRD, 30],
+         base,
+         offset,
+         size,
+      };
+      let saved = Op::Store {
+         value: Value::Reg(THIRD),
+         base,
+         offset: 8,
+         size,
+      };
+      let copied = Op::Move {
+         dst: 1,
+         src: FOURTH,
+      };
+      assert!(uses(Isa::Aarch64, &[saved_twice, CALL], THIRD));
+      assert!(uses(Isa::Aarch64, &[saved], THIRD));
+      assert!(uses(WINDOWS, &[copied, CALL], FOURTH));
+   }
+
+   #[test]
+   fn any_operand_reads_the_argument() {
+      let base = THIRD;
+      let (offset, size, scale) = (0, 8, 8);
+      let indexed = |base, index| {
+         Op::LoadIndexed {
+            reg: 0,
+            base,
+            index,
+            scale,
+            offset,
+            size,
+         }
+      };
+      let pair = Op::LoadPair {
+         regs: [0, 1],
+         base,
+         offset,
+         size,
+      };
+      let compared = Op::CmpMem {
+         base,
+         offset: 8,
+         size,
+         value: 0,
+      };
+      let tested = Op::TestMem {
+         base,
+         offset,
+         size: 1,
+         value: 1,
+      };
+      for op in [
+         pair,
+         indexed(THIRD, 1),
+         indexed(1, THIRD),
+         Op::Cmp {
+            reg:   THIRD,
+            value: 0,
+         },
+         compared,
+         tested,
+         Op::Atomic { base, offset },
+      ] {
+         assert!(uses(Isa::Aarch64, &[op, CALL], THIRD), "{op:?}");
       }
    }
 
    #[test]
-   fn an_argument_saved_before_a_call_is_read() {
-      let pair = step(
-         Op::StorePair {
-            values: [X2, 30],
-            base:   31,
-            offset: -16,
-            size:   8,
-         },
-         0,
-      );
-      assert!(reads_before_writing(
-         Isa::Aarch64,
-         None,
-         &[pair, step(Op::Call(0x1000), 0)],
-         X2
-      ));
-      let moved = step(Op::Move { dst: 1, src: R9 }, 1 << 1);
-      assert!(reads_before_writing(
-         WIN64,
-         None,
-         &[moved, step(Op::Call(0x1000), 0)],
-         R9
-      ));
-      let stored = step(
-         Op::Store {
-            value:  Value::Reg(X2),
-            base:   31,
-            offset: 8,
-            size:   8,
-         },
-         0,
-      );
-      assert!(reads_before_writing(Isa::Aarch64, None, &[stored], X2));
+   fn branches_and_unknown_writers_read_the_argument() {
+      let (rt, target, nonzero) = (THIRD, 0x2000, false);
+      assert!(branches_on(Insn::Cbz {
+         rt,
+         nonzero,
+         target
+      }));
+      assert!(branches_on(Insn::Tbz {
+         rt,
+         bit: 0,
+         nonzero,
+         target
+      }));
+      let unknown = Step {
+         writes: 1 << THIRD,
+         ..plain(Op::Other)
+      };
+      let steps = [unknown, plain(CALL)];
+      assert!(reads_before_writing(Isa::Aarch64, None, &steps, THIRD));
    }
 
    #[test]
-   fn every_use_of_the_argument_counts() {
-      let call = || step(Op::Call(0x1000), 0);
-      let uses = [
-         Op::LoadPair {
-            regs:   [0, 1],
-            base:   X2,
-            offset: 0,
-            size:   8,
-         },
-         Op::LoadIndexed {
-            reg:    0,
-            base:   X2,
-            index:  1,
-            scale:  8,
-            offset: 0,
-            size:   8,
-         },
-         Op::LoadIndexed {
-            reg:    0,
-            base:   1,
-            index:  X2,
-            scale:  8,
-            offset: 0,
-            size:   8,
-         },
-         Op::Cmp { reg: X2, value: 0 },
-         Op::CmpMem {
-            base:   X2,
-            offset: 8,
-            size:   8,
-            value:  0,
-         },
-         Op::TestMem {
-            base:   X2,
-            offset: 0,
-            size:   1,
-            value:  1,
-         },
-         Op::Atomic { base: X2, offset: 0 },
-      ];
-      for op in uses {
-         assert!(
-            reads_before_writing(Isa::Aarch64, None, &[step(op, 0), call()], X2),
-            "{op:?}"
-         );
+   fn a_stack_probe_ends_nothing() {
+      let probed = |reg, value, dst, src| [Op::Imm { reg, value }, CALL, Op::Move { dst, src }];
+      assert!(uses(WINDOWS, &probed(0, 0x1698, 1, FOURTH), FOURTH));
+      assert!(uses(Isa::Aarch64, &probed(15, 0x100, 0, THIRD), THIRD));
+   }
+
+   #[test]
+   fn other_x86_instructions_name_what_they_read() {
+      const LEA_RAX_R9_RDX_8: [u8; 4] = [0x49, 0x8D, 0x04, 0xD1];
+      const TEST_R9_R9: [u8; 3] = [0x4D, 0x85, 0xC9];
+      const POP_R9: [u8; 2] = [0x41, 0x59];
+      let reads = |code: &[u8], reg| x86_bytes_read_reg(code, 0x1000, reg);
+      assert!(reads(&LEA_RAX_R9_RDX_8, FOURTH));
+      assert!(!reads(&LEA_RAX_R9_RDX_8, 8));
+      assert!(reads(&TEST_R9_R9, FOURTH));
+      assert!(!reads(&POP_R9, FOURTH));
+   }
+
+   #[test]
+   fn an_argument_lost_first_stays_unread() {
+      let reg = THIRD;
+      let zeroed = Op::Imm { reg, value: 0 };
+      let addressed = Op::Addr {
+         reg,
+         target: 0x2000,
+      };
+      let loaded = Op::Load {
+         reg,
+         base: 0,
+         offset: 0,
+         size: 8,
+      };
+      let copied = Op::Move { dst: 1, src: reg };
+      for ops in [&[zeroed, copied][..], &[CALL], &[loaded, CALL], &[
+         addressed,
+      ]] {
+         assert!(!uses(Isa::Aarch64, ops, reg), "{ops:?}");
       }
-      let mut cbz = step(Op::Branch(0x2000), 0);
-      cbz.native = Native::Arm64(Insn::Cbz {
-         rt:      X2,
-         nonzero: false,
-         target:  0x2000,
-      });
-      assert!(reads_before_writing(Isa::Aarch64, None, &[cbz, call()], X2));
-      let mut tbz = step(Op::Branch(0x2000), 0);
-      tbz.native = Native::Arm64(Insn::Tbz {
-         rt:      X2,
-         bit:     0,
-         nonzero: false,
-         target:  0x2000,
-      });
-      assert!(reads_before_writing(Isa::Aarch64, None, &[tbz, call()], X2));
-      assert!(reads_before_writing(
-         Isa::Aarch64,
-         None,
-         &[step(Op::Other, 1 << X2), call()],
-         X2
-      ));
-   }
-
-   #[test]
-   fn stack_probe_does_not_hide_a_later_read() {
-      let win_steps = [
-         step(
-            Op::Imm {
-               reg:   0,
-               value: 0x1698,
-            },
-            1 << 0,
-         ),
-         step(Op::Call(0x9000), 0),
-         step(Op::Move { dst: 1, src: R9 }, 1 << 1),
-      ];
-      assert!(reads_before_writing(WIN64, None, &win_steps, R9));
-      let arm_steps = [
-         step(
-            Op::Imm {
-               reg:   15,
-               value: 0x100,
-            },
-            1 << 15,
-         ),
-         step(Op::Call(0x9000), 0),
-         step(Op::Move { dst: 0, src: X2 }, 1 << 0),
-      ];
-      assert!(reads_before_writing(Isa::Aarch64, None, &arm_steps, X2));
-   }
-
-   #[test]
-   fn x86_other_operands_are_decoded() {
-      assert!(x86_bytes_read_reg(&[0x49, 0x8D, 0x04, 0xD1], 0x1000, R9));
-      assert!(!x86_bytes_read_reg(&[0x49, 0x8D, 0x04, 0xD1], 0x1000, 8));
-      assert!(x86_bytes_read_reg(&[0x4D, 0x85, 0xC9], 0x1000, R9));
-      assert!(!x86_bytes_read_reg(&[0x41, 0x59], 0x1000, R9));
-   }
-
-   #[test]
-   fn an_argument_overwritten_or_passed_over_is_not_read() {
-      let overwritten = step(Op::Imm { reg: X2, value: 0 }, 1 << X2);
-      assert!(!reads_before_writing(
-         Isa::Aarch64,
-         None,
-         &[overwritten, step(Op::Move { dst: 1, src: X2 }, 1 << 1)],
-         X2
-      ));
-      assert!(!reads_before_writing(
-         Isa::Aarch64,
-         None,
-         &[step(Op::Call(0x1000), 0)],
-         X2
-      ));
-      let loaded = step(
-         Op::Load {
-            reg:    X2,
-            base:   0,
-            offset: 0,
-            size:   8,
-         },
-         1 << X2,
-      );
-      assert!(!reads_before_writing(
-         Isa::Aarch64,
-         None,
-         &[loaded, step(Op::Call(0x1000), 0)],
-         X2
-      ));
-      let addressed = step(Op::Addr { reg: X2, target: 0x2000 }, 1 << X2);
-      assert!(!reads_before_writing(Isa::Aarch64, None, &[addressed], X2));
    }
 }

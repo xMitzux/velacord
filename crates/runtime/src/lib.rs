@@ -1,7 +1,7 @@
 mod about;
 pub mod account;
 pub mod arguments;
-mod atomic_file;
+pub mod atomic_file;
 pub mod badge_exit;
 pub mod calendar;
 mod choices;

@@ -1,10 +1,16 @@
-use std::collections::HashSet;
+use std::{
+   collections::HashSet,
+   sync::Arc,
+};
 
 use phoenix_runtime::{
+   PluginInfo,
+   PluginPlatform,
    repos::{
       self,
       Fetch,
       Repo,
+      Sources,
    },
    update::{
       self,
@@ -14,268 +20,334 @@ use phoenix_runtime::{
 };
 
 use super::{
-   Action,
-   BtnSize,
-   BtnVariant,
-   Builder,
-   CatalogGroup,
-   DesktopCompat,
-   RawDiv,
-   UiState,
-   matches_query,
+   actions::{
+      click,
+      click_apart,
+   },
+   chrome::{
+      Button,
+      Card,
+      Choice,
+      Hsla,
+      Ui,
+   },
+   commands,
+   page::search_bar,
+   plugins::{
+      Search,
+      frame,
+      grid,
+      more_button,
+      shown_of,
+   },
+   raw::{
+      RawDiv,
+      gpui_px,
+   },
+   style::Style,
+   view,
+   words,
 };
+use crate::modal::PageField;
 
-pub(super) fn render_tab(
-   b: &Builder,
-   root: RawDiv,
-   installed: &HashSet<String>,
-   ui: &UiState,
-   search: Option<crate::modal::PageField>,
-) -> RawDiv {
-   const GROUPS: [Option<CatalogGroup>; 4] = [
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Support {
+   Full,
+   Partial,
+   Missing,
+}
+
+impl Support {
+   const GROUPS: [Option<Self>; 4] = [
       None,
-      Some(CatalogGroup::Desktop),
-      Some(CatalogGroup::Partial),
-      Some(CatalogGroup::Other),
+      Some(Self::Full),
+      Some(Self::Partial),
+      Some(Self::Missing),
    ];
-   let dropdown = super::page::Dropdown {
-      label:   CatalogGroup::label(ui.catalog_filter),
-      open:    ui.catalog_filter_open,
-      toggle:  Action::ToggleCatalogFilterMenu,
-      options: GROUPS
-         .into_iter()
-         .map(|group| {
-            (
-               CatalogGroup::label(group),
-               group == ui.catalog_filter,
-               Action::SetCatalogFilter(group),
-            )
-         })
-         .collect(),
-   };
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
-      "velacord-catalog-add-repo",
-      "Add repository",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::AddRepository,
-   );
-   actions = b.push_button(
-      actions,
-      "velacord-catalog-refresh",
-      "Refresh",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::RefreshCatalog,
-   );
-   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 
-   repos::fetch_all(false);
-   let added = repos::list();
-   if !added.is_empty() {
-      root = b.push_div(root, repositories(b, &added));
-   }
-
-   let (root, official) = official_items(b, root);
-   let listed = added.iter().flat_map(|repo| {
-      match &repo.state {
-         Fetch::Loaded(items) => items.as_slice(),
-         Fetch::Unfetched | Fetch::Loading | Fetch::Failed(_) => &[],
+   pub(super) fn of(name: &str, platform: &PluginPlatform) -> Self {
+      const PARTIAL: [&str; 2] = ["hide-composer-buttons", "reviewdb"];
+      if !platform.supported() {
+         Self::Missing
+      } else if matches!(platform, PluginPlatform::All) && PARTIAL.contains(&name) {
+         Self::Partial
+      } else {
+         Self::Full
       }
-   });
-   let mut items = official.iter().chain(listed).peekable();
-   if items.peek().is_none() && official.is_empty() {
-      return root;
    }
 
-   let sources = repos::sources();
-   let matching: Vec<&Listed> = items
-      .filter(|item| {
-         ui.catalog_filter
-            .is_none_or(|group| CatalogGroup::of(item) == group)
-            && (matches_query(&item.name, Some(&item.description), &query)
-               || matches_query(&phoenix_runtime::display::display_name(&item.name), None, &query))
-      })
-      .collect();
-   let limit = super::plugins::shown_for(format!(
-      "catalog|{}|{}",
-      ui.catalog_filter.map_or(0, |group| group as u8 + 1),
-      query.trim()
-   ));
-   let left = matching.len().saturating_sub(limit);
-   let cards = matching
-      .iter()
-      .take(limit)
-      .map(|item| {
-         let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
-         item_card(b, item, ours)
-      })
-      .collect();
-   let root = b.push_div(
-      root,
-      super::plugins::grid_counted(
-         b,
-         "Plugin catalog",
-         matching.len(),
-         cards,
-         "Nothing matches your search or filter.",
-      ),
-   );
-   if left > 0 {
-      b.push_div(root, super::plugins::more_button(b, left))
-   } else {
-      root
+   const fn group_name(group: Option<Self>) -> &'static str {
+      match group {
+         None => "All",
+         Some(Self::Full) => "Works on desktop",
+         Some(Self::Partial) => "Partly works on desktop",
+         Some(Self::Missing) => "Not for desktop",
+      }
+   }
+
+   pub(super) fn badge(self, ui: &Ui) -> Option<RawDiv> {
+      const PARTIAL: [Hsla; 2] = [[0.11, 0.92, 0.72, 1.0], [0.10, 0.85, 0.52, 0.14]];
+      const MISSING: [Hsla; 2] = [[0.76, 0.86, 0.82, 1.0], [0.76, 0.72, 0.62, 0.18]];
+      let (label, [text, background]) = match self {
+         Self::Full => return None,
+         Self::Partial => ("Partly works on desktop", PARTIAL),
+         Self::Missing => ("Not available on desktop", MISSING),
+      };
+      ui.badge(label, text, background)
    }
 }
 
-fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
-   let catalog = update::catalog();
-   if matches!(catalog, Catalog::Unfetched) {
-      update::fetch_catalog();
+pub(super) fn draw(ui: &Ui, root: RawDiv, all: &[PluginInfo], search: Option<PageField>) -> RawDiv {
+   let group = view::now().group;
+   let (bar, query) = tools(ui, search, group);
+   repos::fetch_all(false);
+   let added = repos::list();
+   let repositories = (!added.is_empty()).then(|| repositories(ui, &added));
+   let (official, message) = official(ui);
+   let root = root.with(bar).with_all(repositories).with_all(message);
+
+   let from_repos = added.iter().filter_map(|repo| {
+      match &repo.state {
+         Fetch::Loaded(items) => Some(items),
+         Fetch::Unfetched | Fetch::Loading | Fetch::Failed(_) => None,
+      }
+   });
+   let mut items: Vec<&Listed> = official.iter().chain(from_repos.flatten()).collect();
+   if items.is_empty() {
+      return root;
    }
-   match catalog {
+   let search = Search::new(query);
+   items.retain(|item| {
+      let wanted = group.is_none_or(|group| Support::of(&item.name, &item.platform) == group);
+      wanted && search.finds_plugin(&item.name, Some(&item.description))
+   });
+   let number = group.map_or(0, |group| group as u8 + 1);
+   let most = shown_of(format!("catalog|{number}|{}", search.words()));
+   let installed = Installed {
+      names:   all.iter().map(|plugin| plugin.name.as_str()).collect(),
+      sources: repos::sources(),
+   };
+   let cards = items
+      .iter()
+      .take(most)
+      .map(|item| card(ui, item, installed.has(item)))
+      .collect();
+   let empty = "Nothing matches your search or filter.";
+   root
+      .with(grid(ui, "Plugin catalog", items.len(), cards, empty))
+      .with_all(more_button(ui, items.len().saturating_sub(most)))
+}
+
+struct Installed<'a> {
+   names:   HashSet<&'a str>,
+   sources: Sources,
+}
+
+impl Installed<'_> {
+   fn has(&self, item: &Listed) -> bool {
+      self.names.contains(item.name.as_str()) && self.sources.get(&item.name) == item.repo.as_ref()
+   }
+}
+
+fn tools(ui: &Ui, search: Option<PageField>, group: Option<Support>) -> (RawDiv, String) {
+   const WIDE: f32 = 190.0;
+   let choice = Choice {
+      id:      "velacord-catalog-filter",
+      options: Support::GROUPS
+         .iter()
+         .map(|&group| {
+            let pick = click(move || view::select_group(group));
+            (Support::group_name(group), pick)
+         })
+         .collect(),
+      chosen:  Support::GROUPS.iter().position(|one| *one == group),
+      none:    "",
+   };
+   let buttons = ui.buttons(ui.row(6.0), [
+      Button::small(
+         "velacord-catalog-add-repo",
+         "Add repository",
+         click(commands::ask_for_repository),
+      ),
+      Button::small(
+         "velacord-catalog-refresh",
+         "Refresh",
+         click(commands::refresh_catalog),
+      ),
+   ]);
+   let own = || {
+      let wide = |s: &Style| s.wide(gpui_px(WIDE));
+      let (picker, menu) = ui.own_choice(&choice);
+      (picker.styled(wide), menu.map(|menu| menu.styled(wide)))
+   };
+   let native = ui.native_choice(&choice, gpui_px(WIDE));
+   let (picker, menu) = native.map_or_else(own, |picker| (picker, None));
+   let (bar, query) = search_bar(ui, search);
+   let row = ui.spread_row(10.0).with(picker).with(buttons);
+   (bar.with(row).with_all(menu), query)
+}
+
+const fn message_card(line: f32) -> Card {
+   Card {
+      gap: 8.0,
+      pad: 14.0,
+      round: 8.0,
+      line,
+   }
+}
+
+fn official(ui: &Ui) -> (Vec<Listed>, Option<RawDiv>) {
+   let catalog = update::catalog();
+   let message = match catalog {
+      Catalog::Loaded(items) => return (items, None),
       Catalog::Unfetched | Catalog::Loading => {
-         let mut message = b.card(8.0, 14.0, 8.0, 0.18);
-         message = b.push_div(
-            message,
-            b.text_block(
-               "Loading the plugin catalog...",
-               "Loading official plugins from assets.velacord.dev.",
-            ),
-         );
-         (b.push_div(root, message), Vec::new())
+         if matches!(catalog, Catalog::Unfetched) {
+            update::fetch_catalog();
+         }
+         ui.card(&message_card(0.18)).with(ui.kit.text_block(
+            "Loading the plugin catalog...",
+            "Loading official plugins from assets.velacord.dev.",
+         ))
       },
       Catalog::Failed(err) => {
-         let reason = super::words::with_reason(
+         let reason = words::with_reason(
             "The catalog did not load",
             &err,
             "Check your internet connection and try again.",
          );
-         let mut message = b.card(8.0, 14.0, 8.0, 0.22);
-         message = b.push_div(
-            message,
-            b.action_row(
-               "velacord-catalog-retry",
-               "Could not reach the plugin catalog",
-               &reason,
-               "Try again",
-               BtnVariant::Primary,
-               BtnSize::Small,
-               Action::RefreshCatalog,
-            ),
+         let again = Button::small(
+            "velacord-catalog-retry",
+            "Try again",
+            click(commands::refresh_catalog),
          );
-         (b.push_div(root, message), Vec::new())
+         ui.card(&message_card(0.22)).with(ui.action_row(
+            "Could not reach the plugin catalog",
+            &reason,
+            again.primary(),
+         ))
       },
-      Catalog::Loaded(items) => (root, items),
-   }
+   };
+   (Vec::new(), Some(message))
 }
 
-fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
-   let mut card = b.card(10.0, 14.0, 8.0, 0.22);
-   card = b.push_div(
-      card,
-      b.text_block(
-         "Plugin repositories",
-         "Velacord does not review plugins from these. Install only from people you trust.",
-      ),
-   );
-   for (index, repo) in added.iter().enumerate() {
-      let label = repo.label();
-      let (status, color) = match &repo.state {
-         Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), b.theme.muted),
-         Fetch::Loaded(items) => {
-            (
-               format!(
-                  "{} plugin{}",
-                  items.len(),
-                  if items.len() == 1 { "" } else { "s" }
-               ),
-               b.theme.muted,
-            )
-         },
-         Fetch::Failed(err) => {
-            (
-               super::words::with_reason("Could not load this repository", err, "Try again later."),
-               b.theme.danger,
-            )
-         },
-      };
-      let mut text = b.v_stack(2.0);
-      match (
-         b.text_line_weighted(&label, b.theme.text, 14.0, Some(600.0)),
-         b.text_line(&status, color, 13.0),
-      ) {
-         (Some(title), Some(line)) => {
-            text = b.push_div(text, title);
-            text = b.push_div(text, line);
-         },
-         _ => text = b.push_div(text, b.text_block(&label, &status)),
-      }
-      b.style_div(&mut text, |s| {
-         s.length(s.at.min_size[0], super::gpui_px(0.0));
-         s.float(s.at.flex_shrink, 1.0);
-      });
-      let mut row = b.h_row(12.0, true);
-      row = b.push_div(row, text);
-      row = b.push_button(
-         row,
-         &format!("velacord-repo-remove-{index}"),
-         "Remove",
-         BtnVariant::Critical,
-         BtnSize::Small,
-         Action::RemoveRepository(repo.url.clone()),
-      );
-      card = b.push_div(card, row);
-   }
-   card
-}
-
-fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
-   let mut desc = item.description.clone();
-   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
-      desc.push_str(" · Note: ");
-      desc.push_str(note);
-   }
-
-   let compat = b.compat_badge(DesktopCompat::of(&item.name, &item.platform));
-   let unofficial = item.repo.as_deref().map(|repo| {
-      let label = format!("Unofficial repository: {}", repos::label(repo));
-      let chip = b.chip(&label, b.theme.danger, 0.16);
-      if chip.is_none() {
-         desc = format!("{label} · {desc}");
-      }
-      chip
+fn repositories(ui: &Ui, added: &[Repo]) -> RawDiv {
+   let card = ui.card(&Card {
+      gap:   10.0,
+      pad:   14.0,
+      round: 8.0,
+      line:  0.22,
    });
-   let badge = match (compat, unofficial.flatten()) {
-      (Some(compat), Some(chip)) => {
-         let mut row = b.h_row(6.0, false);
-         row = b.push_div(row, chip);
-         Some(b.push_div(row, compat))
-      },
-      (compat, chip) => chip.or(compat),
-   };
-   let text = super::plugins::card_text(b, &item.name, &desc, badge);
+   let about = ui.kit.text_block(
+      "Plugin repositories",
+      "Velacord does not review plugins from these. Install only from people you trust.",
+   );
+   let rows = added
+      .iter()
+      .enumerate()
+      .map(|(number, repo)| repository(ui, number, repo));
+   card.with(about).with_all(rows)
+}
 
-   let variant = if installed {
-      BtnVariant::Secondary
-   } else {
-      BtnVariant::Primary
+fn repository(ui: &Ui, number: usize, repo: &Repo) -> RawDiv {
+   let (status, color) = match &repo.state {
+      Fetch::Unfetched | Fetch::Loading => ("Loading...".to_owned(), ui.colors.muted),
+      Fetch::Loaded(items) => {
+         (
+            words::plural(items.len(), "plugin", "plugins"),
+            ui.colors.muted,
+         )
+      },
+      Fetch::Failed(err) => {
+         let lead = "Could not load this repository";
+         (
+            words::with_reason(lead, err, "Try again later."),
+            ui.colors.bad,
+         )
+      },
    };
-   let mut controls = b.h_row(8.0, false);
-   if item.platform.supported() {
-      controls = b.push_button(
-         controls,
-         &format!("velacord-cat-{}", item.name),
-         if installed { "Reinstall" } else { "Install" },
-         variant,
-         BtnSize::Small,
-         item.repo.as_ref().map_or_else(
-            || Action::InstallCatalog(item.name.clone()),
-            |repo| Action::InstallFromRepo(repo.clone(), item.name.clone()),
-         ),
-      );
+   let text = ui
+      .titled((&repo.label(), 14.0), (&status, color, 13.0), 2.0)
+      .styled(Style::shrinks_to_nothing);
+   let id = format!("velacord-repo-remove-{number}");
+   let url = repo.url.clone();
+   let remove = Button::small(
+      &id,
+      "Remove",
+      click(move || commands::remove_repository(&url)),
+   );
+   ui.buttons(ui.spread_row(12.0).with(text), [remove.critical()])
+}
+
+fn card(ui: &Ui, item: &Listed, installed: bool) -> RawDiv {
+   let mut about = item.description.clone();
+   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
+      about.push_str(" · Note: ");
+      about.push_str(note);
    }
-   super::plugins::frame(b, text, controls)
+   let mut badge = Support::of(&item.name, &item.platform).badge(ui);
+   if let Some(repo) = &item.repo {
+      let label = format!("Unofficial repository: {}", repos::label(repo));
+      match ui.chip(&label, ui.colors.bad, 0.16) {
+         Some(chip) if badge.is_some() => {
+            badge = Some(ui.row(6.0).with(chip).with_all(badge));
+         },
+         Some(chip) => badge = Some(chip),
+         None => about = format!("{label} · {about}"),
+      }
+   }
+   let name = phoenix_runtime::display::display_name(&item.name);
+   let text = ui
+      .titled((&name, 15.0), (&about, ui.colors.muted, 13.0), 6.0)
+      .with_all(badge);
+   let controls = ui.row(8.0);
+   if !item.platform.supported() {
+      return frame(ui, text, controls);
+   }
+   let (repo, name) = (item.repo.clone(), Arc::<str>::from(item.name.as_str()));
+   let install = click_apart(move || {
+      match &repo {
+         Some(repo) => commands::install_from(repo, &name),
+         None => commands::install_listed(&name),
+      }
+   });
+   let id = format!("velacord-cat-{}", item.name);
+   let label = if installed { "Reinstall" } else { "Install" };
+   let button = Button::small(&id, label, install).primary_if(!installed);
+   frame(ui, text, ui.buttons(controls, [button]))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn the_same_name_from_another_place_is_not_installed() {
+      let item = |repo: Option<&str>| {
+         Listed {
+            name: "one".to_owned(),
+            repo: repo.map(str::to_owned),
+            ..serde_json::from_str(r#"{"name":"one","description":""}"#).expect("a listed plugin")
+         }
+      };
+      let installed = |source: Option<&str>| {
+         Installed {
+            names:   HashSet::from(["one"]),
+            sources: source
+               .map(|source| ("one".to_owned(), source.to_owned()))
+               .into_iter()
+               .collect(),
+         }
+      };
+      assert!(installed(None).has(&item(None)));
+      assert!(!installed(None).has(&item(Some("a"))));
+      assert!(!installed(Some("a")).has(&item(None)));
+      assert!(installed(Some("a")).has(&item(Some("a"))));
+   }
+
+   #[test]
+   fn only_known_plugins_partly_work() {
+      let everywhere = PluginPlatform::All;
+      assert_eq!(Support::of("reviewdb", &everywhere), Support::Partial);
+      assert_eq!(Support::of("message-logger", &everywhere), Support::Full);
+   }
 }

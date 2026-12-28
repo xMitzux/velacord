@@ -156,6 +156,21 @@ struct Options {
    channels:     HashSet<u64>,
 }
 
+#[derive(Clone, Copy)]
+enum Home {
+   Dm,
+   Server(u64),
+}
+
+impl Home {
+   const fn server(self) -> Option<u64> {
+      match self {
+         Self::Dm => None,
+         Self::Server(server) => Some(server),
+      }
+   }
+}
+
 #[derive(Default)]
 struct Memory {
    seen:  HashMap<u64, Kept>,
@@ -180,7 +195,7 @@ thread_local! {
    static PENDING: RefCell<HashMap<u64, (u64, Option<u64>)>> = RefCell::default();
    static RELEASED: RefCell<VecDeque<u64>> = RefCell::default();
    static LABELS: RefCell<HashMap<u64, String>> = RefCell::default();
-   static GUILDS: RefCell<HashMap<u64, Option<u64>>> = RefCell::default();
+   static HOMES: RefCell<HashMap<u64, Home>> = RefCell::default();
    static BUTTON: RefCell<Option<ChatButton>> = const { RefCell::new(None) };
    static HELD: RefCell<Held> = RefCell::default();
 }
@@ -701,20 +716,17 @@ fn on_delete(payload: &Payload) -> Verdict {
    let channel = payload.channel();
    let guild = payload.guild();
    let options = options();
-   if !place_tracked(&options, channel, guild) {
-      return Verdict::Keep;
-   }
    if let Some(kept) = MEMORY.with_borrow_mut(|memory| memory.seen.remove(&id)) {
       let kept = Kept {
          guild: guild.or(kept.guild),
          ..kept
       };
-      if author_tracked(&options, &kept) {
+      if tracked(&options, &kept) {
          keep(kept, true);
       }
       return Verdict::Keep;
    }
-   let Some(channel) = channel else {
+   let Some(channel) = channel.filter(|_| place_tracked(&options, channel, guild)) else {
       return Verdict::Keep;
    };
    if known_deleted(id) || PENDING.with_borrow(|pending| pending.contains_key(&id)) {
@@ -756,15 +768,20 @@ async fn fetch_deleted(id: u64) {
    let Some((channel, guild)) = PENDING.with_borrow_mut(|pending| pending.remove(&id)) else {
       return;
    };
-   if let Some(message) = find_message(id).await
+   let home = match guild {
+      Some(guild) => Some(Home::Server(guild)),
+      None => home_of(channel).await,
+   };
+   if let Some(home) = home
+      && let Some(message) = find_message(id).await
       && let Some(kept) = kept_from(&message.json())
    {
       let kept = Kept {
          channel,
-         guild: guild.or(kept.guild),
+         guild: home.server(),
          ..kept
       };
-      if author_tracked(&options(), &kept) {
+      if tracked(&options(), &kept) {
          keep(kept, true);
       }
    }
@@ -806,20 +823,21 @@ async fn first_row(query: &str, key: String) -> Vec<Cell> {
    rows(query, vec![key]).await.into_iter().next().unwrap_or_default()
 }
 
-async fn guild_of(channel: u64) -> Option<u64> {
-   if let Some(known) = GUILDS.with_borrow(|guilds| guilds.get(&channel).copied()) {
-      return known;
+async fn home_of(channel: u64) -> Option<Home> {
+   if let Some(known) = HOMES.with_borrow(|homes| homes.get(&channel).copied()) {
+      return Some(known);
    }
    let row = first_row(
       "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
       format!("%:{channel:020}"),
    )
    .await;
-   let guild = cell_text(row.first())
-      .and_then(|key| key.split_once(':')?.0.parse::<u64>().ok())
-      .filter(|&guild| guild != 0);
-   GUILDS.with_borrow_mut(|guilds| guilds.insert(channel, guild));
-   guild
+   let home = match cell_text(row.first())?.split_once(':')?.0.parse().ok()? {
+      0 => Home::Dm,
+      server => Home::Server(server),
+   };
+   HOMES.with_borrow_mut(|homes| homes.insert(channel, home));
+   Some(home)
 }
 
 async fn label_for(channel: u64, guild: Option<u64>) -> Option<String> {
@@ -985,7 +1003,7 @@ struct MessageVault;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_read, http],
    description: "Stores messages deleted around you in a private local database and lets you browse, search and export them from a dedicated panel. Everything stays on your machine.",
-   version: "1.2.5",
+   version: "1.2.6",
    author: "Velacord",
    warning: "Saves deleted and edited messages on this PC, from DMs and the servers you pick. Pictures in those chats are downloaded from Discord as they arrive. A link preview picture you open can load from its original site, which then sees your IP address",
    enabled: false,
@@ -1063,13 +1081,16 @@ impl Plugin for MessageVault {
       else {
          return;
       };
-      let guild = match request.guild {
-         Some(guild) => Some(guild),
-         None => guild_of(channel).await,
+      let home = match request.guild {
+         Some(guild) => Some(Home::Server(guild)),
+         None => home_of(channel).await,
+      };
+      let Some(home) = home else {
+         return;
       };
       for kept in found {
          remember(Kept {
-            guild: kept.guild.or(guild),
+            guild: kept.guild.or(home.server()),
             ..kept
          });
       }

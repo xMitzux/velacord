@@ -1,0 +1,224 @@
+use std::{
+   cell::Cell,
+   ffi::c_void,
+   sync::OnceLock,
+};
+
+use phoenix_hook::image::Image;
+use phoenix_runtime::MenuTarget;
+use phoenix_sigs::{
+   Found,
+   locate::menu::{
+      ItemMenu,
+      TargetMenu,
+   },
+};
+
+use super::{
+   entries::{
+      Target,
+      is_used,
+   },
+   native::add_rows,
+   plain::{
+      Plain,
+      SERVERS,
+      answer_picks,
+   },
+};
+use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
+   host::Parts,
+   located::{
+      LazyIndex,
+      TARGET_MENUS,
+   },
+};
+
+type BuildFn =
+   unsafe extern "C" fn(*mut c_void, u64, usize, usize, u64, u64, u64, u64) -> *mut c_void;
+type RowsFn =
+   unsafe extern "C" fn(*mut c_void, *mut Parts, usize, usize, u64, u64, u64, u64) -> *mut c_void;
+
+struct Hooked {
+   name:   &'static str,
+   menu:   MenuTarget,
+   build:  Original<BuildFn>,
+   place:  OnceLock<(usize, usize)>,
+   rows:   Original<RowsFn>,
+   plain:  OnceLock<ItemMenu>,
+   detour: (BuildFn, RowsFn),
+}
+
+impl Hooked {
+   const fn new(name: &'static str, menu: MenuTarget, detour: (BuildFn, RowsFn)) -> Self {
+      Self {
+         name,
+         menu,
+         build: Original::new(),
+         place: OnceLock::new(),
+         rows: Original::new(),
+         plain: OnceLock::new(),
+         detour,
+      }
+   }
+}
+
+const CAMERA: usize = 3;
+
+static HOOKED: [Hooked; 4] = [
+   Hooked::new("person", MenuTarget::User, (built::<0>, rows::<0>)),
+   Hooked::new("channel", MenuTarget::Channel, (built::<1>, rows::<1>)),
+   Hooked::new("server", MenuTarget::Guild, (built::<2>, rows::<2>)),
+   Hooked::new(
+      "camera",
+      MenuTarget::Camera,
+      (built::<CAMERA>, rows::<CAMERA>),
+   ),
+];
+
+thread_local! {
+   static BUILDING: Cell<Option<(usize, Target)>> = const { Cell::new(None) };
+}
+
+pub(super) fn is_hooked(menu: MenuTarget) -> bool {
+   HOOKED
+      .iter()
+      .any(|hooked| hooked.menu == menu && hooked.build.is_hooked())
+}
+
+pub(super) fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match TARGET_MENUS.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, no rows on people or channels");
+         return;
+      },
+   };
+   let found = [found.user, found.channel, found.guild];
+   let menus: Vec<Option<TargetMenu>> = HOOKED
+      .iter()
+      .zip(found)
+      .map(|(hooked, menu)| usable(hooked.name, menu))
+      .collect();
+   let mut rows_at = [None; 3];
+   for (at, menu) in menus.iter().enumerate() {
+      let Some(menu) = menu else {
+         continue;
+      };
+      let same = menus
+         .iter()
+         .position(|other| other.is_some_and(|other| other.rows == menu.rows));
+      let first = same.unwrap_or(at);
+      if first == at {
+         rows_at[at] = hook_rows(image, at, menu.rows, menu.plain).then_some(at);
+      }
+      if let Some(rows_at) = rows_at[first] {
+         hook_build(image, at, menu, rows_at);
+      }
+   }
+}
+
+pub(super) fn install_camera(image: &Image<'static>, menu: &TargetMenu) {
+   if hook_rows(image, CAMERA, menu.rows, None) {
+      hook_build(image, CAMERA, menu, CAMERA);
+   }
+}
+
+fn usable(name: &str, found: Found<TargetMenu>) -> Option<TargetMenu> {
+   found
+      .inspect_err(|err| log::warn!("desktop context menu: no rows on the {name} menu: {err}"))
+      .ok()
+}
+
+fn hook_rows(image: &Image<'static>, at: usize, step: usize, plain: Option<ItemMenu>) -> bool {
+   let hooked = &HOOKED[at];
+   if let Some(plain) = plain {
+      if !answer_picks::<SERVERS>(image, plain.pick.func, plain.pick.action) {
+         return false;
+      }
+      hooked.plain.get_or_init(|| plain);
+   }
+   let what = format!(
+      "desktop context menu: {} menu rows hook failed",
+      hooked.name
+   );
+   unsafe { hooked.rows.at_entry(image, step, hooked.detour.1, &what) }
+}
+
+fn hook_build(image: &Image<'static>, at: usize, menu: &TargetMenu, rows_at: usize) {
+   let hooked = &HOOKED[at];
+   hooked.place.get_or_init(|| (rows_at, menu.id_from));
+   let name = hooked.name;
+   let what = format!("desktop context menu: {name} menu hook failed");
+   if unsafe {
+      hooked
+         .build
+         .at_entry(image, menu.build, hooked.detour.0, &what)
+   } {
+      log::info!(
+         "desktop context menu: hooked the {name} menu @ {:#x}",
+         menu.build
+      );
+   }
+}
+
+unsafe extern "C" fn built<const AT: usize>(
+   out: *mut c_void,
+   a1: u64,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void {
+   let hooked = &HOOKED[AT];
+   let building = hooked.place.get().filter(|_| is_used(hooked.menu));
+   let building = building.map(|&(rows_at, id_arg)| {
+      let target = if AT == CAMERA {
+         Target::place(hooked.menu)
+      } else {
+         let id = match id_arg {
+            1 => a2 as u64,
+            2 => a3 as u64,
+            _ => a1,
+         };
+         Target::new(hooked.menu, id)
+      };
+      (rows_at, target)
+   });
+   let before = BUILDING.replace(building);
+   let made = unsafe { hooked.build.function()(out, a1, a2, a3, s0, s1, s2, s3) };
+   BUILDING.set(before);
+   made
+}
+
+unsafe extern "C" fn rows<const AT: usize>(
+   out: *mut c_void,
+   list: *mut Parts,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void {
+   let hooked = &HOOKED[AT];
+   let building = BUILDING
+      .get()
+      .filter(|(rows_at, _)| *rows_at == AT && !list.is_null());
+   if let Some((_, target)) = building {
+      BUILDING.set(None);
+      match hooked.plain.get() {
+         Some(plain) => {
+            guarded(|| unsafe { Plain::new(plain).add(list, target) });
+         },
+         None => unsafe { add_rows(list, target) },
+      }
+   }
+   unsafe { hooked.rows.function()(out, list, a2, a3, s0, s1, s2, s3) }
+}

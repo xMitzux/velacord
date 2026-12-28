@@ -1,22 +1,25 @@
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(gives_an_upload_ten_random_characters, |app| {
-   let names = app.upload(&["holiday-in-rome.png"]);
+#[test]
+fn gives_an_upload_ten_random_characters() {
+   with_plugin(|app| {
+      let names = app.upload(&["holiday-in-rome.png"]);
+      assert_eq!(names.len(), 1, "{names:?}");
+      let (name, kind) = names[0].split_once('.').expect("the name keeps its ending");
+      assert_eq!((name.len(), kind), (10, "png"));
+      assert!(
+         name.chars().all(|letter| letter.is_ascii_alphanumeric()),
+         "{name}"
+      );
+   });
+}
 
-   let [name] = &names[..] else {
-      panic!("one file went up as {names:?}");
-   };
-   let stem = name.strip_suffix(".png").expect("the extension stays");
-   assert_eq!(stem.len(), 10);
-   assert!(stem.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-});
-
-scenario!(gives_every_upload_the_set_name, |app| {
-   app.setting("method").pick("consistent");
-   app.setting("prefix").text("up_");
-
-   assert_eq!(app.upload(&["holiday-in-rome.png", "notes.txt"]), [
-      "up_image.png",
-      "up_image.txt"
-   ]);
-});
+#[test]
+fn gives_every_upload_the_set_name() {
+   with_plugin(|app| {
+      app.set("method", "consistent");
+      app.set("prefix", "up_");
+      let names = app.upload(&["holiday-in-rome.png", "notes.txt"]);
+      assert_eq!(names, ["up_image.png", "up_image.txt"]);
+   });
+}

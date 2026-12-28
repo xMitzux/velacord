@@ -1,13 +1,18 @@
-use phoenix_runtime::Tweak;
-use plugin_harness::scenario;
+use phoenix_runtime::Tweak::{
+   HideFriendRequestCount,
+   HideMessageRequestCount,
+};
+use plugin_harness::with_plugin;
 
-scenario!(hides_both_counts_until_one_is_switched_off, |app| {
-   assert_eq!(app.tweaks(), [
-      Tweak::HideFriendRequestCount,
-      Tweak::HideMessageRequestCount
-   ]);
+#[test]
+fn hides_both_counts_until_one_is_switched_off() {
+   with_plugin(|app| {
+      assert_eq!(app.tweaks(), [
+         HideFriendRequestCount,
+         HideMessageRequestCount
+      ]);
 
-   app.setting("friendRequests").switch(false);
-
-   assert_eq!(app.tweaks(), [Tweak::HideMessageRequestCount]);
-});
+      app.set("friendRequests", false);
+      assert_eq!(app.tweaks(), [HideMessageRequestCount]);
+   });
+}

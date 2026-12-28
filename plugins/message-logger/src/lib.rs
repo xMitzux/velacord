@@ -595,7 +595,7 @@ struct MessageLogger;
 #[velacord_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and every version of edited ones, warns you about ghost pings and lists everything on a logs page",
-   version: "0.8.1",
+   version: "0.8.2",
    author: "Velacord",
    warning: "Keeps deleted and edited messages of other people while Discord runs. They are only saved on this PC if you turn on Keep history across restarts",
    enabled: false,

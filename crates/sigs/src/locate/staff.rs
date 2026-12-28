@@ -12,168 +12,20 @@ use crate::{
    Found,
    StaffField,
    index::{
+      Body,
       Func,
       Index,
       Isa,
+      Line,
       Native,
       Op,
       Reg,
-      Step,
-      Value,
-      flow::{
-         self,
-         Val,
-      },
+      flow::Val,
    },
+   pick::Pick,
 };
 
-const LOCK_DATA: isize = 0x10;
-
-const PAIR_REACH: usize = 3;
-
-#[derive(Clone, Copy)]
-struct Read {
-   step:   usize,
-   base:   Reg,
-   offset: isize,
-   lock:   usize,
-}
-
-fn reads(ix: &Index<'_>, steps: &[Step]) -> Vec<Read> {
-   let sp = usize::from(ix.isa.sp());
-   let mut filled = HashMap::<isize, usize>::new();
-   let mut out = Vec::new();
-   flow::walk(ix.isa, steps, |step, at, regs| {
-      let mut read = |base: Reg, offset: isize| {
-         if let Val::Spilled { slot, bias } = regs[usize::from(base)]
-            && let Some(&lock) = filled.get(&slot)
-         {
-            out.push(Read {
-               step,
-               base,
-               offset: bias + offset,
-               lock,
-            });
-         }
-      };
-      match at.op {
-         Op::Load {
-            base,
-            offset,
-            size: 4 | 8,
-            ..
-         }
-         | Op::CmpMem { base, offset, .. } => read(base, offset),
-         Op::Call(callee) => {
-            for (reg, val) in regs.iter().enumerate() {
-               if let Val::Stack(slot) = *val
-                  && reg != sp
-               {
-                  filled.insert(slot, callee);
-               }
-            }
-         },
-         _ => {},
-      }
-   });
-   out
-}
-
-fn points_at_lock(ix: &Index<'_>, lock: usize) -> bool {
-   let Ok(func) = ix.func(lock) else {
-      return false;
-   };
-   let steps = func.steps();
-   let atomics = steps
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Atomic { base, offset: 0 } => Some(base),
-            _ => None,
-         }
-      })
-      .collect::<Vec<Reg>>();
-   steps.iter().any(|step| {
-      matches!(step.op,
-         Op::Store { value: Value::Reg(value), offset: 0, size: 8, .. } if atomics.contains(&value))
-   })
-}
-
-fn pairs(
-   ix: &Index<'_>,
-   steps: &[Step],
-   reads: &[Read],
-   headers: &mut HashMap<usize, isize>,
-) -> Vec<isize> {
-   let x86 = !matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2);
-   let index_of = steps
-      .iter()
-      .enumerate()
-      .map(|(index, step)| (step.at, index))
-      .collect::<HashMap<usize, usize>>();
-   let near = |from: usize, to: usize| to > from && to - from <= PAIR_REACH;
-   let follows = |tag: usize, value: usize| {
-      let Op::Load { reg, .. } = steps[tag].op else {
-         return near(tag, value);
-      };
-      near(tag, value)
-         || steps.iter().skip(tag + 1).take(PAIR_REACH).any(|step| {
-            matches!(step.native, Native::Arm64(Insn::Cbz { rt, target, .. })
-               if rt == reg
-                  && index_of.get(&target).is_some_and(|&to| to == value || near(to, value)))
-         })
-   };
-   let mut tags = reads
-      .iter()
-      .flat_map(|tag| {
-         reads
-            .iter()
-            .filter(|value| {
-               value.base == tag.base
-                  && value.offset == tag.offset + 8
-                  && follows(tag.step, value.step)
-            })
-            .map(|_| *tag)
-      })
-      .map(|tag| {
-         let header = *headers.entry(tag.lock).or_insert_with(|| {
-            if x86 && points_at_lock(ix, tag.lock) {
-               LOCK_DATA
-            } else {
-               0
-            }
-         });
-         tag.offset - header
-      })
-      .filter(|&tag| tag > 0)
-      .collect::<Vec<isize>>();
-   tags.sort_unstable();
-   tags.dedup();
-   tags
-}
-
-fn thumb_check(ix: &Index<'_>, readers: &[Func<'_>]) -> Option<usize> {
-   let force = ix.isa.arg(1)?;
-   let tests_force = |func: &Func<'_>| {
-      func
-         .steps()
-         .iter()
-         .find(|step| matches!(step.op, Op::Branch(_)))
-         .is_some_and(|step| {
-            matches!(step.native, Native::Thumb(hw)
-               if hw & 0xF500 == 0xB100 && (hw & 7) as Reg == force)
-         })
-   };
-   let checks = readers
-      .iter()
-      .filter(|func| tests_force(func))
-      .map(|func| func.start)
-      .collect::<Vec<usize>>();
-   match checks[..] {
-      [only] => Some(only),
-      _ => None,
-   }
-}
+const NEAR: usize = 3;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Staff {
@@ -183,48 +35,164 @@ pub struct Staff {
 
 impl fmt::Display for Staff {
    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(
-         out,
-         "tag {:#x}, value {:#x}",
-         self.field.tag, self.field.value
-      )?;
-      self
-         .check
-         .map_or(Ok(()), |check| write!(out, ", check {check:#x}"))
+      let StaffField { tag, value } = self.field;
+      write!(out, "tag {tag:#x}, value {value:#x}")?;
+      if let Some(check) = self.check {
+         write!(out, ", check {check:#x}")?;
+      }
+      Ok(())
    }
 }
 
 pub fn staff(ix: &Index<'_>) -> Found<Staff> {
    let mut headers = HashMap::new();
-   let mut votes = BTreeMap::<isize, Vec<Func<'_>>>::new();
+   let mut readers = BTreeMap::<isize, Vec<Func<'_>>>::new();
    for func in ix.module("ops/experiments.rs") {
-      let steps = func.steps();
-      for tag in pairs(ix, &steps, &reads(ix, &steps), &mut headers) {
-         votes.entry(tag).or_default().push(func);
+      for tag in guarded_pairs(ix, &func.body(), &mut headers) {
+         readers.entry(tag).or_default().push(func);
       }
    }
-   let mut ranked = votes.into_iter().collect::<Vec<(isize, Vec<Func<'_>>)>>();
-   ranked.sort_by_key(|(_, readers)| std::cmp::Reverse(readers.len()));
-   let [(tag, readers), rest @ ..] = &ranked[..] else {
-      return Err("no experiments.rs reader takes a field pair through a guard".to_owned());
-   };
-   if let Some((other, _)) = rest.first().filter(|(_, next)| next.len() == readers.len()) {
-      return Err(format!(
-         "staff pair ties at {} readers between {tag:#x} and {other:#x}",
-         readers.len()
-      ));
-   }
-   let tag = usize::try_from(*tag).map_err(|_| "negative staff offset")?;
-   let check = if ix.isa == Isa::Thumb2 {
-      Some(thumb_check(ix, readers).ok_or("no reader tests its force argument first")?)
-   } else {
-      None
-   };
+   let most = readers.values().map(Vec::len).max().unwrap_or_default();
+   let (tag, readers) = readers
+      .into_iter()
+      .filter(|(_, funcs)| funcs.len() == most)
+      .single("field pair that experiments.rs reads through a guard")?;
+   let tag = usize::try_from(tag).map_err(|_| format!("the staff pair lies at {tag}"))?;
+   let check = (ix.isa == Isa::Thumb2)
+      .then(|| {
+         let forced = readers.iter().filter(|func| tests_second_argument(func));
+         forced.single("reader that tests its force argument first")
+      })
+      .transpose()?;
    Ok(Staff {
       field: StaffField {
          tag,
          value: tag + 8,
       },
-      check,
+      check: check.map(|func| func.start),
+   })
+}
+
+struct GuardedRead {
+   at:     usize,
+   base:   Reg,
+   offset: isize,
+   lock:   usize,
+}
+
+fn guarded_reads(ix: &Index<'_>, body: &Body) -> Vec<GuardedRead> {
+   let mut guards = HashMap::<isize, usize>::new();
+   let mut reads = Vec::new();
+   for line in body.lines() {
+      match line.op() {
+         Op::Call(lock) => {
+            let locals = (0..32).filter(|&reg| reg != ix.isa.sp());
+            guards.extend(locals.filter_map(|reg| {
+               if let Val::Stack(slot) = line.reg(reg) {
+                  Some((slot, lock))
+               } else {
+                  None
+               }
+            }));
+         },
+         Op::Load {
+            base,
+            offset,
+            size: 4 | 8,
+            ..
+         }
+         | Op::CmpMem { base, offset, .. } => {
+            if let Val::Spilled { slot, bias } = line.reg(base)
+               && let Some(&lock) = guards.get(&slot)
+            {
+               reads.push(GuardedRead {
+                  at: line.at,
+                  base,
+                  offset: bias + offset,
+                  lock,
+               });
+            }
+         },
+         _ => {},
+      }
+   }
+   reads
+}
+
+fn guarded_pairs(ix: &Index<'_>, body: &Body, headers: &mut HashMap<usize, isize>) -> Vec<isize> {
+   let reads = guarded_reads(ix, body);
+   let mut tags = Vec::new();
+   for tag in &reads {
+      let has_value = reads.iter().any(|value| {
+         value.base == tag.base && value.offset == tag.offset + 8 && reaches(body, tag.at, value.at)
+      });
+      if has_value {
+         let header = headers
+            .entry(tag.lock)
+            .or_insert_with(|| lock_header(ix, tag.lock));
+         tags.push(tag.offset - *header);
+      }
+   }
+   tags.into_iter().filter(|&tag| tag > 0).settled()
+}
+
+const fn is_near(from: usize, to: usize) -> bool {
+   from < to && to <= from + NEAR
+}
+
+fn reaches(body: &Body, tag: usize, value: usize) -> bool {
+   if is_near(tag, value) {
+      return true;
+   }
+   let Some((loaded, _)) = body.steps[tag].op.load() else {
+      return false;
+   };
+   let lands = |line: Line<'_>| {
+      match line.step.native {
+         Native::Arm64(Insn::Cbz { rt, target, .. }) if rt == loaded => body.find(target),
+         _ => None,
+      }
+   };
+   body
+      .after(tag)
+      .take(NEAR)
+      .filter_map(lands)
+      .any(|at| at == value || is_near(at, value))
+}
+
+fn lock_header(ix: &Index<'_>, lock: usize) -> isize {
+   const X86_HEADER: isize = 0x10;
+   let Ok(func) = ix.func(lock) else {
+      return 0;
+   };
+   if matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2) {
+      return 0;
+   }
+   let steps = func.steps();
+   let is_locked = |reg: Reg| {
+      steps.iter().any(|step| {
+         step.op
+            == Op::Atomic {
+               base:   reg,
+               offset: 0,
+            }
+      })
+   };
+   let hands_lock_on = steps
+      .iter()
+      .filter_map(|step| step.op.store())
+      .any(|(value, place)| {
+         (place.offset, place.size) == (0, 8)
+            && matches!(value, crate::index::Value::Reg(reg) if is_locked(reg))
+      });
+   if hands_lock_on { X86_HEADER } else { 0 }
+}
+
+fn tests_second_argument(func: &Func<'_>) -> bool {
+   const FORCE: u32 = 1;
+   let steps = func.steps();
+   let branch = steps.iter().find(|step| step.op.is_branch());
+   branch.is_some_and(|step| {
+      matches!(step.native, Native::Thumb(word) if word & 0xF500 == 0xB100 && word & 7 == FORCE)
    })
 }

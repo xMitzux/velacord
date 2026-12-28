@@ -3,13 +3,12 @@ use std::{
    sync::{
       Mutex,
       OnceLock,
-      PoisonError,
       atomic::{
-         AtomicBool,
          AtomicU32,
          Ordering,
       },
    },
+   thread,
    time::{
       Duration,
       Instant,
@@ -20,12 +19,30 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::stream::{
    HdGate,
    STREAM_FEATURES,
+   StreamQuality,
 };
 
-type GateFn = unsafe extern "C" fn(*const u8, u8) -> u8;
-type PerksFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-type PickFn = unsafe extern "C" fn(kind: u32, value: u32, app: *mut c_void);
+use crate::{
+   detour::{
+      Original,
+      function_at,
+   },
+   located::{
+      LazyIndex,
+      STREAM_QUALITY,
+      STREAM_SHAPE,
+   },
+   modal,
+   switches::{
+      Flag,
+      locked,
+   },
+};
+
+type AllowedFn = unsafe extern "C" fn(who: *const u8, what: u8) -> u8;
+type PerksFn = unsafe extern "C" fn(perks: *mut u8, store: *const u8) -> *mut u8;
 type SettleFn = unsafe extern "C" fn(*mut Quality, *const u8, *const Quality) -> *mut Quality;
+type PickFn = unsafe extern "C" fn(kind: u32, value: u32, app: *mut c_void);
 
 const FIXED_SIZE: u32 = 1;
 const MOST_KIND: u32 = 3;
@@ -54,65 +71,44 @@ pub struct Shape {
    pub kilobits: Option<u32>,
 }
 
-static UNLOCKED: AtomicBool = AtomicBool::new(false);
-static GATE: OnceLock<(GateFn, bool)> = OnceLock::new();
-static PERKS: OnceLock<(PerksFn, u8, u8)> = OnceLock::new();
-static SETTLE: OnceLock<(SettleFn, isize)> = OnceLock::new();
+static ALLOWED: Original<AllowedFn> = Original::new();
+static PERKS: Original<PerksFn> = Original::new();
+static SETTLE: Original<SettleFn> = Original::new();
+static QUALITY: OnceLock<StreamQuality> = OnceLock::new();
+static IS_STREAM: OnceLock<isize> = OnceLock::new();
+static PICK: OnceLock<PickFn> = OnceLock::new();
+static IS_UNLOCKED: Flag = Flag::off();
 static HEIGHT: AtomicU32 = AtomicU32::new(0);
 static RATE: AtomicU32 = AtomicU32::new(0);
 static KILOBITS: AtomicU32 = AtomicU32::new(0);
-static PICK: OnceLock<PickFn> = OnceLock::new();
 static SHOWN: Mutex<Option<(u32, u32, Instant)>> = Mutex::new(None);
 static TURN: AtomicU32 = AtomicU32::new(0);
-static RENEW: AtomicBool = AtomicBool::new(false);
+static RENEW: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::STREAM_QUALITY.get(ix) {
-      Ok(found) => found,
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match STREAM_QUALITY.get(ix) {
+      Ok(found) => QUALITY.get_or_init(|| found),
       Err(err) => return log::warn!("stream quality: {err}"),
    };
-   let (target, feature) = match found.hd {
-      HdGate::Check(at) => (at, false),
-      HdGate::Feature(at) => (at, true),
-   };
-   if let Some(original) =
-      unsafe { crate::hook::<GateFn>(image, target, gate as *const () as usize, "stream hd") }
-   {
-      let _ = GATE.set((original, feature));
-   }
-   let perks_hook = unsafe {
-      crate::hook_sret::<PerksFn>(
-         image,
-         found.perks,
-         perks as *const () as usize,
-         "stream perks",
-      )
-   };
-   if let Some(original) = perks_hook {
-      let _ = PERKS.set((original, found.stream_mid, found.stream_high));
+   let (HdGate::Check(check) | HdGate::Feature(check)) = found.hd;
+   unsafe {
+      ALLOWED.at_entry(image, check, is_allowed, "stream hd");
+      PERKS.at_builder(image, found.perks, perks_made, "stream perks");
    }
 }
 
-pub fn install_shape(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::STREAM_SHAPE.get(ix) {
-      Ok(found) => found,
-      Err(err) => return log::warn!("stream size: {err}"),
-   };
-   let hooked = unsafe {
-      crate::hook_sret::<SettleFn>(
-         image,
-         found.settle,
-         settle as *const () as usize,
-         "stream size",
-      )
-   };
-   if let Some(original) = hooked {
-      let _ = SETTLE.set((original, found.is_stream));
+pub fn install_shape(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match STREAM_SHAPE.get(ix) {
+      Ok(found) => {
+         IS_STREAM.get_or_init(|| found.is_stream);
+         unsafe { SETTLE.at_builder(image, found.settle, settle, "stream size") };
+      },
+      Err(err) => log::warn!("stream size: {err}"),
    }
 }
 
 pub fn shapes() -> bool {
-   SETTLE.get().is_some()
+   SETTLE.is_hooked()
 }
 
 pub fn reshape(shape: Shape) {
@@ -122,7 +118,9 @@ pub fn reshape(shape: Shape) {
       (&KILOBITS, shape.kilobits.unwrap_or(0)),
    ]
    .into_iter()
-   .fold(false, |changed, (held, new)| held.swap(new, Ordering::AcqRel) != new || changed);
+   .fold(false, |changed, (held, new)| {
+      held.swap(new, Ordering::AcqRel) != new || changed
+   });
    if changed {
       renew_soon();
    }
@@ -133,38 +131,37 @@ pub const fn can_pick(kind: u32) -> bool {
 }
 
 pub fn found_pick(at: usize) {
-   let _ = PICK.set(unsafe { std::mem::transmute::<usize, PickFn>(at) });
+   PICK.get_or_init(|| function_at(at));
 }
 
 pub fn showed(kind: u32, value: u32) {
-   *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some((kind, value, Instant::now()));
+   *locked(&SHOWN) = Some((kind, value, Instant::now()));
 }
 
 fn renew_soon() {
-   let shown = SHOWN
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_some_and(|(.., at)| at.elapsed() < SHOWN_FRESH);
+   let shown = locked(&SHOWN).is_some_and(|(.., at)| at.elapsed() < SHOWN_FRESH);
    if PICK.get().is_none() || !shown {
       return;
    }
    let turn = TURN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-   let _ = std::thread::Builder::new()
-      .name("velacord-stream".to_owned())
-      .spawn(move || {
-         std::thread::sleep(SETTLES);
-         if TURN.load(Ordering::Acquire) == turn {
-            RENEW.store(true, Ordering::Release);
-            crate::modal::refresh_overlays();
-         }
-      });
+   let later = thread::Builder::new().name("velacord-stream".to_owned());
+   let started = later.spawn(move || {
+      thread::sleep(SETTLES);
+      if TURN.load(Ordering::Acquire) == turn {
+         RENEW.turn(true);
+         modal::refresh_overlays();
+      }
+   });
+   if let Err(err) = started {
+      log::warn!("stream size: the new numbers wait for the next stream: {err}");
+   }
 }
 
 pub unsafe fn renew(app: *mut c_void) {
-   if app.is_null() || !RENEW.swap(false, Ordering::AcqRel) {
+   if app.is_null() || !RENEW.turn(false) {
       return;
    }
-   let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner).take();
+   let shown = locked(&SHOWN).take();
    if let (Some(pick), Some((kind, value, _))) = (PICK.get(), shown)
       && can_pick(kind)
    {
@@ -204,14 +201,13 @@ impl Quality {
    }
 }
 
-extern "C" fn settle(
+unsafe extern "C" fn settle(
    out: *mut Quality,
    connection: *const u8,
    asked: *const Quality,
 ) -> *mut Quality {
-   let &(original, is_stream) = SETTLE.wait();
-   let settled = unsafe { original(out, connection, asked) };
-   if unsafe { connection.offset(is_stream).read() } == 1 {
+   let settled = unsafe { SETTLE.function()(out, connection, asked) };
+   if unsafe { connection.offset(*IS_STREAM.wait()).read() } == 1 {
       let usual = unsafe { out.read_unaligned() };
       let made = usual.shaped(
          HEIGHT.load(Ordering::Acquire),
@@ -227,36 +223,41 @@ extern "C" fn settle(
 }
 
 pub fn ready() -> bool {
-   GATE.get().is_some() && PERKS.get().is_some()
+   ALLOWED.is_hooked() && PERKS.is_hooked()
 }
 
 pub fn unlock(on: bool) {
-   UNLOCKED.store(on, Ordering::Release);
+   IS_UNLOCKED.turn(on);
 }
 
-extern "C" fn gate(ctx: *const u8, arg: u8) -> u8 {
-   let &(original, feature) = GATE.wait();
-   if UNLOCKED.load(Ordering::Acquire) && (!feature || STREAM_FEATURES.contains(&arg)) {
+fn is_quality(gate: HdGate, what: u8) -> bool {
+   match gate {
+      HdGate::Check(_) => true,
+      HdGate::Feature(_) => STREAM_FEATURES.contains(&what),
+   }
+}
+
+unsafe extern "C" fn is_allowed(who: *const u8, what: u8) -> u8 {
+   if IS_UNLOCKED.is_on() && is_quality(QUALITY.wait().hd, what) {
       return 1;
    }
-   unsafe { original(ctx, arg) }
+   unsafe { ALLOWED.function()(who, what) }
 }
 
-extern "C" fn perks(out: *mut u8, store: *const u8) -> *mut u8 {
-   let &(original, mid, high) = PERKS.wait();
-   let built = unsafe { original(out, store) };
-   if UNLOCKED.load(Ordering::Acquire) && !built.is_null() {
-      unsafe {
-         built.add(usize::from(mid)).write(1);
-         built.add(usize::from(high)).write(1);
+unsafe extern "C" fn perks_made(perks: *mut u8, store: *const u8) -> *mut u8 {
+   let made = unsafe { PERKS.function()(perks, store) };
+   if IS_UNLOCKED.is_on() && !made.is_null() {
+      let found = QUALITY.wait();
+      for perk in [found.stream_mid, found.stream_high] {
+         unsafe { made.add(perk.into()).write(1) };
       }
    }
-   built
+   made
 }
 
 #[cfg(test)]
 mod tests {
-   use super::Quality;
+   use super::*;
 
    const USUAL: Quality = Quality {
       kind:  1,
@@ -269,6 +270,25 @@ mod tests {
    };
 
    #[test]
+   fn only_stream_features_are_opened() {
+      let other = (0..=u8::MAX).find(|what| !STREAM_FEATURES.contains(what));
+      let other = other.expect("Discord has more features");
+      assert!(is_quality(HdGate::Check(1), other));
+      assert!(!is_quality(HdGate::Feature(1), other));
+      assert!(
+         STREAM_FEATURES
+            .iter()
+            .all(|&what| is_quality(HdGate::Feature(1), what))
+      );
+   }
+
+   #[test]
+   fn only_the_first_kinds_can_be_picked() {
+      assert!((0..LOCKED_KINDS).all(can_pick));
+      assert!(!can_pick(LOCKED_KINDS));
+   }
+
+   #[test]
    fn nothing_chosen_keeps_discords_numbers() {
       assert_eq!(USUAL.shaped(0, 0, 0), USUAL);
    }
@@ -279,17 +299,46 @@ mod tests {
       assert!(USUAL.shaped(480, 5, 500).is_known());
       assert!(!Quality { kind: 9, ..USUAL }.is_known());
       assert!(!Quality { rate: 0, ..USUAL }.is_known());
-      assert!(!Quality { rate: 1080, ..USUAL }.is_known());
+      assert!(
+         !Quality {
+            rate: 1080,
+            ..USUAL
+         }
+         .is_known()
+      );
       assert!(!Quality { most: 60, ..USUAL }.is_known());
+      assert!(
+         !Quality {
+            least: 700_000,
+            ..USUAL
+         }
+         .is_known()
+      );
    }
 
    #[test]
    fn an_own_height_gives_a_wide_picture() {
-      let sizes = [(900, 1600), (1440, 2560), (2160, 3840), (480, 854), (721, 1284)]
-         .map(|(height, _)| USUAL.shaped(height, 0, 0));
+      let sizes = [
+         (900, 1600),
+         (1440, 2560),
+         (2160, 3840),
+         (480, 854),
+         (721, 1284),
+      ]
+      .map(|(height, _)| USUAL.shaped(height, 0, 0));
       let sides = sizes.map(|made| (made.wide, made.tall));
-      assert_eq!(sides, [(1600, 900), (2560, 1440), (3840, 2160), (854, 480), (1284, 722)]);
-      assert!(sizes.iter().all(|made| made.rate == 60 && made.most == 9_000_000));
+      assert_eq!(sides, [
+         (1600, 900),
+         (2560, 1440),
+         (3840, 2160),
+         (854, 480),
+         (1284, 722)
+      ]);
+      assert!(
+         sizes
+            .iter()
+            .all(|made| made.rate == 60 && made.most == 9_000_000)
+      );
    }
 
    #[test]
@@ -311,8 +360,14 @@ mod tests {
    #[test]
    fn a_low_bitrate_pulls_the_others_down() {
       let made = USUAL.shaped(0, 0, 400);
-      assert_eq!((made.least, made.start, made.most), (400_000, 400_000, 400_000));
+      assert_eq!(
+         (made.least, made.start, made.most),
+         (400_000, 400_000, 400_000)
+      );
       let made = USUAL.shaped(0, 0, 20_000);
-      assert_eq!((made.least, made.start, made.most), (500_000, 600_000, 20_000_000));
+      assert_eq!(
+         (made.least, made.start, made.most),
+         (500_000, 600_000, 20_000_000)
+      );
    }
 }

@@ -52,7 +52,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = FOUND.set(found);
    let bar_detour = bar_detour as *const () as usize;
    let Some(bar) =
-      (unsafe { crate::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar") })
+      (unsafe { crate::detour::hook_call::<BarFn>(image, found.bar_call, bar_detour, "hover bar") })
    else {
       return;
    };

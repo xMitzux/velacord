@@ -17,7 +17,7 @@
 
 Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web page left to inject into. Velacord brings plugins back: it loads next to Phoenix, hooks into it and gives plugins a safe way to change what you see and what gets sent.
 
-> Velacord is currently in beta. Expect bugs, and please report them on our [Discord server](https://discord.gg/rpdjNWG8Wj).
+> Velacord is currently in beta. Expect bugs, and please report them on the [Discord server](https://discord.gg/rpdjNWG8Wj).
 
 ## Features
 
@@ -30,7 +30,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 - **Sandboxed plugins:** plugins are compiled to WebAssembly and only get the permissions they ask for, and the note in the catalog tells you what a plugin sends or keeps before you install it.
 - **Write your own:** plugins are written in Rust. See [Write a plugin](https://velacord.dev/write-a-plugin/).
 - **Discord stays untouched:** Phoenix itself is never modified. Start Discord normally and you get plain Phoenix, start it through Velacord and you get the plugins. What Velacord changes in Windows is in the [FAQ](#faq).
-- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks that the update list is signed by us. The start scripts for macOS and Linux don't check the signature yet.
+- **Automatic updates:** every downloaded file is checked against a published checksum before it is used. Inside Discord and in the Windows launcher, Velacord also checks the signature of the update list. The start scripts for macOS and Linux don't check the signature yet.
 
 ## Download
 
@@ -40,7 +40,7 @@ Phoenix is Discord's rewrite in Rust. It is fast and light, and there is no web 
 | macOS | `curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh \| sh` |
 | Linux (experimental) | `curl -fsSL https://assets.velacord.dev/plugins/velacord-linux.sh \| sh` |
 
-Linux needs an x86-64 PC and the new Discord app. We tested it signed in on Ubuntu 24.04 with X11. The first start takes about half a minute until Discord's window shows up.
+Linux needs an x86-64 PC and the new Discord app. It was tested signed in on Ubuntu 24.04 with X11. The first start takes about half a minute until Discord's window shows up.
 
 All release files are on [velacord-releases](https://github.com/xMitzux/velacord-releases/releases/latest), together with what Velacord installs, where, and how to remove it.
 
@@ -53,7 +53,7 @@ The code is right here. Plugins run in a sandbox with the permissions listed on 
 It comes with the Global Badges plugin and is off until you turn it on. Velacord asks you once, and your ID is only sent after you say yes. If you turn on "Velacord User badge" in its settings, velacord.dev keeps your Discord ID until 7 days after you last used Velacord and a short hash of your IP address for one day. Turning the setting off deletes your ID there. While Global Badges is on, the IDs of people on your screen are looked up on velacord.dev to show their badges.
 
 **Can I get banned for using it?**
-Using any client mod is against Discord's Terms of Service. We have not heard of bans for using Velacord, but use it at your own risk.
+Using any client mod is against Discord's Terms of Service. No bans for using Velacord have been reported so far, but use it at your own risk.
 
 **Why does my antivirus warn me?**
 The files are not code-signed yet, so Windows SmartScreen or an antivirus may flag them. You can build Velacord yourself from this repository.

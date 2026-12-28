@@ -1,28 +1,26 @@
 use plugin_harness::{
-   Event,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-scenario!(strips_the_decoration_from_someone_else, |app| {
-   let shown = app
-      .receive(Event::MessageCreate, &Message::new(900).decorated())
-      .expect("Discord takes the message");
+fn frame_stays(app: &App, author: u64) -> bool {
+   let shown = app.passes_on(&Message::new(900).author(author).framed());
+   let shown = shown.expect("Discord takes the message");
+   shown.maybe("/author/avatar_decoration_data").is_some()
+}
 
-   assert!(!shown.decorated());
-});
+#[test]
+fn strips_the_decoration_from_someone_else() {
+   with_plugin(|app| assert!(!frame_stays(app, app.me() + 1)));
+}
 
-scenario!(keeps_my_own_decoration_unless_switched_off, |app| {
-   let mine = Message::new(900).by(app.me()).decorated();
+#[test]
+fn keeps_my_own_decoration_unless_switched_off() {
+   with_plugin(|app| {
+      assert!(frame_stays(app, app.me()));
 
-   let kept = app
-      .receive(Event::MessageCreate, &mine)
-      .expect("Discord takes the message");
-   assert!(kept.decorated());
-
-   app.setting("keepOwn").switch(false);
-   let stripped = app
-      .receive(Event::MessageCreate, &mine)
-      .expect("Discord takes the message");
-   assert!(!stripped.decorated());
-});
+      app.set("keepOwn", false);
+      assert!(!frame_stays(app, app.me()));
+   });
+}

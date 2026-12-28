@@ -36,13 +36,11 @@ use crate::{
       gpui_px,
    },
    modal,
-   os::{
-      DesktopOs,
-      Os,
-   },
+   os,
 };
 
-type ViewFn = unsafe extern "C" fn(*mut u8, *mut u8, *const f32, usize, usize, usize, usize, usize) -> *mut u8;
+type ViewFn =
+   unsafe extern "C" fn(*mut u8, *mut u8, *const f32, usize, usize, usize, usize, usize) -> *mut u8;
 
 const ITEM_URL: usize = 64;
 const BUTTON: usize = 0x10;
@@ -105,25 +103,37 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let Some(original) =
-      (unsafe { crate::hook::<ViewFn>(image, found.view, view_detour as *const () as usize, "image zoom: hook failed") })
-   else {
+   let Some(original) = (unsafe {
+      crate::hook::<ViewFn>(
+         image,
+         found.view,
+         view_detour as *const () as usize,
+         "image zoom: hook failed",
+      )
+   }) else {
       return;
    };
    if FIELDS.set(found).is_err() || ORIGINAL.set(original).is_err() {
       log::warn!("image zoom: installed twice");
    }
-   log::info!("image zoom: hooked @ {:#x}, index +{:#x}, zoom +{:#x}", found.view, found.index, found.zoom);
+   log::info!(
+      "image zoom: hooked @ {:#x}, index +{:#x}, zoom +{:#x}",
+      found.view,
+      found.index,
+      found.zoom
+   );
 }
 
 pub fn set_lens(lens: Option<ZoomLens>) -> bool {
    if ORIGINAL.get().is_none() {
       return false;
    }
-   let lens = lens.map(|lens| ZoomLens {
-      zoom: lens.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
-      size: lens.size.clamp(MIN_SIZE, MAX_SIZE),
-      ..lens
+   let lens = lens.map(|lens| {
+      ZoomLens {
+         zoom: lens.zoom.clamp(MIN_ZOOM, MAX_ZOOM),
+         size: lens.size.clamp(MIN_SIZE, MAX_SIZE),
+         ..lens
+      }
    });
    *LENS.lock().unwrap_or_else(PoisonError::into_inner) = lens;
    if lens.is_none() {
@@ -185,18 +195,23 @@ unsafe extern "C" fn view_detour(
       let base = viewer as usize;
       let zoomed = read::<f32>(base, fields.zoom) > 1.001;
       let bounds = std::slice::from_raw_parts(rect, 4);
-      let view = (!zoomed && bounds.iter().all(|v| v.is_finite()) && bounds[2] > 1.0 && bounds[3] > 1.0)
-         .then(|| shown_url(base, fields))
-         .flatten()
-         .map(|url| View {
-            rect: [bounds[0], bounds[1], bounds[2], bounds[3]],
-            url,
-            frame: FRAME.load(Ordering::Acquire),
-         });
+      let view =
+         (!zoomed && bounds.iter().all(|v| v.is_finite()) && bounds[2] > 1.0 && bounds[3] > 1.0)
+            .then(|| shown_url(base, fields))
+            .flatten()
+            .map(|url| {
+               View {
+                  rect: [bounds[0], bounds[1], bounds[2], bounds[3]],
+                  url,
+                  frame: FRAME.load(Ordering::Acquire),
+               }
+            });
       *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = view.clone();
       if let Some(view) = view {
          let app = APP_PTR.load(Ordering::Acquire);
-         gpui::with_app(ptr::with_exposed_provenance_mut(app), || wrap(out.cast(), &view, lens));
+         gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
+            wrap(out.cast(), &view, lens)
+         });
       }
    });
    result
@@ -256,7 +271,12 @@ mod win {
       pub fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
       pub fn GetActiveWindow() -> isize;
       pub fn GetDpiForWindow(hwnd: isize) -> u32;
-      pub fn SetWindowsHookExW(id: i32, hook: unsafe extern "system" fn(i32, usize, isize) -> isize, module: isize, thread: u32) -> isize;
+      pub fn SetWindowsHookExW(
+         id: i32,
+         hook: unsafe extern "system" fn(i32, usize, isize) -> isize,
+         module: isize,
+         thread: u32,
+      ) -> isize;
       pub fn UnhookWindowsHookEx(hook: isize) -> i32;
       pub fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
       pub fn GetKeyState(key: i32) -> i16;
@@ -304,8 +324,12 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
    const MOUSEHOOKSTRUCTEX_DATA: usize = std::mem::offset_of!(win::MouseHook, mouse_data);
    let hook = HOOK.load(Ordering::Acquire);
    if code >= 0 && wparam == WM_MOUSEWHEEL && HOLDING.load(Ordering::Acquire) && lparam != 0 {
-      let data = unsafe { ((lparam as usize + MOUSEHOOKSTRUCTEX_DATA) as *const u32).read_unaligned() };
-      #[expect(clippy::cast_possible_truncation, reason = "the high word is the signed wheel delta")]
+      let data =
+         unsafe { ((lparam as usize + MOUSEHOOKSTRUCTEX_DATA) as *const u32).read_unaligned() };
+      #[expect(
+         clippy::cast_possible_truncation,
+         reason = "the high word is the signed wheel delta"
+      )]
       let delta = f32::from((data >> 16) as u16 as i16);
       let shift = unsafe { win::GetKeyState(0x10) } < 0;
       wheel(delta, shift);
@@ -313,7 +337,11 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
    }
    if code >= 0 && wparam == WM_LBUTTONUP as usize && lparam != 0 {
       let held = HOLDING.load(Ordering::Acquire);
-      let next = if held { 1 } else { unsafe { win::CallNextHookEx(hook, code, wparam, lparam) } };
+      let next = if held {
+         1
+      } else {
+         unsafe { win::CallNextHookEx(hook, code, wparam, lparam) }
+      };
       if code == 0 {
          let_go();
          let hwnd = unsafe { (*(lparam as *const win::MouseHook)).hwnd };
@@ -326,6 +354,7 @@ unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) ->
    unsafe { win::CallNextHookEx(hook, code, wparam, lparam) }
 }
 
+#[cfg(windows)]
 fn wheel(delta: f32, shift: bool) {
    let mut lens = LENS.lock().unwrap_or_else(PoisonError::into_inner);
    let Some(lens) = lens.as_mut() else {
@@ -407,19 +436,34 @@ fn placed(left: f32, top: f32, width: f32, height: f32) -> Option<RawDiv> {
 
 fn lens_div(view: &View, lens: ZoomLens, (x, y): (f32, f32)) -> Option<RawDiv> {
    let size = lens.size;
-   let mut div = placed(x - size / 2.0 - BORDER_PX, y - size / 2.0 - BORDER_PX, size + BORDER_PX * 2.0, size + BORDER_PX * 2.0)?;
-   let radius = if lens.square { 0.0 } else { size / 2.0 + BORDER_PX };
+   let mut div = placed(
+      x - size / 2.0 - BORDER_PX,
+      y - size / 2.0 - BORDER_PX,
+      size + BORDER_PX * 2.0,
+      size + BORDER_PX * 2.0,
+   )?;
+   let radius = if lens.square {
+      0.0
+   } else {
+      size / 2.0 + BORDER_PX
+   };
    gpui::style_div(&mut div, |s| {
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
-      s.lengths(&s.at.border_widths, gpui_px(BORDER_PX));
-      s.hsla(s.at.border_color, argb_to_hsla(BORDER_COLOR));
-      s.lengths(&s.at.corner_radii, gpui_px(radius));
+      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
+      s.lengths(&s.at.border.widths, gpui_px(BORDER_PX));
+      s.hsla(s.at.border.color, argb_to_hsla(BORDER_COLOR));
+      s.lengths(&s.at.border.corners, gpui_px(radius));
    });
    let [left, top, width, height] = view.rect;
    let image_x = -((x - left) * lens.zoom - size / 2.0);
    let image_y = -((y - top) * lens.zoom - size / 2.0);
-   let mut image = gpui::image_placed(&view.url, image_x, image_y, width * lens.zoom, height * lens.zoom)?;
+   let mut image = gpui::image_placed(
+      &view.url,
+      image_x,
+      image_y,
+      width * lens.zoom,
+      height * lens.zoom,
+   )?;
    gpui::push_any(&mut div, &mut image);
    Some(div)
 }
@@ -434,8 +478,12 @@ pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let Some(mut press) = press else {
       return None;
    };
-   let seen = VIEW.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|view| view.frame);
-   if Os::primary_held() == Some(false) {
+   let seen = VIEW
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .map(|view| view.frame);
+   if os::primary_held() == Some(false) {
       press.released.get_or_insert_with(Instant::now);
    }
    let lost = press.released.is_some_and(|at| at.elapsed() > LOST_AFTER);

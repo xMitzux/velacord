@@ -2,11 +2,12 @@ use crate::{
    Found,
    index::{
       Index,
-      Op,
+      RegSet,
       Value,
-      flow,
    },
 };
+
+const NO_BUTTON: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CallButtons {
@@ -19,48 +20,31 @@ pub fn call_buttons(ix: &Index<'_>) -> Found<CallButtons> {
       .literal(b"PrivateChannelCallButton")
       .one("call buttons")?;
    if func.callers().is_empty() {
-      return Err(format!("{func:?} has no callers"));
+      return Err(format!("nothing calls {func:?}"));
    }
-   let mut slot = 1_u32 << ix.isa.sret();
-   let mut ones = 0_u32;
-   let mut none = Vec::new();
-   for step in func.steps() {
-      if let Op::Store {
-         value,
-         base,
-         offset,
-         size: 8,
-      } = step.op
-         && slot & (1 << base) != 0
-         && (value == Value::Imm(u64::MAX)
-            || matches!(value, Value::Reg(reg) if ones & (1 << reg) != 0))
+   let (mut answer, mut empty) = (RegSet::of(ix.isa.sret()), RegSet::default());
+   let mut slots = Vec::new();
+   for step in &func.steps() {
+      if let Some((value, place)) = step.op.store()
+         && place.size == 8
+         && answer.has(place.base)
+         && (value == Value::Imm(NO_BUTTON) || empty.holds(value))
       {
-         none.push(offset);
+         slots.push(place.offset);
       }
-      let copies = matches!(step.op, Op::Move { src, .. } if slot & (1 << src) != 0);
-      let clobbered = if flow::calls(&step) {
-         ix.isa.caller_saved() | step.writes
-      } else {
-         step.writes
-      };
-      slot &= !clobbered;
-      ones &= !clobbered;
-      match step.op {
-         Op::Move { dst, .. } if copies => slot |= 1 << dst,
-         Op::Imm {
-            reg,
-            value: u64::MAX,
-         } => ones |= 1 << reg,
-         _ => {},
+      answer.pass(ix.isa, step);
+      empty.lose(ix.isa, step);
+      if let Some((reg, NO_BUTTON)) = step.op.constant() {
+         empty.add(reg);
       }
    }
-   match none[..] {
-      [0, video] if video > 0 => {
-         Ok(CallButtons {
-            func:  func.start,
-            video: video.unsigned_abs(),
-         })
-      },
-      _ => Err(format!("{func:?} answers no button at {none:x?}")),
+   if let [0, video] = slots[..]
+      && video > 0
+   {
+      return Ok(CallButtons {
+         func:  func.start,
+         video: video.unsigned_abs(),
+      });
    }
+   Err(format!("{func:?} leaves out buttons at {slots:x?}"))
 }

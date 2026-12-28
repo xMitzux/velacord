@@ -1,493 +1,649 @@
-use std::sync::{
-   PoisonError,
-   RwLock,
+use std::sync::Mutex;
+
+use phoenix_hook::image::Image;
+use phoenix_sigs::locate;
+
+use crate::{
+   detour::{
+      Original,
+      guarded,
+   },
+   gpui::{
+      SharedString,
+      intern_str,
+   },
+   host::text_at,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::locked,
 };
 
-static FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+type ResolveFn = unsafe extern "C" fn(*const u8, *mut SharedString) -> usize;
+
+#[derive(Clone, Copy)]
+struct Fonts {
+   text: &'static str,
+   code: &'static str,
+}
+
+impl Fonts {
+   const DISCORDS: Self = Self { text: "", code: "" };
+
+   fn instead_of(self, family: &str) -> Option<&'static str> {
+      let own = if family.starts_with("gg sans mono") {
+         self.code
+      } else if ["gg sans", "ABC Ginto"]
+         .iter()
+         .any(|known| family.starts_with(known))
+      {
+         self.text
+      } else {
+         ""
+      };
+      (!own.is_empty()).then_some(own)
+   }
+}
+
+static FONTS: Mutex<Fonts> = Mutex::new(Fonts::DISCORDS);
+static RESOLVE: Original<ResolveFn> = Original::new();
 
 pub fn set(main: &str, mono: &str) {
-   let main = crate::gpui::intern_str(main.trim());
-   let mono = crate::gpui::intern_str(mono.trim());
-   *FONTS.write().unwrap_or_else(PoisonError::into_inner) = (main, mono);
+   let fonts = Fonts {
+      text: intern_str(main.trim()),
+      code: intern_str(mono.trim()),
+   };
+   *locked(&FONTS) = fonts;
 }
 
 pub fn clear() {
-   set("", "");
+   *locked(&FONTS) = Fonts::DISCORDS;
 }
 
 pub fn is_supported() -> bool {
-   hook::installed()
+   RESOLVE.is_hooked()
 }
 
-pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   hook::install(image, ix);
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = located::get("locate::resolve_font", || {
+      locate::resolve_font(ix).map(|func| func.start)
+   });
+   match found {
+      Ok(at) => {
+         if unsafe { RESOLVE.at_entry(image, at, resolve, "desktop fonts") } {
+            log::info!("desktop fonts: hooked resolve_font @ {at:#x}");
+         }
+      },
+      Err(err) => log::warn!("desktop fonts: {err}, Discord keeps its own fonts"),
+   }
    #[cfg(windows)]
-   match dwrite::fall_back_to_japanese() {
-      Ok(()) => log::info!("desktop fonts: Japanese fallback installed"),
-      Err(err) => log::warn!("desktop fonts: Japanese fallback: {err}"),
+   if let Err(err) = system::fall_back_to_japanese() {
+      log::warn!("desktop fonts: no Japanese fallback: {err}");
    }
 }
 
 pub fn families() -> Vec<String> {
-   #[cfg(windows)]
-   let mut out = dwrite::families();
-   #[cfg(target_os = "macos")]
-   let mut out = coretext::families();
-   #[cfg(target_os = "linux")]
-   let mut out = fontconfig::families();
-   out.retain(|name| !name.trim().is_empty());
-   out.sort_unstable_by_key(|name| name.to_lowercase());
-   out.dedup();
-   out
+   let mut names = system::families();
+   names.retain(|name| !name.trim().is_empty());
+   names.sort_unstable_by_key(|name| name.to_lowercase());
+   names.dedup();
+   names
+}
+
+unsafe fn family_name(family: &SharedString) -> Option<&str> {
+   const LONGEST: usize = 256;
+   let (start, len) = match family.tag {
+      SharedString::STATIC => (family.ptr, family.len),
+      SharedString::ARC => (family.ptr.wrapping_add(16), family.len),
+      short if short < SharedString::STATIC => {
+         let first = std::ptr::from_ref(family).cast::<u8>();
+         (first.wrapping_add(1), usize::from(short))
+      },
+      _ => return None,
+   };
+   let apart = family.tag >= SharedString::STATIC;
+   if len > LONGEST || (apart && family.ptr.is_null()) {
+      return None;
+   }
+   unsafe { text_at(start, len) }
+}
+
+unsafe extern "C" fn resolve(system: *const u8, family: *mut SharedString) -> usize {
+   guarded(|| {
+      let fonts = *locked(&FONTS);
+      let asked = unsafe { family.as_ref() }.and_then(|family| unsafe { family_name(family) });
+      if let Some(own) = asked.and_then(|asked| fonts.instead_of(asked)) {
+         unsafe { family.write(SharedString::from_static(own)) };
+      }
+   });
+   unsafe { RESOLVE.function()(system, family) }
 }
 
 #[cfg(windows)]
-mod dwrite {
-   use std::sync::{
-      OnceLock,
-      atomic::{
-         AtomicPtr,
-         Ordering,
+mod system {
+   use std::{
+      ffi::c_void,
+      mem::ManuallyDrop,
+      ptr::{
+         self,
+         NonNull,
       },
+      sync::OnceLock,
    };
 
-   type Com = *mut *const usize;
+   use phoenix_hook::image::swap_words;
+
+   use crate::detour::{
+      address_of,
+      function_at,
+   };
+
+   type Raw = *mut c_void;
+   type Status = i32;
+   type MakeFn = unsafe extern "system" fn(Raw, *mut Raw) -> Status;
+   type NumberFn = unsafe extern "system" fn(Raw) -> u32;
+   type LayoutFn =
+      unsafe extern "system" fn(Raw, *const u16, u32, Raw, f32, f32, *mut Raw) -> Status;
 
    #[repr(C)]
-   struct Guid(u32, u16, u16, [u8; 8]);
+   struct Interface(u32, u16, u16, [u8; 8]);
 
-   static IID_IDWRITE_FACTORY: Guid = Guid(0xB859_EE5A, 0xD838, 0x4B5B, [
+   const FACTORY: Interface = Interface(0xB859_EE5A, 0xD838, 0x4B5B, [
       0xA2, 0xE8, 0x1A, 0xDC, 0x7D, 0x93, 0xDB, 0x48,
    ]);
-
-   #[link(name = "dwrite")]
-   unsafe extern "system" {
-      fn DWriteCreateFactory(kind: u32, iid: *const Guid, factory: *mut Com) -> i32;
-   }
-
-   unsafe fn method<F: Copy>(this: Com, index: usize) -> F {
-      unsafe { std::mem::transmute_copy(&*(*this).add(index)) }
-   }
-
-   unsafe fn release(this: Com) {
-      unsafe { method::<unsafe extern "system" fn(Com) -> u32>(this, 2)(this) };
-   }
-
-   const JAPANESE_FAMILIES: [&str; 2] = ["Noto Sans JP", "Meiryo"];
-
-   const JAPANESE_RANGES: [[u32; 2]; 6] = [
-      [0x3000, 0x30FF],
-      [0x31F0, 0x4DBF],
-      [0x4E00, 0x9FFF],
-      [0xF900, 0xFAFF],
-      [0xFF00, 0xFFEF],
-      [0x2_0000, 0x3_134F],
-   ];
-
-   static IID_IDWRITE_FACTORY2: Guid = Guid(0x0439_FC60, 0xCA44, 0x4994, [
+   const FACTORY_2: Interface = Interface(0x0439_FC60, 0xCA44, 0x4994, [
       0x8D, 0xEE, 0x3A, 0x9A, 0xF7, 0xB7, 0x32, 0xEC,
    ]);
-   static IID_IDWRITE_TEXT_LAYOUT2: Guid = Guid(0x1093_C18F, 0x8D5E, 0x43F0, [
+   const TEXT_LAYOUT_2: Interface = Interface(0x1093_C18F, 0x8D5E, 0x43F0, [
       0xB0, 0x64, 0x09, 0x17, 0x31, 0x1B, 0x52, 0x5E,
    ]);
 
-   type OutFn = unsafe extern "system" fn(Com, *mut Com) -> i32;
-   type CreateTextLayout =
-      unsafe extern "system" fn(Com, *const u16, u32, Com, f32, f32, *mut Com) -> i32;
-
-   static ORIGINAL: OnceLock<CreateTextLayout> = OnceLock::new();
-   static FALLBACK: AtomicPtr<*const usize> = AtomicPtr::new(std::ptr::null_mut());
-
-   fn out(what: &str, call: impl FnOnce(*mut Com) -> i32) -> Result<Com, String> {
-      let mut object = std::ptr::null_mut();
-      let hr = call(&raw mut object);
-      if hr < 0 || object.is_null() {
-         return Err(format!("{what} failed: {hr:#x}"));
-      }
-      Ok(object)
+   mod slot {
+      pub const QUERY: usize = 0;
+      pub const RELEASE: usize = 2;
+      pub const FACTORY_COLLECTION: usize = 3;
+      pub const FACTORY_TEXT_LAYOUT: usize = 18;
+      pub const FACTORY_SYSTEM_FALLBACK: usize = 26;
+      pub const FACTORY_FALLBACK_BUILDER: usize = 27;
+      pub const BUILDER_ADD: usize = 3;
+      pub const BUILDER_ADD_ALL: usize = 4;
+      pub const BUILDER_FINISH: usize = 5;
+      pub const LAYOUT_SET_FALLBACK: usize = 78;
+      pub const COLLECTION_COUNT: usize = 3;
+      pub const COLLECTION_FAMILY: usize = 4;
+      pub const FAMILY_NAMES: usize = 6;
+      pub const NAMES_FIND_LOCALE: usize = 4;
+      pub const NAMES_LENGTH: usize = 7;
+      pub const NAMES_TEXT: usize = 8;
    }
 
-   unsafe extern "system" fn create_text_layout(
-      this: Com,
-      text: *const u16,
-      len: u32,
-      format: Com,
-      max_width: f32,
-      max_height: f32,
-      layout: *mut Com,
-   ) -> i32 {
-      let original = *ORIGINAL.wait();
-      let hr = unsafe { original(this, text, len, format, max_width, max_height, layout) };
-      if hr < 0 {
-         return hr;
-      }
-      unsafe {
-         let layout = *layout;
-         let query: unsafe extern "system" fn(Com, *const Guid, *mut Com) -> i32 =
-            method(layout, 0);
-         if let Ok(layout2) = out("layout2", |o| {
-            query(layout, &raw const IID_IDWRITE_TEXT_LAYOUT2, o)
-         }) {
-            let set: unsafe extern "system" fn(Com, Com) -> i32 = method(layout2, 78);
-            set(layout2, FALLBACK.load(Ordering::Acquire));
-            release(layout2);
-         }
-      }
-      hr
+   #[link(name = "dwrite")]
+   unsafe extern "system" {
+      fn DWriteCreateFactory(kind: u32, wanted: *const Interface, factory: *mut Raw) -> Status;
    }
 
-   pub(super) fn fall_back_to_japanese() -> Result<(), String> {
-      let names =
-         JAPANESE_FAMILIES.map(|family| family.encode_utf16().chain([0]).collect::<Vec<u16>>());
-      let names = names.each_ref().map(Vec::as_ptr);
-      unsafe {
-         let factory = out("DWriteCreateFactory", |o| {
-            DWriteCreateFactory(0, &raw const IID_IDWRITE_FACTORY2, o)
-         })?;
-         let create_builder: OutFn = method(factory, 27);
-         let builder = out("CreateFontFallbackBuilder", |o| create_builder(factory, o))?;
-         let add_mapping: unsafe extern "system" fn(
-            Com,
-            *const [u32; 2],
-            u32,
-            *const *const u16,
-            u32,
-            Com,
-            *const u16,
-            *const u16,
-            f32,
-         ) -> i32 = method(builder, 3);
-         let hr = add_mapping(
-            builder,
-            JAPANESE_RANGES.as_ptr(),
-            6,
-            names.as_ptr(),
-            2,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1.0,
-         );
-         let get_system: OutFn = method(factory, 26);
-         let system = out("GetSystemFontFallback", |o| get_system(factory, o))?;
-         let add_mappings: unsafe extern "system" fn(Com, Com) -> i32 = method(builder, 4);
-         let hr = if hr < 0 {
-            hr
-         } else {
-            add_mappings(builder, system)
-         };
-         release(system);
-         let create: OutFn = method(builder, 5);
-         let fallback = if hr < 0 {
-            Err(format!("AddMapping failed: {hr:#x}"))
-         } else {
-            out("CreateFontFallback", |o| create(builder, o))
-         };
-         release(builder);
-         FALLBACK.store(fallback?, Ordering::Release);
-
-         let slot = (*factory).add(18) as usize;
-         let _ = ORIGINAL.set(method(factory, 18));
-         phoenix_hook::image::swap_words(&[(slot, create_text_layout as *const () as usize)])
-            .map_err(|err| err.to_string())?;
+   fn worked(what: &str, status: Status) -> Result<(), String> {
+      if status < 0 {
+         return Err(format!("{what} answered {status:#x}"));
       }
       Ok(())
    }
 
-   unsafe fn english(names: Com) -> Option<String> {
+   fn wide(text: &str) -> Vec<u16> {
+      text.encode_utf16().chain([0]).collect()
+   }
+
+   struct Object(NonNull<c_void>);
+
+   unsafe impl Send for Object {}
+   unsafe impl Sync for Object {}
+
+   impl Object {
+      fn from(what: &str, make: impl FnOnce(*mut Raw) -> Status) -> Result<Self, String> {
+         let mut object = ptr::null_mut();
+         worked(what, make(&raw mut object))?;
+         NonNull::new(object)
+            .map(Self)
+            .ok_or_else(|| format!("{what} gave nothing"))
+      }
+
+      fn factory(wanted: &Interface) -> Result<Self, String> {
+         Self::from("DWriteCreateFactory", |made| unsafe {
+            DWriteCreateFactory(0, wanted, made)
+         })
+      }
+
+      const fn raw(&self) -> Raw {
+         self.0.as_ptr()
+      }
+
+      const unsafe fn slot(&self, index: usize) -> *const usize {
+         unsafe { self.0.cast::<*const usize>().read().add(index) }
+      }
+
+      const unsafe fn method<F: Copy>(&self, index: usize) -> F {
+         function_at(unsafe { self.slot(index).read() })
+      }
+
+      unsafe fn make(&self, what: &str, index: usize) -> Result<Self, String> {
+         let make: MakeFn = unsafe { self.method(index) };
+         Self::from(what, |made| unsafe { make(self.raw(), made) })
+      }
+   }
+
+   impl Drop for Object {
+      fn drop(&mut self) {
+         unsafe { self.method::<NumberFn>(slot::RELEASE)(self.raw()) };
+      }
+   }
+
+   struct Layouts {
+      discords: LayoutFn,
+      fallback: Object,
+   }
+
+   static LAYOUTS: OnceLock<Layouts> = OnceLock::new();
+
+   unsafe extern "system" fn with_fallback(
+      factory: Raw,
+      text: *const u16,
+      len: u32,
+      format: Raw,
+      width: f32,
+      height: f32,
+      made: *mut Raw,
+   ) -> Status {
+      type QueryFn = unsafe extern "system" fn(Raw, *const Interface, *mut Raw) -> Status;
+      type SetFn = unsafe extern "system" fn(Raw, Raw) -> Status;
+
+      let layouts = LAYOUTS.wait();
+      let status = unsafe { (layouts.discords)(factory, text, len, format, width, height, made) };
+      if status < 0 {
+         return status;
+      }
+      if let Some(layout) = NonNull::new(unsafe { made.read() }) {
+         let layout = ManuallyDrop::new(Object(layout));
+         let newer = Object::from("QueryInterface", |newer| unsafe {
+            layout.method::<QueryFn>(slot::QUERY)(layout.raw(), &TEXT_LAYOUT_2, newer)
+         });
+         if let Ok(newer) = newer {
+            unsafe {
+               newer.method::<SetFn>(slot::LAYOUT_SET_FALLBACK)(
+                  newer.raw(),
+                  layouts.fallback.raw(),
+               );
+            }
+         }
+      }
+      status
+   }
+
+   unsafe fn japanese_first(factory: &Object) -> Result<Object, String> {
+      type AddFn = unsafe extern "system" fn(
+         Raw,
+         *const [u32; 2],
+         u32,
+         *const *const u16,
+         u32,
+         Raw,
+         *const u16,
+         *const u16,
+         f32,
+      ) -> Status;
+      type AddAllFn = unsafe extern "system" fn(Raw, Raw) -> Status;
+
+      const RANGES: [[u32; 2]; 6] = [
+         [0x3000, 0x30FF],
+         [0x31F0, 0x4DBF],
+         [0x4E00, 0x9FFF],
+         [0xF900, 0xFAFF],
+         [0xFF00, 0xFFEF],
+         [0x2_0000, 0x3_134F],
+      ];
+
+      let families = ["Noto Sans JP", "Meiryo"].map(wide);
+      let families = families.each_ref().map(Vec::as_ptr);
       unsafe {
-         let find: unsafe extern "system" fn(Com, *const u16, *mut u32, *mut i32) -> i32 =
-            method(names, 4);
-         let len: unsafe extern "system" fn(Com, u32, *mut u32) -> i32 = method(names, 7);
-         let get: unsafe extern "system" fn(Com, u32, *mut u16, u32) -> i32 = method(names, 8);
-         let locale: Vec<u16> = "en-us".encode_utf16().chain([0]).collect();
-         let (mut index, mut exists) = (0, 0);
-         if find(names, locale.as_ptr(), &raw mut index, &raw mut exists) < 0 || exists == 0 {
+         let builder = factory.make("font fallback builder", slot::FACTORY_FALLBACK_BUILDER)?;
+         let system = factory.make("system font fallback", slot::FACTORY_SYSTEM_FALLBACK)?;
+         worked(
+            "adding the Japanese fonts",
+            builder.method::<AddFn>(slot::BUILDER_ADD)(
+               builder.raw(),
+               RANGES.as_ptr(),
+               6,
+               families.as_ptr(),
+               2,
+               ptr::null_mut(),
+               ptr::null(),
+               ptr::null(),
+               1.0,
+            ),
+         )?;
+         worked(
+            "adding the system fonts",
+            builder.method::<AddAllFn>(slot::BUILDER_ADD_ALL)(builder.raw(), system.raw()),
+         )?;
+         builder.make("font fallback", slot::BUILDER_FINISH)
+      }
+   }
+
+   pub(super) fn fall_back_to_japanese() -> Result<(), String> {
+      if LAYOUTS.get().is_some() {
+         return Ok(());
+      }
+      let factory = ManuallyDrop::new(Object::factory(&FACTORY_2)?);
+      unsafe {
+         let fallback = japanese_first(&factory)?;
+         LAYOUTS.get_or_init(|| {
+            Layouts {
+               discords: factory.method(slot::FACTORY_TEXT_LAYOUT),
+               fallback,
+            }
+         });
+         let slot = factory.slot(slot::FACTORY_TEXT_LAYOUT).addr();
+         swap_words(&[(slot, address_of::<LayoutFn>(with_fallback))])
+            .map_err(|err| err.to_string())?;
+      }
+      log::info!("desktop fonts: Japanese text falls back to Noto Sans JP and Meiryo");
+      Ok(())
+   }
+
+   unsafe fn english(names: &Object) -> Option<String> {
+      type FindFn = unsafe extern "system" fn(Raw, *const u16, *mut u32, *mut i32) -> Status;
+      type LengthFn = unsafe extern "system" fn(Raw, u32, *mut u32) -> Status;
+      type TextFn = unsafe extern "system" fn(Raw, u32, *mut u16, u32) -> Status;
+
+      let (mut index, mut known, mut len) = (0, 0, 0);
+      let locale = wide("en-us");
+      unsafe {
+         let find: FindFn = names.method(slot::NAMES_FIND_LOCALE);
+         let status = find(names.raw(), locale.as_ptr(), &raw mut index, &raw mut known);
+         if status < 0 || known == 0 {
             index = 0;
          }
-         let mut n = 0;
-         if len(names, index, &raw mut n) < 0 {
-            return None;
-         }
-         let mut buf = vec![0u16; n as usize + 1];
-         if get(names, index, buf.as_mut_ptr(), n + 1) < 0 {
-            return None;
-         }
-         buf.truncate(n as usize);
-         String::from_utf16(&buf).ok()
+         let length: LengthFn = names.method(slot::NAMES_LENGTH);
+         worked("name length", length(names.raw(), index, &raw mut len)).ok()?;
+         let mut text = vec![0; len as usize + 1];
+         let read: TextFn = names.method(slot::NAMES_TEXT);
+         worked("name", read(names.raw(), index, text.as_mut_ptr(), len + 1)).ok()?;
+         String::from_utf16(&text[..len as usize]).ok()
+      }
+   }
+
+   unsafe fn installed() -> Result<Vec<String>, String> {
+      type CollectionFn = unsafe extern "system" fn(Raw, *mut Raw, i32) -> Status;
+      type FamilyFn = unsafe extern "system" fn(Raw, u32, *mut Raw) -> Status;
+
+      let factory = Object::factory(&FACTORY)?;
+      unsafe {
+         let fonts = Object::from("font collection", |made| {
+            factory.method::<CollectionFn>(slot::FACTORY_COLLECTION)(factory.raw(), made, 1)
+         })?;
+         let count = fonts.method::<NumberFn>(slot::COLLECTION_COUNT)(fonts.raw());
+         let family_at: FamilyFn = fonts.method(slot::COLLECTION_FAMILY);
+         let name_of = |index| {
+            let family = Object::from("font family", |made| family_at(fonts.raw(), index, made));
+            let names = family.and_then(|family| family.make("family names", slot::FAMILY_NAMES));
+            names.ok().and_then(|names| english(&names))
+         };
+         Ok((0..count).filter_map(name_of).collect())
       }
    }
 
    pub(super) fn families() -> Vec<String> {
-      let mut out = Vec::new();
-      let mut factory: Com = std::ptr::null_mut();
-      if unsafe { DWriteCreateFactory(0, &raw const IID_IDWRITE_FACTORY, &raw mut factory) } < 0
-         || factory.is_null()
-      {
-         return out;
-      }
-      unsafe {
-         let collection_of: unsafe extern "system" fn(Com, *mut Com, i32) -> i32 =
-            method(factory, 3);
-         let mut collection: Com = std::ptr::null_mut();
-         if collection_of(factory, &raw mut collection, 1) >= 0 && !collection.is_null() {
-            let count: unsafe extern "system" fn(Com) -> u32 = method(collection, 3);
-            let family_at: unsafe extern "system" fn(Com, u32, *mut Com) -> i32 =
-               method(collection, 4);
-            for i in 0..count(collection) {
-               let mut family: Com = std::ptr::null_mut();
-               if family_at(collection, i, &raw mut family) < 0 || family.is_null() {
-                  continue;
-               }
-               let names_of: unsafe extern "system" fn(Com, *mut Com) -> i32 = method(family, 6);
-               let mut names: Com = std::ptr::null_mut();
-               if names_of(family, &raw mut names) >= 0 && !names.is_null() {
-                  out.extend(english(names));
-                  release(names);
-               }
-               release(family);
-            }
-            release(collection);
-         }
-         release(factory);
-      }
-      out
+      unsafe { installed() }.unwrap_or_else(|err| {
+         log::warn!("desktop fonts: no list of fonts: {err}");
+         Vec::new()
+      })
    }
 }
 
 #[cfg(target_os = "macos")]
-mod coretext {
-   use std::ffi::{
-      c_char,
-      c_void,
+mod system {
+   use std::{
+      ffi::{
+         CStr,
+         c_char,
+         c_void,
+      },
+      ptr::NonNull,
    };
 
-   type CfRef = *const c_void;
+   type Raw = *const c_void;
 
-   const UTF8: u32 = 0x0800_0100;
+   const UTF_8: u32 = 0x0800_0100;
 
    #[link(name = "CoreText", kind = "framework")]
    unsafe extern "C" {
-      fn CTFontManagerCopyAvailableFontFamilyNames() -> CfRef;
+      fn CTFontManagerCopyAvailableFontFamilyNames() -> Raw;
    }
 
    #[link(name = "CoreFoundation", kind = "framework")]
    unsafe extern "C" {
-      fn CFArrayGetCount(array: CfRef) -> isize;
-      fn CFArrayGetValueAtIndex(array: CfRef, index: isize) -> CfRef;
-      fn CFStringGetLength(string: CfRef) -> isize;
-      fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
-      fn CFStringGetCString(string: CfRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
-      fn CFRelease(object: CfRef);
+      fn CFArrayGetCount(names: Raw) -> isize;
+      fn CFArrayGetValueAtIndex(names: Raw, index: isize) -> Raw;
+      fn CFStringGetLength(name: Raw) -> isize;
+      fn CFStringGetMaximumSizeForEncoding(units: isize, encoding: u32) -> isize;
+      fn CFStringGetCString(name: Raw, into: *mut c_char, size: isize, encoding: u32) -> u8;
+      fn CFRelease(owned: Raw);
    }
 
-   unsafe fn text(string: CfRef) -> Option<String> {
-      unsafe {
-         let size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), UTF8) + 1;
-         let mut buf = vec![0u8; usize::try_from(size).ok()?];
-         if CFStringGetCString(string, buf.as_mut_ptr().cast(), size, UTF8) == 0 {
-            return None;
+   struct Names(NonNull<c_void>);
+
+   impl Names {
+      fn all() -> Option<Self> {
+         NonNull::new(unsafe { CTFontManagerCopyAvailableFontFamilyNames() }.cast_mut()).map(Self)
+      }
+
+      const fn raw(&self) -> Raw {
+         self.0.as_ptr().cast_const()
+      }
+
+      fn at(&self, index: isize) -> Option<String> {
+         unsafe {
+            let name = CFArrayGetValueAtIndex(self.raw(), index);
+            let size = 1 + CFStringGetMaximumSizeForEncoding(CFStringGetLength(name), UTF_8);
+            let mut text = vec![0_u8; usize::try_from(size).ok()?];
+            let copied = CFStringGetCString(name, text.as_mut_ptr().cast(), size, UTF_8) != 0;
+            let text = copied
+               .then(|| CStr::from_bytes_until_nul(&text).ok())
+               .flatten()?;
+            text.to_str().ok().map(str::to_owned)
          }
-         let len = buf.iter().position(|&byte| byte == 0)?;
-         buf.truncate(len);
-         String::from_utf8(buf).ok()
+      }
+   }
+
+   impl Drop for Names {
+      fn drop(&mut self) {
+         unsafe { CFRelease(self.raw()) };
       }
    }
 
    pub(super) fn families() -> Vec<String> {
-      unsafe {
-         let names = CTFontManagerCopyAvailableFontFamilyNames();
-         if names.is_null() {
-            return Vec::new();
-         }
-         let out = (0..CFArrayGetCount(names))
-            .filter_map(|index| text(CFArrayGetValueAtIndex(names, index)))
-            .filter(|name| !name.starts_with('.'))
-            .collect();
-         CFRelease(names);
-         out
-      }
+      let Some(names) = Names::all() else {
+         return Vec::new();
+      };
+      let count = unsafe { CFArrayGetCount(names.raw()) };
+      (0..count)
+         .filter_map(|index| names.at(index))
+         .filter(|name| !name.starts_with('.'))
+         .collect()
    }
 }
 
 #[cfg(target_os = "linux")]
-mod fontconfig {
-   use std::ffi::{
-      CStr,
-      c_char,
-      c_int,
-      c_void,
+mod system {
+   use std::{
+      ffi::{
+         CStr,
+         c_char,
+         c_int,
+         c_void,
+      },
+      ptr,
+      slice,
    };
 
    use crate::fetch::curl::sym;
 
-   type Pattern = *mut c_void;
-   type ObjectSet = *mut c_void;
-
-   #[repr(C)]
-   struct FontSet {
-      nfont: c_int,
-      _size: c_int,
-      fonts: *const Pattern,
-   }
+   type Raw = *mut c_void;
+   type MakeFn = unsafe extern "C" fn() -> Raw;
+   type DropFn = unsafe extern "C" fn(Raw);
 
    const FAMILY: &CStr = c"family";
-   const MATCH: c_int = 0;
+   const FOUND: c_int = 0;
 
-   pub(super) fn families() -> Vec<String> {
-      unsafe {
-         let lib = libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_NOW);
-         if lib.is_null() {
-            log::warn!("desktop fonts: libfontconfig.so.1 is not installed, no fonts listed");
-            return Vec::new();
+   #[repr(C)]
+   struct Fonts {
+      count:    c_int,
+      _room:    c_int,
+      patterns: *const Raw,
+   }
+
+   struct Fontconfig {
+      pattern:      MakeFn,
+      drop_pattern: DropFn,
+      fields:       MakeFn,
+      add_field:    unsafe extern "C" fn(Raw, *const c_char) -> c_int,
+      drop_fields:  DropFn,
+      list:         unsafe extern "C" fn(Raw, Raw, Raw) -> *mut Fonts,
+      drop_list:    unsafe extern "C" fn(*mut Fonts),
+      text:         unsafe extern "C" fn(Raw, *const c_char, c_int, *mut *const c_char) -> c_int,
+   }
+
+   impl Fontconfig {
+      unsafe fn of(library: Raw) -> Option<Self> {
+         unsafe {
+            Some(Self {
+               pattern:      sym(library, c"FcPatternCreate")?,
+               drop_pattern: sym(library, c"FcPatternDestroy")?,
+               fields:       sym(library, c"FcObjectSetCreate")?,
+               add_field:    sym(library, c"FcObjectSetAdd")?,
+               drop_fields:  sym(library, c"FcObjectSetDestroy")?,
+               list:         sym(library, c"FcFontList")?,
+               drop_list:    sym(library, c"FcFontSetDestroy")?,
+               text:         sym(library, c"FcPatternGetString")?,
+            })
          }
-         let Some(names) = (|| {
-            let pattern_create: unsafe extern "C" fn() -> Pattern = sym(lib, c"FcPatternCreate")?;
-            let pattern_destroy: unsafe extern "C" fn(Pattern) = sym(lib, c"FcPatternDestroy")?;
-            let set_create: unsafe extern "C" fn() -> ObjectSet = sym(lib, c"FcObjectSetCreate")?;
-            let set_add: unsafe extern "C" fn(ObjectSet, *const c_char) -> c_int =
-               sym(lib, c"FcObjectSetAdd")?;
-            let set_destroy: unsafe extern "C" fn(ObjectSet) = sym(lib, c"FcObjectSetDestroy")?;
-            let list: unsafe extern "C" fn(*mut c_void, Pattern, ObjectSet) -> *mut FontSet =
-               sym(lib, c"FcFontList")?;
-            let list_destroy: unsafe extern "C" fn(*mut FontSet) = sym(lib, c"FcFontSetDestroy")?;
-            let get: unsafe extern "C" fn(
-               Pattern,
-               *const c_char,
-               c_int,
-               *mut *const c_char,
-            ) -> c_int = sym(lib, c"FcPatternGetString")?;
+      }
 
-            let pattern = pattern_create();
-            let objects = set_create();
-            set_add(objects, FAMILY.as_ptr());
-            let fonts = list(std::ptr::null_mut(), pattern, objects);
-            set_destroy(objects);
-            pattern_destroy(pattern);
-            if fonts.is_null() {
-               return Some(Vec::new());
-            }
-            let count = usize::try_from((*fonts).nfont).unwrap_or(0);
-            let patterns = if count == 0 || (*fonts).fonts.is_null() {
-               &[][..]
+      unsafe fn family(&self, pattern: Raw) -> Option<String> {
+         let mut name = ptr::null();
+         let found = unsafe { (self.text)(pattern, FAMILY.as_ptr(), 0, &raw mut name) };
+         (found == FOUND && !name.is_null()).then(|| {
+            unsafe { CStr::from_ptr(name) }
+               .to_string_lossy()
+               .into_owned()
+         })
+      }
+
+      unsafe fn families(&self) -> Vec<String> {
+         unsafe {
+            let (pattern, fields) = ((self.pattern)(), (self.fields)());
+            (self.add_field)(fields, FAMILY.as_ptr());
+            let fonts = (self.list)(ptr::null_mut(), pattern, fields);
+            (self.drop_fields)(fields);
+            (self.drop_pattern)(pattern);
+            let Some(listed) = fonts.as_ref() else {
+               return Vec::new();
+            };
+            let count = usize::try_from(listed.count).unwrap_or(0);
+            let patterns = if count == 0 || listed.patterns.is_null() {
+               &[]
             } else {
-               std::slice::from_raw_parts((*fonts).fonts, count)
+               slice::from_raw_parts(listed.patterns, count)
             };
             let names = patterns
                .iter()
-               .filter_map(|&font| {
-                  let mut name = std::ptr::null();
-                  (get(font, FAMILY.as_ptr(), 0, &raw mut name) == MATCH && !name.is_null())
-                     .then(|| CStr::from_ptr(name).to_string_lossy().into_owned())
-               })
+               .filter_map(|&pattern| self.family(pattern))
                .collect();
-            list_destroy(fonts);
-            Some(names)
-         })() else {
-            log::warn!("desktop fonts: libfontconfig.so.1 lacks a listing symbol");
-            return Vec::new();
-         };
-         names
+            (self.drop_list)(fonts);
+            names
+         }
       }
+   }
+
+   pub(super) fn families() -> Vec<String> {
+      const NAME: &CStr = c"libfontconfig.so.1";
+      let library = unsafe { libc::dlopen(NAME.as_ptr(), libc::RTLD_NOW) };
+      if library.is_null() {
+         log::warn!("desktop fonts: {NAME:?} is missing, no list of fonts");
+         return Vec::new();
+      }
+      let Some(fontconfig) = (unsafe { Fontconfig::of(library) }) else {
+         log::warn!("desktop fonts: {NAME:?} is too old, no list of fonts");
+         return Vec::new();
+      };
+      unsafe { fontconfig.families() }
    }
 }
 
-mod hook {
-   use std::sync::{
-      OnceLock,
-      PoisonError,
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const OWN: Fonts = Fonts {
+      text: "Inter",
+      code: "Fira Code",
    };
 
-   use phoenix_hook::image::Image;
-   use phoenix_sigs::locate;
-
-   use super::FONTS;
-   use crate::gpui::SharedString;
-
-   type ResolveFn = unsafe extern "C" fn(*const u8, *mut SharedString) -> usize;
-
-   static ORIGINAL: OnceLock<ResolveFn> = OnceLock::new();
-
-   #[derive(Clone, Copy)]
-   enum Role {
-      Main,
-      Mono,
+   #[test]
+   fn only_discords_own_families_are_replaced() {
+      assert_eq!(OWN.instead_of("gg sans"), Some("Inter"));
+      assert_eq!(OWN.instead_of("ABC Ginto Nord"), Some("Inter"));
+      assert_eq!(OWN.instead_of("gg sans mono"), Some("Fira Code"));
+      assert_eq!(OWN.instead_of("Segoe UI"), None);
    }
 
-   impl Role {
-      fn of(family: &str) -> Option<Self> {
-         if family.starts_with("gg sans mono") {
-            Some(Self::Mono)
-         } else if family.starts_with("gg sans") || family.starts_with("ABC Ginto") {
-            Some(Self::Main)
-         } else {
-            None
-         }
-      }
+   #[test]
+   fn an_empty_choice_keeps_discords_font() {
+      assert_eq!(Fonts::DISCORDS.instead_of("gg sans"), None);
+      let text_only = Fonts { code: "", ..OWN };
+      assert_eq!(text_only.instead_of("gg sans mono"), None);
+      assert_eq!(text_only.instead_of("gg sans"), Some("Inter"));
    }
 
-   pub(super) fn installed() -> bool {
-      ORIGINAL.get().is_some()
+   #[test]
+   fn a_family_is_read_in_every_form_it_is_stored() {
+      let fixed = SharedString::from_static("gg sans");
+      assert_eq!(unsafe { family_name(&fixed) }, Some("gg sans"));
+
+      let counted = *b"0123456789abcdefABC Ginto";
+      let mut shared = SharedString::from_static("");
+      shared.tag = SharedString::ARC;
+      shared.ptr = counted.as_ptr();
+      shared.len = 9;
+      assert_eq!(unsafe { family_name(&shared) }, Some("ABC Ginto"));
+
+      let mut short = SharedString::from_static("");
+      short.tag = 2;
+      let first = (&raw mut short).cast::<u8>();
+      unsafe { first.add(1).cast::<[u8; 2]>().write(*b"gg") };
+      assert_eq!(unsafe { family_name(&short) }, Some("gg"));
    }
 
-   pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let func = match crate::located::get("locate::resolve_font", || {
-         locate::resolve_font(ix).map(|func| func.start)
-      }) {
-         Ok(func) => func,
-         Err(err) => {
-            log::warn!("desktop fonts: {err}, fonts disabled");
-            return;
-         },
-      };
-      if let Some(original) = unsafe {
-         crate::hook::<ResolveFn>(
-            image,
-            func,
-            on_resolve_font as *const () as usize,
-            "desktop fonts",
-         )
-      } {
-         let _ = ORIGINAL.set(original);
-         log::info!("desktop fonts: hooked resolve_font @ {func:#x}");
-      }
+   #[test]
+   fn an_odd_family_is_not_read() {
+      let mut odd = SharedString::from_static("gg sans");
+      odd.len = 257;
+      assert_eq!(unsafe { family_name(&odd) }, None);
+      odd.len = 7;
+      odd.ptr = std::ptr::null();
+      assert_eq!(unsafe { family_name(&odd) }, None);
+      odd.tag = SharedString::ARC;
+      assert_eq!(unsafe { family_name(&odd) }, None);
+      odd.tag = 0xFF;
+      assert_eq!(unsafe { family_name(&odd) }, None);
    }
 
-   unsafe fn text(family: &SharedString) -> Option<&str> {
-      let (bytes, len) = match family.tag {
-         len @ 0..SharedString::STATIC => {
-            let inline = std::ptr::from_ref(family).cast::<u8>().wrapping_add(1);
-            (inline, len.into())
-         },
-         SharedString::STATIC => (family.ptr, family.len),
-         SharedString::ARC => (unsafe { family.ptr.add(16) }, family.len),
-         _ => return None,
-      };
-      if bytes.is_null() || len > 256 {
-         return None;
-      }
-      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
-   }
-
-   extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
-      let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
-      let _ = std::panic::catch_unwind(|| {
-         if fonts == ("", "") || family.is_null() {
-            return;
-         }
-         let Some(role) = (unsafe { text(&*family) }).and_then(Role::of) else {
-            return;
-         };
-         let to = match role {
-            Role::Main => fonts.0,
-            Role::Mono => fonts.1,
-         };
-         if to.is_empty() {
-            return;
-         }
-         unsafe { family.write(SharedString::from_static(to)) };
-      });
-      let original = *ORIGINAL.wait();
-      unsafe { original(system, family) }
+   #[test]
+   fn the_system_lists_its_fonts_once_and_sorted() {
+      let names = families();
+      assert!(names.is_sorted_by_key(|name| name.to_lowercase()));
+      assert!(!cfg!(windows) || names.iter().any(|name| name == "Segoe UI"));
+      let unique: std::collections::HashSet<_> = names.iter().collect();
+      assert_eq!(unique.len(), names.len());
    }
 }

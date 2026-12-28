@@ -120,10 +120,14 @@ fn boxes_vec(ix: &Index<'_>, at: usize) -> bool {
    let len_read = steps
       .iter()
       .take_while(|step| !matches!(step.op, Op::Call(_)))
-      .any(|step| {
-         matches!(step.op, Op::Load { base, offset: 0x10, size: 8, .. } if base == vec)
-      });
-   len_read && steps.iter().any(|step| matches!(step.op, Op::Imm { value: BOXED_VEC, .. }))
+      .any(|step| matches!(step.op, Op::Load { base, offset: 0x10, size: 8, .. } if base == vec));
+   len_read
+      && steps.iter().any(|step| {
+         matches!(step.op, Op::Imm {
+            value: BOXED_VEC,
+            ..
+         })
+      })
 }
 
 fn start(ix: &Index<'_>) -> Found<StartMenu> {
@@ -183,8 +187,8 @@ fn camera(ix: &Index<'_>, item_size: usize) -> Found<TargetMenu> {
    Ok(TargetMenu {
       build,
       rows: one("the camera menu rows step", &steps)?,
-      id_arg: 0,
-      items: None,
+      id_from: 0,
+      plain: None,
    })
 }
 

@@ -1,426 +1,273 @@
 use std::{
    ffi::c_void,
    io,
+   iter,
    ptr,
+   slice,
 };
 
 use phoenix_runtime::fetch::{
-   FetchError,
    LIMIT,
    Request,
    Response,
    TIMEOUT_MS,
 };
+use windows_sys::Win32::{
+   Networking::WinHttp::{
+      URL_COMPONENTS,
+      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+      WINHTTP_ADDREQ_FLAG_ADD,
+      WINHTTP_ADDREQ_FLAG_REPLACE,
+      WINHTTP_FLAG_SECURE,
+      WINHTTP_INTERNET_SCHEME_HTTP,
+      WINHTTP_INTERNET_SCHEME_HTTPS,
+      WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+      WINHTTP_OPTION_REDIRECT_POLICY,
+      WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+      WINHTTP_QUERY_FLAG_NUMBER,
+      WINHTTP_QUERY_RAW_HEADERS_CRLF,
+      WINHTTP_QUERY_STATUS_CODE,
+      WinHttpAddRequestHeaders,
+      WinHttpCloseHandle,
+      WinHttpConnect,
+      WinHttpCrackUrl,
+      WinHttpOpen,
+      WinHttpOpenRequest,
+      WinHttpQueryHeaders,
+      WinHttpReadData,
+      WinHttpReceiveResponse,
+      WinHttpSendRequest,
+      WinHttpSetOption,
+      WinHttpSetTimeouts,
+   },
+   System::{
+      Diagnostics::Debug::{
+         FORMAT_MESSAGE_FROM_HMODULE,
+         FORMAT_MESSAGE_IGNORE_INSERTS,
+         FormatMessageW,
+      },
+      LibraryLoader::GetModuleHandleW,
+   },
+};
 
-const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
-const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
-const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
-const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
-const WINHTTP_OPTION_IPV6_FAST_FALLBACK: u32 = 140;
-const INTERNET_SCHEME_HTTP: i32 = 1;
-const INTERNET_SCHEME_HTTPS: i32 = 2;
+use super::Trouble;
 
-#[repr(C)]
-struct UrlComponents {
-   struct_size:    u32,
-   scheme:         *mut u16,
-   scheme_len:     u32,
-   scheme_kind:    i32,
-   host_name:      *mut u16,
-   host_name_len:  u32,
-   port:           u16,
-   user_name:      *mut u16,
-   user_name_len:  u32,
-   password:       *mut u16,
-   password_len:   u32,
-   url_path:       *mut u16,
-   url_path_len:   u32,
-   extra_info:     *mut u16,
-   extra_info_len: u32,
+const AT_ONCE: u32 = 64 << 10;
+const NUMBER_SIZE: u32 = u32::BITS / 8;
+const UNTIL_THE_END: u32 = u32::MAX;
+const ROOT: &[u16] = &[0x2F];
+
+fn wide(text: &str) -> Vec<u16> {
+   text.encode_utf16().chain(iter::once(0)).collect()
 }
 
-#[link(name = "winhttp")]
-unsafe extern "system" {
-   fn WinHttpOpen(
-      agent: *const u16,
-      access_type: u32,
-      proxy: *const u16,
-      proxy_bypass: *const u16,
-      flags: u32,
-   ) -> *mut c_void;
-   fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
-   fn WinHttpSetTimeouts(
-      handle: *mut c_void,
-      resolve: i32,
-      connect: i32,
-      send: i32,
-      receive: i32,
-   ) -> i32;
-   fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, len: u32) -> i32;
-   fn WinHttpCrackUrl(
-      url: *const u16,
-      url_len: u32,
-      flags: u32,
-      components: *mut UrlComponents,
-   ) -> i32;
-   fn WinHttpConnect(
-      session: *mut c_void,
-      server_name: *const u16,
-      port: u16,
-      reserved: u32,
-   ) -> *mut c_void;
-   fn WinHttpOpenRequest(
-      connect: *mut c_void,
-      verb: *const u16,
-      object_name: *const u16,
-      version: *const u16,
-      referrer: *const u16,
-      accept_types: *const *const u16,
-      flags: u32,
-   ) -> *mut c_void;
-   fn WinHttpAddRequestHeaders(
-      request: *mut c_void,
-      headers: *const u16,
-      headers_len: u32,
-      modifiers: u32,
-   ) -> i32;
-   fn WinHttpSendRequest(
-      request: *mut c_void,
-      headers: *const u16,
-      headers_len: u32,
-      optional: *const c_void,
-      optional_len: u32,
-      total_len: u32,
-      context: usize,
-   ) -> i32;
-   fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
-   fn WinHttpQueryHeaders(
-      request: *mut c_void,
-      info_level: u32,
-      name: *const u16,
-      buffer: *mut c_void,
-      buffer_len: *mut u32,
-      index: *mut u32,
-   ) -> i32;
-   fn WinHttpQueryDataAvailable(request: *mut c_void, available: *mut u32) -> i32;
-   fn WinHttpReadData(
-      request: *mut c_void,
-      buffer: *mut c_void,
-      to_read: u32,
-      read: *mut u32,
-   ) -> i32;
+struct Target {
+   secure: bool,
+   host:   Vec<u16>,
+   port:   u16,
+   object: Vec<u16>,
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-   fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-   fn FormatMessageW(
-      flags: u32,
-      source: *const c_void,
-      id: u32,
-      language: u32,
-      buffer: *mut u16,
-      size: u32,
-      args: *const c_void,
-   ) -> u32;
+impl Target {
+   fn of(url: &str) -> Result<Self, Trouble> {
+      let url = wide(url);
+      let mut parts = URL_COMPONENTS {
+         dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+         dwHostNameLength: UNTIL_THE_END,
+         dwUrlPathLength: UNTIL_THE_END,
+         dwExtraInfoLength: UNTIL_THE_END,
+         ..URL_COMPONENTS::default()
+      };
+      if unsafe { WinHttpCrackUrl(url.as_ptr(), 0, 0, &raw mut parts) } == 0 {
+         return Err(Trouble::NotHttp);
+      }
+      let secure = match parts.nScheme {
+         WINHTTP_INTERNET_SCHEME_HTTPS => true,
+         WINHTTP_INTERNET_SCHEME_HTTP => false,
+         _ => return Err(Trouble::NotHttp),
+      };
+      let host = unsafe { words(parts.lpszHostName, parts.dwHostNameLength) };
+      let mut path = unsafe { words(parts.lpszUrlPath, parts.dwUrlPathLength) };
+      let query = unsafe { words(parts.lpszExtraInfo, parts.dwExtraInfoLength) };
+      if path.is_empty() {
+         path = ROOT;
+      }
+      Ok(Self {
+         secure,
+         host: [host, &[0]].concat(),
+         port: parts.nPort,
+         object: [path, query, &[0]].concat(),
+      })
+   }
+}
+
+const unsafe fn words<'a>(start: *const u16, len: u32) -> &'a [u16] {
+   if start.is_null() {
+      return &[];
+   }
+   unsafe { slice::from_raw_parts(start, len as usize) }
 }
 
 struct Handle(*mut c_void);
 
 impl Drop for Handle {
    fn drop(&mut self) {
-      if !self.0.is_null() {
-         unsafe { WinHttpCloseHandle(self.0) };
+      unsafe { WinHttpCloseHandle(self.0) };
+   }
+}
+
+impl Handle {
+   fn new(step: &str, handle: *mut c_void) -> Result<Self, Trouble> {
+      if handle.is_null() {
+         return Err(broken(step));
+      }
+      Ok(Self(handle))
+   }
+
+   fn option(&self, option: u32, value: u32) -> i32 {
+      unsafe { WinHttpSetOption(self.0, option, (&raw const value).cast(), NUMBER_SIZE) }
+   }
+
+   fn query(&self, what: u32, into: *mut c_void, size: &mut u32) -> i32 {
+      unsafe { WinHttpQueryHeaders(self.0, what, ptr::null(), into, size, ptr::null_mut()) }
+   }
+
+   fn status(&self) -> Result<u32, Trouble> {
+      let mut status = 0_u32;
+      let mut size = NUMBER_SIZE;
+      let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
+      let place = (&raw mut status).cast();
+      done("WinHttpQueryHeaders", self.query(what, place, &mut size))?;
+      Ok(status)
+   }
+
+   fn headers(&self) -> Result<Vec<(String, String)>, Trouble> {
+      let mut size = 0;
+      self.query(WINHTTP_QUERY_RAW_HEADERS_CRLF, ptr::null_mut(), &mut size);
+      let mut text = vec![0_u16; size.div_ceil(2) as usize];
+      if size > 0 {
+         let place = text.as_mut_ptr().cast();
+         let read = self.query(WINHTTP_QUERY_RAW_HEADERS_CRLF, place, &mut size);
+         done("WinHttpQueryHeaders", read)?;
+      }
+      text.truncate(size as usize / 2);
+      let text = String::from_utf16_lossy(&text);
+      let headers = text.split("\r\n").skip(1).filter_map(|line| {
+         let (name, value) = line.split_once(':')?;
+         Some((name.trim().to_owned(), value.trim().to_owned()))
+      });
+      Ok(headers.collect())
+   }
+
+   fn body(&self) -> Result<Vec<u8>, Trouble> {
+      let mut body = Vec::new();
+      let mut part = vec![0_u8; AT_ONCE as usize];
+      loop {
+         let mut read = 0;
+         done("WinHttpReadData", unsafe {
+            WinHttpReadData(self.0, part.as_mut_ptr().cast(), AT_ONCE, &raw mut read)
+         })?;
+         let part = &part[..read as usize];
+         if part.is_empty() {
+            return Ok(body);
+         }
+         if body.len() + part.len() > LIMIT {
+            return Err(Trouble::TooLarge);
+         }
+         body.extend_from_slice(part);
       }
    }
 }
 
-fn wide(text: &str) -> Vec<u16> {
-   text.encode_utf16().chain(std::iter::once(0)).collect()
+pub fn exchange(request: &Request) -> Result<Response, Trouble> {
+   let target = Target::of(&request.url)?;
+   let session = Handle::new("WinHttpOpen", unsafe {
+      let (agent, proxy) = (wide("Velacord"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+      WinHttpOpen(agent.as_ptr(), proxy, ptr::null(), ptr::null(), 0)
+   })?;
+   done("WinHttpSetTimeouts", unsafe {
+      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS)
+   })?;
+   if session.option(WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1) == 0 {
+      log::debug!("fetch: this Windows tries IPv6 and IPv4 one after the other");
+   }
+   let host = Handle::new("WinHttpConnect", unsafe {
+      WinHttpConnect(session.0, target.host.as_ptr(), target.port, 0)
+   })?;
+   let asked = Handle::new("WinHttpOpenRequest", unsafe {
+      WinHttpOpenRequest(
+         host.0,
+         wide(&request.method).as_ptr(),
+         target.object.as_ptr(),
+         ptr::null(),
+         ptr::null(),
+         ptr::null(),
+         if target.secure {
+            WINHTTP_FLAG_SECURE
+         } else {
+            0
+         },
+      )
+   })?;
+   if !request.follow_redirects {
+      let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+      let set = asked.option(WINHTTP_OPTION_REDIRECT_POLICY, never);
+      done("WinHttpSetOption", set)?;
+   }
+   for (name, value) in &request.headers {
+      let line = wide(&format!("{name}: {value}"));
+      let how = WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE;
+      done("WinHttpAddRequestHeaders", unsafe {
+         WinHttpAddRequestHeaders(asked.0, line.as_ptr(), UNTIL_THE_END, how)
+      })?;
+   }
+   let body = request.body.as_deref().unwrap_or_default();
+   let size = u32::try_from(body.len()).map_err(|_| Trouble::TooLarge)?;
+   done("WinHttpSendRequest", unsafe {
+      WinHttpSendRequest(asked.0, ptr::null(), 0, body.as_ptr().cast(), size, size, 0)
+   })?;
+   done("WinHttpReceiveResponse", unsafe {
+      WinHttpReceiveResponse(asked.0, ptr::null_mut())
+   })?;
+   Ok(Response {
+      status:  asked.status()?.cast_signed(),
+      headers: asked.headers()?,
+      body:    asked.body()?,
+   })
 }
 
-fn os_err(url: &str, context: &str) -> FetchError {
-   FetchError::Platform {
-      url:     url.to_owned(),
-      message: format!("{context}: {}", last_error()),
+fn done(step: &str, worked: i32) -> Result<(), Trouble> {
+   if worked == 0 {
+      Err(broken(step))
+   } else {
+      Ok(())
    }
 }
 
-fn last_error() -> String {
-   const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0200;
-   const FORMAT_MESSAGE_FROM_HMODULE: u32 = 0x0800;
-
+fn broken(step: &str) -> Trouble {
    let err = io::Error::last_os_error();
-   let Some(code) = err.raw_os_error().filter(|code| (12000..13000).contains(code)) else {
-      return err.to_string();
-   };
-   let module = wide("winhttp.dll");
-   let mut text = [0u16; 512];
+   let said = err.raw_os_error().and_then(said_by_winhttp);
+   let why = said.unwrap_or_else(|| err.to_string());
+   Trouble::Other(format!("{step}: {why}"))
+}
+
+fn said_by_winhttp(code: i32) -> Option<String> {
+   if !(12_000..13_000).contains(&code) {
+      return None;
+   }
+   let mut text = [0_u16; 512];
    let len = unsafe {
       FormatMessageW(
          FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
-         GetModuleHandleW(module.as_ptr()),
+         GetModuleHandleW(wide("winhttp.dll").as_ptr()),
          code.cast_unsigned(),
          0,
          text.as_mut_ptr(),
-         512,
+         text.len() as u32,
          ptr::null(),
       )
    };
-   text
-      .get(..len as usize)
-      .filter(|words| !words.is_empty())
-      .map_or_else(
-         || err.to_string(),
-         |words| format!("{} (os error {code})", String::from_utf16_lossy(words).trim_end()),
-      )
-}
-
-#[expect(
-   clippy::too_many_lines,
-   reason = "one WinHTTP request, opened to closed"
-)]
-pub fn send(request: &Request) -> Result<Response, FetchError> {
-   let url = request.url.as_str();
-   let wide_url = wide(url);
-   let mut host_buf = vec![0u16; 256];
-   let mut path_buf = vec![0u16; wide_url.len().max(256)];
-   let mut extra_buf = vec![0u16; wide_url.len().max(256)];
-
-   let mut parts = UrlComponents {
-      struct_size:    u32::try_from(size_of::<UrlComponents>()).unwrap_or(0),
-      scheme:         ptr::null_mut(),
-      scheme_len:     0,
-      scheme_kind:    0,
-      host_name:      host_buf.as_mut_ptr(),
-      host_name_len:  u32::try_from(host_buf.len()).unwrap_or(0),
-      port:           0,
-      user_name:      ptr::null_mut(),
-      user_name_len:  0,
-      password:       ptr::null_mut(),
-      password_len:   0,
-      url_path:       path_buf.as_mut_ptr(),
-      url_path_len:   u32::try_from(path_buf.len()).unwrap_or(0),
-      extra_info:     extra_buf.as_mut_ptr(),
-      extra_info_len: u32::try_from(extra_buf.len()).unwrap_or(0),
-   };
-
-   if unsafe { WinHttpCrackUrl(wide_url.as_ptr(), 0, 0, &raw mut parts) } == 0 {
-      return Err(FetchError::NotHttp {
-         url: url.to_owned(),
-      });
-   }
-   let secure = match parts.scheme_kind {
-      INTERNET_SCHEME_HTTPS => true,
-      INTERNET_SCHEME_HTTP => false,
-      _ => {
-         return Err(FetchError::NotHttp {
-            url: url.to_owned(),
-         });
-      },
-   };
-   host_buf.truncate(parts.host_name_len as usize);
-   host_buf.push(0);
-
-   let mut full_path =
-      Vec::with_capacity(parts.url_path_len as usize + parts.extra_info_len as usize + 2);
-   if parts.url_path_len == 0 {
-      full_path.push(u16::from(b'/'));
-   } else {
-      full_path.extend_from_slice(&path_buf[..parts.url_path_len as usize]);
-   }
-   full_path.extend_from_slice(&extra_buf[..parts.extra_info_len as usize]);
-   full_path.push(0);
-
-   let agent = wide("Velacord");
-   let session = Handle(unsafe {
-      WinHttpOpen(
-         agent.as_ptr(),
-         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-         ptr::null(),
-         ptr::null(),
-         0,
-      )
-   });
-   if session.0.is_null() {
-      return Err(os_err(url, "WinHttpOpen"));
-   }
-   unsafe {
-      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
-   }
-   let fast_fallback = 1u32;
-   unsafe {
-      WinHttpSetOption(
-         session.0,
-         WINHTTP_OPTION_IPV6_FAST_FALLBACK,
-         (&raw const fast_fallback).cast(),
-         4,
-      );
-   }
-
-   let conn = Handle(unsafe { WinHttpConnect(session.0, host_buf.as_ptr(), parts.port, 0) });
-   if conn.0.is_null() {
-      return Err(os_err(url, "WinHttpConnect"));
-   }
-
-   let verb = wide(&request.method);
-   let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
-   let req = Handle(unsafe {
-      WinHttpOpenRequest(
-         conn.0,
-         verb.as_ptr(),
-         full_path.as_ptr(),
-         ptr::null(),
-         ptr::null(),
-         ptr::null(),
-         flags,
-      )
-   });
-   if req.0.is_null() {
-      return Err(os_err(url, "WinHttpOpenRequest"));
-   }
-   if !request.follow_redirects {
-      let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-      let set = unsafe {
-         WinHttpSetOption(
-            req.0,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&raw const policy).cast(),
-            4,
-         )
-      };
-      if set == 0 {
-         return Err(os_err(url, "WinHttpSetOption"));
-      }
-   }
-
-   for (name, value) in &request.headers {
-      let line = wide(&format!("{name}: {value}\r\n"));
-      let len = u32::try_from(line.len().saturating_sub(1)).unwrap_or(0);
-      if unsafe {
-         WinHttpAddRequestHeaders(
-            req.0,
-            line.as_ptr(),
-            len,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-         )
-      } == 0
-      {
-         return Err(os_err(url, "WinHttpAddRequestHeaders"));
-      }
-   }
-
-   let (body_ptr, body_len) = match &request.body {
-      Some(bytes) => {
-         let len = u32::try_from(bytes.len()).map_err(|_| {
-            FetchError::TooLarge {
-               url: url.to_owned(),
-            }
-         })?;
-         (bytes.as_ptr().cast::<c_void>(), len)
-      },
-      None => (ptr::null(), 0),
-   };
-   if unsafe { WinHttpSendRequest(req.0, ptr::null(), 0, body_ptr, body_len, body_len, 0) } == 0 {
-      return Err(os_err(url, "WinHttpSendRequest"));
-   }
-   if unsafe { WinHttpReceiveResponse(req.0, ptr::null_mut()) } == 0 {
-      return Err(os_err(url, "WinHttpReceiveResponse"));
-   }
-
-   let mut status = 0u32;
-   let mut status_size = u32::try_from(size_of::<u32>()).unwrap_or(4);
-   if unsafe {
-      WinHttpQueryHeaders(
-         req.0,
-         WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-         ptr::null(),
-         (&raw mut status).cast(),
-         &raw mut status_size,
-         ptr::null_mut(),
-      )
-   } == 0
-   {
-      return Err(os_err(url, "WinHttpQueryHeaders"));
-   }
-
-   let mut raw_size = 0u32;
-   unsafe {
-      WinHttpQueryHeaders(
-         req.0,
-         WINHTTP_QUERY_RAW_HEADERS_CRLF,
-         ptr::null(),
-         ptr::null_mut(),
-         &raw mut raw_size,
-         ptr::null_mut(),
-      );
-   }
-   let mut raw = vec![0u16; (raw_size as usize).div_ceil(2)];
-   if raw_size > 0
-      && unsafe {
-         WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_RAW_HEADERS_CRLF,
-            ptr::null(),
-            raw.as_mut_ptr().cast(),
-            &raw mut raw_size,
-            ptr::null_mut(),
-         )
-      } == 0
-   {
-      return Err(os_err(url, "WinHttpQueryHeaders"));
-   }
-   raw.truncate(raw_size as usize / 2);
-   let headers = String::from_utf16_lossy(&raw)
-      .split("\r\n")
-      .skip(1)
-      .filter_map(|line| line.split_once(':'))
-      .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
-      .collect();
-
-   let mut body = Vec::new();
-   loop {
-      let mut available = 0u32;
-      if unsafe { WinHttpQueryDataAvailable(req.0, &raw mut available) } == 0 {
-         return Err(os_err(url, "WinHttpQueryDataAvailable"));
-      }
-      if available == 0 {
-         break;
-      }
-      let chunk_len = (available as usize).min(64 << 10);
-      let start = body.len();
-      if start.saturating_add(chunk_len) > LIMIT {
-         return Err(FetchError::TooLarge {
-            url: url.to_owned(),
-         });
-      }
-      body.resize(start + chunk_len, 0);
-      let mut read = 0u32;
-      if unsafe {
-         WinHttpReadData(
-            req.0,
-            body[start..].as_mut_ptr().cast(),
-            u32::try_from(chunk_len).unwrap_or(64 << 10),
-            &raw mut read,
-         )
-      } == 0
-      {
-         return Err(os_err(url, "WinHttpReadData"));
-      }
-      body.truncate(start + read as usize);
-      if read == 0 {
-         break;
-      }
-   }
-
-   Ok(Response {
-      status: i32::try_from(status).unwrap_or(0),
-      headers,
-      body,
-   })
+   let text = String::from_utf16_lossy(&text[..len as usize]);
+   let text = text.trim_end();
+   (!text.is_empty()).then(|| format!("{text} (os error {code})"))
 }

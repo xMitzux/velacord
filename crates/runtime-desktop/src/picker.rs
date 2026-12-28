@@ -26,10 +26,7 @@ use crate::{
       gpui_px,
    },
    modal,
-   os::{
-      DesktopOs,
-      Os,
-   },
+   os,
 };
 
 #[repr(C)]
@@ -46,6 +43,7 @@ type InsertFn = unsafe extern "C" fn(*mut Hitbox, *mut c_void, *const [f32; 4], 
 const BUTTON: usize = 0x10;
 const LEFT: u8 = 2;
 const MOST_HITBOXES: usize = 20_000;
+#[cfg(x86_desktop)]
 const BLUR_PX: f32 = 10.0;
 const FRAME_PX: f32 = 2.0;
 const FRAME_COLOR: u32 = 0xFF58_65F2;
@@ -99,7 +97,11 @@ unsafe extern "C" fn insert_detour(
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let out = unsafe { orig(out, window, bounds, behavior) };
    if !bounds.is_null() {
-      crate::arrange::measure(window.addr(), unsafe { bounds.read_unaligned() }, u64::from(behavior));
+      crate::arrange::measure(
+         window.addr(),
+         unsafe { bounds.read_unaligned() },
+         u64::from(behavior),
+      );
    }
    if PICKING.load(Ordering::Relaxed) && !out.is_null() {
       let hit = unsafe { out.read_unaligned() };
@@ -201,7 +203,11 @@ fn contains(outer: &[f32; 4], inner: &[f32; 4]) -> bool {
 
 fn target(window: *const c_void, bigger: bool) -> Option<[f32; 4]> {
    let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-   let biggest = last.iter().filter_map(visible).map(|rect| area(&rect)).fold(0.0f32, f32::max);
+   let biggest = last
+      .iter()
+      .filter_map(visible)
+      .map(|rect| area(&rect))
+      .fold(0.0f32, f32::max);
    let mut under = last
       .iter()
       .filter(|hit| modal::hovered(ptr::from_ref(*hit).cast::<c_void>(), window))
@@ -238,7 +244,7 @@ unsafe fn shield_press(
          return;
       }
       unsafe { modal::stop_propagation(app) };
-      let bigger = Os::tap_modifiers().shift;
+      let bigger = os::tap_modifiers().shift;
       let Some(rect) = target(window, bigger) else {
          return;
       };
@@ -269,10 +275,9 @@ pub fn begin_frame() {
       pool.drain(..cut);
    }
    for hit in frame {
-      if let Some(seen) = pool
-         .iter_mut()
-         .find(|seen| seen.bounds == hit.bounds && seen.mask == hit.mask && seen.behavior == hit.behavior)
-      {
+      if let Some(seen) = pool.iter_mut().find(|seen| {
+         seen.bounds == hit.bounds && seen.mask == hit.mask && seen.behavior == hit.behavior
+      }) {
          *seen = hit;
       } else {
          pool.push(hit);
@@ -292,19 +297,23 @@ fn placed(rect: [f32; 4]) -> Option<RawDiv> {
    Some(div)
 }
 
-fn blurred(rect: [f32; 4]) -> Option<RawAnyElement> {
+#[cfg(x86_desktop)]
+fn frosted(rect: [f32; 4]) -> Option<RawAnyElement> {
    let mut div = placed(rect)?;
-   gpui::style_div(&mut div, |s| s.lengths(&s.at.corner_radii, gpui_px(4.0)));
+   gpui::style_div(&mut div, |s| s.lengths(&s.at.border.corners, gpui_px(4.0)));
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    gpui::write_any(div, any.as_mut_ptr());
-   let any = unsafe { any.assume_init() };
+   crate::blur::backdrop_any(unsafe { any.assume_init() }, BLUR_PX).ok()
+}
+
+fn blurred(rect: [f32; 4]) -> Option<RawAnyElement> {
    #[cfg(x86_desktop)]
-   if let Ok(done) = crate::blur::backdrop_any(any, BLUR_PX) {
+   if let Some(done) = frosted(rect) {
       return Some(done);
    }
    let mut cover = placed(rect)?;
    gpui::style_div(&mut cover, |s| {
-      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      s.lengths(&s.at.border.corners, gpui_px(4.0));
       s.solid_background([0.0, 0.0, 0.1, 0.92]);
    });
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
@@ -313,20 +322,29 @@ fn blurred(rect: [f32; 4]) -> Option<RawAnyElement> {
 }
 
 fn frame(rect: [f32; 4], remove: bool) -> Option<RawDiv> {
-   let grown = [rect[0] - FRAME_PX, rect[1] - FRAME_PX, rect[2] + FRAME_PX * 2.0, rect[3] + FRAME_PX * 2.0];
+   let grown = [
+      rect[0] - FRAME_PX,
+      rect[1] - FRAME_PX,
+      rect[2] + FRAME_PX * 2.0,
+      rect[3] + FRAME_PX * 2.0,
+   ];
    let mut div = placed(grown)?;
    let color = if remove { REMOVE_COLOR } else { FRAME_COLOR };
    gpui::style_div(&mut div, |s| {
-      s.lengths(&s.at.border_widths, gpui_px(FRAME_PX));
-      s.hsla(s.at.border_color, argb_to_hsla(color));
-      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      s.lengths(&s.at.border.widths, gpui_px(FRAME_PX));
+      s.hsla(s.at.border.color, argb_to_hsla(color));
+      s.lengths(&s.at.border.corners, gpui_px(4.0));
    });
    Some(div)
 }
 
 pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let picking = PICKING.load(Ordering::Acquire);
-   let regions = if SHOWN.load(Ordering::Acquire) { with_regions(|regions| regions.clone()) } else { Vec::new() };
+   let regions = if SHOWN.load(Ordering::Acquire) {
+      with_regions(|regions| regions.clone())
+   } else {
+      Vec::new()
+   };
    if !picking && regions.is_empty() {
       return None;
    }
@@ -342,7 +360,7 @@ pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       }
    }
    if picking {
-      if let Some(rect) = target(window, Os::tap_modifiers().shift) {
+      if let Some(rect) = target(window, os::tap_modifiers().shift) {
          let remove = regions.iter().any(|region| contains(region, &rect));
          if let Some(div) = frame(rect, remove) {
             root = gpui::push_div(root, div);

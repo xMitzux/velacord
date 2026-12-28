@@ -1,14 +1,21 @@
 use plugin_harness::{
-   Routine,
-   scenario,
+   App,
+   with_plugin,
 };
 
-scenario!(keeps_typing_from_discord, |app| {
-   assert!(!app.reports(Routine::Typing));
-});
+fn typing_leaves(app: &App) -> bool {
+   app.leaves("/channels/1/typing", b"").is_some()
+}
 
-scenario!(shows_typing_again_when_switched_off, |app| {
-   app.setting("enabled").switch(false);
+#[test]
+fn keeps_typing_from_discord() {
+   with_plugin(|app| assert!(!typing_leaves(app)));
+}
 
-   assert!(app.reports(Routine::Typing));
-});
+#[test]
+fn shows_typing_again_when_switched_off() {
+   with_plugin(|app| {
+      app.set("enabled", false);
+      assert!(typing_leaves(app));
+   });
+}

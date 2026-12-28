@@ -6,13 +6,16 @@ use crate::{
       Index,
       Native,
       Op,
+      Step,
    },
    locate::CodePatch,
-   one,
+   pick::Pick,
 };
 
 pub const RELAUNCH_SCRIPT: &[u8] =
    br#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$1"; rm -rf "$2""#;
+
+const RELAUNCH_HELPER: &[u8] = b"the relaunch helper only waits for the process that starts it";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Relaunch {
@@ -21,14 +24,14 @@ pub enum Relaunch {
 }
 
 pub fn relaunch(ix: &Index<'_>) -> Found<Relaunch> {
-   if let Ok(script) = one("relaunch script", &ix.text(RELAUNCH_SCRIPT)) {
-      return Ok(Relaunch::Script(script));
-   }
-   one(
-      "relaunch helper",
-      &ix.text(b"the relaunch helper only waits for the process that starts it"),
-   )
-   .map(Relaunch::Helper)
+   let only = |text: &[u8]| {
+      ix.text(text)
+         .into_iter()
+         .single("relaunch script or helper")
+   };
+   only(RELAUNCH_SCRIPT)
+      .map(Relaunch::Script)
+      .or_else(|_| only(RELAUNCH_HELPER).map(Relaunch::Helper))
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -38,93 +41,74 @@ pub enum UnderFrame {
 }
 
 pub fn pages_under_frame(ix: &Index<'_>) -> Found<UnderFrame> {
-   const LOOKBACK: usize = 8;
-
    let helper = ix
       .literal(b"webview: ordered under the window's frame")
-      .one("webview under-frame helper")?;
-   let mut found = Vec::new();
-   let mut flags = Vec::new();
-   for site in ix.call_sites(helper.start) {
-      let Some(steps) = ix.function(site).map(|caller| caller.steps()) else {
-         continue;
-      };
-      let Some(call) = steps
-         .iter()
-         .position(|step| step.at == site && step.op == Op::Call(helper.start))
-      else {
-         continue;
-      };
-      let before = &steps[call.saturating_sub(LOOKBACK)..call];
-      flags.push(before.windows(2).rev().find_map(|pair| {
-         let Op::Global {
-            target,
-            store: false,
-         } = pair[0].op
-         else {
-            return None;
-         };
-         let (
-            Native::Arm64(Insn::Load { rt, size: 1, .. }),
-            Native::Arm64(Insn::Tbz {
-               rt: tested,
-               bit: 0,
-               nonzero: false,
-               ..
-            }),
-         ) = (pair[0].native, pair[1].native)
-         else {
-            return None;
-         };
-         (rt == tested).then_some(target)
-      }));
-      let gate = before.windows(2).rev().find_map(|pair| {
-         let Op::Call(target) = pair[0].op else {
-            return None;
-         };
-         let on_false = matches!(
-            pair[1].native,
-            Native::Arm64(
-               Insn::Tbz {
-                  rt: 0,
-                  bit: 0,
-                  nonzero: false,
-                  ..
-               } | Insn::Cbz {
-                  rt: 0,
-                  nonzero: false,
-                  ..
-               }
-            )
-         );
-         (on_false && ix.func(target).is_ok()).then_some(target)
-      });
-      found.extend(gate);
-   }
-   found.sort_unstable();
-   found.dedup();
-   if found.is_empty()
-      && let [Some(flag), ..] = flags[..]
-      && flags.iter().all(|&other| other == Some(flag))
+      .one("webview helper that logs the frame order")?;
+   let guards = ix
+      .call_sites(helper.start)
+      .into_iter()
+      .filter_map(|site| steps_before(ix, site))
+      .collect::<Vec<_>>();
+   let getters = guards
+      .iter()
+      .filter_map(|steps| asked_getter(ix, steps))
+      .settled();
+   if getters.is_empty()
+      && let [Some(flag)] = guards.iter().map(|steps| tested_flag(steps)).settled()[..]
    {
-      return unset_reads(ix, flag).map(UnderFrame::Reads);
+      return reads_as_unset(ix, flag).map(UnderFrame::Reads);
    }
-   one("pages_under_frame", &found).map(UnderFrame::Getter)
+   getters
+      .into_iter()
+      .single("pages_under_frame")
+      .map(UnderFrame::Getter)
 }
 
-fn unset_reads(ix: &Index<'_>, flag: usize) -> Found<Vec<CodePatch>> {
-   const LDRB: (u32, u32) = (0xFFC0_0000, 0x3940_0000);
-   const MOVZ: u32 = 0x5280_0000;
+fn steps_before(ix: &Index<'_>, site: usize) -> Option<Vec<Step>> {
+   const REACH: usize = 8;
+   let mut steps = ix.function(site)?.steps();
+   let call = steps
+      .iter()
+      .position(|step| step.at == site && step.op.callee().is_some())?;
+   steps.truncate(call);
+   Some(steps.split_off(call.saturating_sub(REACH)))
+}
 
-   ix.loads_of(flag..flag + 1)
-      .into_iter()
-      .map(|(site, _)| {
-         let load = ix
-            .image
-            .read_u32(site)
-            .filter(|word| word & LDRB.0 == LDRB.1)
-            .ok_or_else(|| format!("{site:#x} takes the address of the under-frame flag"))?;
-         CodePatch::at(ix, site, &(MOVZ | load & 0x1F).to_le_bytes())
-      })
-      .collect()
+fn asked_getter(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
+   steps
+      .windows(2)
+      .rev()
+      .filter(|pair| pair[1].skips_on_zero(0))
+      .filter_map(|pair| pair[0].op.callee())
+      .find(|&getter| ix.func(getter).is_ok())
+}
+
+fn tested_flag(steps: &[Step]) -> Option<usize> {
+   steps.windows(2).rev().find_map(|pair| {
+      match (pair[0].op, pair[0].native) {
+         (
+            Op::Global {
+               target,
+               store: false,
+            },
+            Native::Arm64(Insn::Load { rt, size: 1, .. }),
+         ) => pair[1].skips_on_zero(rt).then_some(target),
+         _ => None,
+      }
+   })
+}
+
+fn reads_as_unset(ix: &Index<'_>, flag: usize) -> Found<Vec<CodePatch>> {
+   const LDRB_MASK: u32 = 0xFFC0_0000;
+   const LDRB: u32 = 0x3940_0000;
+   const MOV_ZERO: u32 = 0x5280_0000;
+   let unset = |site: usize| {
+      match ix.image.read_u32(site) {
+         Some(word) if word & LDRB_MASK == LDRB => {
+            CodePatch::at(ix, site, &(MOV_ZERO | word & 0x1F).to_le_bytes())
+         },
+         _ => Err(format!("{site:#x} uses the frame flag without a byte load")),
+      }
+   };
+   ix.uses(flag).map(unset).collect()
 }

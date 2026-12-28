@@ -10,507 +10,512 @@ use crate::index::op::{
 };
 
 const SP: Reg = 13;
+const PC: Reg = 15;
+const RETURN: u32 = 0x4770;
 
-const fn sext(value: u32, bits: u32) -> i32 {
-   let shift = 32 - bits;
-   (value << shift).cast_signed() >> shift
-}
-
-pub const fn expand(imm12: u32) -> u32 {
-   let imm8 = imm12 & 0xFF;
-   if imm12 >> 10 == 0 {
-      match (imm12 >> 8) & 3 {
-         0 => imm8,
-         1 => imm8 << 16 | imm8,
-         2 => imm8 << 24 | imm8 << 8,
-         _ => imm8 * 0x0101_0101,
-      }
-   } else {
-      (0x80 | (imm12 & 0x7F)).rotate_right(imm12 >> 7)
-   }
-}
-
-struct Constants {
-   values: [(usize, u32); 16],
-   step:   usize,
-}
-
-impl Constants {
-   const fn set(&mut self, reg: u32, value: u32) {
-      self.values[reg as usize & 15] = (self.step, value);
-   }
-
-   fn get(&self, reg: u32) -> Option<u32> {
-      let (set, value) = self.values[reg as usize & 15];
-      (set != usize::MAX && self.step - set <= PAIR_REACH).then_some(value)
-   }
-}
-
-#[allow(
-   clippy::too_many_lines,
-   clippy::cast_possible_truncation,
-   clippy::cast_possible_wrap,
-   clippy::cast_sign_loss,
-   reason = "each field is masked to its encoded width before the cast"
-)]
-pub fn decode(image: &Image<'_>, code: &[u8], start: usize, steps: &mut Vec<Step>) {
-   let halves = code
-      .as_chunks::<2>()
-      .0
+pub(super) fn decode(image: &Image<'_>, code: &[u8], start: usize, steps: &mut Vec<Step>) {
+   const FIRST_WIDE: u32 = 0xE800;
+   let halves = code.as_chunks::<2>().0;
+   let mut halves = halves
       .iter()
-      .map(|&half| u16::from_le_bytes(half))
-      .collect::<Vec<u16>>();
-   let mut constants = Constants {
-      values: [(usize::MAX, 0); 16],
-      step:   0,
-   };
+      .map(|half| u32::from(u16::from_le_bytes(*half)));
+   let mut known = Known::default();
+   let mut at = start;
    steps.reserve(halves.len());
-   let mut index = 0;
-   while index < halves.len() {
-      let at = start + index * 2;
-      let pc = at as u32 + 4;
-      let hw1 = u32::from(halves[index]);
-      let wide = matches!(hw1 >> 11, 0b11101..=0b11111);
-      if wide && index + 1 >= halves.len() {
-         break;
-      }
-      constants.step = steps.len();
-      let mut writeback = None;
-      let (op, native, written) = if wide {
-         let hw2 = u32::from(halves[index + 1]);
-         (
-            wide_op(image, hw1, hw2, pc, &mut constants, &mut writeback),
-            hw1 << 16 | hw2,
-            wide_writes(hw1, hw2),
-         )
+   while let Some(first) = halves.next() {
+      let second = if first < FIRST_WIDE {
+         None
+      } else if let Some(second) = halves.next() {
+         Some(second)
       } else {
-         (
-            narrow_op(image, hw1, pc, &mut constants, &mut writeback),
-            hw1,
-            narrow_writes(hw1),
-         )
+         return;
       };
-      let by_op = match op {
-         Op::Imm { reg, .. }
-         | Op::Addr { reg, .. }
-         | Op::Load { reg, .. }
-         | Op::LoadIndexed { reg, .. } => 1 << reg,
-         Op::Move { dst, .. } => 1 << dst,
-         Op::LoadPair { regs, .. } => 1 << regs[0] | 1 << regs[1],
-         Op::Offset { reg, .. } if reg != SP => 1 << reg,
-         _ => 0,
+      let mut reader = Reader {
+         image,
+         known: &mut known,
+         pc: low(at).wrapping_add(4),
+         moved: None,
       };
+      let (op, writes, native, len) = match second {
+         Some(second) => {
+            let insn = Wide(first, second);
+            (reader.wide(insn), insn.writes(), first << 16 | second, 4)
+         },
+         None => (reader.narrow(first), narrow_writes(first), first, 2),
+      };
+      let writeback = reader.moved;
+      known.passed += 1;
       steps.push(Step {
          at,
-         len: if wide { 4 } else { 2 },
+         len,
          op,
          writeback,
-         writes: (written | by_op) & !(1 << SP | 1 << 15),
+         writes: (writes | set_by(op)) & !(1 << SP | 1 << PC),
          native: Native::Thumb(native),
       });
-      index += if wide { 2 } else { 1 };
+      at += usize::from(len);
    }
 }
 
-const fn narrow_writes(hw: u32) -> u32 {
-   let rd = match hw {
-      ..0x2000 | 0xB200..0xB300 | 0xBA00..0xBB00 => hw & 7,
-      0x2000..0x2800 | 0x3000..0x4000 | 0x4800..0x5000 | 0xA000..0xB000 => (hw >> 8) & 7,
-      0x4000..0x4400 if !matches!((hw >> 6) & 0xF, 8 | 10 | 11) => hw & 7,
-      0x4400..0x4500 => ((hw >> 4) & 8) | (hw & 7),
-      0xBC00..0xBE00 | 0xC800..0xD000 => return hw & 0xFF,
-      _ => return 0,
-   };
-   1 << rd
+const fn low(address: usize) -> u32 {
+   let [first, second, third, fourth, ..] = address.to_le_bytes();
+   u32::from_le_bytes([first, second, third, fourth])
 }
 
-const fn wide_writes(hw1: u32, hw2: u32) -> u32 {
-   let rd = (hw2 >> 8) & 0xF;
-   match hw1 {
-      _ if hw1 & 0xF800 == 0xF000 && hw2 & 0x8000 == 0 => 1 << rd,
-      _ if hw1 & 0xFE00 == 0xEA00 => 1 << rd,
-      _ if hw1 & 0xFF00 == 0xFA00 && hw2 & 0xF000 == 0xF000 => 1 << rd,
-      _ if hw1 & 0xFF80 == 0xFB00 => 1 << rd,
-      _ if hw1 & 0xFF80 == 0xFB80 => 1 << rd | 1 << (hw2 >> 12),
-      _ if hw1 & 0xFF7F == 0xF85F => 1 << (hw2 >> 12),
-      _ if hw1 & 0xFE50 == 0xE810 => hw2,
+const fn wide_enough(address: u32) -> usize {
+   address as usize
+}
+
+const fn bits(word: u32, from: u32, count: u32) -> u32 {
+   word >> from & ((1 << count) - 1)
+}
+
+const fn reg(word: u32, from: u32, count: u32) -> Reg {
+   bits(word, from, count).to_le_bytes()[0]
+}
+
+const fn signed(word: u32, count: u32) -> i32 {
+   let spare = 32 - count;
+   (word << spare).cast_signed() >> spare
+}
+
+const fn by(number: u32, up: bool) -> isize {
+   let number = wide_enough(number).cast_signed();
+   if up { number } else { -number }
+}
+
+const fn set_by(op: Op) -> u32 {
+   match op {
+      Op::Imm { reg, .. }
+      | Op::Addr { reg, .. }
+      | Op::Offset { reg, .. }
+      | Op::Load { reg, .. }
+      | Op::LoadIndexed { reg, .. }
+      | Op::Move { dst: reg, .. } => 1 << reg,
+      Op::LoadPair {
+         regs: [first, second],
+         ..
+      } => 1 << first | 1 << second,
       _ => 0,
    }
 }
 
-#[allow(
-   clippy::too_many_lines,
-   clippy::cast_possible_truncation,
-   clippy::cast_possible_wrap,
-   clippy::cast_sign_loss,
-   reason = "each field is masked to its encoded width before the cast"
-)]
-fn narrow_op(
-   image: &Image<'_>,
-   hw: u32,
-   pc: u32,
-   constants: &mut Constants,
-   writeback: &mut Option<(Reg, isize)>,
-) -> Op {
-   let low3 = |shift: u32| ((hw >> shift) & 7) as Reg;
-   let imm5 = (hw >> 6) & 0x1F;
-   let load = |scale: u32, size: u8| {
-      Op::Load {
-         reg: low3(0),
-         base: low3(3),
-         offset: (imm5 * scale) as isize,
-         size,
-      }
-   };
-   let store = |scale: u32, size: u8| {
-      Op::Store {
-         value: Value::Reg(low3(0)),
-         base: low3(3),
-         offset: (imm5 * scale) as isize,
-         size,
-      }
-   };
-   let pushed = (hw & 0xFF).count_ones() + ((hw >> 8) & 1);
-   match hw {
-      0x4770 => Op::Ret,
-      _ if hw & 0xFF00 == 0xBD00 => Op::Ret,
-      _ if hw & 0xFE00 == 0xB400 => {
-         *writeback = Some((SP, -4 * pushed as isize));
-         Op::Other
-      },
-      _ if hw & 0xFE00 == 0xBC00 => {
-         *writeback = Some((SP, 4 * pushed as isize));
-         Op::Other
-      },
-      _ if hw & 0xFF00 == 0xB000 => {
-         let imm = ((hw & 0x7F) * 4) as isize;
-         Op::Offset {
-            reg:    SP,
-            base:   SP,
-            offset: if hw & 0x80 == 0 { imm } else { -imm },
-         }
-      },
-      _ if hw & 0xF000 == 0xD000 && (hw >> 8) & 0xE != 0xE => {
-         Op::Branch(pc.wrapping_add_signed(sext((hw & 0xFF) << 1, 9)) as usize)
-      },
-      _ if hw & 0xF800 == 0xE000 => {
-         Op::Jump(pc.wrapping_add_signed(sext((hw & 0x7FF) << 1, 12)) as usize)
-      },
-      _ if hw & 0xF500 == 0xB100 => {
-         let imm = ((hw >> 9) & 1) << 6 | ((hw >> 3) & 0x1F) << 1;
-         Op::Branch(pc.wrapping_add(imm) as usize)
-      },
-      _ if hw & 0xF800 == 0x2000 => {
-         let (reg, value) = ((hw >> 8) & 7, hw & 0xFF);
-         constants.set(reg, value);
-         Op::Imm {
-            reg:   reg as Reg,
-            value: u64::from(value),
-         }
-      },
-      _ if hw & 0xF800 == 0x2800 => {
-         Op::Cmp {
-            reg:   low3(8),
-            value: u64::from(hw & 0xFF),
-         }
-      },
-      _ if hw & 0xFF78 == 0x4478 => {
-         let reg = ((hw >> 4) & 8) | (hw & 7);
-         constants.get(reg).map_or(Op::Other, |offset| {
-            Op::Addr {
-               reg:    reg as Reg,
-               target: offset.wrapping_add(pc) as usize,
-            }
-         })
-      },
-      _ if hw & 0xFF00 == 0x4400 => {
-         let reg = ((hw >> 4) & 8) | (hw & 7);
-         constants.get((hw >> 3) & 0xF).map_or(Op::Other, |offset| {
-            Op::Offset {
-               reg:    reg as Reg,
-               base:   reg as Reg,
-               offset: offset as isize,
-            }
-         })
-      },
-      _ if hw & 0xFF00 == 0x4600 => {
-         Op::Move {
-            dst: (((hw >> 4) & 8) | (hw & 7)) as Reg,
-            src: ((hw >> 3) & 0xF) as Reg,
-         }
-      },
-      _ if hw & 0xF800 == 0x4800 => {
-         let target = (pc & !3) + (hw & 0xFF) * 4;
-         if let Some(value) = image.read_u32(target as usize) {
-            constants.set((hw >> 8) & 7, value);
-         }
-         Op::Global {
-            target: target as usize,
-            store:  false,
-         }
-      },
-      _ if hw & 0xF000 == 0x5000 && hw & 0xE00 >= 0x600 => {
-         Op::LoadIndexed {
-            reg:    low3(0),
-            base:   low3(3),
-            index:  low3(6),
-            scale:  1,
-            offset: 0,
-            size:   match hw & 0xE00 {
-               0x800 => 4,
-               0xA00 | 0xE00 => 2,
-               _ => 1,
-            },
-         }
-      },
-      _ if hw & 0xF800 == 0x6800 => load(4, 4),
-      _ if hw & 0xF800 == 0x7800 => load(1, 1),
-      _ if hw & 0xF800 == 0x8800 => load(2, 2),
-      _ if hw & 0xF800 == 0x6000 => store(4, 4),
-      _ if hw & 0xF800 == 0x7000 => store(1, 1),
-      _ if hw & 0xF800 == 0x8000 => store(2, 2),
-      _ if hw & 0xF800 == 0x9000 => {
-         Op::Store {
-            value:  Value::Reg(((hw >> 8) & 7) as Reg),
-            base:   SP,
-            offset: ((hw & 0xFF) * 4) as isize,
-            size:   4,
-         }
-      },
-      _ if hw & 0xF800 == 0x9800 => {
-         Op::Load {
-            reg:    ((hw >> 8) & 7) as Reg,
-            base:   13,
-            offset: ((hw & 0xFF) * 4) as isize,
-            size:   4,
-         }
-      },
-      _ => Op::Other,
+const fn expand(imm12: u32) -> u32 {
+   let byte = imm12 & 0xFF;
+   match imm12 >> 8 {
+      0 => byte,
+      1 => byte * 0x0001_0001,
+      2 => byte * 0x0100_0100,
+      3 => byte * 0x0101_0101,
+      _ => (byte | 0x80).rotate_right(imm12 >> 7),
    }
 }
 
-#[allow(
-   clippy::too_many_lines,
-   clippy::cast_possible_truncation,
-   clippy::cast_possible_wrap,
-   clippy::cast_sign_loss,
-   reason = "each field is masked to its encoded width before the cast"
-)]
-fn wide_op(
-   image: &Image<'_>,
-   hw1: u32,
-   hw2: u32,
-   pc: u32,
-   constants: &mut Constants,
-   writeback: &mut Option<(Reg, isize)>,
-) -> Op {
-   let rn = hw1 & 0xF;
-   let rt = hw2 >> 12;
-   let rd = (hw2 >> 8) & 0xF;
-   let branch_imm = |long: bool| {
-      let sign = (hw1 >> 10) & 1;
-      let (j1, j2) = ((hw2 >> 13) & 1, (hw2 >> 11) & 1);
-      if long {
-         let (i1, i2) = (!(j1 ^ sign) & 1, !(j2 ^ sign) & 1);
-         let imm = sign << 24 | i1 << 23 | i2 << 22 | (hw1 & 0x3FF) << 12 | (hw2 & 0x7FF) << 1;
-         sext(imm, 25)
-      } else {
-         let imm = sign << 20 | j2 << 19 | j1 << 18 | (hw1 & 0x3F) << 12 | (hw2 & 0x7FF) << 1;
-         sext(imm, 21)
+#[derive(Default)]
+struct Known {
+   passed:  usize,
+   numbers: [Option<(usize, u32)>; 16],
+}
+
+impl Known {
+   const fn set(&mut self, reg: Reg, number: u32) {
+      self.numbers[reg as usize] = Some((self.passed, number));
+   }
+
+   fn get(&self, reg: Reg) -> Option<u32> {
+      let (set, number) = self.numbers[usize::from(reg)]?;
+      (self.passed - set <= PAIR_REACH).then_some(number)
+   }
+}
+
+struct Reader<'r> {
+   image: &'r Image<'r>,
+   known: &'r mut Known,
+   pc:    u32,
+   moved: Option<(Reg, isize)>,
+}
+
+impl Reader<'_> {
+   const fn target(&self, offset: i32) -> usize {
+      wide_enough(self.pc.wrapping_add_signed(offset))
+   }
+
+   const fn number(&mut self, reg: Reg, number: u32) -> Op {
+      self.known.set(reg, number);
+      Op::Imm {
+         reg,
+         value: number as u64,
       }
-   };
-   let imm16 = (hw1 & 0xF) << 12 | ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 7) << 8 | (hw2 & 0xFF);
-   let imm12 = ((hw1 >> 10) & 1) << 11 | ((hw2 >> 12) & 7) << 8 | (hw2 & 0xFF);
-   let mem = |size: u8, store: bool| {
-      let offset = (hw2 & 0xFFF) as isize;
-      if store {
-         Op::Store {
-            value: Value::Reg(rt as Reg),
-            base: rn as Reg,
-            offset,
-            size,
-         }
-      } else {
-         Op::Load {
-            reg: rt as Reg,
-            base: rn as Reg,
-            offset,
-            size,
-         }
+   }
+
+   fn literal(&mut self, reg: Reg, offset: u32, up: bool) -> Op {
+      let from = self.pc & !3;
+      let target = wide_enough(if up { from + offset } else { from - offset });
+      if let Some(number) = self.image.read_u32(target) {
+         self.known.set(reg, number);
       }
-   };
-   let branches = hw1 & 0xF800 == 0xF000;
-   let (pair_pre, pair_up, pair_back) = (hw1 & 0x100 != 0, hw1 & 0x80 != 0, hw1 & 0x20 != 0);
-   let imm8 = |scale: u32, add: bool| {
-      let imm = ((hw2 & 0xFF) * scale) as isize;
-      if add { imm } else { -imm }
-   };
-   let sp_imm = |value: u32, add: bool| {
-      let value = value as isize;
-      Op::Offset {
-         reg:    SP,
-         base:   SP,
-         offset: if add { value } else { -value },
+      Op::Global {
+         target,
+         store: false,
       }
-   };
-   match (hw1, hw2) {
-      _ if branches && hw2 & 0xD000 == 0xD000 => {
-         Op::Call(pc.wrapping_add_signed(branch_imm(true)) as usize)
-      },
-      _ if branches && hw2 & 0xD001 == 0xC000 => {
-         Op::Call((pc & !3).wrapping_add_signed(branch_imm(true)) as usize)
-      },
-      _ if branches && hw2 & 0xD000 == 0x9000 => {
-         Op::Jump(pc.wrapping_add_signed(branch_imm(true)) as usize)
-      },
-      _ if branches && hw2 & 0xD000 == 0x8000 && (hw1 >> 7) & 7 != 7 => {
-         Op::Branch(pc.wrapping_add_signed(branch_imm(false)) as usize)
-      },
-      _ if hw1 & 0xFBF0 == 0xF240 && hw2 & 0x8000 == 0 => {
-         constants.set(rd, imm16);
-         Op::Imm {
-            reg:   rd as Reg,
-            value: u64::from(imm16),
-         }
-      },
-      _ if hw1 & 0xFBF0 == 0xF2C0 && hw2 & 0x8000 == 0 => {
-         let value = constants.get(rd).unwrap_or(0) & 0xFFFF | imm16 << 16;
-         constants.set(rd, value);
-         Op::Imm {
-            reg:   rd as Reg,
-            value: u64::from(value),
-         }
-      },
-      _ if hw1 & 0xFBEF == 0xF04F && hw2 & 0x8000 == 0 => {
-         let value = expand(imm12);
-         constants.set(rd, value);
-         Op::Imm {
-            reg:   rd as Reg,
-            value: u64::from(value),
-         }
-      },
-      _ if hw1 & 0xFBEF == 0xF06F && hw2 & 0x8000 == 0 => {
-         let value = !expand(imm12);
-         constants.set(rd, value);
-         Op::Imm {
-            reg:   rd as Reg,
-            value: u64::from(value),
-         }
-      },
-      _ if hw1 & 0xFBF0 == 0xF1B0 && hw2 & 0x8F00 == 0x0F00 => {
-         Op::Cmp {
-            reg:   rn as Reg,
-            value: u64::from(expand(imm12)),
-         }
-      },
-      (0xF85D, 0xFB04) => Op::Ret,
-      (0xE8BD, _) if hw2 & 0x8000 != 0 => Op::Ret,
-      (0xE92D | 0xE8BD, _) => {
-         let moved = 4 * hw2.count_ones() as isize;
-         *writeback = Some((SP, if hw1 == 0xE92D { -moved } else { moved }));
-         Op::Other
-      },
-      _ if hw1 & 0xFBEF == 0xF1AD && rd == u32::from(SP) && hw2 & 0x8000 == 0 => {
-         sp_imm(expand(imm12), false)
-      },
-      _ if hw1 & 0xFBEF == 0xF10D && rd == u32::from(SP) && hw2 & 0x8000 == 0 => {
-         sp_imm(expand(imm12), true)
-      },
-      _ if hw1 & 0xFBFF == 0xF2AD && rd == u32::from(SP) && hw2 & 0x8000 == 0 => {
-         sp_imm(imm12, false)
-      },
-      _ if hw1 & 0xFBFF == 0xF20D && rd == u32::from(SP) && hw2 & 0x8000 == 0 => {
-         sp_imm(imm12, true)
-      },
-      _ if hw1 & 0xFE40 == 0xE840 && (pair_pre || pair_back) && rn != 15 => {
-         let moved = imm8(4, pair_up);
-         if pair_back {
-            *writeback = Some((rn as Reg, moved));
-         }
-         let (base, offset) = (rn as Reg, if pair_pre { moved } else { 0 });
-         let regs = [rt as Reg, ((hw2 >> 8) & 0xF) as Reg];
-         if hw1 & 0x10 == 0 {
-            Op::StorePair {
-               values: regs,
-               base,
-               offset,
-               size: 4,
+   }
+
+   const fn moves_sp(&mut self, words: u32, up: bool) -> Op {
+      self.moved = Some((SP, by(4 * words, up)));
+      Op::Other
+   }
+
+   fn narrow(&mut self, insn: u32) -> Op {
+      let (low, next, high) = (reg(insn, 0, 3), reg(insn, 3, 3), reg(insn, 8, 3));
+      let (byte, slot) = (insn & 0xFF, 4 * (insn & 0xFF));
+      match insn >> 11 {
+         0b0_0100 => self.number(high, byte),
+         0b0_0101 => {
+            Op::Cmp {
+               reg:   high,
+               value: u64::from(byte),
             }
-         } else {
-            Op::LoadPair {
-               regs,
-               base,
-               offset,
-               size: 4,
+         },
+         0b0_1000 => self.high_registers(insn),
+         0b0_1001 => self.literal(high, slot, true),
+         0b0_1010 | 0b0_1011 if let Some(size) = indexed_size(insn) => {
+            Op::LoadIndexed {
+               reg: low,
+               base: next,
+               index: reg(insn, 6, 3),
+               scale: 1,
+               offset: 0,
+               size,
             }
-         }
-      },
-      _ if hw1 & 0xFF7F == 0xF85F => {
-         let offset = hw2 & 0xFFF;
-         let base = pc & !3;
-         let target = if hw1 & 0x80 != 0 {
-            base + offset
-         } else {
-            base - offset
-         };
-         if let Some(value) = image.read_u32(target as usize) {
-            constants.set(rt, value);
-         }
-         Op::Global {
-            target: target as usize,
-            store:  false,
-         }
-      },
-      _ if hw1 & 0xFFE0 == 0xE840 => {
-         Op::Atomic {
-            base:   rn as Reg,
-            offset: 0,
-         }
-      },
-      _ if hw1 & 0xFF80 == 0xF800
-         && hw2 & 0x0800 != 0
-         && rn != 15
-         && !(hw2 & 0x0600 == 0x0600 && hw2 & 0x0100 == 0) =>
-      {
-         let size = 1u8 << ((hw1 >> 5) & 3);
-         let (indexed, added, written) = (hw2 & 0x400 != 0, hw2 & 0x200 != 0, hw2 & 0x100 != 0);
-         let moved = imm8(1, added);
-         if written {
-            *writeback = Some((rn as Reg, moved));
-         }
-         let (base, offset) = (rn as Reg, if indexed { moved } else { 0 });
-         if hw1 & 0x10 == 0 {
+         },
+         kind @ 0b0_1100..=0b1_0001 => {
+            let size = [4, 1, 2][wide_enough(kind >> 1) - 6];
+            let offset = by(bits(insn, 6, 5) * u32::from(size), true);
+            if kind & 1 == 0 {
+               Op::Store {
+                  value: Value::Reg(low),
+                  base: next,
+                  offset,
+                  size,
+               }
+            } else {
+               Op::Load {
+                  reg: low,
+                  base: next,
+                  offset,
+                  size,
+               }
+            }
+         },
+         0b1_0010 => {
             Op::Store {
-               value: Value::Reg(rt as Reg),
+               value:  Value::Reg(high),
+               base:   SP,
+               offset: by(slot, true),
+               size:   4,
+            }
+         },
+         0b1_0011 => {
+            Op::Load {
+               reg:    high,
+               base:   SP,
+               offset: by(slot, true),
+               size:   4,
+            }
+         },
+         0b1_0110 | 0b1_0111 => self.stack_or_skip(insn),
+         0b1_1010 | 0b1_1011 if bits(insn, 9, 3) != 0b111 => {
+            Op::Branch(self.target(signed(byte << 1, 9)))
+         },
+         0b1_1100 => Op::Jump(self.target(signed(bits(insn, 0, 11) << 1, 12))),
+         _ => Op::Other,
+      }
+   }
+
+   fn high_registers(&self, insn: u32) -> Op {
+      const FROM_PC: u32 = 15;
+      let reg = reg(insn, 0, 3) | reg(insn, 7, 1) << 3;
+      let from = self::reg(insn, 3, 4);
+      match bits(insn, 8, 3) {
+         0b100 if u32::from(from) == FROM_PC => {
+            self.known.get(reg).map_or(Op::Other, |offset| {
+               let target = wide_enough(offset.wrapping_add(self.pc));
+               Op::Addr { reg, target }
+            })
+         },
+         0b100 => {
+            self.known.get(from).map_or(Op::Other, |number| {
+               Op::Offset {
+                  reg,
+                  base: reg,
+                  offset: by(number, true),
+               }
+            })
+         },
+         0b110 => {
+            Op::Move {
+               dst: reg,
+               src: from,
+            }
+         },
+         _ if insn == RETURN => Op::Ret,
+         _ => Op::Other,
+      }
+   }
+
+   const fn stack_or_skip(&mut self, insn: u32) -> Op {
+      let pushed = (insn & 0x1FF).count_ones();
+      match bits(insn, 8, 4) {
+         0b0000 => {
+            let offset = by(4 * bits(insn, 0, 7), bits(insn, 7, 1) == 0);
+            Op::Offset {
+               reg: SP,
+               base: SP,
+               offset,
+            }
+         },
+         0b0100 | 0b0101 => self.moves_sp(pushed, false),
+         0b1100 => self.moves_sp(pushed, true),
+         0b1101 => Op::Ret,
+         0b0001 | 0b0011 | 0b1001 | 0b1011 => {
+            let skipped = bits(insn, 9, 1) << 6 | bits(insn, 3, 5) << 1;
+            Op::Branch(wide_enough(self.pc.wrapping_add(skipped)))
+         },
+         _ => Op::Other,
+      }
+   }
+
+   fn wide(&mut self, insn: Wide) -> Op {
+      let Wide(first, second) = insn;
+      match first >> 8 {
+         0xE8 | 0xE9 => self.wide_multiple(insn),
+         0xF0..=0xF7 if second & 0x8000 != 0 => self.wide_branch(insn),
+         0xF0..=0xF7 => self.wide_number(insn),
+         0xF8 if (first, second) == (0xF85D, 0xFB04) => Op::Ret,
+         0xF8 => self.wide_single(insn),
+         _ => Op::Other,
+      }
+   }
+
+   const fn wide_branch(&self, insn: Wide) -> Op {
+      let Wide(first, second) = insn;
+      let sign = bits(first, 10, 1);
+      let (one, two) = (bits(second, 13, 1), bits(second, 11, 1));
+      let end = bits(second, 0, 11) << 1;
+      let far = sign << 24
+         | (one ^ sign ^ 1) << 23
+         | (two ^ sign ^ 1) << 22
+         | bits(first, 0, 10) << 12
+         | end;
+      let near = sign << 20 | two << 19 | one << 18 | bits(first, 0, 6) << 12 | end;
+      let (far, near) = (signed(far, 25), signed(near, 21));
+      match (bits(second, 14, 1), bits(second, 12, 1)) {
+         (1, 1) => Op::Call(self.target(far)),
+         (1, _) if second & 1 == 0 => {
+            Op::Call(wide_enough((self.pc & !3).wrapping_add_signed(far)))
+         },
+         (0, 1) => Op::Jump(self.target(far)),
+         (0, _) if bits(first, 7, 3) != 7 => Op::Branch(self.target(near)),
+         _ => Op::Other,
+      }
+   }
+
+   fn wide_number(&mut self, insn: Wide) -> Op {
+      const PC_BASE: u32 = 15;
+      const FLAGS: u32 = 1;
+      let Wide(first, second) = insn;
+      let (into, base) = (insn.third(), bits(first, 0, 4));
+      let imm12 = bits(first, 10, 1) << 11 | bits(second, 12, 3) << 8 | second & 0xFF;
+      let imm16 = base << 12 | imm12;
+      let sets_flags = bits(first, 4, 1) == FLAGS;
+      let moves = into == SP && base == u32::from(SP);
+      let sp = |number: u32, up: bool| {
+         Op::Offset {
+            reg:    SP,
+            base:   SP,
+            offset: by(number, up),
+         }
+      };
+      match (bits(first, 9, 1), bits(first, 5, 4)) {
+         (0, 0b0010) if base == PC_BASE => self.number(into, expand(imm12)),
+         (0, 0b0011) if base == PC_BASE => self.number(into, !expand(imm12)),
+         (0, 0b1101) if sets_flags && into == PC => {
+            Op::Cmp {
+               reg:   insn.base(),
+               value: u64::from(expand(imm12)),
+            }
+         },
+         (0, 0b1000) if moves => sp(expand(imm12), true),
+         (0, 0b1101) if moves => sp(expand(imm12), false),
+         (1, 0b0000) if moves && !sets_flags => sp(imm12, true),
+         (1, 0b0101) if moves && !sets_flags => sp(imm12, false),
+         (1, 0b0010) if !sets_flags => self.number(into, imm16),
+         (1, 0b0110) if !sets_flags => {
+            let low = self.known.get(into).unwrap_or(0) & 0xFFFF;
+            self.number(into, low | imm16 << 16)
+         },
+         _ => Op::Other,
+      }
+   }
+
+   const fn wide_multiple(&mut self, insn: Wide) -> Op {
+      const POP: u32 = 0xE8BD;
+      const PUSH: u32 = 0xE92D;
+      let Wide(first, second) = insn;
+      let (before, up, back) = (bits(first, 8, 1), bits(first, 7, 1), bits(first, 5, 1));
+      let base = insn.base();
+      match first {
+         POP if second >> PC & 1 == 1 => return Op::Ret,
+         POP | PUSH => return self.moves_sp(second.count_ones(), first == POP),
+         _ if bits(first, 6, 1) == 0 => return Op::Other,
+         _ if before == 0 && back == 0 => {
+            return if up == 0 {
+               Op::Atomic { base, offset: 0 }
+            } else {
+               Op::Other
+            };
+         },
+         _ if base == PC => return Op::Other,
+         _ => {},
+      }
+      let by = by(4 * (second & 0xFF), up == 1);
+      if back == 1 {
+         self.moved = Some((base, by));
+      }
+      let offset = if before == 1 { by } else { 0 };
+      let regs = [insn.target(), insn.third()];
+      if insn.loads() {
+         Op::LoadPair {
+            regs,
+            base,
+            offset,
+            size: 4,
+         }
+      } else {
+         Op::StorePair {
+            values: regs,
+            base,
+            offset,
+            size: 4,
+         }
+      }
+   }
+
+   fn wide_single(&mut self, insn: Wide) -> Op {
+      let Wide(first, second) = insn;
+      let (scale, far) = (bits(first, 5, 2), bits(first, 7, 1) == 1);
+      let (reg, base) = (insn.target(), insn.base());
+      if first & 0xFF7F == 0xF85F {
+         return self.literal(reg, second & 0xFFF, far);
+      }
+      let size = 1 << scale;
+      let access = |offset: isize| {
+         if insn.loads() {
+            Op::Load {
+               reg,
                base,
                offset,
                size,
             }
          } else {
-            Op::Load {
-               reg: rt as Reg,
+            Op::Store {
+               value: Value::Reg(reg),
                base,
                offset,
                size,
             }
          }
-      },
-      _ if matches!(hw1 & 0xFFF0, 0xF810 | 0xF830 | 0xF850) && hw2 & 0x0FC0 == 0 && rn != 15 => {
-         Op::LoadIndexed {
-            reg:    rt as Reg,
-            base:   rn as Reg,
-            index:  (hw2 & 0xF) as Reg,
-            scale:  1 << ((hw2 >> 4) & 3),
+      };
+      if far {
+         let known = scale < 3;
+         return if known {
+            access(by(second & 0xFFF, true))
+         } else {
+            Op::Other
+         };
+      }
+      if base == PC {
+         return Op::Other;
+      }
+      if bits(second, 11, 1) == 0 {
+         let plain = insn.loads() && scale < 3 && bits(second, 6, 5) == 0;
+         let scale = 1 << bits(second, 4, 2);
+         let index = self::reg(second, 0, 4);
+         let load = Op::LoadIndexed {
+            reg,
+            base,
+            index,
+            scale,
             offset: 0,
-            size:   1 << ((hw1 >> 5) & 3),
-         }
-      },
-      _ if hw1 & 0xFFF0 == 0xF8D0 => mem(4, false),
-      _ if hw1 & 0xFFF0 == 0xF890 => mem(1, false),
-      _ if hw1 & 0xFFF0 == 0xF8B0 => mem(2, false),
-      _ if hw1 & 0xFFF0 == 0xF8C0 => mem(4, true),
-      _ if hw1 & 0xFFF0 == 0xF880 => mem(1, true),
-      _ if hw1 & 0xFFF0 == 0xF8A0 => mem(2, true),
-      _ => Op::Other,
+            size,
+         };
+         return if plain { load } else { Op::Other };
+      }
+      let [before, up, back] = [10, 9, 8].map(|at| bits(second, at, 1) == 1);
+      if before && up && !back {
+         return Op::Other;
+      }
+      let by = by(second & 0xFF, up);
+      if back {
+         self.moved = Some((base, by));
+      }
+      access(if before { by } else { 0 })
+   }
+}
+
+const fn indexed_size(insn: u32) -> Option<u8> {
+   match bits(insn, 9, 3) {
+      3 | 6 => Some(1),
+      4 => Some(4),
+      5 | 7 => Some(2),
+      _ => None,
+   }
+}
+
+const fn narrow_writes(insn: u32) -> u32 {
+   let (low, high) = (1 << bits(insn, 0, 3), 1 << bits(insn, 8, 3));
+   match insn >> 8 {
+      0x44 if bits(insn, 7, 1) == 1 => low << 8,
+      0x40..=0x43 if matches!(bits(insn, 6, 4), 8 | 10 | 11) => 0,
+      0x00..=0x1F | 0x40..=0x44 | 0xB2 | 0xBA => low,
+      0x20..=0x27 | 0x30..=0x3F | 0x48..=0x4F | 0xA0..=0xAF => high,
+      0xBC | 0xBD | 0xC8..=0xCF => insn & 0xFF,
+      _ => 0,
+   }
+}
+
+#[derive(Clone, Copy)]
+struct Wide(u32, u32);
+
+impl Wide {
+   const fn base(self) -> Reg {
+      reg(self.0, 0, 4)
+   }
+
+   const fn target(self) -> Reg {
+      reg(self.1, 12, 4)
+   }
+
+   const fn third(self) -> Reg {
+      reg(self.1, 8, 4)
+   }
+
+   const fn loads(self) -> bool {
+      bits(self.0, 4, 1) == 1
+   }
+
+   const fn writes(self) -> u32 {
+      let Self(first, second) = self;
+      let (target, third) = (1 << self.target(), 1 << self.third());
+      match first >> 8 {
+         0xF0..=0xF7 if second & 0x8000 == 0 => third,
+         0xEA | 0xEB => third,
+         0xFA if second >> 12 == 0xF => third,
+         0xFB if first & 0x80 == 0 => third,
+         0xFB => third | target,
+         0xF8 if first & 0x7F == 0x5F => target,
+         0xE8 | 0xE9 if first & 0x50 == 0x10 => second,
+         _ => 0,
+      }
    }
 }

@@ -174,14 +174,24 @@ fn put(event: EventId, list: Option<List>, json: &str) {
    }
 }
 
-fn sessions_in(login: &str) -> Option<Json> {
+fn sessions_in(login: &str, me: impl FnOnce() -> Option<u64>) -> Option<Json> {
+   #[derive(serde::Deserialize)]
+   struct User {
+      id: Json,
+   }
+
    #[derive(serde::Deserialize)]
    struct Login {
       sessions: Json,
+      user:     Option<User>,
    }
 
    let login: Login = serde_json::from_str(login).ok()?;
-   Some(login.sessions).filter(Json::is_array)
+   let signed_in = login.user.and_then(|user| snowflake(&user.id));
+   let somebody_else = signed_in
+      .zip(me())
+      .is_some_and(|(signed_in, me)| signed_in != me);
+   Some(login.sessions).filter(|sessions| sessions.is_array() && !somebody_else)
 }
 
 pub(super) fn store(
@@ -196,7 +206,7 @@ pub(super) fn store(
    match kind {
       Kind::Login => {
          if let Some(event) = crate::gateway::event(SESSIONS)
-            && let Some(sessions) = sessions_in(json)
+            && let Some(sessions) = sessions_in(json, crate::account::current_user)
          {
             put(event, None, &sessions.to_string());
          }
@@ -390,7 +400,17 @@ mod tests {
    #[test]
    fn the_login_tells_the_own_sessions() {
       let login = r#"{"v":9,"sessions":[{"status":"dnd"}],"guilds":[]}"#;
-      assert_eq!(sessions_in(login).unwrap()[0]["status"], "dnd");
-      assert!(sessions_in(r#"{"v":9}"#).is_none() && sessions_in(r#"{"sessions":1}"#).is_none());
+      let me = || Some(11);
+      assert_eq!(sessions_in(login, me).unwrap()[0]["status"], "dnd");
+      assert!(sessions_in(r#"{"v":9}"#, me).is_none());
+      assert!(sessions_in(r#"{"sessions":1}"#, me).is_none());
+   }
+
+   #[test]
+   fn the_login_of_another_account_tells_nothing_about_the_own_sessions() {
+      let login = r#"{"user":{"id":"22"},"sessions":[{"status":"online"}]}"#;
+      assert!(sessions_in(login, || Some(11)).is_none());
+      assert!(sessions_in(login, || Some(22)).is_some());
+      assert!(sessions_in(login, || None).is_some());
    }
 }

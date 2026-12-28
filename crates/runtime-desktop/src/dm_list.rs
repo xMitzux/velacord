@@ -192,6 +192,7 @@ static OPENED: AtomicU64 = AtomicU64::new(NO_MENU);
 
 thread_local! {
    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+   static MENU_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -575,7 +576,14 @@ unsafe extern "C" fn row_detour(
       }
    });
    let channel = channel.filter(|_| watch);
-   let drawn = panic::catch_unwind(AssertUnwindSafe(|| compose(&plan, slot, &mut built, channel)));
+   let drawn = panic::catch_unwind(AssertUnwindSafe(|| {
+      let drawn = compose(&plan, slot, &mut built, channel);
+      if MENU_DRAWN.take() {
+         let app = ptr::with_exposed_provenance_mut(unsafe { cx.read() });
+         modal::register_escape("velacord-dm-menu", window.cast(), app);
+      }
+      drawn
+   }));
    match (drawn, built) {
       (Ok(Some(column)), _) => write_any(column, out),
       (_, Some(built)) => unsafe { ptr::write(out, built) },
@@ -662,7 +670,9 @@ fn push_heading(column: RawDiv, plan: &Plan, at: usize) -> Option<RawDiv> {
    if MENU.load(Ordering::Acquire) != heading.id {
       return Some(column);
    }
-   Some(push_div(column, heading_menu()?))
+   let menu = heading_menu()?;
+   MENU_DRAWN.set(true);
+   Some(push_div(column, menu))
 }
 
 fn rule() -> Option<RawDiv> {
@@ -691,8 +701,8 @@ fn heading_row(heading: &Heading) -> Option<RawDiv> {
       s.length(s.at.padding[0], gpui_px(PAD_TOP));
       s.length(s.at.padding[2], gpui_px(PAD_BOTTOM));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(PAD_SIDE));
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      s.set(s.at.flex.align, ALIGN_CENTER);
+      s.set(s.at.cursor, CURSOR_POINTING_HAND);
    });
    let arrow = if heading.collapsed {
       SHUT_ARROW
@@ -704,10 +714,10 @@ fn heading_row(heading: &Heading) -> Option<RawDiv> {
    }
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
-      s.length(s.at.font_size, gpui_px(FONT_PX));
-      s.length(s.at.line_height, gpui_px(LINE_PX));
-      s.hsla(s.at.text_color, color);
-      if let Some(field) = s.at.font_weight {
+      s.length(s.at.text.size, gpui_px(FONT_PX));
+      s.length(s.at.text.line_height, gpui_px(LINE_PX));
+      s.hsla(s.at.text.color, color);
+      if let Some(field) = s.at.text.weight {
          s.float(field, SEMIBOLD);
       }
    });
@@ -730,7 +740,7 @@ fn heading_menu() -> Option<RawDiv> {
    let mut card = v_stack(0.0)?;
    style_div(&mut card, |s| {
       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(MENU_INSET));
-      s.lengths(&s.at.corner_radii, gpui_px(MENU_RADIUS));
+      s.lengths(&s.at.border.corners, gpui_px(MENU_RADIUS));
       s.solid_background(color_to_hsla(palette.bg_surface, None));
    });
    for (at, (label, action)) in MENU_ITEMS.iter().enumerate() {
@@ -759,12 +769,12 @@ fn menu_item(label: &str, at: usize, color: [f32; 4]) -> Option<RawDiv> {
    style_div(&mut item, |s| {
       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(MENU_PAD_Y));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(MENU_PAD_X));
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.length(s.at.font_size, gpui_px(MENU_FONT_PX));
-      s.length(s.at.line_height, gpui_px(MENU_LINE_PX));
-      s.hsla(s.at.text_color, color);
-      if let Some(field) = s.at.font_weight {
+      s.set(s.at.flex.align, ALIGN_CENTER);
+      s.set(s.at.cursor, CURSOR_POINTING_HAND);
+      s.length(s.at.text.size, gpui_px(MENU_FONT_PX));
+      s.length(s.at.text.line_height, gpui_px(MENU_LINE_PX));
+      s.hsla(s.at.text.color, color);
+      if let Some(field) = s.at.text.weight {
          s.float(field, MEDIUM);
       }
    });
@@ -811,10 +821,12 @@ fn pressed(
    unsafe { modal::mouse_button(event) }
 }
 
-fn close_menu() {
-   if MENU.swap(NO_MENU, Ordering::AcqRel) != NO_MENU {
+pub fn close_menu() -> bool {
+   let open = MENU.swap(NO_MENU, Ordering::AcqRel) != NO_MENU;
+   if open {
       redraw();
    }
+   open
 }
 
 unsafe fn heading_press(

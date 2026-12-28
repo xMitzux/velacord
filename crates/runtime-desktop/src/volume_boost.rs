@@ -69,7 +69,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       (found.drawn_to_slider, to_slider as *const () as usize),
       (found.keys_to_slider, to_slider as *const () as usize),
    ] {
-      match unsafe { crate::hook_call::<CurveFn>(image, site, detour, "volume boost slider") } {
+      match unsafe { crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost slider") } {
          Some(original) => drop(TO_SLIDER.set(original)),
          None => missed += 1,
       }
@@ -79,12 +79,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       (found.dragged_to_volume, to_volume as *const () as usize),
       (found.picked_to_volume, menu_volume as *const () as usize),
    ] {
-      match unsafe { crate::hook_call::<CurveFn>(image, site, detour, "volume boost volume") } {
+      match unsafe { crate::detour::hook_call::<CurveFn>(image, site, detour, "volume boost volume") } {
          Some(original) => drop(TO_VOLUME.set(original)),
          None => missed += 1,
       }
    }
-   match unsafe { crate::hook_call::<TopFn>(image, found.menu_top, menu_top as *const () as usize, "volume boost top") }
+   match unsafe { crate::detour::hook_call::<TopFn>(image, found.menu_top, menu_top as *const () as usize, "volume boost top") }
    {
       Some(original) => drop(TOP.set(original)),
       None => missed += 1,
@@ -107,7 +107,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       }
    });
    let _ = VOLUMES_OF.set(unsafe { std::mem::transmute::<usize, VolumesOfFn>(found.volumes_of) });
-   match unsafe { crate::hook_call::<KeepFn>(image, found.keep_user, keep as *const () as usize, "volume boost keep") }
+   match unsafe { crate::detour::hook_call::<KeepFn>(image, found.keep_user, keep as *const () as usize, "volume boost keep") }
    {
       Some(original) => drop(KEEP.set((original, found.kept_user, found.kept_volume))),
       None => missed += 1,

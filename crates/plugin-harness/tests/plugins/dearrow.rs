@@ -1,68 +1,56 @@
 use plugin_harness::{
    App,
-   Event,
    Message,
-   scenario,
+   with_plugin,
 };
-use serde::Serialize;
+use serde_json::{
+   Value,
+   json,
+};
+
+const LOUD: &str = "YOU WON'T BELIEVE THIS";
+const CALM: &str = "A Song From 1987";
 
 const BRANDING: &str = "https://sponsor.ajay.app/api/branding";
-const VIDEO: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
-#[derive(Serialize)]
-struct Branding {
-   titles:     [Title; 1],
-   thumbnails: [(); 0],
+fn crowd(votes: i64) -> Value {
+   let title = json!({ "title": CALM, "original": false, "votes": votes, "locked": false });
+   json!({ "titles": [title], "thumbnails": [] })
 }
 
-#[derive(Serialize)]
-struct Title {
-   title:    &'static str,
-   original: bool,
-   votes:    i64,
-   locked:   bool,
+fn title(app: &App) -> String {
+   let video = Message::new(900).video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", LOUD);
+   let at_once = app.passes_on(&video).expect("Discord takes the message");
+   let shown = app.late_update().unwrap_or(at_once);
+   assert_eq!(shown.each("/embeds", "title").len(), 1);
+   shown
+      .at("/embeds/0/title")
+      .as_str()
+      .unwrap_or_default()
+      .to_owned()
 }
 
-fn crowd_says(app: &App, title: &'static str, votes: i64) {
-   app.web(BRANDING, 200, &Branding {
-      titles:     [Title {
-         title,
-         original: false,
-         votes,
-         locked: false,
-      }],
-      thumbnails: [],
+#[test]
+fn retitles_a_video_with_the_crowds_title() {
+   with_plugin(|app| {
+      app.answers(BRANDING, crowd(12));
+      assert_eq!(title(app), CALM);
    });
 }
 
-fn titles(app: &App) -> Vec<String> {
-   let message = Message::new(900).video(VIDEO, "YOU WON'T BELIEVE THIS");
-   let taken = app
-      .receive(Event::MessageCreate, &message)
-      .expect("Discord takes the message");
-   app.edited()
-      .unwrap_or(taken)
-      .titles()
-      .into_iter()
-      .map(str::to_owned)
-      .collect()
+#[test]
+fn keeps_the_title_when_the_crowd_voted_it_down() {
+   with_plugin(|app| {
+      app.answers(BRANDING, crowd(-3));
+      assert_eq!(title(app), LOUD);
+   });
 }
 
-scenario!(retitles_a_video_with_the_crowds_title, |app| {
-   crowd_says(app, "A Song From 1987", 12);
-
-   assert_eq!(titles(app), ["A Song From 1987"]);
-});
-
-scenario!(keeps_the_title_when_the_crowd_voted_it_down, |app| {
-   crowd_says(app, "A Song From 1987", -3);
-
-   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
-});
-
-scenario!(keeps_the_title_when_switched_off, |app| {
-   crowd_says(app, "A Song From 1987", 12);
-   app.setting("titles").switch(false);
-
-   assert_eq!(titles(app), ["YOU WON'T BELIEVE THIS"]);
-});
+#[test]
+fn keeps_the_title_when_switched_off() {
+   with_plugin(|app| {
+      app.offers(BRANDING, crowd(12));
+      app.set("titles", false);
+      assert_eq!(title(app), LOUD);
+   });
+}

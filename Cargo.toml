@@ -1,102 +1,73 @@
 [workspace]
-members  = [
-  "crates/hook",
-  "crates/inject",
-  "crates/loader",
-  "crates/plugin-harness",
-  "crates/plugin-pack",
-  "crates/runtime",
-  "crates/runtime-desktop",
-  "crates/sdk",
-  "crates/sdk-macros",
-  "crates/shadowhook",
-  "crates/sigs",
-  "crates/sigscan",
-  "crates/stand-in",
-  "crates/themes",
-  "crates/ui-desktop",
-]
 resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
+version = "1.22.0"
 edition = "2024"
 license = "EUPL-1.2"
-version = "1.21.0"
 
-[workspace.dependencies]
-base64                  = "0.23"
-cc                      = "1.2"
-crc32fast               = "1"
-ed25519-dalek           = { default-features = false, version = "2.2" }
-flub                    = "0.1"
-futures                 = { default-features = false, features = [ "async-await", "executor", "std" ], version = "0.3" }
-image                   = { default-features = false, features = [ "jpeg", "png", "webp" ], version = "0.25" }
-iced-x86                = { default-features = false, features = [
-  "decoder",
-  "instr_info",
-  "intel",
-  "std"
-], version = "1.22" }
-libc                    = "0.2"
-log                     = "0.4"
-memchr                  = "2"
-misstep                 = { features = [ "panic-hook", "pretty" ], version = "0.4.1" }
-object                  = { default-features = false, features = [ "elf", "macho", "pe", "read_core", "std" ], version = "0.41" }
-phoenix-hook            = { path = "crates/hook" }
-phoenix-runtime         = { path = "crates/runtime" }
-phoenix-runtime-desktop = { path = "crates/runtime-desktop" }
-phoenix-sigs            = { path = "crates/sigs" }
-phoenix-themes          = { path = "crates/themes" }
-phoenix-ui-desktop      = { path = "crates/ui-desktop" }
-proc-macro2             = "1"
-quote                   = "1"
-regress                 = "0.12"
-rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
-serde                   = { features = [ "derive" ], version = "1" }
-serde_ignored           = "0.1"
-serde_json              = { features = [ "raw_value" ], version = "1" }
-sha1_smol               = "1"
-shadowhook              = { path = "crates/shadowhook" }
-syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
-wasmtime                = { default-features = false, features = [
-  "async",
-  "component-model",
-  "component-model-async",
-  "cranelift",
-  "pulley",
-  "runtime",
-  "std"
-], version = "51" }
-wasmparser              = { default-features = false, features = [ "component-model", "std" ], version = "0.263" }
-windows-sys             = "0.61"
-wit-component           = "0.263"
-wit-parser              = "0.263"
-
-[workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
+[workspace.lints]
+rust.unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
-nursery  = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-
+pedantic = { priority = -1, level = "warn" }
+nursery = { priority = -1, level = "warn" }
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
+[workspace.dependencies]
+phoenix-hook.path = "crates/hook"
+phoenix-runtime.path = "crates/runtime"
+phoenix-runtime-desktop.path = "crates/runtime-desktop"
+phoenix-sigs.path = "crates/sigs"
+phoenix-themes.path = "crates/themes"
+phoenix-ui-desktop.path = "crates/ui-desktop"
+shadowhook.path = "crates/shadowhook"
+
+base64 = "0.23"
+cc = "1.2"
+crc32fast = "1"
+flub = "0.1"
+libc = "0.2"
+log = "0.4"
+memchr = "2"
+proc-macro2 = "1"
+quote = "1"
+regress = "0.12"
+sha1_smol = "1"
+windows-sys = "0.61"
+wit-component = "0.263"
+wit-parser = "0.263"
+
+misstep = { version = "0.4.1", features = ["panic-hook", "pretty"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+ed25519-dalek = { version = "2.2", default-features = false }
+futures = { version = "0.3", default-features = false, features = ["async-await", "executor", "std"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "instr_info", "intel", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+object = { version = "0.41", default-features = false, features = ["elf", "macho", "pe", "read_core", "std"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+syn = { version = "3", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
+wasmparser = { version = "0.263", default-features = false, features = ["component-model", "std"] }
+
+[workspace.dependencies.wasmtime]
+version = "51"
+default-features = false
+features = ["async", "component-model", "component-model-async", "cranelift", "pulley", "runtime", "std"]
+
 [profile.release]
+lto = "thin"
 codegen-units = 1
-lto           = "thin"
-panic         = "unwind"
-strip         = true
+panic = "unwind"
+strip = true
 
 [profile.dev-fast]
-inherits      = "release"
-codegen-units = 256
-incremental   = true
-lto           = false
-opt-level     = 1
-strip         = "debuginfo"
-
-# wasm-bindgen reads the target_features section that strip removes.
-[profile.wasm]
 inherits = "release"
-strip    = false
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+strip = "debuginfo"

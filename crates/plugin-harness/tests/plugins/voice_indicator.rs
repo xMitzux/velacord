@@ -1,54 +1,57 @@
-use phoenix_runtime::Decoration;
+use phoenix_runtime::Decoration::{
+   AuthorName,
+   MemberName,
+};
 use plugin_harness::{
    App,
-   Change,
-   scenario,
+   Voice,
+   with_plugin,
 };
 
 const SPEAKER: &str = "\u{1F50A}";
 const STRUCK: &str = "\u{1F507}";
 
-fn beside(app: &App, spot: Decoration, user: u64) -> Vec<String> {
-   app.decorations(spot, user)
-      .iter()
-      .map(|drawn| drawn.text())
-      .collect()
+fn someone_in_voice(app: &App, muted: bool) -> u64 {
+   let person = app.world().add_person();
+   app.happens(Voice {
+      person,
+      channel: Some(500),
+      muted,
+      ..Voice::default()
+   });
+   person
 }
 
-scenario!(marks_someone_while_they_are_in_voice, |app| {
-   let user = app.user().id();
+#[test]
+fn marks_someone_while_they_are_in_voice() {
+   with_plugin(|app| {
+      let person = someone_in_voice(app, false);
+      for spot in [MemberName, AuthorName] {
+         assert_eq!(app.drawn(spot, person), [SPEAKER], "{spot:?}");
+      }
 
-   app.change(Change::Voice {
-      user,
-      channel: Some(500),
+      app.happens(Voice {
+         person,
+         ..Voice::default()
+      });
+      assert!(app.drawn(MemberName, person).is_empty());
    });
-   assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
-   assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
+}
 
-   app.change(Change::Voice {
-      user,
-      channel: None,
+#[test]
+fn strikes_the_speaker_for_a_muted_microphone() {
+   with_plugin(|app| {
+      let person = someone_in_voice(app, true);
+      assert_eq!(app.drawn(MemberName, person), [STRUCK]);
    });
-   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
-});
+}
 
-scenario!(strikes_the_speaker_for_a_muted_microphone, |app| {
-   let user = app.user().id();
-
-   app.change(Change::VoiceMuted { user, channel: 500 });
-
-   assert_eq!(beside(app, Decoration::MemberName, user), [STRUCK]);
-});
-
-scenario!(draws_only_where_it_is_switched_on, |app| {
-   let user = app.user().id();
-   app.change(Change::Voice {
-      user,
-      channel: Some(500),
+#[test]
+fn draws_only_where_it_is_switched_on() {
+   with_plugin(|app| {
+      let person = someone_in_voice(app, false);
+      app.set("memberList", false);
+      assert!(app.drawn(MemberName, person).is_empty());
+      assert_eq!(app.drawn(AuthorName, person), [SPEAKER]);
    });
-
-   app.setting("memberList").switch(false);
-
-   assert_eq!(beside(app, Decoration::MemberName, user), [""; 0]);
-   assert_eq!(beside(app, Decoration::AuthorName, user), [SPEAKER]);
-});
+}

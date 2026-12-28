@@ -5,21 +5,13 @@ use std::{
    },
    ffi::c_void,
    mem::MaybeUninit,
-   panic::{
-      self,
-      AssertUnwindSafe,
-   },
    ptr,
    sync::{
-      Mutex,
       OnceLock,
-      PoisonError,
       atomic::{
-         AtomicBool,
          AtomicUsize,
          Ordering,
       },
-      mpsc,
    },
    thread::LocalKey,
    time::{
@@ -46,12 +38,21 @@ use phoenix_sigs::locate::{
    },
 };
 
+pub use self::buttons::{
+   Button,
+   remove,
+   set,
+};
 use crate::{
+   detour::{
+      Original,
+      function_at,
+      guarded,
+   },
    gpui::{
       self,
       RawAnyElement,
       RawDiv,
-      RcFnVtbl,
       gpui_px,
       h_row,
       push_any,
@@ -60,59 +61,73 @@ use crate::{
       str_to_any,
       style_div,
       v_stack,
-      write_any,
+   },
+   host::{
+      put_word,
+      word_at,
+   },
+   located::{
+      self,
+      LazyIndex,
+      RAIL_ENTRIES,
+      RAIL_ITEM,
+      RAIL_LIST,
+      RAIL_PILL,
    },
    mana_theme::{
       color_to_hsla,
       velacord_palette,
    },
    modal,
+   presses::{
+      self,
+      OnPress,
+   },
+   shape::{
+      ABSOLUTE,
+      ALIGN_CENTER,
+      ALIGN_START,
+      POINTING_HAND,
+      holding,
+   },
+   switches::Flag,
 };
 
-#[derive(PartialEq, Eq)]
-pub struct Button {
-   pub id:    u64,
-   pub label: String,
-}
+mod buttons;
 
-type ItemFn = unsafe extern "C" fn(
-   *mut RawAnyElement,
-   *mut u8,
+type ListFn = unsafe extern "C" fn(
+   out: *mut u8,
+   rail: *mut u8,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> *mut u8;
+type EntryFn = unsafe extern "C" fn(
+   out: *mut RawAnyElement,
+   rail: *mut u8,
+   index: usize,
    usize,
    usize,
-   usize,
-   usize,
-   usize,
-   usize,
+   state: usize,
+   window: usize,
+   app: usize,
 ) -> *mut RawAnyElement;
-
-type RenderFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void, *mut c_void) -> *mut u8;
-type RemeasureFn = unsafe extern "C" fn(*mut u8);
-
-struct Heights {
-   render:    RenderFn,
-   list:      rail::List,
-   remeasure: RemeasureFn,
-}
-
-const HOME: usize = 0;
-const GAP_PX: f32 = 8.0;
-const ALIGN_CENTER: u8 = 4;
-const JUSTIFY_CENTER: u8 = 4;
-const CURSOR_POINTING_HAND: u8 = 5;
-const BUTTON_PX: f32 = 48.0;
-const FONT_PX: f32 = 11.0;
-const SEMIBOLD: f32 = 600.0;
-
-static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
-static HEIGHTS: OnceLock<Heights> = OnceLock::new();
-static REMEASURE: AtomicBool = AtomicBool::new(false);
-static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
-pub static ENTRIES: OnceLock<RailEntries> = OnceLock::new();
+type MeasureFn = unsafe extern "C" fn(list: *mut u8);
 type HandleFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
 type MarkFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
 
+static LIST: Original<ListFn> = Original::new();
+static ENTRY: Original<EntryFn> = Original::new();
+static MARK_BUILD: Original<MarkFn> = Original::new();
+static RAIL: OnceLock<rail::List> = OnceLock::new();
+static MARK_STATE: OnceLock<usize> = OnceLock::new();
+static SCROLL: OnceLock<ScrollHandle> = OnceLock::new();
+static MEASURE_AGAIN: Flag = Flag::off();
+pub static ENTRIES: OnceLock<RailEntries> = OnceLock::new();
+
+const HOME: usize = 0;
+const JUSTIFY_CENTER: u8 = 4;
+const SEMIBOLD: f32 = 600.0;
 const MOST_FLAT: usize = 400;
 const ICON_PX: f32 = 40.0;
 const DISPLAY_FLEX: u8 = 1;
@@ -128,7 +143,6 @@ const PILL_ID: usize = 8;
 const MARK_UNREAD: u8 = 1;
 const MARK_CHOSEN: u8 = 3;
 const COLUMN: u8 = 1;
-const ALIGN_START: u8 = 2;
 const OVERFLOW_VISIBLE: u8 = 0;
 const LEAST_LIST: f32 = 200.0;
 const LIST_FOOT: f32 = 16.0;
@@ -147,11 +161,7 @@ const DISPLAY_NONE: u8 = 3;
 const AUTO: u64 = 0xFFFF_FFFF;
 const NEAR: f32 = 0.25;
 const STILL_MOVING: Duration = Duration::from_millis(150);
-const ABSOLUTE: u8 = 1;
 const RELATIVE: u8 = 0;
-
-static SCROLL: OnceLock<ScrollHandle> = OnceLock::new();
-static MARK_BUILD: OnceLock<(MarkFn, usize)> = OnceLock::new();
 
 thread_local! {
    static MARK: Cell<Option<(u8, u64)>> = const { Cell::new(None) };
@@ -175,57 +185,47 @@ thread_local! {
 
 const NO_ENTRY: usize = usize::MAX;
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   if !gpui::supports_push_any() {
-      log::warn!("server list: GPUI push primitives unavailable, no plugin buttons");
-      return;
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match hook_rail(image, ix) {
+      Ok(true) => {},
+      Ok(false) => return,
+      Err(why) => return log::warn!("server list: {why}, no plugin buttons"),
    }
-   let found = crate::located::RAIL_LIST
-      .get(ix)
-      .and_then(|list| Ok((list, crate::located::RAIL_ITEM.get(ix)?)));
-   let (list, entries) = match found {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("server list: {err}, no plugin buttons");
-         return;
+   install_mark(image, ix);
+   match located::get("scroll::scroll_handle", || scroll::scroll_handle(ix)) {
+      Ok(found) => {
+         SCROLL.get_or_init(|| found);
       },
-   };
-   let Some(original) = (unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         list.render,
-         render as *const () as usize,
-         "server list render",
-      )
-   }) else {
-      return;
-   };
-   let _ = HEIGHTS.set(Heights {
-      render: original,
-      list,
-      remeasure: unsafe { std::mem::transmute::<usize, RemeasureFn>(list.remeasure) },
-   });
-   if let Some(original) = unsafe {
-      crate::hook_sret::<ItemFn>(image, entries, item as *const () as usize, "server list")
-   } {
-      let _ = ORIGINAL.set(original);
-      log::info!("server list: hooked the entries @ {entries:#x}");
-      install_mark(image, ix);
-      match crate::located::get("scroll::scroll_handle", || scroll::scroll_handle(ix)) {
-         Ok(found) => {
-            let _ = SCROLL.set(found);
-         },
-         Err(err) => {
-            log::warn!("server list: {err}, the wide server bar does not follow the open server")
-         },
-      }
-      match crate::located::RAIL_ENTRIES.get(ix) {
-         Ok(found) => {
-            let _ = ENTRIES.set(found);
-         },
-         Err(err) => log::warn!("server list: {err}, servers cannot be hidden"),
-      }
+      Err(err) => {
+         log::warn!("server list: {err}, the wide server bar does not follow the open server");
+      },
    }
+   match RAIL_ENTRIES.get(ix) {
+      Ok(found) => {
+         ENTRIES.get_or_init(|| found);
+      },
+      Err(err) => log::warn!("server list: {err}, servers cannot be hidden"),
+   }
+}
+
+fn hook_rail(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<bool, String> {
+   if !gpui::supports_push_any() {
+      return Err("GPUI push primitives unavailable".to_owned());
+   }
+   let (list, place) = (RAIL_LIST.get(ix)?, RAIL_ITEM.get(ix)?);
+   let list = RAIL.get_or_init(|| list);
+   let is_hooked = unsafe {
+      LIST.at_builder(image, list.render, list_drawn, "server list render")
+         && ENTRY.at_builder(image, place, item, "server list")
+   };
+   if is_hooked {
+      log::info!("server list: hooked the entries @ {place:#x}");
+   }
+   Ok(is_hooked)
+}
+
+pub fn ready() -> bool {
+   LIST.is_hooked() && ENTRY.is_hooked()
 }
 
 pub fn filters() -> bool {
@@ -242,10 +242,10 @@ pub fn refilter() {
 }
 
 pub fn remeasure() {
-   REMEASURE.store(true, Ordering::Release);
+   MEASURE_AGAIN.turn(true);
 }
 
-unsafe fn read<T: Copy>(base: *const u8, offset: isize) -> T {
+const unsafe fn read<T: Copy>(base: *const u8, offset: isize) -> T {
    unsafe { base.offset(offset).cast::<T>().read_unaligned() }
 }
 
@@ -285,7 +285,7 @@ pub fn hides_row(rail: *const u8, index: usize) -> bool {
    let Some(at) = ENTRIES.get() else {
       return false;
    };
-   let hidden = panic::catch_unwind(|| {
+   let hidden = guarded(|| {
       let listed = unsafe { server_at(rail, index, at) }
          .is_some_and(|server| lists::hidden(SideList::Servers, server));
       #[cfg(all(windows, x86_desktop))]
@@ -313,36 +313,6 @@ fn without_hidden<T>(rail: *mut u8, index: usize, draw: impl FnOnce() -> T) -> T
    }
 }
 
-pub fn ready() -> bool {
-   ORIGINAL.get().is_some() && HEIGHTS.get().is_some()
-}
-
-pub fn set(button: Button) {
-   let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
-      if *known == button {
-         return;
-      }
-      *known = button;
-   } else {
-      buttons.push(button);
-   }
-   drop(buttons);
-   REMEASURE.store(true, Ordering::Release);
-   invalidate();
-}
-
-pub fn remove(ids: &[u64]) {
-   let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let before = buttons.len();
-   buttons.retain(|button| !ids.contains(&button.id));
-   if buttons.len() != before {
-      drop(buttons);
-      REMEASURE.store(true, Ordering::Release);
-      invalidate();
-   }
-}
-
 pub fn invalidate() {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerRail]);
@@ -350,7 +320,27 @@ pub fn invalidate() {
    crate::accessories::invalidate_discord_windows();
 }
 
-extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
+unsafe fn measure_again(rail: *mut u8) -> bool {
+   let found = RAIL.wait();
+   unsafe {
+      let list = rail.offset(found.field);
+      let state = read::<*const u8>(list, 0);
+      let is_free = !state.is_null()
+         && state.addr().is_multiple_of(align_of::<usize>())
+         && read::<usize>(state, found.borrow) == 0;
+      if is_free {
+         function_at::<MeasureFn>(found.remeasure)(list);
+      }
+      is_free
+   }
+}
+
+unsafe extern "C" fn list_drawn(
+   out: *mut u8,
+   rail: *mut u8,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> *mut u8 {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
       crate::redraw::capture(crate::redraw::Target::ServerRail, window);
@@ -358,35 +348,20 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    }
    #[cfg(all(windows, x86_desktop))]
    unsafe {
-      if !cx.is_null() {
-         crate::redraw::observe_app(cx.cast::<*mut c_void>().read());
+      if !app.is_null() {
+         crate::redraw::observe_app(app.cast::<*mut c_void>().read());
       }
-      crate::folders::follow(rail, cx);
+      crate::folders::follow(rail, app);
    }
-   let heights = HEIGHTS.wait();
-   if !rail.is_null() && REMEASURE.swap(false, Ordering::AcqRel) {
-      unsafe {
-         let field = rail.offset(heights.list.field);
-         let state = field.cast::<*const u8>().read_unaligned();
-         if !state.is_null()
-            && state.addr().is_multiple_of(align_of::<usize>())
-            && state
-               .offset(heights.list.borrow)
-               .cast::<usize>()
-               .read_unaligned()
-               == 0
-         {
-            (heights.remeasure)(field);
-         } else {
-            REMEASURE.store(true, Ordering::Release);
-         }
-      }
+   let is_late = !rail.is_null() && MEASURE_AGAIN.turn(false) && !unsafe { measure_again(rail) };
+   if is_late {
+      MEASURE_AGAIN.turn(true);
    }
-   let drawn = crate::arrange::draw_bar(|| unsafe { (heights.render)(out, rail, window, cx) });
+   let drawn = crate::arrange::draw_bar(|| unsafe { LIST.function()(out, rail, window, app) });
    #[cfg(all(windows, x86_desktop))]
    unsafe {
-      crate::folders::add_bar(drawn, rail, window, cx)
-   };
+      crate::folders::add_bar(drawn, rail, window, app);
+   }
    drawn
 }
 
@@ -395,15 +370,15 @@ pub unsafe fn native_row(
    rail: *mut u8,
    index: usize,
    window: *mut c_void,
-   cx: *mut c_void,
+   app: *mut c_void,
 ) -> Option<RawAnyElement> {
-   let original = ORIGINAL.get()?;
-   let mut built = MaybeUninit::<RawAnyElement>::uninit();
-   let (window, cx) = (window.expose_provenance(), cx.expose_provenance());
+   let draw = ENTRY.known()?;
+   let [window, app] = [window, app].map(<*mut c_void>::expose_provenance);
+   let mut row = MaybeUninit::uninit();
    without_hidden(rail, index, || unsafe {
-      original(built.as_mut_ptr(), rail, index, 0, 0, 0, window, cx)
+      draw(row.as_mut_ptr(), rail, index, 0, 0, 0, window, app)
    });
-   Some(unsafe { built.assume_init() })
+   Some(unsafe { row.assume_init() })
 }
 
 #[derive(Clone, Copy)]
@@ -436,9 +411,9 @@ impl Cells {
 }
 
 fn new_handle() -> usize {
-   SCROLL.get().map_or(0, |at| unsafe {
-      std::mem::transmute::<usize, HandleFn>(at.new)()
-   })
+   SCROLL
+      .get()
+      .map_or(0, |at| unsafe { function_at::<HandleFn>(at.make)() })
 }
 
 fn handle(held: &'static LocalKey<Cell<usize>>) -> usize {
@@ -465,13 +440,12 @@ fn track(div: &mut RawDiv, handle: usize) {
       return;
    };
    unsafe {
-      let slot = interactivity.add(at.tracked).cast::<usize>();
-      if slot.read_unaligned() != 0 {
+      if word_at(interactivity, at.tracked) != 0 {
          return;
       }
       let strong = ptr::with_exposed_provenance_mut::<usize>(handle);
       strong.write(strong.read() + 1);
-      slot.write_unaligned(handle);
+      put_word(interactivity, at.tracked, handle);
    }
 }
 
@@ -502,13 +476,13 @@ fn offset(row: usize, axis: usize) -> f32 {
    };
    unsafe {
       let cell = ptr::with_exposed_provenance::<u8>(row)
-         .add(at.offset)
+         .add(at.cell.at)
          .cast::<*const u8>()
          .read_unaligned();
       if cell.is_null() {
          return 0.0;
       }
-      cell.add(at.point).cast::<[f32; 2]>().read_unaligned()[axis]
+      cell.add(at.cell.point).cast::<[f32; 2]>().read_unaligned()[axis]
    }
 }
 
@@ -518,14 +492,14 @@ fn scroll_by(row: usize, axis: usize, by: f32) {
    };
    unsafe {
       let held = ptr::with_exposed_provenance::<u8>(row);
-      let cell = held.add(at.offset).cast::<*const u8>().read_unaligned();
-      if cell.is_null() || cell.add(at.borrow).cast::<isize>().read_unaligned() != 0 {
+      let cell = held.add(at.cell.at).cast::<*const u8>().read_unaligned();
+      if cell.is_null() || cell.add(at.cell.borrow).cast::<isize>().read_unaligned() != 0 {
          return;
       }
-      let mut point = cell.add(at.point).cast::<[f32; 2]>().read_unaligned();
-      let most = held.add(at.max_offset).cast::<[f32; 2]>().read_unaligned()[axis].max(0.0);
+      let mut point = cell.add(at.cell.point).cast::<[f32; 2]>().read_unaligned();
+      let most = held.add(at.most).cast::<[f32; 2]>().read_unaligned()[axis].max(0.0);
       point[axis] = (point[axis] + by).clamp(-most, 0.0);
-      std::mem::transmute::<usize, SetOffsetFn>(at.set_offset)(&raw const row, point[0], point[1]);
+      function_at::<SetOffsetFn>(at.go)(&raw const row, point[0], point[1]);
    }
 }
 
@@ -624,10 +598,10 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
    } else {
       let mut column = modal::sideways("velacord-tall-servers", cells.bar, length)?;
       style_div(&mut column, |s| {
-         s.set(s.at.overflow_y, s.read(s.at.overflow_x));
-         s.set(s.at.overflow_x, OVERFLOW_VISIBLE);
-         s.set(s.at.flex_direction, COLUMN);
-         s.set(s.at.align_items, ALIGN_START);
+         s.set(s.at.overflow.y, s.read(s.at.overflow.x));
+         s.set(s.at.overflow.x, OVERFLOW_VISIBLE);
+         s.set(s.at.flex.direction, COLUMN);
+         s.set(s.at.flex.align, ALIGN_START);
       });
       column
    };
@@ -680,7 +654,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       let state = if fresh { lend(index) } else { 0 };
       let (_, entry) = crate::arrange::watch_entry(|| {
          without_hidden(rail, index, || unsafe {
-            ORIGINAL.wait()(built.as_mut_ptr(), rail, index, a3, a4, state, window, cx)
+            ENTRY.function()(built.as_mut_ptr(), rail, index, a3, a4, state, window, cx)
          })
       });
       let mut built = unsafe { built.assume_init() };
@@ -698,7 +672,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       if index == HOME && !cells.flat() {
          #[cfg(all(windows, x86_desktop))]
          crate::folders::wrap_home(&raw mut built);
-         decorate(&raw mut built);
+         buttons::put_below(&raw mut built);
       }
       let mut cell = if cells.flat() {
          flat_cell(cells, index, &mut built, entry)?
@@ -725,12 +699,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
       marks[index] = Some(mark);
       row = push_div(row, cell);
       if index == HOME && cells.flat() {
-         let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-         for button in buttons.iter() {
-            if let Some(button) = flat_button(button) {
-               row = push_div(row, button);
-            }
-         }
+         row = holding(row, buttons::beside_home());
       }
    }
    if centered {
@@ -740,7 +709,7 @@ fn own_list(rail: *mut u8, [a3, a4, window, cx]: [usize; 4]) -> Option<RawAnyEle
    style_div(&mut whole, |s| {
       s.set(s.at.position, RELATIVE);
       s.set(s.at.display, DISPLAY_FLEX);
-      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.flex.align, ALIGN_CENTER);
       let size = if cells.flat() {
          [crate::arrange::window_width(), cells.bar]
       } else {
@@ -805,10 +774,10 @@ fn spring() -> Option<RawDiv> {
 fn small_text(text: &str, color: [f32; 4], px: f32) -> Option<RawDiv> {
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
-      s.length(s.at.font_size, gpui_px(px));
-      s.length(s.at.line_height, gpui_px(px + 3.0));
-      s.hsla(s.at.text_color, color);
-      if let Some(field) = s.at.font_weight {
+      s.length(s.at.text.size, gpui_px(px));
+      s.length(s.at.text.line_height, gpui_px(px + 3.0));
+      s.hsla(s.at.text.color, color);
+      if let Some(field) = s.at.text.weight {
          s.float(field, SEMIBOLD);
       }
    });
@@ -819,11 +788,11 @@ fn small_text(text: &str, color: [f32; 4], px: f32) -> Option<RawDiv> {
 fn face(round: f32) -> Option<RawDiv> {
    let mut face = h_row(0.0, false)?;
    style_div(&mut face, |s| {
-      s.lengths(&s.at.corner_radii, gpui_px(round));
-      s.set(s.at.justify_content, JUSTIFY_CENTER);
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.float(s.at.flex_shrink, 0.0);
+      s.lengths(&s.at.border.corners, gpui_px(round));
+      s.set(s.at.flex.justify, JUSTIFY_CENTER);
+      s.set(s.at.flex.align, ALIGN_CENTER);
+      s.set(s.at.cursor, POINTING_HAND);
+      s.float(s.at.flex.shrink, 0.0);
    });
    Some(face)
 }
@@ -856,12 +825,8 @@ fn jump_mark(cells: Cells, side: usize, held: usize, length: f32) -> Option<RawD
       s.length(s.at.inset[3], gpui_px(left));
       s.length(s.at.inset[0], gpui_px(top));
    });
-   jump = push_div(jump, small_text("New", WHITE, FONT_PX)?);
-   modal::listen_mouse_down(
-      &mut jump,
-      ptr::with_exposed_provenance_mut(held),
-      &JUMP_VTBL,
-   );
+   jump = push_div(jump, small_text("New", WHITE, buttons::FONT)?);
+   presses::listen::<Jump>(&mut jump, held as u64);
    Some(jump)
 }
 
@@ -888,7 +853,7 @@ fn search_field(cells: Cells) -> Option<RawDiv> {
          SEARCH_FONT,
       )?,
    );
-   modal::listen_mouse_down(&mut field, ptr::null_mut(), &SEARCH_VTBL);
+   presses::listen::<Search>(&mut field, 0);
    Some(field)
 }
 
@@ -900,7 +865,7 @@ fn tall_cell(
 ) -> Option<RawDiv> {
    let mut cell = v_stack(0.0)?;
    style_div(&mut cell, |s| {
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.set(s.at.position, RELATIVE);
       s.length(s.at.size[0], gpui_px(cells.bar));
       if index != HOME && !entry.line {
@@ -920,7 +885,7 @@ fn tall_cell(
 fn empty_cell(cells: Cells, index: usize, long: f32) -> Option<RawDiv> {
    let mut cell = raw_div()?;
    style_div(&mut cell, |s| {
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       let [wide, tall] = if cells.flat() {
          [long, cells.bar]
       } else {
@@ -997,7 +962,7 @@ fn mark_face(cells: Cells, long: f32) -> Option<RawDiv> {
       s.length(s.at.size[0], gpui_px(wide));
       s.length(s.at.size[1], gpui_px(tall));
       s.lengths(
-         &s.at.corner_radii,
+         &s.at.border.corners,
          gpui_px(if cells.flat() {
             MARK_PX / 2.0
          } else {
@@ -1109,13 +1074,13 @@ fn flat_cell(
       }
       s.set(s.at.display, DISPLAY_FLEX);
       if !entry.folder {
-         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.set(s.at.flex.justify, JUSTIFY_CENTER);
       }
    });
    push_any(&mut holder, built);
    let mut cell = raw_div()?;
    style_div(&mut cell, |s| {
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.set(s.at.position, RELATIVE);
       s.length(
          if entry.folder {
@@ -1136,32 +1101,20 @@ fn flat_cell(
 fn flat_line(cells: Cells) -> Option<RawDiv> {
    let mut line = raw_div()?;
    style_div(&mut line, |s| {
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(LINE_WIDE));
       s.length(s.at.size[1], gpui_px((cells.icon * 0.8).round()));
       s.lengths(
          &[s.at.margin[1], s.at.margin[3]],
          gpui_px((LINE_PX - LINE_WIDE) / 2.0),
       );
-      s.lengths(&s.at.corner_radii, gpui_px(LINE_WIDE / 2.0));
+      s.lengths(&s.at.border.corners, gpui_px(LINE_WIDE / 2.0));
       s.solid_background(color_to_hsla(velacord_palette().text, Some(0.2)));
    });
    Some(line)
 }
 
-fn flat_button(button: &Button) -> Option<RawDiv> {
-   let mut face = pill(button)?;
-   style_div(&mut face, |s| {
-      s.float(s.at.flex_shrink, 0.0);
-      s.length(s.at.size[0], AUTO);
-      s.length(s.at.size[1], gpui_px(28.0));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(10.0));
-      s.lengths(&[s.at.margin[1], s.at.margin[3]], gpui_px(4.0));
-   });
-   Some(face)
-}
-
-unsafe fn mark_id(mark: *const u8, state: usize) -> u64 {
+const unsafe fn mark_id(mark: *const u8, state: usize) -> u64 {
    if state < PILL_ID + size_of::<u64>() {
       return 0;
    }
@@ -1169,7 +1122,7 @@ unsafe fn mark_id(mark: *const u8, state: usize) -> u64 {
 }
 
 unsafe extern "C" fn mark_detour(out: *mut u8, mark: *mut u8, a2: usize, a3: usize) -> *mut u8 {
-   let (build, state) = *MARK_BUILD.wait();
+   let (build, state) = (MARK_BUILD.function(), *MARK_STATE.wait());
    let loose = MARK.get().is_none();
    if (!loose || crate::arrange::own_bar()) && !mark.is_null() {
       let held = unsafe { mark.add(state) };
@@ -1178,10 +1131,8 @@ unsafe extern "C" fn mark_detour(out: *mut u8, mark: *mut u8, a2: usize, a3: usi
          let id = unsafe { mark_id(mark, state) };
          if loose {
             LOOSE.set(Some((value, id)));
-         } else {
-            if value > 0 {
-               MARK.set(Some((value, id)));
-            }
+         } else if value > 0 {
+            MARK.set(Some((value, id)));
          }
          unsafe { held.write(0) };
       }
@@ -1189,50 +1140,50 @@ unsafe extern "C" fn mark_detour(out: *mut u8, mark: *mut u8, a2: usize, a3: usi
    unsafe { build(out, mark, a2, a3) }
 }
 
-fn install_mark(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::RAIL_PILL.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("server list: {err}, unread marks stay beside the icons");
-         return;
+fn install_mark(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match RAIL_PILL.get(ix) {
+      Ok(found) => {
+         MARK_STATE.get_or_init(|| found.state);
+         unsafe { MARK_BUILD.at_builder(image, found.build, mark_detour, "server list marks") };
       },
-   };
-   if let Some(build) = unsafe {
-      crate::hook_sret::<MarkFn>(
-         image,
-         found.build,
-         mark_detour as *const () as usize,
-         "server list marks",
-      )
-   } {
-      let _ = MARK_BUILD.set((build, found.state));
+      Err(err) => log::warn!("server list: {err}, unread marks stay beside the icons"),
    }
 }
 
-extern "C" fn item(
+unsafe extern "C" fn item(
    out: *mut RawAnyElement,
    rail: *mut u8,
    index: usize,
    a3: usize,
    a4: usize,
    a5: usize,
-   a6: usize,
-   a7: usize,
+   window: usize,
+   app: usize,
 ) -> *mut RawAnyElement {
-   let original = *ORIGINAL.wait();
+   let original = ENTRY.function();
    if !crate::arrange::own_bar() || rail.is_null() {
       let held = HELD.with_borrow_mut(Vec::pop);
       if let Some(held) = held.filter(|held| *held != 0) {
          let mut unused = MaybeUninit::<RawAnyElement>::uninit();
-         unsafe { original(unused.as_mut_ptr(), rail, NO_ENTRY, a3, a4, held, a6, a7) };
+         unsafe {
+            original(
+               unused.as_mut_ptr(),
+               rail,
+               NO_ENTRY,
+               a3,
+               a4,
+               held,
+               window,
+               app,
+            )
+         };
       }
-      return entry(out, rail, index, [a3, a4, a5, a6, a7]);
+      return entry(out, rail, index, [a3, a4, a5, window, app]);
    }
    if index == HOME
-      && let Ok(Some(row)) =
-         panic::catch_unwind(AssertUnwindSafe(|| own_list(rail, [a3, a4, a6, a7])))
+      && let Some(Some(row)) = guarded(|| own_list(rail, [a3, a4, window, app]))
    {
-      unsafe { ptr::write(out, row) };
+      unsafe { out.write(row) };
       return out;
    }
    let spare = if index < MOST_FLAT {
@@ -1249,196 +1200,60 @@ extern "C" fn item(
    {
       refilter();
       let mut unused = MaybeUninit::<RawAnyElement>::uninit();
-      unsafe { original(unused.as_mut_ptr(), rail, NO_ENTRY, a3, a4, gone, a6, a7) };
+      unsafe {
+         original(
+            unused.as_mut_ptr(),
+            rail,
+            NO_ENTRY,
+            a3,
+            a4,
+            gone,
+            window,
+            app,
+         )
+      };
    }
-   unsafe { original(out, rail, NO_ENTRY, a3, a4, spare, a6, a7) }
+   unsafe { original(out, rail, NO_ENTRY, a3, a4, spare, window, app) }
 }
 
 fn entry(
    out: *mut RawAnyElement,
    rail: *mut u8,
    index: usize,
-   [a3, a4, a5, a6, a7]: [usize; 5],
+   [a3, a4, state, window, app]: [usize; 5],
 ) -> *mut RawAnyElement {
-   let original = *ORIGINAL.wait();
    let shown = shown_index(rail.cast_const(), index);
-   let draw = || unsafe { original(out, rail, shown, a3, a4, a5, a6, a7) };
+   let draw = || unsafe { ENTRY.function()(out, rail, shown, a3, a4, state, window, app) };
    #[cfg(all(windows, x86_desktop))]
    let returned = crate::folders::draw_row(rail, shown, draw);
    #[cfg(all(windows, x86_desktop))]
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-      crate::folders::hold_low(rail, shown, returned)
-   }));
+   guarded(|| crate::folders::hold_low(rail, shown, returned));
    #[cfg(not(all(windows, x86_desktop)))]
    let returned = draw();
    if index == HOME && !returned.is_null() {
       #[cfg(all(windows, x86_desktop))]
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folders::wrap_home(returned)));
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
+      guarded(|| crate::folders::wrap_home(returned));
+      guarded(|| buttons::put_below(returned));
    }
    returned
 }
 
-fn decorate(sret: *mut RawAnyElement) {
-   let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   if buttons.is_empty() {
-      return;
-   }
-   let Some(mut column) = v_stack(GAP_PX) else {
-      return;
-   };
-   style_div(&mut column, |s| {
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.length(s.at.padding[2], gpui_px(GAP_PX));
-   });
-   let mut home = unsafe { ptr::read(sret) };
-   if !push_any(&mut column, &mut home) {
-      unsafe { ptr::write(sret, home) };
-      return;
-   }
-   for button in buttons.iter() {
-      if let Some(pill) = pill(button) {
-         column = push_div(column, pill);
-      }
-   }
-   drop(buttons);
-   write_any(column, sret);
-}
+struct Jump;
 
-fn pill(button: &Button) -> Option<RawDiv> {
-   let palette = velacord_palette();
-   let mut pill = h_row(0.0, false)?;
-   style_div(&mut pill, |s| {
-      s.length(s.at.size[0], gpui_px(BUTTON_PX));
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(4.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.set(s.at.justify_content, JUSTIFY_CENTER);
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
-   });
-   #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
-      &mut pill,
-      &format!("velacord-server-list-button-{}", button.id),
-      color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
-   );
-   let label = small_text(
-      &button.label,
-      color_to_hsla(palette.text_muted, None),
-      FONT_PX,
-   )?;
-   pill = push_div(pill, label);
-   modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
-   Some(pill)
-}
-
-static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
-   size:          0,
-   align:         1,
-   call_once:     press as *const c_void,
-   call_mut:      press as *const c_void,
-   call:          press as *const c_void,
-   extra:         ptr::null(),
-};
-
-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
-
-unsafe fn press(
-   data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = panic::catch_unwind(|| {
-      if phase == modal::PHASE_BUBBLE
-         && modal::hovered(hitbox, window)
-         && let Some(tx) = worker()
-      {
-         let _ = tx.send(data as u64);
-      }
-   });
-}
-
-static JUMP_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
-   size:          0,
-   align:         1,
-   call_once:     jump as *const c_void,
-   call_mut:      jump as *const c_void,
-   call:          jump as *const c_void,
-   extra:         ptr::null(),
-};
-
-unsafe fn jump(
-   data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = panic::catch_unwind(|| {
-      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-         bring(data.expose_provenance(), Cells::now().axis(), true);
+impl OnPress for Jump {
+   fn press(held: u64) {
+      if let Ok(held) = usize::try_from(held) {
+         bring(held, Cells::now().axis(), true);
          invalidate();
       }
-   });
+   }
 }
 
-static SEARCH_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
-   size:          0,
-   align:         1,
-   call_once:     search as *const c_void,
-   call_mut:      search as *const c_void,
-   call:          search as *const c_void,
-   extra:         ptr::null(),
-};
+struct Search;
 
-unsafe fn search(
-   _data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
-         return;
-      }
+impl OnPress for Search {
+   fn press(_: u64) {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       crate::gpui_shortcuts::press_after_input(b"k");
-   }));
-}
-
-fn worker() -> Option<&'static mpsc::Sender<u64>> {
-   static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
-   static STARTING: Mutex<()> = Mutex::new(());
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
-   }
-   let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
-   }
-   let (tx, rx) = mpsc::channel::<u64>();
-   let spawned = std::thread::Builder::new()
-      .name("velacord-server-list".to_owned())
-      .spawn(move || {
-         while let Ok(id) = rx.recv() {
-            phoenix_runtime::wasm_button_pressed(id);
-         }
-      });
-   match spawned {
-      Ok(_) => Some(WORKER.get_or_init(|| tx)),
-      Err(err) => {
-         log::warn!("server list: no thread for button presses: {err}");
-         None
-      },
    }
 }

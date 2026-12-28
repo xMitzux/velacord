@@ -1,30 +1,27 @@
 use phoenix_runtime::Decoration;
 use plugin_harness::{
-   Event,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-scenario!(reads_a_timeout_from_the_cache, |app| {
-   let server = app.server();
-   let user = app.user();
-   server
-      .member(user)
-      .time_out_until("2099-01-01T00:00:00.000000+00:00");
+fn marks(app: &App, timed_out_until: Option<&str>) -> usize {
+   let (server, person) = {
+      let mut world = app.world();
+      let (server, person) = (world.add_server(), world.add_person());
+      world.add_member(server, person).timed_out_until = timed_out_until.map(str::to_owned);
+      (server, person)
+   };
+   app.happens(&Message::new(900).author(person).server(server));
+   app.drawn(Decoration::MessageHeader, 900).len()
+}
 
-   let message = Message::new(900).by(user.id()).in_server(server);
-   app.gateway(Event::MessageCreate, &message);
+#[test]
+fn reads_a_timeout_from_the_cache() {
+   with_plugin(|app| assert_eq!(marks(app, Some("2099-01-01T00:00:00.000000+00:00")), 1));
+}
 
-   assert_eq!(app.decorations(Decoration::MessageHeader, 900).len(), 1);
-});
-
-scenario!(leaves_a_member_who_is_not_timed_out_alone, |app| {
-   let server = app.server();
-   let user = app.user();
-   server.member(user);
-
-   let message = Message::new(900).by(user.id()).in_server(server);
-   app.gateway(Event::MessageCreate, &message);
-
-   assert_eq!(app.decorations(Decoration::MessageHeader, 900), []);
-});
+#[test]
+fn leaves_a_member_who_is_not_timed_out_alone() {
+   with_plugin(|app| assert_eq!(marks(app, None), 0));
+}

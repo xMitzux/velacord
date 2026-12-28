@@ -1,45 +1,58 @@
+use phoenix_runtime::MenuTarget;
 use plugin_harness::{
-   Api,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-const fn edit(suppressed: bool) -> Api {
-   Api::SuppressEmbeds {
-      channel: 500,
-      message: 900,
-      suppressed,
-   }
+const SUPPRESSED: u64 = 1 << 2;
+
+fn with_embed() -> Message {
+   Message::new(900).channel(500).link("https://example.com/")
 }
 
-scenario!(shows_only_where_embeds_can_change, |app| {
-   let row = app.action();
-   assert!(row.shown_on(&Message::new(900).embed()));
-   assert!(row.shown_on(&Message::new(901).suppressed()));
-   assert!(!row.shown_on(&Message::new(902)));
-});
+fn without_embed() -> Message {
+   Message::new(900).channel(500).flags(SUPPRESSED)
+}
 
-scenario!(suppresses_embeds, |app| {
-   app.reply(edit(true), 200);
-   app.action()
-      .press(&Message::new(900).in_channel(500).embed());
-   assert_eq!(app.requests(), [edit(true)]);
-   assert_eq!(app.toasts(), ["Embeds suppressed"]);
-});
+fn press(app: &App, message: &Message, status: u16, flags_sent: u64) -> Vec<String> {
+   app.returns("PATCH /channels/500/messages/900", status);
+   app.row(MenuTarget::Message).press(message);
+   let request = format!("PATCH /channels/500/messages/900 {{\"flags\":{flags_sent}}}");
+   assert_eq!(app.requests(), [request]);
+   app.toasts()
+}
 
-scenario!(shows_suppressed_embeds_again, |app| {
-   app.reply(edit(false), 200);
-   app.action()
-      .press(&Message::new(900).in_channel(500).suppressed());
-   assert_eq!(app.requests(), [edit(false)]);
-   assert_eq!(app.toasts(), ["Embeds unsuppressed"]);
-});
+#[test]
+fn shows_only_where_embeds_can_change() {
+   with_plugin(|app| {
+      let row = app.row(MenuTarget::Message);
+      assert!(row.shows_on(&with_embed()) && row.shows_on(&without_embed()));
+      assert!(!row.shows_on(&Message::new(902)));
+   });
+}
 
-scenario!(says_when_permission_is_missing, |app| {
-   app.reply(edit(true), 403);
-   app.action()
-      .press(&Message::new(900).in_channel(500).embed());
-   assert_eq!(app.toasts(), [
-      "Could not update embeds (missing permission)"
-   ]);
-});
+#[test]
+fn suppresses_embeds() {
+   with_plugin(|app| {
+      let toasts = press(app, &with_embed(), 200, SUPPRESSED);
+      assert_eq!(toasts, ["Embeds suppressed"]);
+   });
+}
+
+#[test]
+fn shows_suppressed_embeds_again() {
+   with_plugin(|app| {
+      assert_eq!(press(app, &without_embed(), 200, 0), [
+         "Embeds unsuppressed"
+      ])
+   });
+}
+
+#[test]
+fn says_when_permission_is_missing() {
+   with_plugin(|app| {
+      let toasts = press(app, &with_embed(), 403, SUPPRESSED);
+      assert_eq!(toasts, ["Could not update embeds (missing permission)"]);
+   });
+}

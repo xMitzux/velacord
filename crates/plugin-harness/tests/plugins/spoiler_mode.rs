@@ -1,34 +1,45 @@
 use plugin_harness::{
-   Draft,
-   scenario,
+   App,
+   with_plugin,
 };
+use serde_json::json;
 
-scenario!(leaves_messages_alone_while_off, |app| {
-   let sent = app
-      .post(Draft::new("secret").attachment("cat.png"))
-      .expect("the message is sent");
+fn post(app: &App, text: &str) -> (String, String) {
+   let sent = app.post(json!({
+      "content": text,
+      "flags": 0,
+      "attachments": [{ "filename": "cat.png" }],
+   }));
+   let sent = sent.expect("the message is sent");
+   let read = |field: &str| sent.at(field).as_str().unwrap_or_default().to_owned();
+   assert_eq!(sent.each("/attachments", "filename").len(), 1);
+   (read("/content"), read("/attachments/0/filename"))
+}
 
-   assert_eq!(sent.content(), "secret");
-   assert_eq!(sent.attachments(), ["cat.png"]);
-});
+fn is(text: &str, file: &str) -> (String, String) {
+   (text.to_owned(), file.to_owned())
+}
 
-scenario!(spoilers_text_and_files_while_on, |app| {
-   app.setting("enabled").switch(true);
+#[test]
+fn leaves_messages_alone_while_off() {
+   with_plugin(|app| assert_eq!(post(app, "secret"), is("secret", "cat.png")));
+}
 
-   let sent = app
-      .post(Draft::new("secret").attachment("cat.png"))
-      .expect("the message is sent");
+#[test]
+fn spoilers_text_and_files_while_on() {
+   with_plugin(|app| {
+      app.set("enabled", true);
+      assert_eq!(post(app, "secret"), is("||secret||", "SPOILER_cat.png"));
+   });
+}
 
-   assert_eq!(sent.content(), "||secret||");
-   assert_eq!(sent.attachments(), ["SPOILER_cat.png"]);
-});
-
-scenario!(keeps_spoilers_the_user_wrote, |app| {
-   app.setting("enabled").switch(true);
-
-   let sent = app
-      .post(Draft::new("the ||butler|| did it"))
-      .expect("the message is sent");
-
-   assert_eq!(sent.content(), "the ||butler|| did it");
-});
+#[test]
+fn keeps_spoilers_the_user_wrote() {
+   with_plugin(|app| {
+      app.set("enabled", true);
+      assert_eq!(
+         post(app, "the ||butler|| did it").0,
+         "the ||butler|| did it"
+      );
+   });
+}

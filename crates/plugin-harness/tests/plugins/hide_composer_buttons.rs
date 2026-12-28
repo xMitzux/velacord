@@ -1,10 +1,12 @@
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(hides_the_buttons_that_are_switched_on, |app| {
-   assert_eq!(app.hidden(), ["composer.gift"]);
+#[test]
+fn hides_the_buttons_that_are_switched_on() {
+   with_plugin(|app| {
+      assert_eq!(app.hidden(), ["composer.gift"]);
 
-   app.setting("voice").switch(true);
-   app.setting("gift").switch(false);
-
-   assert_eq!(app.hidden(), ["Record Voice Message"]);
-});
+      app.set("voice", true);
+      app.set("gift", false);
+      assert_eq!(app.hidden(), ["Record Voice Message"]);
+   });
+}

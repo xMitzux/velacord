@@ -1,167 +1,85 @@
-use std::collections::BTreeSet;
-
 use crate::{
    Found,
    index::{
       Func,
       Index,
       Isa,
-      op::Native,
+      Native,
+      Step,
    },
-   one,
+   pick::Pick,
 };
 
+const FILE: &[u8] = b"\x07sounds/\xC0\x04.mp3\0";
+
 pub fn play(ix: &Index<'_>) -> Found<usize> {
-   const FILE: &[u8] = b"\x07sounds/\xC0\x04.mp3\0";
    let notify = ix
       .literal(b"notification sound: playing")
       .one("notification sound")?;
-   let near = [notify.start]
+   let beside = notify
+      .calls()
       .into_iter()
-      .chain(notify.calls())
-      .chain(notify.callers().iter().map(|caller| caller.start))
-      .filter_map(|at| ix.func(at).ok())
+      .chain(notify.callers().starts())
+      .chain([notify.start]);
+   let near = beside
+      .filter_map(|start| ix.func(start).ok())
       .flat_map(|func| func.calls())
-      .collect::<BTreeSet<_>>();
-   let players = ix
-      .funcs(
-         ix.text(FILE)
-            .into_iter()
-            .flat_map(|file| ix.loads_of(file..file + 1))
-            .map(|(site, _)| site),
-      )
-      .iter()
-      .filter(|func| near.contains(&func.start) && volume(ix, func) == Volume::Saved)
+      .settled();
+   ix.text_users(FILE)
+      .filter(|func| near.binary_search(&func.start).is_ok() && saves_volume(ix, func))
+      .one("sound player that keeps its volume")
       .map(|func| func.start)
-      .collect::<Vec<_>>();
-   one("sound player that keeps its volume", &players)
 }
 
-const fn volume_register(isa: Isa) -> u8 {
-   match isa {
-      Isa::X86_64 { win64: true } => 3,
-      _ => 0,
-   }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Volume {
-   Untouched,
-   Saved,
-   Clobbered,
-}
-
-const HEAD: usize = 64;
-
-fn volume(ix: &Index<'_>, func: &Func<'_>) -> Volume {
+fn saves_volume(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   const HEAD: usize = 64;
+   let first_use = |saves: &dyn Fn(&Step) -> Option<bool>, steps: Vec<Step>| {
+      steps.iter().take(HEAD).find_map(saves) == Some(true)
+   };
    match ix.isa {
-      Isa::X86_64 { .. } => x86::volume(ix, func),
-      Isa::Aarch64 => arm64::volume(func),
-      Isa::Thumb2 => Volume::Clobbered,
+      Isa::X86_64 { win64 } => {
+         let volume = iced_x86::Register::XMM0 + if win64 { 3_u32 } else { 0 };
+         let steps = func.head(HEAD);
+         let body = steps
+            .iter()
+            .position(|step| step.op == crate::index::Op::Ret)
+            .map_or(&steps[..], |ret| &steps[..ret]);
+         first_use(&|step| x86_saves(ix, step, volume), body.to_vec())
+      },
+      Isa::Aarch64 => first_use(&arm64_saves, func.flat_steps()),
+      Isa::Thumb2 => false,
    }
 }
 
-mod x86 {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Mnemonic,
-      OpKind,
-      Register,
+fn x86_saves(ix: &Index<'_>, step: &Step, volume: iced_x86::Register) -> Option<bool> {
+   use iced_x86::Mnemonic::{
+      Movaps,
+      Movss,
+      Movups,
    };
-
-   use super::{
-      HEAD,
-      Volume,
-      volume_register,
-   };
-   use crate::index::{
-      Func,
-      Index,
-   };
-
-   pub(super) fn volume(ix: &Index<'_>, func: &Func<'_>) -> Volume {
-      let Some(code) = ix.image.read(func.start, func.size()) else {
-         return Volume::Clobbered;
-      };
-      let register = Register::XMM0 + u32::from(volume_register(ix.isa));
-      let mut decoder = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE);
-      for _ in 0..HEAD {
-         if !decoder.can_decode() {
-            break;
-         }
-         let insn = decoder.decode();
-         if insn.mnemonic() == Mnemonic::Ret {
-            break;
-         }
-         if insn.is_invalid() {
-            return Volume::Clobbered;
-         }
-         let names =
-            |op: u32| insn.op_kind(op) == OpKind::Register && insn.op_register(op) == register;
-         if !(0..insn.op_count()).any(names) {
-            continue;
-         }
-         let moves = matches!(
-            insn.mnemonic(),
-            Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movss
-         );
-         return if moves && !names(0) {
-            Volume::Saved
-         } else {
-            Volume::Clobbered
-         };
-      }
-      Volume::Untouched
-   }
+   let insn = ix.x86(step)?;
+   let named = (0..insn.op_count()).find(|&op| insn.op_register(op) == volume)?;
+   Some(named > 0 && matches!(insn.mnemonic(), Movaps | Movups | Movss))
 }
 
-mod arm64 {
-   use phoenix_hook::arm64::Insn;
-
-   use super::{
-      HEAD,
-      Native,
-      Volume,
+fn arm64_saves(step: &Step) -> Option<bool> {
+   let Native::Arm64(phoenix_hook::arm64::Insn::Other(word)) = step.native else {
+      return None;
    };
-   use crate::index::Func;
+   let is = |mask: u32, code: u32| word & mask == code;
+   let field = |from: u32| word >> from & 0x1F;
+   let (rd, rn, rt2, rm) = (field(0) == 0, field(5) == 0, field(10) == 0, field(16) == 0);
 
-   pub(super) fn volume(func: &Func<'_>) -> Volume {
-      for step in func.flat_steps().into_iter().take(HEAD) {
-         let Native::Arm64(Insn::Other(word)) = step.native else {
-            continue;
-         };
-         if let Some(fate) = fate(word) {
-            return fate;
-         }
-      }
-      Volume::Untouched
-   }
-
-   fn fate(word: u32) -> Option<Volume> {
-      let field = |at: u32| (word >> at) & 0x1F;
-      let load_store = word & 0x0A00_0000 == 0x0800_0000 && word & 0x0400_0000 != 0;
-      let data = word & 0x0E00_0000 == 0x0E00_0000;
-      if !load_store && !data {
-         return None;
-      }
-      let named = if load_store {
-         field(0) == 0 || (word & 0x3800_0000 == 0x2800_0000 && field(10) == 0)
-      } else {
-         field(0) == 0 || field(5) == 0 || field(16) == 0 || field(10) == 0
-      };
-      if !named {
-         return None;
-      }
-      let saved = (word & 0xFFFF_FC00 == 0x1E20_4000 && field(5) == 0 && field(0) != 0)
-         || (word & 0xBFE0_FC00 == 0x0EA0_1C00 && field(5) == 0 && field(16) == 0 && field(0) != 0)
-         || word & 0xFFC0_0000 == 0xBD00_0000
-         || word & 0xFFE0_0C00 == 0xBC00_0000
-         || (word & 0xFC40_0000 == 0x2C00_0000 && (word >> 23) & 3 != 0);
-      Some(if saved {
-         Volume::Saved
-      } else {
-         Volume::Clobbered
-      })
-   }
+   let vector_memory = is(0x0E00_0000, 0x0C00_0000);
+   let vector_data = is(0x0E00_0000, 0x0E00_0000);
+   let names_v0 = if vector_memory {
+      rd || is(0x3800_0000, 0x2800_0000) && rt2
+   } else {
+      vector_data && (rd || rn || rt2 || rm)
+   };
+   let fmov = is(0xFFFF_FC00, 0x1E20_4000) && rn && !rd;
+   let mov = is(0xBFE0_FC00, 0x0EA0_1C00) && rn && rm && !rd;
+   let stores_one = is(0xFFC0_0000, 0xBD00_0000) || is(0xFFE0_0C00, 0xBC00_0000);
+   let stores_two = is(0xFC40_0000, 0x2C00_0000) && !is(0x0180_0000, 0);
+   names_v0.then_some(fmov || mov || stores_one || stores_two)
 }

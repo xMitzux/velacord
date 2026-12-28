@@ -1,8 +1,6 @@
 use std::{
    sync::{
       Mutex,
-      MutexGuard,
-      PoisonError,
       atomic::{
          AtomicU64,
          Ordering,
@@ -27,15 +25,30 @@ use phoenix_runtime::{
    },
 };
 
-use crate::discord;
+use crate::{
+   discord,
+   switches::locked,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
+   pub plugin:      String,
    pub name:        String,
    pub description: String,
-   pub plugin:      String,
    pub parameters:  Vec<Parameter>,
    pub subcommands: Vec<Subcommand>,
+}
+
+impl From<&WasmCommand> for Entry {
+   fn from(command: &WasmCommand) -> Self {
+      Self {
+         plugin:      command.plugin.clone(),
+         name:        command.name.clone(),
+         description: command.description.clone(),
+         parameters:  command.parameters.clone().unwrap_or_default(),
+         subcommands: command.subcommands.clone(),
+      }
+   }
 }
 
 pub enum Outcome {
@@ -47,39 +60,31 @@ pub enum Outcome {
 static ADDED: Mutex<Vec<(u64, Entry)>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn added() -> MutexGuard<'static, Vec<(u64, Entry)>> {
-   ADDED.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 pub fn generation() -> u64 {
    GENERATION.load(Ordering::Acquire)
 }
 
 pub fn add(command: &WasmCommand) -> Result<(), CommandRefusal> {
-   let mut added = added();
-   if added.iter().any(|(_, entry)| entry.name == command.name) {
-      return Err(CommandRefusal::Taken);
-   }
-   let entry = Entry {
-      name:        command.name.clone(),
-      description: command.description.clone(),
-      plugin:      command.plugin.clone(),
-      parameters:  command.parameters.clone().unwrap_or_default(),
-      subcommands: command.subcommands.clone(),
-   };
-   added.push((command.id, entry));
-   drop(added);
+   put(&mut locked(&ADDED), command.id, command.into())?;
    GENERATION.fetch_add(1, Ordering::AcqRel);
    Ok(())
 }
 
+fn put(added: &mut Vec<(u64, Entry)>, id: u64, new: Entry) -> Result<(), CommandRefusal> {
+   if added.iter().any(|(_, known)| known.name == new.name) {
+      return Err(CommandRefusal::Taken);
+   }
+   added.push((id, new));
+   Ok(())
+}
+
 pub fn remove(id: u64) {
-   added().retain(|(known, _)| *known != id);
+   locked(&ADDED).retain(|(known, _)| *known != id);
    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub fn entries() -> Vec<Entry> {
-   let mut entries = Vec::from_iter(added().iter().map(|(_, entry)| entry.clone()));
+   let mut entries = Vec::from_iter(locked(&ADDED).iter().map(|(_, entry)| entry.clone()));
    entries.sort_by(|one, other| one.name.cmp(&other.name));
    if entries.iter().all(|entry| entry.name != debug::COMMAND) {
       entries.push(Entry {
@@ -114,12 +119,11 @@ pub fn run(name: &str, input: Input<'_>, channel: &str) -> Outcome {
 }
 
 pub fn suggest(
-   name: &str,
-   parameter: &str,
-   typed: String,
+   (command, parameter): &(String, String),
+   typed: &str,
    channel: Option<u64>,
 ) -> Option<Vec<Suggestion>> {
-   wasm::commands::suggest(name, parameter, typed, Vec::new(), channel)
+   wasm::commands::suggest(command, parameter, typed.to_owned(), Vec::new(), channel)
 }
 
 pub fn send_late(name: &str, text: String, channel: &str) {
@@ -144,6 +148,29 @@ pub fn send_late(name: &str, text: String, channel: &str) {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_name_is_only_given_once() {
+      let entry = |plugin: &str, name: &str| {
+         Entry {
+            plugin:      plugin.to_owned(),
+            name:        name.to_owned(),
+            description: String::new(),
+            parameters:  Vec::new(),
+            subcommands: Vec::new(),
+         }
+      };
+      let mut added = Vec::new();
+
+      assert!(put(&mut added, 1, entry("one", "calc")).is_ok());
+      let again = put(&mut added, 2, entry("two", "calc"));
+      assert!(matches!(again, Err(CommandRefusal::Taken)));
+      assert!(put(&mut added, 2, entry("two", "timer")).is_ok());
+      assert_eq!(added, [
+         (1, entry("one", "calc")),
+         (2, entry("two", "timer"))
+      ]);
+   }
 
    #[test]
    fn a_typed_line_is_split_at_the_first_space() {

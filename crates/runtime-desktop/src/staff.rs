@@ -1,98 +1,129 @@
 use std::{
    ffi::c_void,
-   ptr,
-   sync::{
-      OnceLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
-   },
+   sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::StaffField as Field;
+use phoenix_sigs::{
+   StaffField,
+   locate::staff,
+};
+
+use crate::{
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
 
 const STAFF: u64 = 1;
 
-static LOCATED: OnceLock<Option<Field>> = OnceLock::new();
-static LOGGED: AtomicBool = AtomicBool::new(false);
+static FLAGS: OnceLock<Option<StaffField>> = OnceLock::new();
+static SAID: Flag = Flag::off();
 
-pub fn prepare(ix: &crate::located::LazyIndex<'_>) {
-   LOCATED.get_or_init(|| locate(ix));
+pub fn prepare(ix: &LazyIndex<'_>) {
+   FLAGS.get_or_init(|| {
+      match located::get("locate::staff::staff", || staff::staff(ix)) {
+         Ok(found) => {
+            log::info!(
+               "staff: flags at {:#x}, set at {:#x}",
+               found.field.value,
+               found.field.tag
+            );
+            Some(found.field)
+         },
+         Err(err) => {
+            log::warn!("staff: {err}, Discord's own flags stay");
+            None
+         },
+      }
+   });
 }
 
 pub fn start(image: &'static Image<'static>) {
-   LOCATED.get_or_init(|| locate(&crate::located::LazyIndex::new(image)));
+   if FLAGS.get().is_none() {
+      prepare(&LazyIndex::new(image));
+   }
 }
 
-fn locate(ix: &crate::located::LazyIndex<'_>) -> Option<Field> {
-   let field = crate::located::get("locate::staff::staff", || {
-      phoenix_sigs::locate::staff::staff(ix)
-   })
-   .inspect_err(|err| log::warn!("staff: {err}, leaving flag_override as is"))
-   .ok()?
-   .field;
-   log::info!(
-      "staff: located flag_override at tag={:#x} value={:#x}",
-      field.tag,
-      field.value
-   );
-   Some(field)
+fn located() -> Option<StaffField> {
+   *FLAGS.get()?
 }
 
 pub unsafe fn owner(state: *mut c_void, accounts: &[u64]) -> Option<u64> {
-   let field = LOCATED.get().copied().flatten()?;
-   if state.is_null() {
-      return None;
-   }
+   let field = located().filter(|_| !state.is_null())?;
    let words = field.tag.min(field.value) / size_of::<u64>();
-   let mut found = None;
-   for word in 0..words {
-      let value = unsafe { ptr::read(state.cast::<u64>().add(word)) };
-      if accounts.contains(&value) {
-         if found.is_some_and(|found| found != value) {
-            return None;
-         }
-         found = Some(value);
-      }
-   }
-   found
+   let before = unsafe { std::slice::from_raw_parts(state.cast::<u64>(), words) };
+   let mut known = before.iter().filter(|word| accounts.contains(word));
+   let first = known.next()?;
+   known.all(|other| other == first).then_some(*first)
 }
 
 pub unsafe fn apply(state: *mut c_void) {
-   let Some(Some(field)) = LOCATED.get() else {
-      return;
+   if let Some(field) = located()
+      && !state.is_null()
+   {
+      let wanted = phoenix_runtime::staff_enabled();
+      match unsafe { set(state, &field, wanted) } {
+         Ok(changed) if changed && wanted && SAID.turn(true) => log::info!("staff: unlocked"),
+         Err(tag) if SAID.turn(true) => log::warn!("staff: unexpected value {tag}, left alone"),
+         _ => {},
+      }
+   }
+}
+
+unsafe fn set(state: *mut c_void, field: &StaffField, wanted: bool) -> Result<bool, u32> {
+   let (is_set, flags) = unsafe {
+      (
+         &mut *state.byte_add(field.tag).cast::<u32>(),
+         &mut *state.byte_add(field.value).cast::<u64>(),
+      )
    };
-   if state.is_null() {
-      return;
+   let current = match *is_set {
+      0 => 0,
+      1 => *flags,
+      other => return Err(other),
+   };
+   let next = if wanted {
+      current | STAFF
+   } else {
+      current & !STAFF
+   };
+   if next == current {
+      return Ok(false);
    }
-   unsafe {
-      let tag = state.byte_add(field.tag).cast::<u32>();
-      let value = state.byte_add(field.value).cast::<u64>();
-      if ptr::read(tag) > 1 {
-         if !LOGGED.swap(true, Ordering::AcqRel) {
-            log::warn!(
-               "staff: flag_override's tag reads {}, leaving it",
-               ptr::read(tag)
-            );
-         }
-         return;
-      }
-      let had = ptr::read(tag) == 1;
-      let current = if had { ptr::read(value) } else { 0 };
-      let wanted = if phoenix_runtime::staff_enabled() {
-         current | STAFF
-      } else {
-         current & !STAFF
-      };
-      if wanted == current {
-         return;
-      }
-      ptr::write(value, wanted);
-      ptr::write(tag, u32::from(wanted != 0));
+   *flags = next;
+   *is_set = u32::from(next != 0);
+   Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const FIELD: StaffField = StaffField {
+      tag:   16,
+      value: 24,
+   };
+
+   fn run(mut state: [u64; 4], wanted: bool) -> (Result<bool, u32>, [u64; 4]) {
+      let result = unsafe { set(state.as_mut_ptr().cast(), &FIELD, wanted) };
+      (result, state)
    }
-   if phoenix_runtime::staff_enabled() && !LOGGED.swap(true, Ordering::AcqRel) {
-      log::info!("staff: unlocked (flag_override bit 0 set)");
+
+   #[test]
+   fn only_the_staff_bit_changes() {
+      assert_eq!(run([5, 6, 0, 99], true), (Ok(true), [5, 6, 1, 1]));
+      assert_eq!(run([5, 6, 1, 8], true), (Ok(true), [5, 6, 1, 9]));
+      assert_eq!(run([5, 6, 1, 9], false), (Ok(true), [5, 6, 1, 8]));
+      assert_eq!(run([5, 6, 1, 1], false), (Ok(true), [5, 6, 0, 0]));
+   }
+
+   #[test]
+   fn nothing_to_do_writes_nothing() {
+      assert_eq!(run([5, 6, 1, 1], true), (Ok(false), [5, 6, 1, 1]));
+      assert_eq!(run([5, 6, 0, 99], false), (Ok(false), [5, 6, 0, 99]));
+      assert_eq!(run([5, 6, 7, 99], true), (Err(7), [5, 6, 7, 99]));
    }
 }

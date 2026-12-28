@@ -6,7 +6,9 @@ use crate::{
       Index,
       Isa,
       Op,
+      Step,
    },
+   pick::Pick,
 };
 
 pub const LINUX_ONLY: &str = "Linux only";
@@ -30,92 +32,69 @@ pub fn wheel(ix: &Index<'_>) -> Found<Wheel> {
    if ix.isa == Isa::Aarch64 {
       return Err(X86_ONLY.to_owned());
    }
-   let mut constants = ix
+   let per_line = ix
       .text(&PER_LINE.to_le_bytes())
       .into_iter()
       .filter(|&at| !ix.loaders(at..at + 8).is_empty())
-      .collect::<Vec<_>>();
-   constants.sort_unstable();
-   constants.dedup();
-   let per_line = crate::one("53/3 px per wheel line", &constants)?;
-   let loaders = || ix.loaders(per_line..per_line + 8);
-   let list = loaders()
-      .and(&ix.source("virtual_list/scroll.rs"))
-      .one("message list wheel handler")?;
-   let glide = loaders()
-      .and(&ix.source("components/wheel_glide.rs"))
-      .one("wheel glide handler")
-      .ok()
-      .map(|func| func.start);
+      .agreed("53/3 px per wheel line")?;
+   let scales_in = |file: &str| {
+      let users = ix.loaders(per_line..per_line + 8);
+      users.and(&ix.source(file)).one(file)
+   };
+   let list = scales_in("virtual_list/scroll.rs")?;
    let steps = list.steps();
-   let f32_at = |at: usize| {
-      ix.image
-         .read(at, 4)
-         .and_then(|bytes| bytes.try_into().ok())
-         .map(f32::from_le_bytes)
-   };
-   let f64_at = |at: usize| {
-      ix.image
-         .read(at, 8)
-         .and_then(|bytes| bytes.try_into().ok())
-         .map(f64::from_le_bytes)
-   };
-   let loads_three =
-      |op| matches!(op, Op::Global { target, store: false } if f32_at(target) == Some(3.0));
-   let round = steps
-      .iter()
-      .position(|step| loads_three(step.op))
-      .and_then(|at| {
-         steps[at..].iter().find_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
-         })
-      })
-      .ok_or("the wheel handler's notch test did not decode")?;
-   let mut negative = steps
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Global {
-               target,
-               store: false,
-            } => f64_at(target),
-            _ => None,
-         }
-      })
-      .filter(|&value| value < -1.0 && value > -100.0 && value.fract() == 0.0)
-      .collect::<Vec<_>>();
-   negative.dedup();
-   let step = match negative.as_slice() {
-      [value] => Some(-value),
-      _ => None,
-   };
    Ok(Wheel {
       list: list.start,
-      glide,
+      glide: scales_in("components/wheel_glide.rs")
+         .ok()
+         .map(|func| func.start),
       per_line,
-      step,
-      line_height: line_height(ix, round)?,
+      step: notch(ix, &steps),
+      line_height: line_height(ix, &steps)?,
    })
 }
 
-fn line_height(ix: &Index<'_>, round: usize) -> Found<usize> {
-   let mut found = ix
-      .call_sites(round)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|func| {
-         let steps = func.steps();
-         steps.iter().any(|step| step.op == Op::Jump(round))
-            && steps
-               .iter()
-               .any(|step| matches!(step.op, Op::Cmp { value: 9, .. }))
-      })
-      .map(|func| func.start)
+const fn read_constant(step: &Step) -> Option<usize> {
+   match step.op {
+      Op::Global {
+         target,
+         store: false,
+      } => Some(target),
+      _ => None,
+   }
+}
+
+fn notch(ix: &Index<'_>, steps: &[Step]) -> Option<f64> {
+   let mut steps_back = steps
+      .iter()
+      .filter_map(read_constant)
+      .filter_map(|at| ix.double(at))
+      .filter(|&back| back > -100.0 && back < -1.0 && back.fract() == 0.0)
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   crate::one("Window::line_height", &found)
+   steps_back.dedup();
+   steps_back.into_iter().lone().map(|back| -back)
+}
+
+fn line_height(ix: &Index<'_>, steps: &[Step]) -> Found<usize> {
+   const THREE_LINES: f32 = 3.0;
+   const FALLBACK_TAG: u64 = 9;
+   let loads_three =
+      |step: &&Step| read_constant(step).and_then(|at| ix.float(at)) == Some(THREE_LINES);
+   let round = steps
+      .iter()
+      .skip_while(|step| !loads_three(step))
+      .find_map(|step| step.op.callee())
+      .ok_or("the wheel handler's notch test did not decode")?;
+   ix.funcs(ix.call_sites(round))
+      .filter(|func| {
+         func.has(|op| op == Op::Jump(round))
+            && func.has(|op| {
+               matches!(op, Op::Cmp {
+                  value: FALLBACK_TAG,
+                  ..
+               })
+            })
+      })
+      .one("Window::line_height")
+      .map(|func| func.start)
 }

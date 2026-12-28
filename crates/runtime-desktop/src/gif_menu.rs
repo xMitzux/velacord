@@ -1,19 +1,14 @@
 use std::{
-   collections::HashMap,
+   collections::BTreeMap,
    ffi::c_void,
    ptr,
    sync::{
       Arc,
-      LazyLock,
       Mutex,
       OnceLock,
-      PoisonError,
-      RwLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
    },
+   thread,
+   time::Duration,
 };
 
 use phoenix_hook::image::Image;
@@ -23,17 +18,26 @@ use phoenix_runtime::{
    UiRefusal,
    WasmGifAction,
 };
-use phoenix_sigs::locate::gif_menu::{
-   ENTRY_CAP,
-   GifItem,
-   GifMenu,
-   ICON_CAP,
-   ITEM_CAP,
-   MENU_CAP,
+use phoenix_sigs::locate::{
+   favorite_media::tile::GifFields,
+   gif_menu::{
+      ENTRY_CAP,
+      GifItem,
+      GifMenu,
+      ICON_CAP,
+      ITEM_CAP,
+      MENU_CAP,
+   },
 };
 
 use crate::{
    context_menu,
+   detour::{
+      Original,
+      X86_CODE,
+      function_at,
+      guarded,
+   },
    gpui::{
       self,
       RcFnVtbl,
@@ -41,22 +45,54 @@ use crate::{
       Scratch,
       SharedString,
    },
+   host::{
+      Parts,
+      text_at,
+   },
+   located::{
+      GIF_ITEM,
+      GIF_MENU,
+      LazyIndex,
+   },
+   switches::{
+      Flag,
+      locked,
+   },
 };
 
-type BuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-type CloneFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-type ItemNewFn = unsafe extern "C" fn(*mut u8, *const u8, usize, *const SharedString) -> *mut u8;
-type WithIconFn = unsafe extern "C" fn(*mut u8, *mut u8, *const u8) -> *mut u8;
-type OnClickFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut RcInner, *const RcFnVtbl) -> *mut u8;
-type PushFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+type OpenFn = unsafe extern "C" fn(menu: *mut u8, url: *const u8, app: usize) -> *mut u8;
+type CopyFn = unsafe extern "C" fn(copy: *mut u8, gif: *const u8) -> *mut u8;
+type NewItemFn = unsafe extern "C" fn(
+   item: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   label: *const SharedString,
+) -> *mut u8;
+type AddIconFn = unsafe extern "C" fn(with: *mut u8, item: *mut u8, icon: *const u8) -> *mut u8;
+type ListenFn = unsafe extern "C" fn(
+   listening: *mut u8,
+   entry: *mut u8,
+   data: *mut RcInner,
+   listener: *const RcFnVtbl,
+) -> *mut u8;
+type AddItemFn = unsafe extern "C" fn(longer: *mut u8, menu: *mut u8, item: *mut u8) -> *mut u8;
 
-struct Menu {
-   found:     GifMenu,
-   item_new:  ItemNewFn,
-   with_icon: WithIconFn,
-   on_click:  OnClickFn,
-   push:      PushFn,
-}
+const LONGEST_URL: usize = 8 * 1024;
+const MOST_ROWS: usize = 64;
+const PICKER_CLOSES: Duration = Duration::from_millis(150);
+
+static OPEN: Original<OpenFn> = Original::new();
+static COPY: Original<CopyFn> = Original::new();
+static MENU: OnceLock<GifMenu> = OnceLock::new();
+static GIF: OnceLock<GifItem> = OnceLock::new();
+static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+static HAS_ROWS: Flag = Flag::off();
+static SEEN: Mutex<Seen> = Mutex::new(Seen::none());
+
+static CLICK: RcFnVtbl = RcFnVtbl {
+   drop_in_place: forget_click as *const c_void,
+   ..RcFnVtbl::for_u64(clicked as *const c_void)
+};
 
 #[derive(Clone)]
 struct Row {
@@ -70,137 +106,56 @@ struct Click {
    gif:    Arc<PickedGif>,
 }
 
-static MENU: OnceLock<Menu> = OnceLock::new();
-static BUILD: OnceLock<BuildFn> = OnceLock::new();
-static CLONE: OnceLock<CloneFn> = OnceLock::new();
-static ITEM: OnceLock<GifItem> = OnceLock::new();
-static ROWS: RwLock<Vec<Row>> = RwLock::new(Vec::new());
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SEEN: LazyLock<Mutex<HashMap<Vec<u8>, PickedGif>>> = LazyLock::new(Mutex::default);
+struct Seen(BTreeMap<String, PickedGif>);
 
-static CLICK_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: drop_click as *const c_void,
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
-   call_once:     pressed as *const c_void,
-   call_mut:      pressed as *const c_void,
-   call:          pressed as *const c_void,
-   extra:         ptr::null(),
-};
+impl Seen {
+   const MOST: usize = 256;
 
-const MAX_TEXT: usize = 8 * 1024;
-const MAX_SEEN: usize = 256;
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   if !crate::X86_CODE {
-      return;
+   const fn none() -> Self {
+      Self(BTreeMap::new())
    }
-   let found = match crate::located::GIF_MENU.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("gif menu: {err}");
+
+   fn add(&mut self, url: &str, gif: impl FnOnce() -> PickedGif) {
+      if self.0.contains_key(url) {
          return;
-      },
-   };
-   let menu = unsafe {
-      Menu {
-         found,
-         item_new: std::mem::transmute::<usize, ItemNewFn>(found.item_new),
-         with_icon: std::mem::transmute::<usize, WithIconFn>(found.with_icon),
-         on_click: std::mem::transmute::<usize, OnClickFn>(found.on_click),
-         push: std::mem::transmute::<usize, PushFn>(found.push),
       }
-   };
-   let _ = MENU.set(menu);
-   let Some(orig) = (unsafe {
-      crate::hook::<BuildFn>(
-         image,
-         found.build,
-         build as *const () as usize,
-         "gif menu: hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = BUILD.set(orig);
-   log::info!("gif menu: hooked {found:x?}");
-   install_item(image, ix);
-}
-
-fn install_item(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let item = match crate::located::GIF_ITEM.get(ix) {
-      Ok(item) => item,
-      Err(err) => {
-         log::info!("gif menu: {err}, presses carry only the url");
-         return;
-      },
-   };
-   let _ = ITEM.set(item);
-   if let Some(orig) = unsafe {
-      crate::hook::<CloneFn>(
-         image,
-         item.clone,
-         clone_item as *const () as usize,
-         "gif menu: clone hook failed",
-      )
-   } {
-      let _ = CLONE.set(orig);
+      if self.0.len() >= Self::MOST {
+         self.0.clear();
+      }
+      self.0.insert(url.to_owned(), gif());
    }
-}
 
-pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
-   if BUILD.get().is_none() || !gpui::located() {
-      return Err(UiRefusal::NotFoundInThisBuild);
-   }
-   let icon = match &action.row.icon {
-      Some(IconSpec::Mana(name)) => Some(name.clone()),
-      Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
-   };
-   let mut rows = ROWS.write().unwrap_or_else(PoisonError::into_inner);
-   if rows.len() >= 64 {
-      return Err(UiRefusal::Failed);
-   }
-   ACTIVE.store(true, Ordering::Release);
-   rows.push(Row {
-      action: action.id,
-      label: action.row.label.clone(),
-      icon,
-   });
-   drop(rows);
-   Ok(())
-}
-
-pub fn removed(action: u64) {
-   let mut rows = ROWS.write().unwrap_or_else(PoisonError::into_inner);
-   rows.retain(|row| row.action != action);
-   ACTIVE.store(!rows.is_empty(), Ordering::Release);
-}
-
-unsafe extern "C" fn build(out: *mut u8, url: *const u8, app: usize) -> *mut u8 {
-   let wanted = ACTIVE.load(Ordering::Acquire) && !url.is_null() && !out.is_null();
-   let url_text = wanted.then(|| unsafe { text_at(url) }).flatten();
-   let ret = unsafe { BUILD.wait()(out, url, app) };
-   if let Some(url) = url_text
-      && ready()
-   {
-      let _ = std::panic::catch_unwind(|| append(out, &url));
-   }
-   ret
-}
-
-fn append(out: *mut u8, url: &str) {
-   let rows = ROWS.read().map_or_else(|_| Vec::new(), |rows| rows.clone());
-   let gif = Arc::new(picked(url));
-   for (slot, row) in rows.iter().enumerate() {
-      let click = Box::new(Click {
-         action: row.action,
-         gif:    Arc::clone(&gif),
-      });
-      let Some(rc) = gpui::alloc_rc_box(click) else {
-         return;
+   fn find(&self, url: &str) -> PickedGif {
+      let unknown = || {
+         PickedGif {
+            url:    url.to_owned(),
+            src:    None,
+            width:  0,
+            height: 0,
+         }
       };
-      let id = format!("velacord-gif-action-{slot}");
-      push_row(out, &id, &row.label, row.icon.as_deref(), rc, &CLICK_VTBL);
+      self.0.get(url).cloned().unwrap_or_else(unknown)
+   }
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   if !X86_CODE {
+      return;
+   }
+   let found = match GIF_MENU.get(ix) {
+      Ok(found) => *MENU.get_or_init(|| found),
+      Err(err) => return log::warn!("gif menu: {err}"),
+   };
+   if !unsafe { OPEN.at_entry(image, found.build, opened, "gif menu: hook failed") } {
+      return;
+   }
+   log::info!("gif menu: hooked {found:x?}");
+   match GIF_ITEM.get(ix) {
+      Ok(found) => {
+         let gif = GIF.get_or_init(|| found);
+         unsafe { COPY.at_entry(image, gif.copy, copied, "gif menu: clone hook failed") };
+      },
+      Err(err) => log::info!("gif menu: {err}, presses carry only the url"),
    }
 }
 
@@ -208,150 +163,304 @@ pub fn ready() -> bool {
    MENU.get().is_some()
 }
 
-pub fn push_row(
-   out: *mut u8,
-   id: &str,
-   label: &str,
-   icon: Option<&str>,
-   rc: *mut RcInner,
-   vtbl: &'static RcFnVtbl,
-) {
-   let Some(menu) = MENU.get() else {
-      return;
-   };
-   let found = &menu.found;
-   let label = SharedString::from_str(label);
-   let id = gpui::intern_str(id);
-   let mut item = Scratch::<ITEM_CAP>::zeroed();
-   unsafe {
-      (menu.item_new)(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label);
-      if let Some(icon) = context_menu::map_icon(icon) {
-         let mut spec = Scratch::<ICON_CAP>::zeroed();
-         spec.put(0, found.icon_tag);
-         spec.put(found.icon, icon);
-         let mut next = Scratch::<ITEM_CAP>::zeroed();
-         (menu.with_icon)(next.as_mut_ptr(), item.as_mut_ptr(), spec.as_ptr());
-         item = next;
-      }
-      let mut entry = Scratch::<ENTRY_CAP>::zeroed();
-      (menu.on_click)(
-         entry.as_mut_ptr(),
-         item.as_mut_ptr().add(found.entry),
-         rc,
-         vtbl,
-      );
-      ptr::copy_nonoverlapping(
-         entry.as_ptr(),
-         item.as_mut_ptr().add(found.entry),
-         found.entry_size,
-      );
-      let mut moved = Scratch::<MENU_CAP>::zeroed();
-      (menu.push)(moved.as_mut_ptr(), out, item.as_mut_ptr());
-      ptr::copy_nonoverlapping(moved.as_ptr(), out, found.menu_size);
+pub fn added(action: &WasmGifAction) -> Result<(), UiRefusal> {
+   if !OPEN.is_hooked() || !gpui::located() {
+      return Err(UiRefusal::NotFoundInThisBuild);
+   }
+   let mut rows = locked(&ROWS);
+   if rows.len() >= MOST_ROWS {
+      return Err(UiRefusal::Failed);
+   }
+   rows.push(Row {
+      action: action.id,
+      label:  action.row.label.clone(),
+      icon:   match &action.row.icon {
+         Some(IconSpec::Mana(name)) => Some(name.clone()),
+         _ => None,
+      },
+   });
+   HAS_ROWS.turn(true);
+   drop(rows);
+   Ok(())
+}
+
+pub fn removed(action: u64) {
+   let mut rows = locked(&ROWS);
+   rows.retain(|row| row.action != action);
+   HAS_ROWS.turn(!rows.is_empty());
+}
+
+unsafe fn text_in<'a>(field: *const u8) -> Option<&'a str> {
+   let held = unsafe { Parts::at(field) };
+   let is_whole = held.len <= held.cap && (1..=LONGEST_URL).contains(&held.len);
+   is_whole.then(|| unsafe { text_at(held.start(), held.len) })?
+}
+
+unsafe extern "C" fn copied(copy: *mut u8, gif: *const u8) -> *mut u8 {
+   let made = unsafe { COPY.function()(copy, gif) };
+   if HAS_ROWS.is_on()
+      && !gif.is_null()
+      && let Some(found) = GIF.get()
+   {
+      guarded(|| unsafe { remember(&mut locked(&SEEN), gif, &found.gif) });
+   }
+   made
+}
+
+unsafe fn remember(seen: &mut Seen, gif: *const u8, found: &GifFields) {
+   let text = |field: usize| unsafe { text_in(gif.add(field)) };
+   let number = |field: usize| unsafe { gif.add(field).cast::<u32>().read_unaligned() };
+   let [wide, tall] = found.size;
+   if let Some(url) = text(found.url) {
+      seen.add(url, || {
+         PickedGif {
+            url:    url.to_owned(),
+            src:    text(found.gif_src)
+               .or_else(|| text(found.src))
+               .map(str::to_owned),
+            width:  number(wide),
+            height: number(tall),
+         }
+      });
    }
 }
 
-unsafe extern "C" fn drop_click(data: *mut *mut Click) {
+unsafe extern "C" fn opened(menu: *mut u8, url: *const u8, app: usize) -> *mut u8 {
+   let is_wanted = HAS_ROWS.is_on() && !menu.is_null() && !url.is_null();
+   let shown = is_wanted
+      .then(|| unsafe { text_in(url) })
+      .flatten()
+      .map(str::to_owned);
+   let made = unsafe { OPEN.function()(menu, url, app) };
+   if let Some(shown) = shown {
+      guarded(|| {
+         let gif = locked(&SEEN).find(&shown);
+         add_rows(menu, gif);
+      });
+   }
+   made
+}
+
+fn add_rows(menu: *mut u8, gif: PickedGif) {
+   let gif = Arc::new(gif);
+   let rows = locked(&ROWS).clone();
+   for (place, row) in rows.into_iter().enumerate() {
+      let click = Click {
+         action: row.action,
+         gif:    Arc::clone(&gif),
+      };
+      let Some(click) = gpui::alloc_rc_box(Box::new(click)) else {
+         return;
+      };
+      let id = format!("velacord-gif-action-{place}");
+      push_row(menu, &id, &row.label, row.icon.as_deref(), click, &CLICK);
+   }
+}
+
+pub fn push_row(
+   menu: *mut u8,
+   id: &str,
+   label: &str,
+   icon: Option<&str>,
+   data: *mut RcInner,
+   listener: &'static RcFnVtbl,
+) {
+   let Some(found) = MENU.get() else {
+      return;
+   };
+   let new_item = function_at::<NewItemFn>(found.new_item);
+   let listen = function_at::<ListenFn>(found.click.listen);
+   let add_item = function_at::<AddItemFn>(found.push);
+
+   let id = gpui::intern_str(id);
+   let label = SharedString::from_str(label);
+   let mut item = Scratch::<ITEM_CAP>::zeroed();
+   unsafe { new_item(item.as_mut_ptr(), id.as_ptr(), id.len(), &raw const label) };
+   if let Some(icon) = context_menu::map_icon(icon) {
+      item = unsafe { with_icon(found, item, icon) };
+   }
+   let mut listening = Scratch::<ENTRY_CAP>::zeroed();
+   let mut longer = Scratch::<MENU_CAP>::zeroed();
+   unsafe {
+      let entry = item.as_mut_ptr().add(found.click.entry.at);
+      listen(listening.as_mut_ptr(), entry, data, listener);
+      ptr::copy_nonoverlapping(listening.as_ptr(), entry, found.click.entry.bytes);
+      add_item(longer.as_mut_ptr(), menu, item.as_mut_ptr());
+      ptr::copy_nonoverlapping(longer.as_ptr(), menu, found.bytes);
+   }
+}
+
+unsafe fn with_icon(found: &GifMenu, mut item: Scratch<ITEM_CAP>, icon: u16) -> Scratch<ITEM_CAP> {
+   let add_icon = function_at::<AddIconFn>(found.icon.add);
+   let mut picture = Scratch::<ICON_CAP>::zeroed();
+   picture.put(0, found.icon.tag);
+   picture.put(found.icon.id, icon);
+   let mut with = Scratch::zeroed();
+   unsafe { add_icon(with.as_mut_ptr(), item.as_mut_ptr(), picture.as_ptr()) };
+   with
+}
+
+unsafe extern "C" fn forget_click(data: *mut *mut Click) {
    drop(unsafe { Box::from_raw(data.read()) });
 }
 
-unsafe extern "C" fn pressed(
+unsafe extern "C" fn clicked(
    data: *const *const Click,
    _event: *const c_void,
    window: *mut c_void,
    app: *mut c_void,
 ) {
-   let click = unsafe { &*data.read() };
-   let (action, gif) = (click.action, (*click.gif).clone());
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   let closed = unsafe { crate::gpui_shortcuts::press(window, app, b"g") };
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   let closed = {
-      let _ = (window, app);
-      false
-   };
-   if !closed {
-      phoenix_runtime::wasm_gif_press(action, gif);
-      return;
+   let Click { action, gif } = unsafe { &*data.read() };
+   let (action, gif) = (*action, PickedGif::clone(gif));
+   let tell = move || phoenix_runtime::wasm_gif_press(action, gif);
+   if !unsafe { close_picker(window, app) } {
+      return tell();
    }
-   let spawned = std::thread::Builder::new()
-      .name("velacord-gif-press".to_owned())
-      .spawn(move || {
-         std::thread::sleep(std::time::Duration::from_millis(150));
-         phoenix_runtime::wasm_gif_press(action, gif);
-      });
-   if let Err(err) = spawned {
+   let later = thread::Builder::new().name("velacord-gif-press".to_owned());
+   let started = later.spawn(move || {
+      thread::sleep(PICKER_CLOSES);
+      tell();
+   });
+   if let Err(err) = started {
       log::warn!("gif menu: starting the press thread: {err}");
    }
 }
 
-fn picked(url: &str) -> PickedGif {
-   SEEN
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(url.as_bytes())
-      .cloned()
-      .unwrap_or_else(|| {
-         PickedGif {
-            url:    url.to_owned(),
-            src:    None,
-            width:  0,
-            height: 0,
+#[cfg(any(x86_desktop, target_os = "macos"))]
+unsafe fn close_picker(window: *mut c_void, app: *mut c_void) -> bool {
+   unsafe { crate::gpui_shortcuts::press(window, app, b"g") }
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const unsafe fn close_picker(_: *mut c_void, _: *mut c_void) -> bool {
+   false
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const FOUND: GifFields = GifFields {
+      url:     0,
+      src:     24,
+      gif_src: 48,
+      size:    [72, 76],
+   };
+
+   #[repr(C)]
+   struct Gif {
+      url:     Parts,
+      src:     Parts,
+      gif_src: Parts,
+      size:    [u32; 2],
+   }
+
+   const NOTHING: Parts = Parts::empty(1);
+
+   const fn held(text: &'static str) -> Parts {
+      Parts {
+         cap: text.len(),
+         ptr: 0,
+         len: text.len(),
+      }
+   }
+
+   fn place(text: &'static str) -> Parts {
+      Parts {
+         ptr: text.as_ptr().expose_provenance(),
+         ..held(text)
+      }
+   }
+
+   fn seen(gifs: &[Gif]) -> Seen {
+      let mut seen = Seen::none();
+      for gif in gifs {
+         unsafe { remember(&mut seen, ptr::from_ref(gif).cast(), &FOUND) };
+      }
+      seen
+   }
+
+   #[test]
+   fn a_gif_is_remembered_with_its_picture_and_size() {
+      let whole = Gif {
+         url:     place("https://a/view"),
+         src:     place("https://a/video.mp4"),
+         gif_src: place("https://a/picture.gif"),
+         size:    [320, 200],
+      };
+      let without = Gif {
+         url:     place("https://b/view"),
+         src:     place("https://b/video.mp4"),
+         gif_src: NOTHING,
+         size:    [1, 2],
+      };
+      let seen = seen(&[whole, without]);
+
+      let whole = seen.find("https://a/view");
+      assert_eq!(whole.src.as_deref(), Some("https://a/picture.gif"));
+      assert_eq!((whole.width, whole.height), (320, 200));
+      let without = seen.find("https://b/view");
+      assert_eq!(without.src.as_deref(), Some("https://b/video.mp4"));
+      let unknown = seen.find("https://c/view");
+      assert_eq!(
+         (unknown.url.as_str(), unknown.src),
+         ("https://c/view", None)
+      );
+      assert_eq!((unknown.width, unknown.height), (0, 0));
+   }
+
+   #[test]
+   fn a_broken_text_is_not_read() {
+      let read = |text: Parts| unsafe { text_in((&raw const text).cast()) };
+
+      assert_eq!(read(place("https://a")), Some("https://a"));
+      assert_eq!(read(NOTHING), None);
+      assert_eq!(read(held("https://a")), None);
+      let too_long = Parts {
+         cap: 3,
+         ..place("https://a")
+      };
+      assert_eq!(read(too_long), None);
+      let endless = Parts {
+         cap: LONGEST_URL + 1,
+         len: LONGEST_URL + 1,
+         ..place("https://a")
+      };
+      assert_eq!(read(endless), None);
+   }
+
+   #[test]
+   fn only_the_row_of_the_action_goes() {
+      let row = |action| {
+         Row {
+            action,
+            label: action.to_string(),
+            icon: None,
          }
-      })
-}
-
-unsafe extern "C" fn clone_item(out: *mut u8, item: *const u8) -> *mut u8 {
-   let ret = unsafe { CLONE.wait()(out, item) };
-   if ACTIVE.load(Ordering::Relaxed)
-      && !item.is_null()
-      && let Some(layout) = ITEM.get()
-   {
-      let _ = std::panic::catch_unwind(|| unsafe { remember(layout, item) });
+      };
+      locked(&ROWS).extend([row(1), row(2)]);
+      HAS_ROWS.turn(true);
+      removed(1);
+      let left = |rows: &[Row]| rows.iter().map(|row| row.action).collect::<Vec<_>>();
+      assert_eq!(left(&locked(&ROWS)), [2]);
+      assert!(HAS_ROWS.is_on());
+      removed(2);
+      assert!(locked(&ROWS).is_empty() && !HAS_ROWS.is_on());
    }
-   ret
-}
 
-unsafe fn remember(layout: &GifItem, item: *const u8) {
-   let Some(url) = (unsafe { bytes_at(item.add(layout.url)) }) else {
-      return;
-   };
-   let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-   if seen.contains_key(url) {
-      return;
+   #[test]
+   fn a_full_memory_starts_over() {
+      let mut seen = Seen::none();
+      let gif = |url: &str| Seen::none().find(url);
+      for number in 0..Seen::MOST {
+         let url = number.to_string();
+         seen.add(&url, || gif(&url));
+      }
+      assert_eq!(seen.0.len(), Seen::MOST);
+      seen.add("7", || gif("other"));
+      assert_eq!(seen.0.len(), Seen::MOST);
+      assert_eq!(seen.find("7").url, "7");
+      seen.add("new", || gif("new"));
+      assert_eq!(seen.0.len(), 1);
    }
-   if seen.len() >= MAX_SEEN {
-      seen.clear();
-   }
-   let (src, width, height) = unsafe {
-      (
-         text_at(item.add(layout.gif_src)).or_else(|| text_at(item.add(layout.src))),
-         item.add(layout.width).cast::<u32>().read_unaligned(),
-         item.add(layout.height).cast::<u32>().read_unaligned(),
-      )
-   };
-   seen.insert(url.to_vec(), PickedGif {
-      url: String::from_utf8_lossy(url).into_owned(),
-      src,
-      width,
-      height,
-   });
-}
-
-const unsafe fn bytes_at<'a>(field: *const u8) -> Option<&'a [u8]> {
-   let (capacity, data, len) = unsafe {
-      (
-         field.cast::<usize>().read_unaligned(),
-         field.add(8).cast::<*const u8>().read_unaligned(),
-         field.add(16).cast::<usize>().read_unaligned(),
-      )
-   };
-   if data.is_null() || len > capacity || len > MAX_TEXT || len == 0 {
-      return None;
-   }
-   Some(unsafe { std::slice::from_raw_parts(data, len) })
-}
-
-unsafe fn text_at(field: *const u8) -> Option<String> {
-   unsafe { bytes_at(field) }.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }

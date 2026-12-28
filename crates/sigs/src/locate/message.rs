@@ -1,5 +1,5 @@
 use std::{
-   cmp::Reverse,
+   collections::HashMap,
    ops::Range,
 };
 
@@ -11,305 +11,289 @@ use phoenix_hook::arm64::{
 use crate::{
    Found,
    index::{
+      Body,
       Func,
+      Funcs,
       Index,
       Isa,
       Native,
       Op,
+      Place,
       Reg,
+      RegSet,
       Step,
       Value,
-      flow,
+      flow::{
+         self,
+         Val,
+      },
+      last_write,
    },
+   locate::gpui,
+   pick::Pick,
 };
 
 const FIELD: Range<isize> = 0x100..0x2000;
 
 const ID: Range<isize> = 0x100..0x800;
 
-const ARG_REACH: usize = 32;
-
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageRow {
-   pub func:       usize,
-   pub id:         usize,
-   pub rc:         usize,
-   pub value:      usize,
-   pub message_id: usize,
-   pub any_element: bool,
-   pub redraw:      Option<super::gpui::RenderArgs>,
+   pub draw:          usize,
+   pub makes_element: bool,
+   pub args:          Option<gpui::RenderArgs>,
+   pub id:            usize,
+   pub message:       SharedMessage,
 }
 
-pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
-   const NEEDLE: &[u8] = b"\x10message-content-";
-   let templates = ix.text(NEEDLE);
-   let helpers = ix.literal(NEEDLE);
-   if helpers.len() < 2 {
-      return Err(format!("{} message-content helpers", helpers.len()));
-   }
-   let common = helpers
-      .iter()
-      .map(Func::callers)
-      .reduce(|common, parents| common.and(&parents))
-      .ok_or("no message-content helper")?;
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SharedMessage {
+   pub at:    usize,
+   pub start: usize,
+   pub id:    usize,
+}
 
-   let (mut row, mut message, mut inlined) = (None, None, None);
+const TEMPLATE: &[u8] = b"\x10message-content-";
+
+pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
+   const RENDER: &str = "MessageRow::render";
+   let templates = ix.text(TEMPLATE);
+   let helpers = ix.literal(TEMPLATE);
+   if helpers.len() < 2 {
+      return Err(format!(
+         "{} functions name the message content",
+         helpers.len()
+      ));
+   }
+   let (mut of_rows, mut of_messages) = (Vec::new(), Vec::new());
    for helper in helpers.iter() {
       let steps = helper.flat_steps();
       let Some(id) = formatted(ix, &steps, &templates) else {
          continue;
       };
-      match (rc_deref(ix, &steps), row) {
-         (Some(path), None) => {
-            row = Some((id, path));
-            inlined = Some(*helper);
-         },
-         (Some(_), Some(_)) => return Err("two helpers take the row".to_owned()),
-         (None, _) if message.is_some_and(|known| known != id) => {
-            return Err("the message helpers format different fields".to_owned());
-         },
-         (None, _) => message = Some(id),
+      match rc_deref(ix, &steps) {
+         Some(path) => of_rows.push((*helper, id, path)),
+         None => of_messages.push(id),
       }
    }
-   let (id, (rc, value)) = row.ok_or("no message-content helper takes the row")?;
-   let render = ix
-      .literal(b"chat-visit-")
-      .one("MessageRow::render")
-      .or_else(|err| common.one("MessageRow::render").map_err(|_| err));
-   let (func, any_element, redraw) = match render {
-      Ok(func) => (func.start, true, super::gpui::render_args(ix, &func)),
-      Err(err) => {
-         let helper = inlined
-            .filter(|helper| helper.callers().is_empty() && takes_row(ix, helper, rc))
-            .ok_or(err)?;
-         (helper.start, false, None)
-      },
+   let (helper, id, (at, start)) = of_rows
+      .into_iter()
+      .single("content helper that takes a row")?;
+   let message_id = of_messages
+      .into_iter()
+      .alike("message id a content helper formats")?;
+   let render = ix.literal(b"chat-visit-").one(RENDER).or_else(|err| {
+      let callers = helpers.iter().map(Func::callers);
+      let shared = callers.reduce(|shared, callers| shared.and(&callers));
+      let shared = shared.and_then(|shared| shared.one(RENDER).ok());
+      shared.ok_or(err)
+   });
+   let (draw, makes_element) = match render {
+      Ok(render) => (render, true),
+      Err(_) if helper.callers().is_empty() && takes_row(ix, &helper, at) => (helper, false),
+      Err(err) => return Err(err),
    };
+   let args = makes_element
+      .then(|| gpui::render_args(ix, &draw))
+      .flatten();
    Ok(MessageRow {
-      func,
+      draw: draw.start,
+      makes_element,
+      args,
       id,
-      rc,
-      value,
-      message_id: message.ok_or("no message-content helper takes the message")?,
-      any_element,
-      redraw,
+      message: SharedMessage {
+         at,
+         start,
+         id: message_id,
+      },
    })
 }
 
 fn takes_row(ix: &Index<'_>, render: &Func<'_>, rc: usize) -> bool {
    const HEAD: usize = 64;
-   let (Some(row), Ok(rc)) = (ix.isa.slot_arg(0), isize::try_from(rc)) else {
-      return false;
-   };
-   render.flat_steps().iter().take(HEAD).any(|step| {
-      matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == row && offset == rc)
-   })
+   let row = ix.isa.slot_arg(0);
+   let steps = render.flat_steps();
+   let mut loads = steps.iter().take(HEAD).filter_map(|step| step.op.load());
+   loads.any(|(_, from)| Some(from.base) == row && from.field() == Some(rc) && from.size == 8)
 }
 
-pub(crate) fn frame(ix: &Index<'_>, steps: &[Step]) -> Vec<Reg> {
-   const PROLOGUE: usize = 16;
-   let sp = ix.isa.sp();
-   let mut regs = vec![sp];
-   regs.extend(steps.iter().take(PROLOGUE).filter_map(|step| {
-      match step.op {
-         Op::Offset { reg, base, .. }
-         | Op::Move {
-            dst: reg,
-            src: base,
-         } if base == sp => Some(reg),
-         _ => None,
-      }
-   }));
-   regs
+struct Formats<'a> {
+   templates: &'a [usize],
+   reach:     usize,
+   fields:    Range<isize>,
+   constants: bool,
+}
+
+impl Formats<'_> {
+   fn field(&self, isa: Isa, steps: &[Step]) -> Option<isize> {
+      let frame = RegSet::frame(isa, steps);
+      let field = |step: &Step| {
+         let field = match step.op {
+            Op::Offset { base, offset, .. } if !frame.has(base) => Some(offset),
+            Op::Imm { value, .. } if self.constants => isize::try_from(value).ok(),
+            _ => None,
+         };
+         field.filter(|field| self.fields.contains(field))
+      };
+      let takes_template = |step: &Step| {
+         let address = step.op.address();
+         address.is_some_and(|(_, at)| self.templates.contains(&at))
+      };
+      let takers = steps
+         .iter()
+         .enumerate()
+         .filter(|(_, step)| takes_template(step));
+      let mut fields = takers.filter_map(|(at, _)| {
+         let near = &steps[at.saturating_sub(self.reach)..at];
+         near.iter().rev().find_map(field)
+      });
+      fields.next()
+   }
 }
 
 fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usize> {
-   let frame = frame(ix, steps);
-   steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if templates.contains(&target)))
-      .find_map(|(at, _)| {
-         steps[at.saturating_sub(ARG_REACH)..at]
-            .iter()
-            .rev()
-            .find_map(|step| {
-               match step.op {
-                  Op::Offset { base, offset, .. }
-                     if !frame.contains(&base) && FIELD.contains(&offset) =>
-                  {
-                     usize::try_from(offset).ok()
-                  },
-                  _ => None,
-               }
-            })
-      })
+   let formats = Formats {
+      templates,
+      reach: 32,
+      fields: FIELD,
+      constants: false,
+   };
+   usize::try_from(formats.field(ix.isa, steps)?).ok()
 }
 
 fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    const HEAD: usize = 64;
    const NEXT: usize = 12;
-   let frame = frame(ix, steps);
+   const INNER: Range<isize> = 1..0x40;
+   let frame = RegSet::frame(ix.isa, steps);
    let head = &steps[..steps.len().min(HEAD)];
+   let is_loaded = |before: &[Step], reg: Reg| {
+      last_write(before, reg).is_some_and(|at| before[at].op.load().is_some())
+   };
    head.iter().enumerate().find_map(|(at, step)| {
-      let Op::Load {
-         reg,
-         base,
-         offset: rc,
-         size: 8,
-      } = step.op
-      else {
-         return None;
-      };
-      if frame.contains(&base) || !FIELD.contains(&rc) {
+      let (rc, from) = step.op.load().filter(|(_, from)| from.size == 8)?;
+      let is_field = FIELD.contains(&from.offset) && !frame.has(from.base);
+      if !is_field || is_loaded(&head[..at], from.base) {
          return None;
       }
-      let chased = head[..at]
-         .iter()
-         .rev()
-         .find(|prev| prev.writes & (1 << base) != 0)
-         .is_some_and(|prev| matches!(prev.op, Op::Load { .. }));
-      if chased {
-         return None;
-      }
-      let mut value = None;
-      for next in &head[at + 1..head.len().min(at + 1 + NEXT)] {
-         match next.op {
-            Op::Offset { base, offset, .. } if base == reg && (1..0x40).contains(&offset) => {
-               value = Some(offset);
-               break;
+      let next = head[at + 1..].iter().take(NEXT);
+      let mut next =
+         next.take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Ret));
+      let value = next.find_map(|step| {
+         match step.op {
+            Op::Offset { base, offset, .. } if base == rc && INNER.contains(&offset) => {
+               Some(Some(offset))
             },
-            Op::Call(_) | Op::Jump(_) | Op::Ret => break,
-            _ if next.writes & (1 << reg) != 0 => break,
-            _ => {},
+            _ => step.sets(rc).then_some(None),
          }
-      }
-      let value = value?;
-      Some((usize::try_from(rc).ok()?, usize::try_from(value).ok()?))
+      });
+      Some((from.field()?, usize::try_from(value??).ok()?))
    })
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageBody {
-   pub func:       usize,
-   pub message_id: usize,
-   pub row_colors: usize,
+   pub build:  usize,
+   pub id:     usize,
+   pub colors: usize,
+}
+
+const EDITED: &[u8] = b"\x0fmessage-edited-";
+
+fn body_builder<'ix>(ix: &'ix Index<'ix>, render_row: usize) -> Found<Func<'ix>> {
+   let loaders = ix.literal(EDITED);
+   let from_row = |func: &Func<'_>| func.callers().starts_with(render_row);
+   let builders = if loaders.iter().any(from_row) {
+      loaders.filter(from_row)
+   } else {
+      let starts = loaders.starts();
+      loaders.filter(|func| {
+         let near = func.callers();
+         let far = near.callers();
+         let mut others = near
+            .iter()
+            .chain(far.iter())
+            .filter(|caller| caller.start != func.start);
+         !others.any(|caller| starts.contains(&caller.start))
+      })
+   };
+   builders.one("message body builder")
+}
+
+fn ids_read(isa: Isa, steps: &[Step], message: Reg) -> Vec<isize> {
+   let steps = without_restores(isa, steps);
+   let held = RegSet::along(isa, &steps, message);
+   let loads = steps.iter().zip(held).filter_map(|(step, held)| {
+      let (_, from) = step.op.load()?;
+      let is_id = from.size == 8 && held.has(from.base) && ID.contains(&from.offset);
+      is_id.then_some(from.offset)
+   });
+   loads.collect()
 }
 
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
    const BLOCK: usize = 0x100;
-   const COLORS: Range<u64> = 0x80..0x400;
-   const EDITED: &[u8] = b"\x0fmessage-edited-";
-   let (message, config) = (
-      ix.isa.arg(0).ok_or("no first argument register")?,
-      ix.isa.arg(1).ok_or("no second argument register")?,
-   );
-   let called = |func: &Func<'_>| {
-      func
-         .callers()
-         .iter()
-         .any(|caller| caller.start == render_row)
-   };
-   let loaders = ix.literal(EDITED);
-   let func = if loaders.iter().any(called) {
-      loaders.filter(called).one("message body builder")?
-   } else {
-      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
-      loaders
-         .filter(|func| {
-            let callers = func.callers();
-            callers
-               .iter()
-               .chain(callers.callers().iter())
-               .all(|caller| caller.start == func.start || !starts.contains(&caller.start))
-         })
-         .one("message body builder")?
-   };
+   let (isa, message, config) = (ix.isa, ix.isa.takes(0)?, ix.isa.takes(1)?);
+   let func = body_builder(ix, render_row)?;
    let flat = func.flat_steps();
-   let head = &flat[..flat.len().min(HEAD)];
-
-   let loads = |steps: &[Step], message: Reg| {
-      let mut loads = Vec::new();
-      flow::follow(
-         ix.isa,
-         &without_restores(ix.isa, steps),
-         message,
-         |step, holds| {
-            if let Op::Load {
-               base,
-               offset,
-               size: 8,
-               ..
-            } = step.op
-               && holds(base)
-               && ID.contains(&offset)
-            {
-               loads.push(offset);
-            }
-         },
-      );
-      loads
-   };
-   let block = &flat[..flat.len().min(BLOCK)];
-   let edited = edited_id(ix, &flat, &ix.text(EDITED));
-   let mut entry = func.start;
-   let mut config = (0, config);
-   let mut message_id = match edited {
-      Some(id) => {
-         loads(block, message)
-            .into_iter()
-            .find(|&offset| offset == id)
-      },
-      None => loads(head, message).first().copied(),
-   };
-   if message_id.is_none()
-      && let Some(id) = edited
-      && let Some(captured) = captured_args(ix, &func, block)
-   {
-      let [(at, message), passed] = captured.args;
-      message_id = loads(&block[at..], message)
-         .into_iter()
-         .find(|&offset| offset == id);
-      entry = captured.outer;
-      config = passed;
+   let first = |count: usize| &flat[..flat.len().min(count)];
+   let block = first(BLOCK);
+   let edited = Formats {
+      templates: &ix.text(EDITED),
+      reach:     12,
+      fields:    ID,
+      constants: true,
    }
-   let message_id = message_id
-      .and_then(|id| usize::try_from(id).ok())
-      .ok_or("message body id load not found")?;
-
-   let mut row_colors = None;
-   let mut stepped = [0_isize; 32];
-   flow::follow(
-      ix.isa,
-      &without_restores(ix.isa, &block[config.0..]),
-      config.1,
-      |step, holds| {
-         if let Op::Offset { base, offset, .. } = step.op
-            && row_colors.is_none()
-            && holds(base)
-         {
-            row_colors = u64::try_from(offset + stepped[usize::from(base)])
-               .ok()
-               .filter(|offset| COLORS.contains(offset))
-               .and_then(|offset| usize::try_from(offset).ok());
-         }
-         for (reg, by) in stepped.iter_mut().enumerate() {
-            if step.writes & 1 << reg != 0 {
-               *by = 0;
-            }
-         }
-         if let Some((base, by)) = step.writeback
-            && holds(base)
-         {
-            stepped[usize::from(base)] += by;
+   .field(isa, &flat);
+   let reads_edited = |steps: &[Step], message: Reg| {
+      let ids = ids_read(isa, steps, message).into_iter();
+      edited.filter(|&id| ids.into_iter().any(|read| read == id))
+   };
+   let direct = match edited {
+      Some(_) => reads_edited(block, message),
+      None => ids_read(isa, first(HEAD), message).first().copied(),
+   };
+   let captured = edited.and_then(|_| captured_args(ix, &func, block));
+   let (entry, id, (from, config)) = match direct {
+      Some(id) => (func.start, Some(id), (0, config)),
+      None => {
+         match captured {
+            Some(Captured {
+               outer,
+               args: [(at, message), config],
+            }) => (outer, reads_edited(&block[at..], message), config),
+            None => (func.start, None, (0, config)),
          }
       },
-   );
+   };
+   let message_id = id.and_then(|id| usize::try_from(id).ok());
    Ok(MessageBody {
-      func: entry,
-      message_id,
-      row_colors: row_colors.ok_or("message body colors not found")?,
+      build:  entry,
+      id:     message_id.ok_or("the message body reads no id")?,
+      colors: colors_in(isa, &block[from..], config)
+         .ok_or("the message body takes no row colors")?,
+   })
+}
+
+fn colors_in(isa: Isa, steps: &[Step], config: Reg) -> Option<usize> {
+   const COLORS: Range<usize> = 0x80..0x400;
+   let steps = without_restores(isa, steps);
+   let held = RegSet::along(isa, &steps, config);
+   let mut advanced = HashMap::<Reg, isize>::new();
+   steps.iter().zip(held).find_map(|(step, held)| {
+      let found = match step.op {
+         Op::Offset { base, offset, .. } if held.has(base) => {
+            let by = advanced.get(&base).copied().unwrap_or(0);
+            usize::try_from(offset + by).ok()
+         },
+         _ => None,
+      };
+      advanced.retain(|&reg, _| !step.sets(reg));
+      if let Some((base, by)) = step.writeback.filter(|&(base, _)| held.has(base)) {
+         *advanced.entry(base).or_default() += by;
+      }
+      found.filter(|colors| COLORS.contains(colors))
    })
 }
 
@@ -328,38 +312,24 @@ fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Cap
       return None;
    }
    let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
-   let code = outer.flat_steps();
-   let regs = super::regs_of(ix, &code);
-   let call = code
-      .iter()
-      .position(|step| step.op == Op::Call(inner.start))?;
+   let body = outer.flat_body();
+   let (call, _) = body.calls().find(|&(_, callee)| callee == inner.start)?;
    let parked = |reg: Reg| {
-      code[..call]
-         .iter()
-         .zip(&regs)
-         .enumerate()
-         .find_map(|(at, (step, regs))| {
-            let Op::Store {
-               value: Value::Reg(value),
-               base,
-               offset,
-               size: 8,
-            } = step.op
-            else {
-               return None;
-            };
-            let untouched = code[..at].iter().all(|step| step.writes & 1 << reg == 0);
-            match regs[usize::from(base)] {
-               flow::Val::Stack(slot) if value == reg && untouched => Some(slot + offset),
-               _ => None,
-            }
-         })
+      let untouched = body.lines().take(call.at).take_while(|line| {
+         let before = &body.steps[..line.at];
+         last_write(before, reg).is_none()
+      });
+      let mut stores = untouched.filter_map(|line| Some((line, line.op().store()?)));
+      stores.find_map(|(line, (value, into))| {
+         let is_reg = value == Value::Reg(reg) && into.size == 8;
+         line.on_stack(into).filter(|_| is_reg)
+      })
    };
    let (message, config) = (parked(first)?, parked(second)?);
    let slot = message.min(config);
    let env = (0..4)
       .filter_map(|index| ix.isa.arg(index))
-      .find(|&arg| matches!(regs[call][usize::from(arg)], flow::Val::Stack(at) if at == slot))?;
+      .find(|&arg| call.reg(arg) == Val::Stack(slot))?;
    let mut found = [None; 2];
    let mut index = 0;
    flow::follow(ix.isa, steps, env, |step, holds| {
@@ -388,82 +358,30 @@ fn captured_args(ix: &Index<'_>, inner: &Func<'_>, steps: &[Step]) -> Option<Cap
    })
 }
 
-fn edited_id(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<isize> {
-   const REACH: usize = 12;
-   let frame = frame(ix, steps);
-   steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if templates.contains(&target)))
-      .find_map(|(at, _)| {
-         steps[at.saturating_sub(REACH)..at]
-            .iter()
-            .rev()
-            .find_map(|step| {
-               match step.op {
-                  Op::Offset { base, offset, .. } if !frame.contains(&base) => Some(offset),
-                  Op::Imm { value, .. } => isize::try_from(value).ok(),
-                  _ => None,
-               }
-               .filter(|offset| ID.contains(offset))
-            })
-      })
-}
-
 fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
    const PROLOGUE: usize = 16;
    let sp = isa.sp();
-   let mut saves = Vec::<(Reg, isize)>::new();
-   for step in steps.iter().take(PROLOGUE) {
-      match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size: 8,
-         } if base == sp => saves.push((reg, offset)),
-         Op::StorePair {
-            values: [first, second],
-            base,
-            offset,
-            size: 8,
-         } if base == sp => saves.extend([(first, offset), (second, offset + 8)]),
-         _ => {},
-      }
-   }
-   let restores = |step: &Step| {
-      if matches!(step.writeback, Some((base, 8)) if base == sp) && matches!(step.op, Op::Other) {
-         return true;
-      }
-      match step.op {
-         Op::Load {
-            reg,
-            base,
-            offset,
-            size: 8,
-         } => base == sp && saves.contains(&(reg, offset)),
-         Op::LoadPair {
-            regs: [first, second],
-            base,
-            offset,
-            size: 8,
-         } => {
-            base == sp && saves.contains(&(first, offset)) && saves.contains(&(second, offset + 8))
-         },
-         _ => false,
-      }
-   };
-   steps
+   let stores = steps
       .iter()
-      .filter(|step| !restores(step))
-      .copied()
-      .collect()
+      .take(PROLOGUE)
+      .flat_map(|step| step.op.stores());
+   let saves = stores.filter(|(_, into)| into.base == sp && into.size == 8);
+   let spilled = saves.collect::<Vec<(Value, Place)>>();
+   let restores = |step: &Step| {
+      let pops = step.op == Op::Other && step.writeback == Some((sp, 8));
+      let mut loads = step.op.loads().map(|(reg, from)| (Value::Reg(reg), from));
+      let loads_some = loads.clone().next().is_some();
+      pops || loads_some && loads.all(|load| spilled.contains(&load))
+   };
+   let mut kept = steps.to_vec();
+   kept.retain(|step| !restores(step));
+   kept
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageJson {
-   pub to_value:   usize,
-   pub drop_value: usize,
+   pub read: usize,
+   pub free: usize,
 }
 
 pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
@@ -472,26 +390,23 @@ pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
       .literal(b"mention_everyone")
       .iter()
       .filter_map(|func| {
-         let strings = func
-            .flat_steps()
-            .windows(2)
-            .filter_map(|pair| {
-               match (pair[0].op, pair[1].op) {
-                  (Op::Addr { reg, .. }, Op::Addr { reg: next, .. }) if next == reg => None,
-                  (Op::Addr { reg, target }, _) if keys.contains(&Some(reg)) => {
-                     ix.image.read(target, 16)
-                  },
-                  _ => None,
-               }
-            })
-            .collect::<Vec<&[u8]>>();
+         let steps = func.flat_steps();
+         let strings = steps.windows(2).filter_map(|pair| {
+            let (reg, text) = pair[0].op.address()?;
+            let replaced = pair[1].op.address().is_some_and(|(next, _)| next == reg);
+            let is_key = keys.contains(&Some(reg)) && !replaced;
+            ix.image.read(text, 16).filter(|_| is_key)
+         });
+         let strings = strings.collect::<Vec<_>>();
          message_shape(&strings).map(|kind| (*func, kind))
       })
       .collect::<Vec<_>>();
-   let to_value = crate::one("Message to_value", &without_kind_first(shaped))?;
+   let to_value = without_kind_first(shaped)
+      .into_iter()
+      .single("Message to_value")?;
    Ok(MessageJson {
-      to_value:   entry(ix, &to_value)?,
-      drop_value: value_drop(ix, &to_value)?,
+      read: entry(ix, &to_value)?,
+      free: value_drop(ix, &to_value)?,
    })
 }
 
@@ -522,118 +437,82 @@ fn without_kind_first<T: Copy>(shaped: Vec<(T, bool)>) -> Vec<T> {
 
 fn entry(ix: &Index<'_>, serialize: &Func<'_>) -> Found<usize> {
    const WRAPPER: usize = 0x20;
-   let (Some(first), Some(second), Some(flag)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
-   else {
-      return Err("no argument registers".to_owned());
+   let args = [ix.isa.takes(0)?, ix.isa.takes(1)?, ix.isa.takes(2)?];
+   let wraps = |func: &Func<'_>| {
+      let steps = func.steps();
+      let Some((last, body)) = steps.split_last() else {
+         return false;
+      };
+      let sets = args.map(|arg| last_write(body, arg).is_some());
+      last.op == Op::Jump(serialize.start)
+         && sets == [false, false, true]
+         && !body.iter().any(flow::calls)
+         && func.size() <= WRAPPER
    };
-   let wrappers = serialize
-      .callers()
-      .filter(|func| {
-         let steps = func.steps();
-         let Some((last, body)) = steps.split_last() else {
-            return false;
-         };
-         let writes = body.iter().fold(0_u32, |mask, step| mask | step.writes);
-         func.size() <= WRAPPER
-            && last.op == Op::Jump(serialize.start)
-            && !body.iter().any(flow::calls)
-            && writes & 1 << flag != 0
-            && writes & (1 << first | 1 << second) == 0
-      })
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   match wrappers.as_slice() {
-      [] => Ok(serialize.start),
-      [wrapper] => Ok(*wrapper),
-      _ => {
-         Err(format!(
-            "the Message serializer has {} flag wrappers",
-            wrappers.len()
-         ))
-      },
+   let wrappers = serialize.callers().filter(wraps);
+   if wrappers.is_empty() {
+      return Ok(serialize.start);
    }
+   let wrapper = wrappers.one("wrapper that sets the flag of the Message serializer")?;
+   Ok(wrapper.start)
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageWriter {
-   pub serialize:  usize,
-   pub dealloc:    usize,
-   pub message_id: usize,
+   pub write: usize,
+   pub free:  usize,
+   pub id:    usize,
+}
+
+fn mentioning<'ix>(ix: &'ix Index<'ix>) -> Funcs<'ix> {
+   let texts = ix.text(b"mention_everyone").into_iter();
+   let loaders = texts.flat_map(|text| ix.flat_loaders(text..text + 1));
+   ix.funcs(loaders.map(|func| func.start))
 }
 
 pub fn message_writer(ix: &Index<'_>) -> Found<MessageWriter> {
-   if matches!(ix.isa, Isa::X86_64 { .. }) {
-      return x86_writer(ix);
-   }
-   let mut loaders = ix
-      .text(b"mention_everyone")
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
-      .collect::<Vec<_>>();
-   loaders.sort_unstable_by_key(|func| func.start);
-   loaders.dedup_by_key(|func| func.start);
-   let found = loaders
-      .iter()
-      .filter_map(|func| serializer(ix, func))
-      .collect::<Vec<_>>();
-   let &[(serialize, message_id)] = found.as_slice() else {
-      return Err(format!("{} Message serializers", found.len()));
+   let mentioning = mentioning(ix);
+   let is_x86 = matches!(ix.isa, Isa::X86_64 { .. });
+   let writers = mentioning.iter().filter_map(|func| {
+      let id = if is_x86 {
+         x86_writer(ix, func)
+      } else {
+         serializer(ix, func)
+      };
+      Some((*func, id?))
+   });
+   let (serialize, id) = writers.single("Message writer")?;
+   let free = if is_x86 {
+      super::http::http_transport(ix)?
+         .heap
+         .free
+         .ok_or("the Message writer needs the host deallocator")?
+   } else {
+      dealloc(ix).or_else(|err| {
+         let gpui = gpui::gpui(ix).map_err(|_| err)?;
+         super::http::host_allocator(ix, gpui.alloc).map(|(_, free)| free)
+      })?
    };
    Ok(MessageWriter {
-      serialize: entry(ix, &ix.func(serialize)?)?,
-      dealloc: dealloc(ix).or_else(|err| {
-         let gpui = super::gpui::gpui(ix).map_err(|_| err)?;
-         super::http::host_allocator(ix, gpui.alloc_or_oom).map(|(_, dealloc)| dealloc)
-      })?,
-      message_id,
+      write: entry(ix, &serialize)?,
+      free,
+      id,
    })
 }
 
-fn x86_writer(ix: &Index<'_>) -> Found<MessageWriter> {
-   let (Some(this), Some(key), Some(value)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(3))
-   else {
-      return Err("no argument registers".to_owned());
-   };
-   let mut loaders = ix
-      .text(b"mention_everyone")
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
-      .collect::<Vec<_>>();
-   loaders.sort_unstable_by_key(|func| func.start);
-   loaders.dedup_by_key(|func| func.start);
-   let found = loaders
-      .iter()
-      .filter_map(|func| {
-         let steps = crate::locate::seeded_steps(ix, func.steps(), &[(this, 0)]);
-         let regs = crate::locate::regs_of(ix, &steps);
-         let mut pending = None;
-         let mut keys = Vec::new();
-         for (step, before) in steps.iter().zip(&regs) {
-            match step.op {
-               Op::Addr { reg, target } if reg == key => pending = ix.image.read(target, 16),
-               Op::Call(_) => {
-                  if let Some(text) = pending.take() {
-                     keys.push((text, crate::locate::arg_offset(before[usize::from(value)])));
-                  }
-               },
-               _ => {},
-            }
-         }
-         writer_shape(&keys).map(|id| (func.start, id))
-      })
-      .collect::<Vec<_>>();
-   let &[(serialize, message_id)] = found.as_slice() else {
-      return Err(format!("{} Message writers", found.len()));
-   };
-   let dealloc = super::http::http_transport(ix)?
-      .host_dealloc
-      .ok_or("the Message writer needs the host deallocator")?;
-   Ok(MessageWriter {
-      serialize: entry(ix, &ix.func(serialize)?)?,
-      dealloc,
-      message_id,
-   })
+fn x86_writer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let (this, key, value) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(3)?);
+   let body = Body::given(ix, func.steps(), &[(this, 0)]);
+   let mut named = None;
+   let mut keys = Vec::new();
+   for line in body.lines() {
+      match line.op() {
+         Op::Addr { reg, target } if reg == key => named = ix.image.read(target, 16),
+         Op::Call(_) => keys.extend(named.take().map(|text| (text, line.reg(value).given()))),
+         _ => {},
+      }
+   }
+   writer_shape(&keys)
 }
 
 fn writer_shape(keys: &[(&[u8], Option<isize>)]) -> Option<usize> {
@@ -651,181 +530,144 @@ fn writer_shape(keys: &[(&[u8], Option<isize>)]) -> Option<usize> {
    .flatten()
 }
 
-fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
-   let code = func.flat_steps();
-   let loads = code
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         match (step.op, step.native) {
-            (Op::Addr { target, .. }, Native::Arm64(Insn::AddImm { .. })) => Some((at, target)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let strings = loads
-      .iter()
-      .filter_map(|&(at, target)| Some((at, ix.image.read(target, 16)?)))
-      .collect::<Vec<_>>();
-   let [(_, open), (id_at, id), ..] = strings.as_slice() else {
+fn serializer(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   const FIELD_ARG: Reg = 3;
+   let steps = func.flat_steps();
+   let named = steps.iter().enumerate().filter_map(|(at, step)| {
+      let (_, text) = step.op.address()?;
+      let is_whole = matches!(step.native, Native::Arm64(Insn::AddImm { .. }));
+      Some((at, ix.image.read(text, 16).filter(|_| is_whole)?))
+   });
+   let named = named.collect::<Vec<_>>();
+   let [(_, open), (id_at, id), ..] = named[..] else {
       return None;
    };
-   let has = |key: &[u8]| strings.iter().any(|(_, text)| text.starts_with(key));
-   if !(open.starts_with(b"{")
-      && id.starts_with(b"id")
-      && has(b"channel_id")
-      && has(b"guild_id")
-      && !has(b"kind"))
-   {
+   let has = |key: &[u8]| named.iter().any(|(_, text)| text.starts_with(key));
+   let opens = open.starts_with(b"{") && id.starts_with(b"id");
+   if !opens || !has(b"channel_id") || !has(b"guild_id") || has(b"kind") {
       return None;
    }
-   let (moved, base) = code.iter().take(16).find_map(|step| {
+   let (this, skipped) = steps.iter().take(16).find_map(|step| {
       match step.native {
          Native::Arm64(Insn::Writeback {
+            load: true,
             rn,
             imm,
-            load: true,
             ..
-         }) => Some((usize::try_from(imm).ok()?, rn)),
+         }) => Some((rn, imm)),
          _ => None,
       }
    })?;
-   let field = code[*id_at..].iter().take(6).find_map(|step| {
+   let id = steps[id_at..].iter().take(6).find_map(|step| {
       match step.op {
-         Op::Offset {
-            reg: 3,
-            base: from,
-            offset,
-         } if from == base => usize::try_from(offset).ok(),
+         Op::Offset { reg, base, offset } if (reg, base) == (FIELD_ARG, this) => Some(offset),
          _ => None,
       }
    })?;
-   Some((func.start, moved.checked_add(field)?))
+   let [skipped, id] = [skipped, id].map(|by| usize::try_from(by).ok());
+   skipped?.checked_add(id?)
 }
 
 fn dealloc(ix: &Index<'_>) -> Found<usize> {
-   let insn = |at: usize| ix.image.read_u32(at).map(|word| arm64::decode(word, at));
-   let mut targets = ix
-      .all_calls()
-      .filter(|&(site, _)| {
-         matches!(insn(site), Some(Insn::B { .. }))
-            && matches!(
-               site.checked_sub(4).and_then(insn),
-               Some(Insn::MovZ { rd: 2, imm: 1, .. })
-            )
-      })
-      .map(|(_, target)| {
-         match insn(target) {
-            Some(Insn::B { target: tail }) => tail,
-            _ => target,
-         }
-      })
-      .collect::<Vec<_>>();
-   targets.sort_unstable();
-   let mut ranked = targets
-      .chunk_by(|left, right| left == right)
-      .map(|run| (run[0], run.len()))
-      .collect::<Vec<_>>();
-   ranked.sort_unstable_by_key(|&(_, count)| Reverse(count));
-   let frees = |func: usize| {
-      ix.image
-         .function_bounds(func)
-         .is_some_and(|(start, end)| start == func && super::http::frees(ix, start, end))
+   const CLEAR_LEAD: usize = 4;
+   let insn = |at: usize| Some(arm64::decode(ix.image.read_u32(at)?, at));
+   let tail = |at: usize| {
+      match insn(at) {
+         Some(Insn::B { target }) => Some(target),
+         _ => None,
+      }
    };
-   match ranked[..] {
-      [(dealloc, most), (_, next), ..] if most >= next * 4 || frees(dealloc) => Ok(dealloc),
-      _ => Err("__rust_dealloc not found".to_owned()),
+   let frees_bytes = |site: usize| {
+      let before = site.checked_sub(4).and_then(insn);
+      tail(site).is_some() && matches!(before, Some(Insn::MovZ { rd: 2, imm: 1, .. }))
+   };
+   let targets = ix.all_calls().filter(|&(site, _)| frees_bytes(site));
+   let ranked = targets
+      .map(|(_, target)| tail(target).unwrap_or(target))
+      .tally();
+   let [(most, dealloc), (next, _), ..] = ranked[..] else {
+      return Err("too few functions take a byte alignment to tell __rust_dealloc".to_owned());
+   };
+   let bounds = ix.image.function_bounds(dealloc);
+   let bounds = bounds.filter(|&(start, _)| start == dealloc);
+   let frees = || bounds.is_some_and(|(start, end)| super::http::frees(ix, start, end));
+   if most >= next * CLEAR_LEAD || frees() {
+      return Ok(dealloc);
    }
+   Err(format!(
+      "{dealloc:#x} leads __rust_dealloc only {most} to {next}"
+   ))
 }
 
 fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
+   const LONGEST: usize = 0x200;
+   let calls_of = |callee: &usize| {
+      let func = ix.function(*callee);
+      func.map_or_else(Vec::new, |func| func.calls())
+   };
+   let writers = to_value.calls();
+   let fields = writers.iter().flat_map(calls_of).collect::<Vec<_>>();
+   let parts = fields.iter().flat_map(calls_of).collect::<Vec<_>>();
+   let callers = to_value.callers();
+   let siblings = callers.iter().flat_map(Func::calls);
+   let near = [writers, fields, parts].into_iter().flatten();
+   let near = near.chain(siblings).settled().into_iter();
+   let near = near.filter_map(|start| ix.func(start).ok());
+   let drops = near.filter(|func| func.size() <= LONGEST && drops_value(ix, func));
+   let shapes = drops.map(|func| (func, shape(&func))).collect::<Vec<_>>();
+   let ((first, wanted), rest) = shapes
+      .split_first()
+      .ok_or_else(|| format!("nothing near {to_value:?} drops a serde_json::Value"))?;
+   match rest.iter().find(|(_, shape)| shape != wanted) {
+      Some((other, _)) => {
+         Err(format!(
+            "both {first:?} and {other:?} could drop a serde_json::Value"
+         ))
+      },
+      None => Ok(first.start),
+   }
+}
+
+fn drops_value(ix: &Index<'_>, func: &Func<'_>) -> bool {
    const NICHE: u64 = 1 << 63;
    const OBJECT: u64 = 5;
-   const LONGEST: usize = 0x200;
-   let (Some(value), Some(slot), Some(align)) = (ix.isa.arg(0), ix.isa.arg(2), ix.isa.arg(3))
-   else {
-      return Err("no argument registers".to_owned());
+   const TAGS: [u64; 2] = [3, 4];
+   const SLOT: (Val, Val) = (Val::Imm(8), Val::Imm(16));
+   let body = func.body();
+   let Some(value) = ix.isa.arg(0) else {
+      return false;
    };
-   let calls_of = |func: usize| ix.function(func).map_or_default(|func| func.calls());
-   let serializers = to_value.calls();
-   let fields = serializers
-      .iter()
-      .copied()
-      .flat_map(calls_of)
-      .collect::<Vec<usize>>();
-   let mut near = fields
-      .iter()
-      .copied()
-      .flat_map(calls_of)
-      .collect::<Vec<usize>>();
-   near.extend(fields);
-   near.extend(serializers);
-   near.extend(to_value.callers().iter().flat_map(Func::calls));
-   near.sort_unstable();
-   near.dedup();
-
-   let is_drop = |func: &Func<'_>| {
-      let steps = func.steps();
-      let mut tag = false;
-      flow::follow(ix.isa, &steps, value, |step, holds| {
-         tag |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base));
-      });
-      let imm = |want: u64| {
-         steps
-            .iter()
-            .any(|step| matches!(step.op, Op::Imm { value, .. } if value == want))
-      };
-      let mut cmps = steps
-         .iter()
-         .filter_map(|step| {
-            match step.op {
-               Op::Cmp { value, .. } => Some(value),
-               _ => None,
-            }
-         })
-         .collect::<Vec<u64>>();
-      cmps.sort_unstable();
-      cmps.dedup();
-      let mut table = false;
-      flow::walk(ix.isa, &steps, |_, step, regs| {
-         table |= flow::calls(step)
-            && regs[usize::from(slot)] == flow::Val::Imm(8)
-            && regs[usize::from(align)] == flow::Val::Imm(16);
-      });
-      tag && imm(NICHE) && imm(OBJECT) && cmps == [3, 4] && table
+   let held = RegSet::along(ix.isa, &body.steps, value);
+   let mut loads = body.steps.iter().map(|step| step.op.load()).zip(held);
+   let reads_tag = loads.any(|(load, held)| {
+      load.is_some_and(|(_, from)| held.has(from.base) && from == Place::word(from.base, 0))
+   });
+   let has = |wanted: u64| {
+      let mut constants = body.steps.iter().filter_map(|step| step.op.constant());
+      constants.any(|(_, value)| value == wanted)
    };
-   let drops = near
-      .into_iter()
-      .filter_map(|start| ix.function(start).filter(|func| func.start == start))
-      .filter(|func| func.size() <= LONGEST && is_drop(func))
-      .collect::<Vec<Func<'_>>>();
-   let (first, rest) = drops
-      .split_first()
-      .ok_or_else(|| format!("serde_json::Value drop glue not found near {to_value:?}"))?;
-   if let Some(other) = rest.iter().find(|other| shape(other) != shape(first)) {
-      return Err(format!(
-         "serde_json::Value drop glue is ambiguous ({first:?}, {other:?})"
-      ));
-   }
-   Ok(first.start)
+   let compared = body.steps.iter().filter_map(|step| {
+      match step.op {
+         Op::Cmp { value, .. } => Some(value),
+         _ => None,
+      }
+   });
+   let mut calls = body.lines().filter(|line| flow::calls(line.step));
+   let frees_table = calls.any(|call| (call.arg(2), call.arg(3)) == SLOT);
+   reads_tag && has(NICHE) && has(OBJECT) && compared.settled() == TAGS && frees_table
 }
 
 fn shape(func: &Func<'_>) -> Vec<(u8, Op)> {
-   let local = func.start..func.end;
-   func
-      .steps()
-      .iter()
-      .map(|step| {
-         let op = match step.op {
-            Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
-               Op::Branch(target - func.start)
-            },
-            Op::Call(_) | Op::Jump(_) => Op::Call(0),
-            op => op,
-         };
-         (step.len, op)
-      })
-      .collect()
+   let steps = func.steps().into_iter();
+   let shapes = steps.map(|step| {
+      let op = match step.op {
+         Op::Branch(to) | Op::Jump(to) if func.holds(to) => Op::Branch(to - func.start),
+         Op::Call(_) | Op::Jump(_) => Op::Call(0),
+         other => other,
+      };
+      (step.len, op)
+   });
+   shapes.collect()
 }
 
 #[cfg(test)]
@@ -839,7 +681,14 @@ mod tests {
    #[test]
    fn message_serializer_shape_tolerates_a_kind_field() {
       let plain: [&[u8]; 5] = [b"Message", b"id", b"channel_id", b"guild_id", b"type"];
-      let kind: [&[u8]; 6] = [b"Message", b"id", b"channel_id", b"guild_id", b"type", b"kind"];
+      let kind: [&[u8]; 6] = [
+         b"Message",
+         b"id",
+         b"channel_id",
+         b"guild_id",
+         b"type",
+         b"kind",
+      ];
       let other: [&[u8]; 4] = [b"Draft", b"id", b"channel_id", b"guild_id"];
       assert_eq!(message_shape(&plain), Some(false));
       assert_eq!(message_shape(&kind), Some(true));

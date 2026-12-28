@@ -7,10 +7,7 @@ use std::{
    time::Duration,
 };
 
-use crate::os::{
-   DesktopOs as _,
-   Os,
-};
+use crate::os;
 
 const LIMIT: u32 = 2;
 
@@ -176,7 +173,7 @@ fn watch(streak: u32) {
          write_steady(0);
          healthy = true;
       }
-      hung = if Os::hung() { hung + 1 } else { 0 };
+      hung = if os::hung() { hung + 1 } else { 0 };
       if hung >= HUNG_POLLS && !frozen {
          log::warn!("safe mode: Discord's window stopped answering");
          write_streak(streak.saturating_add(1));

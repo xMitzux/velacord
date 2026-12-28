@@ -10,7 +10,11 @@ use std::{
    sync::OnceLock,
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::image::{
+   Image,
+   sret_callee,
+   sret_caller,
+};
 use phoenix_runtime::gateway::{
    SendAction,
    observe_send,
@@ -21,164 +25,303 @@ use phoenix_sigs::locate::gateway::{
 };
 
 use crate::{
+   detour::{
+      X86_CODE,
+      address_of,
+      function_at,
+   },
    discord::{
       HostAllocFn,
       HostDeallocFn,
       RawVec,
       host_allocator,
    },
-   located::LazyIndex,
+   located::{
+      self,
+      LazyIndex,
+   },
 };
 
-const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+type SendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut Outgoing) -> *mut c_void;
+
+const LONGEST: usize = 16 << 20;
 
 #[repr(C)]
-struct RawWsMessage {
-   tag:     u64,
-   payload: RawVec,
+struct Outgoing {
+   kind: u64,
+   text: RawVec,
 }
 
-type StartSendFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut RawWsMessage) -> *mut c_void;
-
-struct Installed {
-   start_send:   StartSendFn,
-   ok_tag:       u64,
-   host_alloc:   Option<HostAllocFn>,
-   host_dealloc: Option<HostDeallocFn>,
+struct Socket {
+   send:  SendFn,
+   sent:  u64,
+   alloc: Option<HostAllocFn>,
+   free:  Option<HostDeallocFn>,
 }
 
-static INSTALLED: OnceLock<Installed> = OnceLock::new();
+static SOCKET: OnceLock<Socket> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
-   let found = match crate::located::get("gateway::send", || gateway::send(ix)) {
+   let found = match located::get("gateway::send", || gateway::send(ix)) {
       Ok(found) => found,
-      Err(err) => {
-         log::warn!("gateway send: {err}, phoenix.gateway.onSend inactive");
-         return;
-      },
+      Err(err) => return log::warn!("gateway send: {err}, plugins do not see what Discord sends"),
    };
-   let (start_send_addr, detour_addr) = if crate::X86_CODE {
-      (found.start_send_fn, start_send_detour as *const () as usize)
+   let own = address_of(send as SendFn);
+   let ends = if X86_CODE {
+      Some((found.send, own))
    } else {
-      let (Some(orig), Some(detour)) = (
-         phoenix_hook::image::sret_caller(found.start_send_fn),
-         phoenix_hook::image::sret_callee(start_send_detour as *const () as usize),
-      ) else {
-         log::warn!("gateway send: no memory for arm64 sret thunks");
-         return;
-      };
-      (orig, detour)
+      sret_caller(found.send).zip(sret_callee(own))
    };
-
-   let (host_alloc, host_dealloc) = host_allocator();
-   let start_send = unsafe { std::mem::transmute::<usize, StartSendFn>(start_send_addr) };
-   let _ = INSTALLED.set(Installed {
-      start_send,
-      ok_tag: found.ok_tag,
-      host_alloc,
-      host_dealloc,
+   let Some((theirs, own)) = ends else {
+      return log::warn!("gateway send: no memory for the arm64 bridges");
+   };
+   let (alloc, free) = host_allocator();
+   SOCKET.get_or_init(|| {
+      Socket {
+         send: function_at(theirs),
+         sent: found.sent,
+         alloc,
+         free,
+      }
    });
-
    let writes = found
-      .start_send_slots
+      .slots
       .iter()
-      .map(|&slot| (slot, detour_addr))
+      .map(|&slot| (slot, own))
       .collect::<Vec<_>>();
    match unsafe { image.swap_words(&writes) } {
-      Ok(_) => log::info!(
-         "gateway send: hooked {} SocketSink::start_send slots",
-         found.start_send_slots.len(),
-      ),
-      Err(err) => log::error!("gateway send: failed to swap vtable slots: {err}"),
+      Ok(_) => log::info!("gateway send: hooked {} places", writes.len()),
+      Err(err) => log::error!("gateway send: {err}"),
    }
 }
 
-unsafe extern "C" fn start_send_detour(
-   sret: *mut c_void,
-   this: *mut c_void,
-   item: *mut RawWsMessage,
+unsafe extern "C" fn send(
+   out: *mut c_void,
+   socket: *mut c_void,
+   message: *mut Outgoing,
 ) -> *mut c_void {
-   let installed = INSTALLED
-      .get()
-      .expect("start_send_detour only runs after INSTALLED is set");
-
-   let mut dropped = false;
-   if !item.is_null()
-      && panic::catch_unwind(AssertUnwindSafe(|| {
-         let msg = unsafe { &mut *item };
-         if msg.tag != WS_MESSAGE_TEXT_TAG
-            || msg.payload.ptr.is_null()
-            || msg.payload.len == 0
-            || msg.payload.len > msg.payload.cap
-            || msg.payload.len > MAX_FRAME_LEN
-         {
-            return;
-         }
-         let bytes = unsafe { slice::from_raw_parts(msg.payload.ptr, msg.payload.len) };
-         let Ok(text) = str::from_utf8(bytes) else {
-            return;
-         };
-         if !text.trim_start().starts_with('{') {
-            return;
-         }
-         match observe_send(text) {
-            SendAction::Pass => {},
-            SendAction::Drop => {
-               unsafe { free_host_vec(&mut msg.payload, installed) };
-               dropped = true;
-            },
-            SendAction::Replace(new_json) => {
-               unsafe { replace_host_string(&mut msg.payload, new_json.as_bytes(), installed) };
-            },
-         }
-      }))
-      .is_err()
-   {
-      log::error!("gateway send: start_send_detour panicked");
+   let discord = SOCKET.wait();
+   let goes_out = panic::catch_unwind(AssertUnwindSafe(|| {
+      let message = unsafe { message.as_mut() };
+      message.is_none_or(|message| unsafe { discord.ask(message, observe_send) })
+   }))
+   .unwrap_or_else(|_| {
+      log::error!("gateway send: a plugin check failed, the message goes out as it is");
+      true
+   });
+   if goes_out {
+      return unsafe { (discord.send)(out, socket, message) };
    }
+   if let Some(out) = unsafe { out.cast::<u64>().as_mut() } {
+      *out = discord.sent;
+   }
+   out
+}
 
-   if dropped {
-      if !sret.is_null() {
-         unsafe { sret.cast::<u64>().write(installed.ok_tag) };
+impl Outgoing {
+   unsafe fn json(&self) -> Option<&str> {
+      let RawVec { cap, ptr, len } = self.text;
+      if self.kind != WS_MESSAGE_TEXT_TAG || ptr.is_null() || !(1..=LONGEST.min(cap)).contains(&len)
+      {
+         return None;
       }
-      return sret;
+      let text = str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }).ok()?;
+      text.trim_start().starts_with('{').then_some(text)
    }
-
-   unsafe { (installed.start_send)(sret, this, item) }
 }
 
-unsafe fn free_host_vec(vec: &mut RawVec, installed: &Installed) {
-   if vec.cap > 0
-      && !vec.ptr.is_null()
-      && let Some(dealloc) = installed.host_dealloc
-   {
-      unsafe { dealloc(vec.ptr, vec.cap, 1) };
+impl Socket {
+   unsafe fn ask(&self, message: &mut Outgoing, verdict: impl FnOnce(&str) -> SendAction) -> bool {
+      let Some(json) = (unsafe { message.json() }) else {
+         return true;
+      };
+      match verdict(json) {
+         SendAction::Pass => true,
+         SendAction::Replace(json) => {
+            unsafe { self.replace(&mut message.text, json.as_bytes()) };
+            true
+         },
+         SendAction::Drop => {
+            unsafe { self.give_back(&message.text) };
+            message.text = RawVec {
+               cap: 0,
+               ptr: ptr::null_mut(),
+               len: 0,
+            };
+            false
+         },
+      }
    }
-   vec.cap = 0;
-   vec.ptr = ptr::null_mut();
-   vec.len = 0;
+
+   unsafe fn give_back(&self, text: &RawVec) {
+      if let Some(free) = self.free
+         && text.cap > 0
+         && !text.ptr.is_null()
+      {
+         unsafe { free(text.ptr, text.cap, 1) };
+      }
+   }
+
+   unsafe fn replace(&self, text: &mut RawVec, json: &[u8]) {
+      if json.len() > text.cap {
+         let (Some(alloc), Some(_)) = (self.alloc, self.free) else {
+            return log::warn!(
+               "gateway send: a longer message needs Discord's memory, the old text goes out"
+            );
+         };
+         let room = unsafe { alloc(json.len(), 1) };
+         if room.is_null() {
+            return;
+         }
+         unsafe { self.give_back(text) };
+         text.ptr = room;
+         text.cap = json.len();
+      }
+      unsafe { ptr::copy_nonoverlapping(json.as_ptr(), text.ptr, json.len()) };
+      text.len = json.len();
+   }
 }
 
-unsafe fn replace_host_string(vec: &mut RawVec, new_bytes: &[u8], installed: &Installed) {
-   if new_bytes.len() <= vec.cap && !vec.ptr.is_null() {
-      unsafe { ptr::copy_nonoverlapping(new_bytes.as_ptr(), vec.ptr, new_bytes.len()) };
-      vec.len = new_bytes.len();
-      return;
-   }
-   let (Some(alloc), Some(dealloc)) = (installed.host_alloc, installed.host_dealloc) else {
-      log::warn!("gateway.onSend: cannot grow outgoing payload without host allocator");
-      return;
+#[cfg(test)]
+mod tests {
+   use std::{
+      alloc::{
+         Layout,
+         alloc,
+         dealloc,
+      },
+      sync::atomic::{
+         AtomicIsize,
+         Ordering,
+      },
    };
-   let new_len = new_bytes.len();
-   let new_ptr = unsafe { alloc(new_len, 1) };
-   if new_ptr.is_null() {
-      return;
+
+   use super::*;
+
+   static HELD: AtomicIsize = AtomicIsize::new(0);
+
+   unsafe extern "C" fn take(size: usize, align: usize) -> *mut u8 {
+      HELD.fetch_add(size.cast_signed(), Ordering::Relaxed);
+      unsafe { alloc(Layout::from_size_align(size, align).expect("layout")) }
    }
-   unsafe { ptr::copy_nonoverlapping(new_bytes.as_ptr(), new_ptr, new_len) };
-   if vec.cap > 0 && !vec.ptr.is_null() {
-      unsafe { dealloc(vec.ptr, vec.cap, 1) };
+
+   unsafe extern "C" fn free(at: *mut u8, size: usize, align: usize) {
+      HELD.fetch_sub(size.cast_signed(), Ordering::Relaxed);
+      unsafe { dealloc(at, Layout::from_size_align(size, align).expect("layout")) }
    }
-   vec.cap = new_len;
-   vec.ptr = new_ptr;
-   vec.len = new_len;
+
+   unsafe extern "C" fn unused(out: *mut c_void, _: *mut c_void, _: *mut Outgoing) -> *mut c_void {
+      out
+   }
+
+   const fn socket(own_memory: bool) -> Socket {
+      Socket {
+         send:  unused,
+         sent:  3,
+         alloc: if own_memory { Some(take) } else { None },
+         free:  if own_memory { Some(free) } else { None },
+      }
+   }
+
+   fn message(kind: u64, text: &str, spare: usize) -> Outgoing {
+      let cap = text.len() + spare;
+      let room = unsafe { take(cap, 1) };
+      unsafe { ptr::copy_nonoverlapping(text.as_ptr(), room, text.len()) };
+      Outgoing {
+         kind,
+         text: RawVec {
+            cap,
+            ptr: room,
+            len: text.len(),
+         },
+      }
+   }
+
+   fn read(message: &Outgoing) -> &str {
+      str::from_utf8(unsafe { slice::from_raw_parts(message.text.ptr, message.text.len) })
+         .expect("text")
+   }
+
+   fn never(json: &str) -> SendAction {
+      panic!("asked about {json}")
+   }
+
+   #[test]
+   fn what_discord_sends_is_untouched_replaced_or_dropped() {
+      let socket = socket(true);
+      unsafe {
+         let mut same = message(WS_MESSAGE_TEXT_TAG, "{\"op\":1}", 4);
+         let before = (same.text.cap, same.text.ptr, same.text.len);
+         assert!(socket.ask(&mut same, |json| {
+            assert_eq!(json, "{\"op\":1}");
+            SendAction::Pass
+         }));
+         assert_eq!((same.text.cap, same.text.ptr, same.text.len), before);
+         assert_eq!(read(&same), "{\"op\":1}");
+
+         let kept = same.text.ptr;
+         assert!(socket.ask(&mut same, |_| SendAction::Replace("{\"op\":22}".to_owned())));
+         assert_eq!((read(&same), same.text.ptr), ("{\"op\":22}", kept));
+
+         assert!(socket.ask(&mut same, |_| {
+            SendAction::Replace("{\"op\":3,\"d\":\"longer\"}".to_owned())
+         }));
+         assert_eq!(read(&same), "{\"op\":3,\"d\":\"longer\"}");
+         assert_eq!(same.text.cap, same.text.len);
+
+         assert!(!socket.ask(&mut same, |_| SendAction::Drop));
+         assert!(same.text.ptr.is_null());
+         assert_eq!((same.text.cap, same.text.len), (0, 0));
+      }
+      assert_eq!(HELD.load(Ordering::Relaxed), 0);
+   }
+
+   #[test]
+   fn everything_that_is_not_json_text_goes_out_unasked() {
+      let socket = socket(false);
+      let mut json = b"{\"op\":1}".to_vec();
+      let whole = |kind, cap, len| {
+         Outgoing {
+            kind,
+            text: RawVec {
+               cap,
+               ptr: ptr::null_mut(),
+               len,
+            },
+         }
+      };
+      let mut cases = [
+         whole(WS_MESSAGE_TEXT_TAG + 1, 8, 8),
+         whole(WS_MESSAGE_TEXT_TAG, 8, 0),
+         whole(WS_MESSAGE_TEXT_TAG, 4, 8),
+      ];
+      for case in &mut cases {
+         case.text.ptr = json.as_mut_ptr();
+         assert!(unsafe { socket.ask(case, never) });
+      }
+      let mut empty = whole(WS_MESSAGE_TEXT_TAG, 8, 8);
+      assert!(unsafe { socket.ask(&mut empty, never) });
+      for bytes in [&mut b"hello   ".to_vec(), &mut vec![b'{', 0xFF, 0xFE]] {
+         let mut case = whole(WS_MESSAGE_TEXT_TAG, bytes.len(), bytes.len());
+         case.text.ptr = bytes.as_mut_ptr();
+         assert!(unsafe { socket.ask(&mut case, never) });
+      }
+      assert_eq!(json, b"{\"op\":1}");
+   }
+
+   #[test]
+   fn without_discords_memory_a_longer_text_is_not_swapped() {
+      let mut json = b"{\"op\":1}".to_vec();
+      let mut message = Outgoing {
+         kind: WS_MESSAGE_TEXT_TAG,
+         text: RawVec {
+            cap: json.len(),
+            ptr: json.as_mut_ptr(),
+            len: json.len(),
+         },
+      };
+      let longer = |_: &str| SendAction::Replace("{\"op\":1,\"d\":0}".to_owned());
+      assert!(unsafe { socket(false).ask(&mut message, longer) });
+      assert_eq!(read(&message), "{\"op\":1}");
+   }
 }

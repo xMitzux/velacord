@@ -137,15 +137,19 @@ pub fn folder_menu(ix: &Index<'_>, server_menu: usize, items: ItemMenu) -> Found
    let build = hookable(ix, "the folder menu", build, BUILD_ARGS)?;
    let func = ix.func(build)?;
    let steps = func.flat_steps();
-   if item_new(ix, &steps, ROW_IDS[2])? != items.new {
+   if item_new(ix, &steps, ROW_IDS[2])? != items.make {
       return Err("folder rows are not made like server rows".to_owned());
    }
    let calls = closures(ix, &func);
    let opens = loaders(ix, &MOVE_IDS)
       .into_iter()
       .filter(|&at| {
-         ix.func(at)
-            .is_ok_and(|open| open.callers().iter().any(|caller| calls.contains(&caller.start)))
+         ix.func(at).is_ok_and(|open| {
+            open
+               .callers()
+               .iter()
+               .any(|caller| calls.contains(&caller.start))
+         })
       })
       .collect::<Vec<_>>();
    let open = one("the submenu of the folder menu", &opens)?;
@@ -158,8 +162,8 @@ pub fn folder_menu(ix: &Index<'_>, server_menu: usize, items: ItemMenu) -> Found
       select: hookable(ix, "a click in the folder menu", select, SELECT_ARGS)?,
       action_tag,
       separator: separator(&steps),
-      submenu: set_byte(ix, "the arrow of a submenu row", submenu, items.size)?,
-      mark: set_byte(ix, "the box of a row", check, items.size)?,
+      submenu: set_byte(ix, "the arrow of a submenu row", submenu, items.bytes)?,
+      mark: set_byte(ix, "the box of a row", check, items.bytes)?,
       items,
    })
 }

@@ -69,3 +69,6 @@ jobs:
             out/libphoenix-macos-arm64.dylib
             out/libphoenix-macos-x86_64.dylib
           if-no-files-found: error
+
+      - name: Try the installer
+        run: sh scripts/check-macos-installer.sh

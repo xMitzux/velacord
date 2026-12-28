@@ -10,7 +10,6 @@ use crate::{
       },
    },
    locate::{
-      framed_steps,
       stack_arity,
       voice_join,
    },
@@ -34,7 +33,10 @@ pub struct VoiceRequest {
 pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
    let found = voice_join::voice_join(ix)?;
    if found.channel_arg != 1 {
-      return Err(format!("the join takes its channel as argument {}", found.channel_arg));
+      return Err(format!(
+         "the join takes its channel as argument {}",
+         found.channel_arg
+      ));
    }
    let join = ix.func(one("voice join", &found.joins)?)?;
    let named = ix.literal(WORKSPACE);
@@ -46,7 +48,10 @@ pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
    let quiet = join
       .callers()
       .iter()
-      .filter(|caller| caller.calls().len() == QUIET_CALLS && passes(ix, caller, join.start, [(VIEW_ARG, 0), (VIDEO_ARG, 0)]))
+      .filter(|caller| {
+         caller.calls().len() == QUIET_CALLS
+            && passes(ix, caller, join.start, [(VIEW_ARG, 0), (VIDEO_ARG, 0)])
+      })
       .copied()
       .collect::<Vec<_>>();
    let quiet = one("quiet voice join", &quiet)?;
@@ -62,17 +67,23 @@ pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
    if let Some(arity) = stack_arity(ix, &request)
       && arity != REQUEST_ARGS
    {
-      return Err(format!("{request:?} takes {arity} arguments, expected {REQUEST_ARGS}"));
+      return Err(format!(
+         "{request:?} takes {arity} arguments, expected {REQUEST_ARGS}"
+      ));
    }
    if !request.calls().contains(&session) {
-      return Err(format!("{request:?} never asks the workspace for its session"));
+      return Err(format!(
+         "{request:?} never asks the workspace for its session"
+      ));
    }
    if !request
       .callers()
       .iter()
       .any(|caller| passes(ix, caller, request.start, [(ASK_ARG, 1)]))
    {
-      return Err(format!("no caller of {request:?} asks before a channel change"));
+      return Err(format!(
+         "no caller of {request:?} asks before a channel change"
+      ));
    }
    Ok(VoiceRequest {
       request: request.start,
@@ -80,9 +91,14 @@ pub fn voice_request(ix: &Index<'_>) -> Found<VoiceRequest> {
    })
 }
 
-fn passes<const N: usize>(ix: &Index<'_>, caller: &Func<'_>, callee: usize, wanted: [(usize, u64); N]) -> bool {
+fn passes<const N: usize>(
+   ix: &Index<'_>,
+   caller: &Func<'_>,
+   callee: usize,
+   wanted: [(usize, u64); N],
+) -> bool {
    let mut matched = false;
-   walk(ix.isa, &framed_steps(caller), |_, step, regs| {
+   walk(ix.isa, &caller.flat_steps(), |_, step, regs| {
       if step.op == Op::Call(callee) {
          matched |= wanted.iter().all(|&(arg, value)| {
             ix.isa

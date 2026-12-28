@@ -6,6 +6,7 @@ use std::{
       self,
       Read as _,
    },
+   mem,
    num::NonZero,
    path::{
       Path,
@@ -14,132 +15,136 @@ use std::{
    process::{
       Command,
       ExitCode,
+      Output,
    },
    sync::{
       Mutex,
+      MutexGuard,
       PoisonError,
-      atomic::{
-         AtomicUsize,
-         Ordering,
-      },
    },
    thread,
 };
 
 use misstep::{
-   OptionExt,
-   ResultExt,
+   Result,
+   ResultExt as _,
    bail,
+   report,
 };
 use phoenix_runtime::PluginState;
 use plugin_harness::{
    Host,
    Live,
-   Paths,
-   Reply,
    Report,
    Session,
+   Setup,
+   Shell,
+   book,
 };
 
-const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
-                     [plugin]\n       plugin-harness contract <command>\n       plugin-harness \
-                     probe <host:port> [canary <canary.wasm> | buttons]\n       plugin-harness \
-                     serve <host:port>\n       plugin-harness live <host:port> <data folder> \
-                     <fake host:port> <client> <canary.wasm>\n       plugin-harness sign-in <data \
-                     folder>";
+const USAGE: &str = "usage:
+   plugin-harness <stand_in library> <events> <plugins folder> <host> [plugin]
+   plugin-harness contract <command>
+   plugin-harness probe <host:port> [canary <canary.wasm> | buttons]
+   plugin-harness serve <host:port>
+   plugin-harness live <host:port> <data folder> <fake host:port> <client> <canary.wasm>
+   plugin-harness sign-in <data folder>";
 
-fn main() -> misstep::Result<ExitCode> {
+fn main() -> Result<ExitCode> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
-   match args.as_slice() {
-      [contract, command] if contract == "contract" => check(command),
-      [probe, shell] if probe == "probe" => live(shell, &Probe::Shapes),
-      [probe, shell, buttons] if probe == "probe" && buttons == "buttons" => {
-         live(shell, &Probe::Buttons)
+   let args = args.iter().map(String::as_str).collect::<Vec<&str>>();
+   match args[..] {
+      ["contract", command] => contract(command),
+      ["probe", address] => probe(address, plugin_harness::health),
+      ["probe", address, "buttons"] => probe(address, plugin_harness::buttons),
+      ["probe", address, "canary", wasm] => {
+         let wasm = read(wasm)?;
+         probe(address, |shell| plugin_harness::canary(shell, &wasm))
       },
-      [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
-         live(
-            shell,
-            &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?),
-         )
+      ["serve", address] => {
+         plugin_harness::serve(address).with_context(|| address.to_owned())?;
+         Ok(ExitCode::SUCCESS)
       },
-      [live, shell, data, fake, client, canary] if live == "live" => {
-         let canary = fs::read(canary).with_context(|| canary.clone())?;
-         let seed = match env::var("VELACORD_LIVE_SEED") {
-            Ok(seed) => {
-               seed
-                  .parse::<u64>()
-                  .context("VELACORD_LIVE_SEED is not a number")?
-            },
-            Err(_) => 1,
-         };
-         let setup = Live {
-            shell,
+      ["live", address, data, server, program, canary] => {
+         let seed = seed()?;
+         println!("seed  {seed}");
+         let live = Live {
+            address,
             data: Path::new(data),
-            fake,
-            client,
-            canary: &canary,
+            server,
+            program,
+            canary: &read(canary)?,
             seed,
          };
-         println!("seed  {seed}");
-         Ok(tell(&setup.run()?))
+         Ok(tell(&live.run()?))
       },
-      [serve, address] if serve == "serve" => {
-         plugin_harness::serve(address).with_context(|| address.clone())?;
+      ["sign-in", data] => {
+         plugin_harness::sign_in(Path::new(data)).with_context(|| data.to_owned())?;
          Ok(ExitCode::SUCCESS)
       },
-      [account, data] if account == "sign-in" => {
-         plugin_harness::sign_in(Path::new(data)).with_context(|| data.clone())?;
-         Ok(ExitCode::SUCCESS)
-      },
-      [_, _, plugins, host] => every(&args, Path::new(plugins), host),
-      [stand_in, events, plugins, host, name] => {
-         let host = host.parse::<Host>().ok().context(USAGE)?;
-         let paths = Paths {
-            stand_in: PathBuf::from(stand_in),
-            events:   PathBuf::from(events),
-            plugins:  PathBuf::from(plugins),
-         };
-         one(&paths, host, name)
+      [stand_in, events, plugins, host] => run_all(&setup(stand_in, events, plugins, host)?),
+      [stand_in, events, plugins, host, plugin] => {
+         run_one(&setup(stand_in, events, plugins, host)?, plugin)
       },
       _ => bail!("{USAGE}"),
    }
 }
 
-fn check(command: &str) -> misstep::Result<ExitCode> {
-   let reply = command.parse::<Reply>().ok().context(USAGE)?;
-   let mut answer = String::new();
-   io::stdin().read_to_string(&mut answer)?;
+fn read(file: &str) -> Result<Vec<u8>> {
+   Ok(fs::read(file).with_context(|| file.to_owned())?)
+}
 
-   match reply.check(&answer) {
-      Ok(extra) => {
-         for field in extra {
-            println!("{command} also sends {field}");
-         }
-         Ok(ExitCode::SUCCESS)
-      },
-      Err(drift) => {
-         println!("{command} no longer fits: {drift}");
-         Ok(ExitCode::FAILURE)
-      },
+fn seed() -> Result<u64> {
+   let Ok(seed) = env::var("VELACORD_LIVE_SEED") else {
+      return Ok(1);
+   };
+   Ok(seed
+      .parse::<u64>()
+      .context("VELACORD_LIVE_SEED is not a number")?)
+}
+
+fn setup(stand_in: &str, events: &str, plugins: &str, host: &str) -> Result<Setup> {
+   Ok(Setup {
+      host:     host
+         .parse::<Host>()
+         .map_err(|err| report!("{err}\n{USAGE}"))?,
+      stand_in: PathBuf::from(stand_in),
+      events:   PathBuf::from(events),
+      plugins:  PathBuf::from(plugins),
+   })
+}
+
+const fn code(good: bool) -> ExitCode {
+   if good {
+      ExitCode::SUCCESS
+   } else {
+      ExitCode::FAILURE
    }
 }
 
-enum Probe {
-   Shapes,
-   Canary(Vec<u8>),
-   Buttons,
+fn contract(command: &str) -> Result<ExitCode> {
+   let mut reply = String::new();
+   io::stdin().read_to_string(&mut reply)?;
+   let checked = plugin_harness::check(command, &reply);
+   match &checked {
+      Ok(more) => {
+         for field in more {
+            println!("{command} also sends {field}");
+         }
+      },
+      Err(wrong) => println!("{command} no longer fits: {wrong}"),
+   }
+   Ok(code(checked.is_ok()))
 }
 
-fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
+fn probe(address: &str, check: impl FnOnce(Shell<'_>) -> Result<Report>) -> Result<ExitCode> {
    let token = env::var("VELACORD_DEBUG_TOKEN").context("VELACORD_DEBUG_TOKEN is not set")?;
-   let token = token.trim();
-   let report = match probe {
-      Probe::Shapes => plugin_harness::probe(shell, token)?,
-      Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
-      Probe::Buttons => plugin_harness::buttons(shell, token)?,
+   let shell = Shell {
+      address,
+      token: token.trim(),
    };
-   Ok(tell(&report))
+   Ok(tell(&check(shell)?))
 }
 
 fn tell(report: &Report) -> ExitCode {
@@ -150,112 +155,118 @@ fn tell(report: &Report) -> ExitCode {
       println!("FAIL  {failure}");
    }
    println!("{} failed", report.failures.len());
-   if report.failures.is_empty() {
-      ExitCode::SUCCESS
-   } else {
-      ExitCode::FAILURE
-   }
+   code(report.failures.is_empty())
 }
 
-fn every(args: &[String], plugins: &Path, host: &str) -> misstep::Result<ExitCode> {
-   let mut names = fs::read_dir(plugins)
-      .with_context(|| format!("{}", plugins.display()))?
-      .filter_map(|entry| {
-         let path = entry.ok()?.path();
-         (path.extension()? == "wasm").then(|| path.file_stem()?.to_str().map(str::to_owned))?
-      })
-      .collect::<Vec<String>>();
-   names.sort();
+fn plugins_in(folder: &Path) -> Result<Vec<String>> {
+   let mut names = Vec::new();
+   for file in fs::read_dir(folder).with_context(|| folder.display().to_string())? {
+      let file = file?.path();
+      if file.extension().is_some_and(|kind| kind == "wasm")
+         && let Some(name) = file.file_stem().and_then(|name| name.to_str())
+      {
+         names.push(name.to_owned());
+      }
+   }
+   names.sort_unstable();
+   Ok(names)
+}
 
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+   shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run_all(setup: &Setup) -> Result<ExitCode> {
+   let names = plugins_in(&setup.plugins)?;
    let this = env::current_exe()?;
-   let next = AtomicUsize::new(0);
+   let waiting = Mutex::new(names.iter());
    let ran = Mutex::new(BTreeMap::new());
+   let work = || {
+      loop {
+         let next = locked(&waiting).next();
+         let Some(name) = next else {
+            break;
+         };
+         let run = Command::new(&this)
+            .args([&setup.stand_in, &setup.events, &setup.plugins])
+            .args([setup.host.os(), name])
+            .output();
+         locked(&ran).insert(name, run);
+      }
+   };
    thread::scope(|scope| {
       for _ in 0..thread::available_parallelism().map_or(1, NonZero::get) {
-         scope.spawn(|| {
-            while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-               let child = Command::new(&this).args(args).arg(name).output();
-               ran.lock()
-                  .unwrap_or_else(PoisonError::into_inner)
-                  .insert(name, child);
-            }
-         });
+         scope.spawn(work);
       }
    });
 
    let (mut on, mut unsupported, mut failed) = (0, 0, 0);
-   for (name, child) in ran.into_inner().unwrap_or_else(PoisonError::into_inner) {
-      let child = child.context("starting a child")?;
-      let trace = String::from_utf8_lossy(&child.stdout);
-      match (child.status.success(), trace.lines().last()) {
-         (true, Some("on")) => on += 1,
-         (true, Some("unsupported")) => unsupported += 1,
+   for (name, run) in mem::take(&mut *locked(&ran)) {
+      let run = run.with_context(|| name.to_owned())?;
+      match ending(&run).as_deref() {
+         Some("on") => on += 1,
+         Some("unsupported") => unsupported += 1,
          _ => {
             failed += 1;
-            println!("{name} as {host}:");
-            for line in trace
-               .lines()
-               .chain(String::from_utf8_lossy(&child.stderr).lines())
-            {
+            println!("{name} as {}:", setup.host);
+            let said = [run.stdout, run.stderr].concat();
+            for line in String::from_utf8_lossy(&said).lines() {
                println!("   {line}");
             }
          },
       }
    }
-   println!("{host}: {on} on, {unsupported} unsupported, {failed} failed");
-   Ok(if failed == 0 {
-      ExitCode::SUCCESS
-   } else {
-      ExitCode::FAILURE
-   })
+   println!(
+      "{}: {on} on, {unsupported} unsupported, {failed} failed",
+      setup.host
+   );
+   Ok(code(failed == 0))
 }
 
-fn one(paths: &Paths, host: Host, name: &str) -> misstep::Result<ExitCode> {
-   let session = Session::start(paths, host, name)?;
-   let outcome = outcome(&session)?;
-   for line in session.trace() {
+fn ending(run: &Output) -> Option<String> {
+   let said = String::from_utf8_lossy(&run.stdout);
+   let last = said.lines().last().filter(|_| run.status.success());
+   last.map(str::to_owned)
+}
+
+fn run_one(setup: &Setup, plugin: &str) -> Result<ExitCode> {
+   let session = Session::start(setup, plugin)?;
+   let ending = on_off_on(&session)?;
+   for line in &book().lines {
       println!("{line}");
    }
-   match outcome {
-      Ok(ended) => {
-         println!("{ended}");
-         Ok(ExitCode::SUCCESS)
-      },
-      Err(broken) => {
-         println!("failed: {broken}");
-         Ok(ExitCode::FAILURE)
-      },
+   match &ending {
+      Ok(ending) => println!("{ending}"),
+      Err(reason) => println!("failed: {reason}"),
    }
+   Ok(code(ending.is_ok()))
 }
 
-fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
+fn calls() -> Vec<&'static str> {
+   book().lines.iter().map(|line| line.call).collect()
+}
+
+fn on_off_on(session: &Session) -> Result<std::result::Result<&'static str, String>> {
    match session.state()? {
       PluginState::On => {},
       PluginState::Unsupported { .. } => return Ok(Ok("unsupported")),
       PluginState::Off => return Ok(Err("it stayed off".to_owned())),
-      PluginState::Failed(message) => return Ok(Err(message)),
+      PluginState::Failed(reason) => return Ok(Err(reason)),
    }
-   let calls = || {
-      session
-         .trace()
-         .iter()
-         .filter_map(|line| line.split(' ').next().map(str::to_owned))
-         .collect::<Vec<String>>()
-   };
    let first = calls();
 
    session.turn(false)?;
-   let kept = session.kept();
-   if !kept.is_empty() {
-      return Ok(Err(format!("turned off, it still held {kept:?}")));
+   let kept = format!("{:?}", book().names_held());
+   if kept != "[]" {
+      return Ok(Err(format!("turned off, it still held {kept}")));
    }
-   let stopped = calls().len();
+   let before = calls().len();
 
    session.turn(true)?;
-   if let PluginState::Failed(message) = session.state()? {
-      return Ok(Err(format!("turned on again: {message}")));
+   if let PluginState::Failed(reason) = session.state()? {
+      return Ok(Err(format!("turned on again: {reason}")));
    }
-   let again = calls().split_off(stopped);
+   let again = calls().split_off(before);
    if again != first {
       return Ok(Err(format!(
          "turned on again, it called {again:?} where its first start called {first:?}"

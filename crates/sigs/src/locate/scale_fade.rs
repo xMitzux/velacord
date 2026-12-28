@@ -1,15 +1,14 @@
-use std::{
-   collections::HashSet,
-   ops::Range,
-};
+use std::ops::Range;
 
 use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
+      Line,
       Native,
       Op,
       Reg,
@@ -21,493 +20,380 @@ use crate::{
       },
    },
    layout,
-   one,
+   locate::parts::{
+      ElementId,
+      NamedId,
+      Tag,
+   },
+   pick::Pick,
 };
-
-const MODAL_SCALE: &[u8] = b"modal-scale";
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ScaleFadeLayout {
-   pub size:               usize,
-   pub child:              usize,
-   pub opacity_range:      usize,
-   pub label_none:         usize,
-   pub element_id:         usize,
-   pub element_id_tag_off: usize,
-   pub element_id_tag:     u8,
-   pub element_id_key:     usize,
-   pub element_id_str:     usize,
-   pub progress:           usize,
-   pub scale_from:         usize,
-   pub origin:             usize,
-   pub fade:               usize,
-   pub size_full:          Option<usize>,
+   pub bytes:     usize,
+   pub child:     usize,
+   pub opacity:   usize,
+   pub unlabeled: usize,
+   pub id_at:     usize,
+   pub named:     NamedId,
+   pub progress:  usize,
+   pub smallest:  usize,
+   pub origin:    usize,
+   pub fades:     usize,
+   pub whole:     Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ScaleFade {
-   pub into_any:   usize,
-   pub caller_loc: Option<usize>,
-   pub layout:     ScaleFadeLayout,
+   pub finish: usize,
+   pub caller: Option<usize>,
+   pub layout: ScaleFadeLayout,
 }
 
-#[derive(Default)]
-struct Frame {
-   child_tmp:     Option<usize>,
-   ptr_slot:      Option<usize>,
-   byte_imm:      Vec<(usize, u8)>,
-   qwords:        Vec<(usize, Option<u64>)>,
-   vector_copies: Vec<(usize, usize)>,
-   opacity_range: Option<usize>,
-   floats:        Vec<(usize, usize)>,
-   origin:        Option<usize>,
-}
+const KEY: &[u8] = b"modal-scale";
+const ELEMENT_ID: isize = 0x28;
 
 pub fn scale_fade(ix: &Index<'_>) -> Found<ScaleFade> {
-   let anchor = one("modal-scale", &ix.text(MODAL_SCALE))?;
-   let parent = ix.loaders(anchor..anchor + 1).one("mana_modal_layer")?;
-   let steps = parent.steps();
+   const NEAR: usize = 8;
+   const LEAD: usize = 6;
+   let key = ix.text(KEY).into_iter().single("modal-scale")?;
+   let layer = ix.text_users(KEY).one("mana_modal_layer")?.body();
+   let typed = ix.text_users(b"mana_gpui::components::motion::effects::ScaleFade");
+   let callees = layer.steps.iter().filter_map(|step| step.op.callee());
+   let into_any = callees
+      .filter(|&callee| typed.starts_with(callee))
+      .agreed("scale_fade")?;
+   let into_any = ix.func(into_any)?;
+   let (key_at, call_at) = keyed_call(&layer.steps, key, into_any.start)?;
 
-   let type_users = ix
-      .text(b"mana_gpui::components::motion::effects::ScaleFade")
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-      .map(|func| func.start)
-      .collect::<HashSet<_>>();
-   let mut candidates = steps
+   let call = layer
+      .line(call_at)
+      .ok_or("the ScaleFade call does not decode")?;
+   let Val::Stack(start) = call.arg(0) else {
+      return Err("ScaleFade stack base (x0) not found".to_owned());
+   };
+   let mut near = layer.steps[call_at.saturating_sub(NEAR)..call_at]
       .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Call(target) if type_users.contains(&target) => Some(target),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   candidates.sort_unstable();
-   candidates.dedup();
-   let into_any = ix.func(one("scale_fade", &candidates)?)?;
-   let size = size(&into_any)?;
-
-   let (anchor_at, call_at) = steps
-      .iter()
-      .enumerate()
-      .filter(|&(_, step)| step.op == Op::Call(into_any.start))
-      .find_map(|(call_at, _)| {
-         let anchor_at = (call_at.saturating_sub(48)..call_at)
-            .rev()
-            .find(|&at| paired(&steps[at]).is_some_and(|(_, addr)| addr == anchor))?;
-         Some((anchor_at, call_at))
-      })
-      .ok_or("ScaleFade call after modal-scale not found")?;
-
-   let before = &steps[call_at.saturating_sub(8)..call_at];
-   let sp = frame_base(ix, &steps);
-   let base = before
-      .iter()
-      .rev()
-      .find_map(|step| {
-         match step.op {
-            Op::Offset {
-               reg: 0,
-               base,
-               offset,
-            } if base == sp => usize::try_from(offset).ok(),
-            Op::Move { dst: 0, src } if src == sp => Some(0),
-            _ => None,
-         }
-      })
-      .ok_or("ScaleFade stack base (x0) not found")?;
-   let caller_loc = before
-      .iter()
-      .rev()
-      .find_map(|step| paired(step).and_then(|(reg, addr)| (reg == 1).then_some(addr)));
-   if caller_loc.is_none() && reads_x1(&into_any.flat_steps()) {
+      .rev();
+   let caller_loc = near.find_map(|step| page_pair(step).filter(|&(reg, _)| reg == 1));
+   if caller_loc.is_none() && reads_second(&into_any.flat_steps()) {
       return Err("ScaleFade caller_loc (x1) not found".to_owned());
    }
-
-   let mut clamped = [false; 32];
-   let mut selected = [0_u32; 32];
-   for step in &steps[..call_at] {
-      let Native::Arm64(Insn::Other(word)) = step.native else {
-         continue;
-      };
-      let rn = ((word >> 5) & 0x1F) as usize;
-      if word & 0xFFFF_FC1F == 0x1E20_2008 {
-         clamped[rn] = true;
-         for (reg, from) in clamped.iter_mut().enumerate() {
-            *from |= selected[rn] & 1 << reg != 0;
-         }
-      } else if word & 0xFFE0_0C00 == 0x1E20_0C00 {
-         let rm = (word >> 16) & 0x1F;
-         selected[(word & 0x1F) as usize] = 1 << rn | 1 << rm;
-      }
-   }
-
-   let fields = base..base + size;
-   let window = &steps[anchor_at.saturating_sub(6)..call_at];
+   let built = Built {
+      fields: start..start + size(&into_any)?,
+      clamped: clamped(&layer.steps[..call_at]),
+      ..Built::between(ix, &layer, key, key_at.saturating_sub(LEAD)..call_at)
+   };
    Ok(ScaleFade {
-      into_any: into_any.start,
-      caller_loc,
-      layout: validate(frame(ix, window, sp, anchor, &fields).layout(&fields, &clamped)?)?,
+      finish: into_any.start,
+      caller: caller_loc.map(|(_, at)| at),
+      layout: validated(built.layout()?)?,
    })
 }
 
-impl Frame {
-   fn layout(&self, fields: &Range<usize>, clamped: &[bool; 32]) -> Found<ScaleFadeLayout> {
-      let base = fields.start;
-      let ptr_slot = self.ptr_slot.ok_or("modal-scale ptr slot not found")?;
-      let ss_slot = ptr_slot
-         .checked_sub(8)
-         .ok_or("modal-scale SharedString slot underflow")?;
-      if !self.byte_imm.contains(&(ss_slot, 0x18))
-         || !self
-            .qwords
-            .contains(&(ptr_slot + 8, Some(MODAL_SCALE.len() as u64)))
-      {
-         return Err("modal-scale SharedString shape changed".to_owned());
-      }
-      let (id_tmp, element_id) = self
-         .vector_copies
-         .iter()
-         .find_map(|&(src, dst)| {
-            (src <= ss_slot && ss_slot < src + 32 && fields.contains(&dst))
-               .then(|| (src, dst - base))
-         })
-         .ok_or("ScaleFade element_id copy not found")?;
-      let id_fields = id_tmp..id_tmp + 0x28;
-      let (element_id_tag_off, element_id_tag) = self
-         .byte_imm
-         .iter()
-         .find_map(|&(slot, val)| {
-            (id_fields.contains(&slot) && slot != ss_slot).then(|| (slot - id_tmp, val))
-         })
-         .ok_or("ScaleFade ElementId tag not found")?;
-      let element_id_key = self
-         .qwords
-         .iter()
-         .find_map(|&(slot, _)| {
-            (id_fields.contains(&slot) && slot != ptr_slot && slot != ptr_slot + 8)
-               .then(|| slot - id_tmp)
-         })
-         .ok_or("ScaleFade ElementId key slot not found")?;
-      let child_tmp = self
-         .child_tmp
-         .ok_or("ScaleFade child sret slot not found")?;
-      let child = self
-         .vector_copies
-         .iter()
-         .find_map(|&(src, dst)| (src == child_tmp && fields.contains(&dst)).then(|| dst - base))
-         .ok_or("ScaleFade child copy not found")?;
-      let byte_field = |value: u8| {
-         self
-            .byte_imm
-            .iter()
-            .find_map(|&(dst, val)| (val == value && fields.contains(&dst)).then(|| dst - base))
-      };
-      let &[(r0, o0), (r1, o1)] = self.floats.as_slice() else {
-         return Err(format!(
-            "ScaleFade expected 2 float stores, got {}",
-            self.floats.len()
-         ));
-      };
-      let (progress, scale_from) = match (clamped[r0], clamped[r1]) {
-         (true, false) => (o0, o1),
-         (false, true) => (o1, o0),
-         _ => return Err("ScaleFade progress/scale_from ambiguous".to_owned()),
-      };
-      let mut flags = self
-         .byte_imm
-         .iter()
-         .rev()
-         .filter(|&&(dst, val)| val == 1 && fields.contains(&dst))
-         .map(|&(dst, _)| dst - base);
-      let fade = flags.next().ok_or("ScaleFade fade flag not found")?;
-      Ok(ScaleFadeLayout {
-         size: fields.len(),
-         child,
-         opacity_range: self
-            .opacity_range
-            .ok_or("ScaleFade opacity_range not found")?,
-         label_none: byte_field(0xFF).ok_or("ScaleFade label_none not found")?,
-         element_id,
-         element_id_tag_off,
-         element_id_tag,
-         element_id_key,
-         element_id_str: ss_slot - id_tmp,
-         progress,
-         scale_from,
-         origin: self.origin.ok_or("ScaleFade origin not found")?,
-         fade,
-         size_full: flags.next(),
-      })
-   }
-}
-
-const fn paired(step: &Step) -> Option<(Reg, usize)> {
-   match (step.op, step.native) {
-      (Op::Addr { reg, target }, Native::Arm64(Insn::AddImm { .. })) => Some((reg, target)),
-      _ => None,
-   }
-}
-
-fn frame_base(ix: &Index<'_>, steps: &[Step]) -> Reg {
-   const BASE_POINTER: Reg = 19;
-   const PROLOGUE: usize = 24;
-   let sp = ix.isa.sp();
-   let copied = steps
-      .iter()
-      .take(PROLOGUE)
-      .any(|step| matches!(step.op, Op::Move { dst: BASE_POINTER, src } if src == sp));
-   if copied { BASE_POINTER } else { sp }
-}
-
-fn size(into_any: &Func<'_>) -> Found<usize> {
-   let steps = into_any.steps();
-   let mut end = 0;
-   for step in &steps {
-      match step.native {
-         Native::Arm64(Insn::Load {
-            rn: 0,
-            offset,
-            size,
-            ..
-         }) => end = end.max(offset + size),
-         Native::Arm64(Insn::Other(word)) if word & 0xFFC0_03E0 == 0xAD40_0000 => {
-            let imm7 = ((word >> 15) & 0x7F) as usize;
-            if imm7 & 0x40 == 0 {
-               end = end.max(imm7 * 16 + 32);
-            }
-         },
-         Native::Arm64(Insn::Other(word)) if word & 0xFFC0_03E0 == 0x3DC0_0000 => {
-            end = end.max(((word >> 10) & 0xFFF) as usize * 16 + 16);
-         },
-         _ => {},
-      }
-   }
-   if end == 0 {
-      end = steps
-         .windows(2)
-         .find_map(|pair| {
-            match (pair[0].native, pair[1].op) {
-               (
-                  Native::Arm64(Insn::MovZ {
-                     rd: 2,
-                     imm,
-                     wide: false,
-                  }),
-                  Op::Call(_),
-               ) => usize::try_from(imm).ok(),
-               _ => None,
-            }
-         })
-         .unwrap_or(0);
-   }
-   if end == 0 {
-      return Err("ScaleFade size not found in into_any".to_owned());
-   }
-   Ok(end)
-}
-
-fn reads_x1(steps: &[Step]) -> bool {
-   const X1: Reg = 1;
-   steps
-      .iter()
-      .take_while(|step| step.writes & 1 << X1 == 0 && !flow::calls(step))
-      .any(|step| {
-         match step.op {
-            Op::Move { src: reg, .. }
-            | Op::Offset { base: reg, .. }
-            | Op::Load { base: reg, .. }
-            | Op::LoadPair { base: reg, .. } => reg == X1,
-            Op::Store {
-               value: Value::Reg(value),
-               base,
-               ..
-            } => value == X1 || base == X1,
-            Op::StorePair {
-               values: [first, second],
-               base,
-               ..
-            } => first == X1 || second == X1 || base == X1,
-            _ => false,
-         }
-      })
-}
-
-fn halfword_flags(ix: &Index<'_>, window: &[Step], sp: Reg) -> Vec<(usize, u8)> {
-   let mut bytes = Vec::new();
-   let mut from_frame = [None::<isize>; 32];
-   from_frame[usize::from(sp)] = Some(0);
-   flow::walk(ix.isa, window, |_, step, regs| {
-      if let Op::Store {
-         value: Value::Reg(value),
-         base,
-         offset,
-         size: 2,
-      } = step.op
-         && let Val::Imm(held) = regs[usize::from(value)]
-         && let Some(at) = from_frame[usize::from(base)]
-         && let Ok(at) = usize::try_from(at + offset)
-      {
-         bytes.extend((at..).zip(held.to_le_bytes()[..2].iter().copied()));
-      }
-      match step.op {
-         Op::Offset { reg, base, offset } if base == sp => {
-            from_frame[usize::from(reg)] = Some(offset);
-         },
-         _ => {
-            for (reg, slot) in from_frame.iter_mut().enumerate() {
-               if reg != usize::from(sp) && step.writes & 1 << reg != 0 {
-                  *slot = None;
-               }
-            }
-         },
-      }
+fn keyed_call(steps: &[Step], key: usize, callee: usize) -> Found<(usize, usize)> {
+   const REACH: usize = 48;
+   let calls = steps.iter().enumerate();
+   let mut calls = calls.filter(|(_, step)| step.op.callee() == Some(callee));
+   let found = calls.find_map(|(call, _)| {
+      let from = call.saturating_sub(REACH);
+      let mut before = steps[from..call].iter();
+      let key = before.rposition(|step| page_pair(step).is_some_and(|(_, at)| at == key))?;
+      Some((from + key, call))
    });
-   bytes
+   found.ok_or_else(|| "ScaleFade call after modal-scale not found".to_owned())
 }
 
-fn frame(ix: &Index<'_>, window: &[Step], sp: Reg, anchor: usize, fields: &Range<usize>) -> Frame {
-   let zero = ix.isa.zero();
-   let mut sret = None;
-   let base = |offset: usize| fields.contains(&offset).then(|| offset - fields.start);
-   let mut frame = Frame::default();
-   let mut vectors = [None::<usize>; 32];
-   let mut ranges = [false; 32];
-   frame.byte_imm = halfword_flags(ix, window, sp);
-   flow::walk(ix.isa, window, |_, step, regs| {
-      match step.op {
-         Op::Store {
-            value: Value::Reg(value),
-            base: to,
-            offset,
-            size,
-         } if to == sp => {
-            let Ok(offset) = usize::try_from(offset) else {
-               return;
-            };
-            let held = match regs[usize::from(value)] {
-               Val::Imm(held) => Some(held),
-               _ => None,
-            };
-            match size {
-               1 => {
-                  let byte = held.and_then(|held| u8::try_from(held).ok());
-                  frame.byte_imm.extend(byte.map(|byte| (offset, byte)));
-               },
-               4 if Some(value) == zero => frame.origin = base(offset).or(frame.origin),
-               8 => {
-                  if regs[usize::from(value)] == Val::Addr(anchor) {
-                     frame.ptr_slot = Some(offset);
-                  }
-                  if held == Some(u64::from(1.0f32.to_bits()) << 32) {
-                     frame.opacity_range = base(offset).or(frame.opacity_range);
-                  }
-                  frame.qwords.push((offset, held));
-               },
-               _ => {},
-            }
-         },
-         Op::Call(_) => {
-            let slot = match regs[8] {
-               Val::Stack(slot) => usize::try_from(slot).ok(),
-               _ => sret,
-            };
-            frame.child_tmp = slot.or(frame.child_tmp);
-         },
-         _ => {},
-      }
-      sret = match step.op {
-         Op::Move { dst: 8, src } if src == sp => Some(0),
-         Op::Offset {
-            reg: 8,
-            base,
-            offset,
-         } if base == sp => usize::try_from(offset).ok(),
-         _ if step.writes & 1 << 8 != 0 => None,
-         _ => sret,
+fn page_pair(step: &Step) -> Option<(Reg, usize)> {
+   let added = matches!(step.native, Native::Arm64(Insn::AddImm { .. }));
+   step.op.address().filter(|_| added)
+}
+
+fn reads_second(steps: &[Step]) -> bool {
+   const SECOND: Reg = 1;
+   let fresh = steps
+      .iter()
+      .take_while(|step| !step.sets(SECOND) && !flow::calls(step));
+   fresh.map(|step| step.op).any(|op| {
+      let stored = op.stores().any(|(value, _)| value == Value::Reg(SECOND));
+      let based = matches!(
+         op,
+         Op::Offset { .. }
+            | Op::Load { .. }
+            | Op::LoadPair { .. }
+            | Op::Store { .. }
+            | Op::StorePair { .. }
+      );
+      stored || based && op.base() == Some(SECOND) || matches!(op, Op::Move { src: SECOND, .. })
+   })
+}
+
+fn size(into_any: &Func<'_>) -> Found<isize> {
+   const LEN: Reg = 2;
+   let steps = into_any.steps();
+   let read = steps.iter().filter_map(|step| {
+      let (count, place) = match (step.op.load(), step.op.vectors()) {
+         (Some((_, place)), _) => (1, place),
+         (_, Some((false, count, place))) => (count, place),
+         _ => return None,
       };
+      let end = place.offset + isize::from(place.size) * isize::from(count);
+      (place.base == 0 && place.offset >= 0).then_some(end)
+   });
+   let copied = || {
+      steps.windows(2).find_map(|pair| {
+         let len = pair[0].op.constant().filter(|&(reg, _)| reg == LEN);
+         let (_, len) = len.filter(|_| pair[1].op.callee().is_some())?;
+         isize::try_from(len).ok()
+      })
+   };
+   let size = read.max().or_else(copied).filter(|&size| size > 0);
+   size.ok_or_else(|| "ScaleFade size not found in into_any".to_owned())
+}
+
+fn bytes(line: &Line<'_>, size: u8) -> Vec<(isize, u8)> {
+   let stored = line.op().store().filter(|(_, place)| place.size == size);
+   let stored = stored.and_then(|(value, place)| {
+      let number = line.number(value).filter(|&number| number != 0)?;
+      Some((line.on_stack(place)?, number.to_le_bytes()))
+   });
+   let bytes = stored.into_iter().flat_map(|(to, bytes)| (to..).zip(bytes));
+   bytes.take(usize::from(size)).collect()
+}
+
+fn clamped(steps: &[Step]) -> u32 {
+   const FCMP_ZERO: u32 = 0x1E20_2008;
+   const FCSEL: u32 = 0x1E20_0C00;
+   let mut selected = [0_u32; 32];
+   let mut clamped = 0;
+   for step in steps {
       let Native::Arm64(Insn::Other(word)) = step.native else {
+         continue;
+      };
+      let [to, first, second] = [0, 5, 16].map(|shift| word >> shift & 0x1F);
+      if word & 0xFFFF_FC1F == FCMP_ZERO {
+         clamped |= 1 << first | selected[first as usize];
+      } else if word & 0xFFE0_0C00 == FCSEL {
+         selected[to as usize] = 1 << first | 1 << second;
+      }
+   }
+   clamped
+}
+
+#[derive(Default)]
+struct Built {
+   fields:  Range<isize>,
+   clamped: u32,
+   key:     Option<isize>,
+   child:   Option<isize>,
+   bytes:   Vec<(isize, u8)>,
+   words:   Vec<(isize, Option<u64>)>,
+   copies:  Vec<(isize, isize)>,
+   floats:  Vec<(Reg, isize)>,
+   ranges:  Vec<isize>,
+   zeros:   Vec<isize>,
+}
+
+impl Built {
+   fn between(ix: &Index<'_>, layer: &Body, key: usize, window: Range<usize>) -> Self {
+      let lines = || layer.lines().skip(window.start).take(window.len());
+      let halves_first = [2, 1].into_iter();
+      let bytes = halves_first.flat_map(|size| lines().flat_map(move |line| bytes(&line, size)));
+      let mut built = Self {
+         bytes: bytes.collect(),
+         ..Self::default()
+      };
+      let mut sources = [None::<isize>; 32];
+      let mut holds_range = [false; 32];
+      for line in lines() {
+         if flow::calls(line.step)
+            && let Val::Stack(out) = line.slot()
+         {
+            built.child = Some(out);
+         }
+         built.store(ix, &line, key);
+         match line.op() {
+            Op::VecGlobal {
+               reg,
+               target,
+               size: 8,
+            } => {
+               let range = [0, 4].map(|at| ix.float(target + at));
+               holds_range[usize::from(reg)] = range == [Some(0.0), Some(1.0)];
+            },
+            Op::VecLoad { reg, size: 8, .. } => holds_range[usize::from(reg)] = false,
+            Op::VecLoad { reg, size: 16, .. } => {
+               let place = line.op().vectors().map(|(.., place)| place);
+               sources[usize::from(reg)] = place.and_then(|place| line.on_stack(place));
+            },
+            Op::VecStore { value, size, .. }
+            | Op::VecStorePair {
+               values: [value, _],
+               size,
+               ..
+            } => {
+               let place = line.op().vectors().map(|(.., place)| place);
+               let Some(to) = place.and_then(|place| line.on_stack(place)) else {
+                  continue;
+               };
+               match size {
+                  16 => {
+                     let source = sources[usize::from(value)];
+                     built.copies.extend(source.map(|from| (from, to)));
+                  },
+                  8 if holds_range[usize::from(value)] => built.ranges.push(to),
+                  4 => built.floats.push((value, to)),
+                  _ => {},
+               }
+            },
+            _ => {},
+         }
+      }
+      built
+   }
+
+   fn store(&mut self, ix: &Index<'_>, line: &Line<'_>, key: usize) {
+      const ZERO_TO_ONE: u64 = (1.0_f32.to_bits() as u64) << 32;
+      let Some((value, place)) = line.op().store() else {
          return;
       };
-      let rt = (word & 0x1F) as usize;
-      let from_sp = (word >> 5) & 0x1F == u32::from(sp);
-      let imm12 = ((word >> 10) & 0xFFF) as usize;
-      match word & 0xFFC0_0000 {
-         0x3DC0_0000 if from_sp => vectors[rt] = Some(imm12 * 16),
-         0xAD00_0000 if from_sp => {
-            let imm7 = ((word >> 15) & 0x7F) as usize;
-            if imm7 & 0x40 == 0
-               && let Some(src) = vectors[rt]
-            {
-               frame.vector_copies.push((src, imm7 * 16));
+      let Some(to) = line.on_stack(place) else {
+         return;
+      };
+      let held = line.number(value);
+      match place.size {
+         4 if ix.isa.is_zero(value) => self.zeros.push(to),
+         8 => {
+            if line.value(value) == Val::Addr(key) {
+               self.key = Some(to);
             }
+            if held == Some(ZERO_TO_ONE) {
+               self.ranges.push(to);
+            }
+            self.words.push((to, held));
          },
-         0x3D80_0000 if from_sp => {
-            frame
-               .vector_copies
-               .extend(vectors[rt].map(|src| (src, imm12 * 16)));
-         },
-         0xFD40_0000 => {
-            let Val::Addr(page) = regs[((word >> 5) & 0x1F) as usize] else {
-               ranges[rt] = false;
-               return;
-            };
-            ranges[rt] = ix
-               .image
-               .read(page.wrapping_add(imm12 * 8), 8)
-               .is_some_and(|bytes| {
-                  bytes.as_chunks::<4>().0 == [0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()]
-               });
-         },
-         0xFD00_0000 if from_sp && ranges[rt] => {
-            frame.opacity_range = base(imm12 * 8).or(frame.opacity_range);
-         },
-         0xBD00_0000 if from_sp => frame.floats.extend(base(imm12 * 4).map(|at| (rt, at))),
          _ => {},
       }
-   });
-   frame
+   }
+
+   fn field(&self, at: isize) -> Option<usize> {
+      let inside = self.fields.contains(&at);
+      usize::try_from(at - self.fields.start)
+         .ok()
+         .filter(|_| inside)
+   }
+
+   fn layout(&self) -> Found<ScaleFadeLayout> {
+      const SHARED_STR: u8 = 0x18;
+      const VECTORS: isize = 32;
+      let ptr = self.key.ok_or("modal-scale ptr slot not found")?;
+      let string = ptr - 8;
+      let is_shared = self.bytes.contains(&(string, SHARED_STR));
+      if !is_shared || !self.words.contains(&(ptr + 8, Some(KEY.len() as u64))) {
+         return Err("modal-scale SharedString shape changed".to_owned());
+      }
+      let copied = |from: &dyn Fn(isize) -> bool, what: &str| {
+         let mut copies = self.copies.iter().filter(|&&(source, _)| from(source));
+         let found = copies.find_map(|&(source, to)| Some((source, self.field(to)?)));
+         found.ok_or_else(|| format!("ScaleFade {what} copy not found"))
+      };
+      let holds_string = |source: isize| (source..source + VECTORS).contains(&string);
+      let (id, id_at) = copied(&holds_string, "element_id")?;
+      let in_id = |at: isize| {
+         let offset = usize::try_from(at - id).ok()?;
+         (id..id + ELEMENT_ID).contains(&at).then_some(offset)
+      };
+      let mut tags = self.bytes.iter().filter(|&&(at, _)| at != string);
+      let tag = tags.find_map(|&(at, tag)| Some((in_id(at)?, tag)));
+      let (at, value) = tag.ok_or("ScaleFade ElementId tag not found")?;
+      let mut keys = self.words.iter().map(|&(at, _)| at);
+      let key = keys.find_map(|at| in_id(at).filter(|_| at != ptr && at != ptr + 8));
+      let child = self.child.ok_or("ScaleFade child sret slot not found")?;
+
+      let [(first, first_at), (second, second_at)] = self
+         .floats
+         .iter()
+         .filter_map(|&(reg, at)| Some((reg, self.field(at)?)))
+         .collect::<Vec<_>>()[..]
+      else {
+         return Err("ScaleFade does not take two floats".to_owned());
+      };
+      let is_clamped = |reg: Reg| self.clamped & 1 << reg != 0;
+      let (progress, smallest) = match (is_clamped(first), is_clamped(second)) {
+         (true, false) => (first_at, second_at),
+         (false, true) => (second_at, first_at),
+         _ => return Err("ScaleFade progress/scale_from ambiguous".to_owned()),
+      };
+      let set_to = |wanted: u8| {
+         let set = self.bytes.iter().filter(move |&&(_, byte)| byte == wanted);
+         set.filter_map(|&(at, _)| self.field(at))
+      };
+      let last = |slots: &[isize]| slots.iter().rev().find_map(|&at| self.field(at));
+      let mut flags = set_to(1).rev();
+      Ok(ScaleFadeLayout {
+         bytes: self.fields.len(),
+         child: copied(&|source| source == child, "child")?.1,
+         opacity: last(&self.ranges).ok_or("ScaleFade opacity_range not found")?,
+         unlabeled: set_to(0xFF)
+            .next()
+            .ok_or("ScaleFade label_none not found")?,
+         id_at,
+         named: NamedId {
+            id:   ElementId {
+               kind: Tag { at, value },
+               key:  key.ok_or("ScaleFade ElementId key slot not found")?,
+            },
+            name: in_id(string).ok_or("ScaleFade ElementId string not found")?,
+         },
+         progress,
+         smallest,
+         origin: last(&self.zeros).ok_or("ScaleFade origin not found")?,
+         fades: flags.next().ok_or("ScaleFade fade flag not found")?,
+         whole: flags.next(),
+      })
+   }
 }
 
-fn validate(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
-   const ELEMENT_ID_SIZE: usize = 0x28;
-   if !(0x40..=layout::SCALE_FADE_CAP).contains(&layout.size) {
-      return Err(format!("ScaleFade size {:#x} out of bounds", layout.size));
-   }
-   let check_spans = |what: &str, cap: usize, spans: &[(usize, usize)]| -> Found<()> {
-      for (i, &(off, len)) in spans.iter().enumerate() {
-         let end = off
-            .checked_add(len)
-            .filter(|&end| end <= cap)
-            .ok_or_else(|| format!("{what} field +{off:#x}..+{len:#x} exceeds {cap:#x}"))?;
-         for &(other_off, other_len) in &spans[i + 1..] {
-            let other_end = other_off.saturating_add(other_len);
-            if off < other_end && other_off < end {
-               return Err(format!(
-                  "{what} fields +{off:#x} and +{other_off:#x} overlap"
-               ));
-            }
-         }
+fn apart(what: &str, size: usize, mut spans: Vec<(usize, usize)>) -> Found<()> {
+   spans.sort_unstable();
+   let mut free = 0;
+   for (at, len) in spans {
+      if at < free {
+         return Err(format!(
+            "a {what} field ends behind {at:#x}, where the next one starts"
+         ));
       }
-      Ok(())
-   };
-   check_spans("ElementId", ELEMENT_ID_SIZE, &[
-      (layout.element_id_tag_off, 1),
-      (layout.element_id_key, 8),
-      (layout.element_id_str, 24),
+      free = at.saturating_add(len);
+      if free > size {
+         return Err(format!(
+            "{what} field +{at:#x}..+{len:#x} exceeds {size:#x}"
+         ));
+      }
+   }
+   Ok(())
+}
+
+fn validated(layout: ScaleFadeLayout) -> Found<ScaleFadeLayout> {
+   const SMALLEST: usize = 0x40;
+   if !(SMALLEST..=layout::SCALE_FADE_CAP).contains(&layout.bytes) {
+      return Err(format!("ScaleFade size {:#x} out of bounds", layout.bytes));
+   }
+   let id_size = ELEMENT_ID.unsigned_abs();
+   let NamedId { id, name } = layout.named;
+   apart("ElementId", id_size, vec![
+      (id.kind.at, 1),
+      (id.key, 8),
+      (name, 24),
    ])?;
+   let flags = [Some(layout.unlabeled), Some(layout.fades), layout.whole];
+   let floats = [layout.progress, layout.smallest, layout.origin];
    let mut spans = vec![
       (layout.child, layout::ANY_ELEMENT),
-      (layout.opacity_range, 8),
-      (layout.label_none, 1),
-      (layout.element_id, ELEMENT_ID_SIZE),
-      (layout.progress, 4),
-      (layout.scale_from, 4),
-      (layout.origin, 4),
-      (layout.fade, 1),
+      (layout.opacity, 8),
+      (layout.id_at, id_size),
    ];
-   spans.extend(layout.size_full.map(|at| (at, 1)));
-   check_spans("ScaleFade", layout.size, &spans)?;
+   spans.extend(floats.map(|at| (at, 4)));
+   spans.extend(flags.into_iter().flatten().map(|at| (at, 1)));
+   apart("ScaleFade", layout.bytes, spans)?;
    Ok(layout)
 }

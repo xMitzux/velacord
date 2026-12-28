@@ -1,35 +1,39 @@
 use phoenix_runtime::Decoration;
 use plugin_harness::{
    App,
-   Change,
-   Event,
    Message,
-   scenario,
+   with_plugin,
 };
+use serde_json::json;
 
-fn dots(app: &App, channel: u64) -> usize {
-   app.decorations(Decoration::ChannelEnd, channel).len()
+const HERE: u64 = 500;
+const ELSEWHERE: u64 = 501;
+
+fn types(app: &App, person: u64) {
+   let typing = json!({ "user_id": person.to_string(), "channel_id": HERE.to_string() });
+   app.happens(("TYPING_START", typing));
 }
 
-scenario!(draws_dots_until_the_typist_sends, |app| {
-   let user = app.user().id();
+fn dots(app: &App, channel: u64) -> usize {
+   app.drawn(Decoration::ChannelEnd, channel).len()
+}
 
-   app.change(Change::Typing { user, channel: 500 });
-   assert_eq!(dots(app, 500), 1);
-   assert_eq!(dots(app, 501), 0);
+#[test]
+fn draws_dots_until_the_typist_sends() {
+   with_plugin(|app| {
+      let typist = app.world().add_person();
+      types(app, typist);
+      assert_eq!([dots(app, HERE), dots(app, ELSEWHERE)], [1, 0]);
 
-   app.gateway(
-      Event::MessageCreate,
-      &Message::new(900).in_channel(500).by(user),
-   );
-   assert_eq!(dots(app, 500), 0);
-});
-
-scenario!(ignores_my_own_typing, |app| {
-   app.change(Change::Typing {
-      user:    app.me(),
-      channel: 500,
+      app.happens(&Message::new(900).channel(HERE).author(typist));
+      assert_eq!(dots(app, HERE), 0);
    });
+}
 
-   assert_eq!(dots(app, 500), 0);
-});
+#[test]
+fn ignores_my_own_typing() {
+   with_plugin(|app| {
+      types(app, app.me());
+      assert_eq!(dots(app, HERE), 0);
+   });
+}

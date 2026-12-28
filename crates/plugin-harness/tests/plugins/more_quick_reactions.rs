@@ -1,12 +1,13 @@
 use phoenix_runtime::Tweak;
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(shows_five_until_set_and_at_most_twenty, |app| {
-   assert_eq!(app.tweaks(), [Tweak::QuickReactions(5)]);
-
-   app.setting("count").number(8.0);
-   assert_eq!(app.tweaks(), [Tweak::QuickReactions(8)]);
-
-   app.setting("count").number(99.0);
-   assert_eq!(app.tweaks(), [Tweak::QuickReactions(20)]);
-});
+#[test]
+fn shows_five_until_set_and_at_most_twenty() {
+   with_plugin(|app| {
+      assert_eq!(app.tweaks(), [Tweak::QuickReactions(5)]);
+      for (chosen, shown) in [(8.0, 8), (99.0, 20)] {
+         app.set("count", chosen);
+         assert_eq!(app.tweaks(), [Tweak::QuickReactions(shown)]);
+      }
+   });
+}

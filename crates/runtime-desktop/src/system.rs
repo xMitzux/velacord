@@ -718,7 +718,7 @@ fn reaped(command: &mut Command) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn restart_in_background() -> Result<(), UiRefusal> {
-   crate::recovery::restart_in_background().map_err(|err| {
+   crate::restart::restart_in_background().map_err(|err| {
       log::warn!("restart in the background: {err}");
       UiRefusal::Failed
    })

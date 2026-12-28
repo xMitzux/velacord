@@ -1,64 +1,43 @@
 use std::{
-   collections::BTreeMap,
-   io::Read as _,
+   fs::File,
+   io::{
+      self,
+      Read as _,
+   },
+   path::Path,
    sync::{
       Arc,
       Mutex,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         AtomicU64,
-         Ordering,
-      },
    },
-   time::Duration,
+   thread,
 };
 
-use phoenix_runtime::{
-   Align,
-   DialogSize,
-   PageControl,
-   PageEvent,
-   PageKind,
-   PageNode,
-   Platform as _,
-   SelectEntry,
-   Space,
-   TextStyle,
-   fetch::{
-      self,
-      Request,
-   },
+use phoenix_runtime::fetch::{
+   self,
+   Request,
 };
-use phoenix_themes::{
-   Param,
-   ParamKind,
-   Picked,
-   ThemeSpec,
-   import::{
-      self,
-      MAX_THEME_BYTES,
-   },
-   params::{
-      parse_hex,
-      to_hex,
-   },
-   read_contained_theme,
+use phoenix_themes::import::{
+   self,
+   MAX_THEME_BYTES,
 };
-use serde_json::Value;
 
 use super::{
-   Action,
-   BtnSize,
-   BtnVariant,
-   Builder,
-   RawDiv,
+   actions::{
+      click,
+      click_apart,
+   },
+   chrome::{
+      Button,
+      Card,
+      Hsla,
+      Ui,
+   },
    plugins::{
-      GEAR_SVG,
-      card_text,
+      GEAR,
       frame,
       grid,
    },
+   raw::RawDiv,
 };
 use crate::{
    gpui_theme::{
@@ -70,739 +49,209 @@ use crate::{
       Owner,
    },
    mana_theme,
+   modal,
+   settings,
+   switches::locked,
 };
 
-enum Notice {
-   Done(String),
-   Failed(String),
-}
+mod dialog;
 
-static NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
+static LAST: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 
 fn report(result: Result<String, String>) {
-   let notice = match result {
-      Ok(done) => {
-         log::info!("velacord themes: {done}");
-         Notice::Done(done)
-      },
+   match &result {
+      Ok(done) => log::info!("velacord themes: {done}"),
       Err(err) => {
          log::warn!("velacord themes: {err}");
-         phoenix_ui_desktop::toast(&err);
-         Notice::Failed(err)
+         phoenix_ui_desktop::toast(err);
       },
-   };
-   *NOTICE.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
-   crate::settings::refresh();
+   }
+   *locked(&LAST) = Some(result);
+   settings::refresh();
 }
 
-pub(super) fn toggle(file: String, on: bool) {
-   std::thread::spawn(move || {
-      let result = if on {
-         looks::apply_file(Owner::Settings, &file).map(|()| format!("Theme {file} on"))
-      } else if looks::active_file().as_deref() == Some(file.as_str()) {
-         looks::clear_theme();
-         Ok(format!("Theme {file} off"))
-      } else {
-         Ok(format!("Theme {file} is off"))
-      };
-      report(result);
-   });
+fn is_active(file: &str) -> bool {
+   looks::active_file().as_deref() == Some(file)
 }
 
-pub(super) fn delete(file: String) {
-   std::thread::spawn(move || {
-      if looks::active_file().as_deref() == Some(file.as_str()) {
-         looks::clear_theme();
-      }
-      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-      let shown = {
-         let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
-         if slot.as_ref().is_some_and(|settings| settings.file == file) {
-            slot.take()
-         } else {
-            None
-         }
-      };
-      if let Some(shown) = shown {
-         crate::modal::close_page(shown.shown);
-         crate::modal::recycle_page(shown.tree);
-      }
-      let forgot = {
-         let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-         UNSAVED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&file);
-         if mana_theme::theme_settings(&file).is_empty() {
-            Ok(())
-         } else {
-            mana_theme::set_theme_settings(&file, Picked::new()).inspect_err(|_| {
-               UNSAVED
-                  .lock()
-                  .unwrap_or_else(PoisonError::into_inner)
-                  .insert(file.clone(), Picked::new());
-            })
-         }
-      };
-      let deleted = import::delete(&looks::themes_dir(), &file);
-      drop(opening);
-      if forgot.is_err() {
-         save_soon();
-      }
-      let result = deleted
-         .map_err(|err| err.to_string())
-         .and_then(|()| {
-            forgot.map_err(|err| {
-               format!("Deleted {file}, but its settings stay in themes.json for now: {err}")
-            })
-         })
-         .map(|()| format!("Deleted {file}"));
-      report(result);
-   });
+fn turn(file: &str, on: bool) -> Result<String, String> {
+   if on {
+      looks::apply_file(Owner::Settings, file)?;
+      return Ok(format!("Theme {file} on"));
+   }
+   if !is_active(file) {
+      return Ok(format!("Theme {file} is off"));
+   }
+   looks::clear_theme();
+   Ok(format!("Theme {file} off"))
 }
 
-fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
-   let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
+fn delete(file: &str) -> Result<String, String> {
+   if is_active(file) {
+      looks::clear_theme();
+   }
+   let forgotten = dialog::forget(file, || {
+      import::delete(&looks::themes_dir(), file).map_err(|err| err.to_string())
+   })?;
+   match forgotten {
+      Ok(()) => Ok(format!("Deleted {file}")),
+      Err(err) => {
+         Err(format!(
+            "Deleted {file}, but its settings stay in themes.json for now: {err}"
+         ))
+      },
+   }
+}
+
+fn save(name: &str, css: &[u8]) -> Result<String, String> {
+   let theme = import::prepare(name, css).map_err(|err| format!("Not imported: {err}"))?;
    let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
-   let verb = if replaced { "Updated" } else { "Imported" };
-   Ok(format!("{verb} {}", theme.file))
+   let done = if replaced { "Updated" } else { "Imported" };
+   Ok(format!("{done} {}", theme.file))
 }
 
-pub(super) fn import_file() {
-   std::thread::spawn(|| {
-      let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
-         return;
-      };
-      let name = path
-         .file_name()
-         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-      let mut bytes = Vec::new();
-      let read = std::fs::File::open(&path).and_then(|file| {
-         file
-            .take(MAX_THEME_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-      });
-      let result = match read {
-         Ok(_) => save(&name, &bytes),
-         Err(err) => Err(format!("Reading {name}: {err}")),
-      };
-      report(result);
-   });
+fn read_some(path: &Path) -> io::Result<Vec<u8>> {
+   let mut bytes = Vec::new();
+   let too_many = MAX_THEME_BYTES as u64 + 1;
+   File::open(path)?.take(too_many).read_to_end(&mut bytes)?;
+   Ok(bytes)
 }
 
-pub(super) fn import_url() {
-   crate::modal::open_prompt(crate::modal::Prompt {
+fn import_file() {
+   let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick::THEME) else {
+      return;
+   };
+   let name = path.file_name().unwrap_or_default().to_string_lossy();
+   let css = read_some(&path).map_err(|err| format!("Reading {name}: {err}"));
+   report(css.and_then(|css| save(&name, &css)));
+}
+
+fn ask_for_link() {
+   modal::open_prompt(modal::Prompt {
       title:     "Theme link (https://.../name.theme.css)".to_owned(),
-      on_submit: Arc::new(|url| report(download(&url))),
+      on_submit: Arc::new(|link| report(download(&link))),
    });
 }
 
-fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") {
+fn download(link: &str) -> Result<String, String> {
+   let is_safe = |link: &str| link.starts_with("https://");
+   if !is_safe(link) {
       return Err("Theme links must start with https://".to_owned());
    }
    let request = Request {
-      url:              url.to_owned(),
+      url:              link.to_owned(),
       method:           "GET".to_owned(),
       headers:          Vec::new(),
       body:             None,
       follow_redirects: false,
    };
-   let response = fetch::send_within(request, |next| next.starts_with("https://"))
-      .map_err(|err| format!("Downloading the theme: {err}"))?;
-   if !(200..300).contains(&response.status) {
-      return Err(format!("Downloading the theme: HTTP {}", response.status));
+   let failed = |why: String| format!("Downloading the theme: {why}");
+   let answer = fetch::send_within(request, is_safe).map_err(|err| failed(err.to_string()))?;
+   if answer.status / 100 != 2 {
+      return Err(failed(format!("HTTP {}", answer.status)));
    }
-   save(url, &response.body)
+   save(link, &answer.body)
 }
 
-pub(super) fn open_folder() {
-   let dir = looks::themes_dir();
-   std::thread::spawn(move || gpui_theme::open_dir(&dir));
-}
-
-struct Settings {
-   shown:  u64,
-   tree:   u64,
-   file:   String,
-   title:  String,
-   params: Vec<Param>,
-   picked: Picked,
-}
-
-static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
-static NEXT_TREE: AtomicU64 = AtomicU64::new(1 << 62);
-static OPENING: Mutex<()> = Mutex::new(());
-static UNSAVED: Mutex<BTreeMap<String, Picked>> = Mutex::new(BTreeMap::new());
-static SAVING: AtomicBool = AtomicBool::new(false);
-static ASKED: AtomicU64 = AtomicU64::new(0);
-static WRITING: Mutex<()> = Mutex::new(());
-const SAVE_AFTER: Duration = Duration::from_millis(150);
-const KEYS: u32 = 8;
-
-pub(super) fn open_settings(file: String) {
-   std::thread::spawn(move || {
-      if !crate::modal::hooked() {
-         return report(Err(
-            "Theme settings need Discord's dialogs, which this build doesn't have".to_owned(),
-         ));
-      }
-      let read = read_contained_theme(&looks::themes_dir(), &file)
-         .and_then(|raw| ThemeSpec::parse_file(&file, &raw));
-      let spec = match read {
-         Ok(spec) if !spec.meta.params.is_empty() => spec,
-         Ok(_) => return report(Err(format!("{file} has no settings"))),
-         Err(err) => return report(Err(format!("Reading {file}: {err}"))),
-      };
-      let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
-      let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-      if !looks::themes_dir().join(&file).is_file() {
-         return report(Err(format!("{file} was deleted")));
-      }
-      let unsaved = UNSAVED
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .get(&file)
-         .cloned();
-      let mut settings = Settings {
-         shown: 0,
-         tree,
-         picked: unsaved.unwrap_or_else(|| mana_theme::theme_settings(&file)),
-         title: if spec.meta.name.is_empty() {
-            file.clone()
-         } else {
-            spec.meta.name
-         },
-         file,
-         params: spec.meta.params,
-      };
-      crate::modal::refill_page_fields();
-      let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
-      settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
-      let older = SETTINGS
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .replace(settings);
-      drop(opening);
-      if let Some(older) = older {
-         crate::modal::recycle_page(older.tree);
-      }
-   });
-}
-
-fn close(tree: u64) {
-   let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
-   if slot.as_ref().is_some_and(|settings| settings.tree == tree) {
-      *slot = None;
-   }
-   drop(slot);
-   crate::modal::recycle_page(tree);
-   if !UNSAVED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_empty()
-   {
-      save_soon();
-   }
-}
-
-fn done(tree: u64) {
-   let shown = SETTINGS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|settings| settings.tree == tree)
-      .map(|settings| settings.shown);
-   if let Some(shown) = shown {
-      crate::modal::close_page(shown);
-   }
-   close(tree);
-}
-
-fn change(tree: u64, event: Option<PageEvent>) {
-   let reset = event.is_none();
-   let mut slot = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner);
-   let Some(settings) = slot.as_mut().filter(|settings| settings.tree == tree) else {
-      return;
-   };
-   let changed = if let Some(event) = event {
-      pick(settings, event)
-   } else {
-      let had = !settings.picked.is_empty();
-      settings.picked.clear();
-      had
-   };
-   if !changed {
-      return;
-   }
-   UNSAVED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .insert(settings.file.clone(), settings.picked.clone());
-   let (shown, page) = (settings.shown, dialog(settings));
-   drop(slot);
-   if reset {
-      crate::modal::refill_page_fields();
-   }
-   crate::modal::replace_page(shown, page);
-   save_soon();
-}
-
-fn pick(settings: &mut Settings, event: PageEvent) -> bool {
-   let (key, value) = match event {
-      PageEvent::Typed(key, text) => (key, Value::String(text)),
-      PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-      PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
-   };
-   let Some(param) = (key / KEYS)
-      .checked_sub(1)
-      .and_then(|index| settings.params.get(index as usize))
-   else {
-      return false;
-   };
-   let value = match (&param.kind, value) {
-      (ParamKind::Number { min, max, .. }, Value::String(text)) => {
-         let Ok(number) = text.trim().parse::<f64>() else {
-            return false;
-         };
-         let number = match (min, max) {
-            (Some(min), Some(max)) if slides(*min, *max) => snap(number, *min, *max),
-            _ => number,
-         };
-         serde_json::Number::from_f64(number).map(Value::Number)
-      },
-      (ParamKind::Color { .. }, Value::String(text)) => {
-         let digits = text.trim();
-         let digits = digits.strip_prefix('#').unwrap_or(digits);
-         if digits.len() != 6 {
-            return false;
-         }
-         Some(Value::String(format!("#{digits}")))
-      },
-      (_, value) => Some(value),
-   };
-   let Some(value) = value.and_then(|value| param.accept(&value)) else {
-      return false;
-   };
-   if param.value(&settings.picked) == value {
-      return false;
-   }
-   settings.picked.insert(param.name.clone(), value);
-   true
-}
-
-fn save_soon() {
-   ASKED.fetch_add(1, Ordering::AcqRel);
-   if SAVING.swap(true, Ordering::AcqRel) {
-      return;
-   }
-   std::thread::spawn(|| {
-      loop {
-         std::thread::sleep(SAVE_AFTER);
-         let asked = ASKED.load(Ordering::Acquire);
-         save_unsaved();
-         if ASKED.load(Ordering::Acquire) != asked {
-            continue;
-         }
-         SAVING.store(false, Ordering::Release);
-         if ASKED.load(Ordering::Acquire) == asked || SAVING.swap(true, Ordering::AcqRel) {
-            break;
-         }
-      }
-   });
-}
-
-fn save_unsaved() {
-   let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-   let unsaved = UNSAVED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
-   for (file, picked) in unsaved {
-      if let Err(err) = mana_theme::set_theme_settings(&file, picked.clone()) {
-         report(Err(format!("Saving {file}'s settings: {err}")));
-         continue;
-      }
-      let mut unsaved = UNSAVED.lock().unwrap_or_else(PoisonError::into_inner);
-      if unsaved.get(&file) == Some(&picked) {
-         unsaved.remove(&file);
-      }
-   }
-}
-
-fn slider_step(min: f64, max: f64) -> f64 {
-   (max - min) / 100.0
-}
-
-fn snap(number: f64, min: f64, max: f64) -> f64 {
-   let step = slider_step(min, max);
-   let snapped = ((number - min) / step).round().mul_add(step, min);
-   let places = (decimals(step) + 2)
-      .max(written_decimals(min))
-      .max(written_decimals(max));
-   format!("{snapped:.places$}").parse().unwrap_or(snapped)
-}
-
-fn written_decimals(number: f64) -> usize {
-   number
-      .to_string()
-      .split_once('.')
-      .map_or(0, |(_, decimals)| decimals.len())
-}
-
-#[expect(
-   clippy::cast_possible_truncation,
-   clippy::cast_sign_loss,
-   reason = "clamped to 0..=400 before the cast"
-)]
-fn decimals(step: f64) -> usize {
-   if step.is_finite() && step > 0.0 {
-      (-step.log10()).ceil().clamp(0.0, 400.0) as usize
-   } else {
-      0
-   }
-}
-
-fn slider_fits(min: f64, max: f64) -> bool {
-   let (low, high) = (single(min), single(max));
-   let step = single(slider_step(min, max));
-   low.is_finite() && high.is_finite() && low < high && step > 0.0 && low + step > low
-}
-
-fn slides(min: f64, max: f64) -> bool {
-   slider_fits(min, max) && drawn(PageControl::Slider)
-}
-
-fn written(number: f64) -> String {
-   let size = number.abs();
-   if size >= 1.0e16 || (size > 0.0 && size < 1.0e-6) {
-      format!("{number:e}")
-   } else {
-      number.to_string()
-   }
-}
-
-#[expect(clippy::cast_possible_truncation, reason = "the slider takes f32")]
-const fn single(number: f64) -> f32 {
-   number as f32
-}
-
-fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
-   let mut root = node(0, PageKind::Column {
-      gap:   Space::Lg,
-      align: Align::Stretch,
-   });
-   for (index, param) in (1..).zip(&settings.params) {
-      root
-         .children
-         .push(setting(index * KEYS, param, &param.value(&settings.picked)));
-   }
-   let tree = settings.tree;
-   let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
-      Arc::new(move |event| change(tree, Some(event)));
-   crate::modal::PageModalSpec {
-      title:    settings.title.clone(),
-      sections: vec![
-         crate::modal::ModalSection::Tree {
-            page: tree,
-            root,
-            on_event,
-         },
-         crate::modal::ModalSection::Dialog {
-            subtitle: Some("Changes show right away and stay with this theme.".to_owned()),
-            size:     DialogSize::Small,
-         },
-         crate::modal::ModalSection::Footer(vec![
-            crate::modal::ModalButton {
-               label:    "Reset".to_owned(),
-               danger:   false,
-               primary:  false,
-               on_press: Arc::new(move || change(tree, None)),
-            },
-            crate::modal::ModalButton {
-               label:    "Done".to_owned(),
-               danger:   false,
-               primary:  true,
-               on_press: Arc::new(move || done(tree)),
-            },
-         ]),
-      ],
-   }
-}
-
-fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
-   let control = match &param.kind {
-      ParamKind::Switch { .. } => {
-         return node(key + 1, PageKind::Toggle {
-            label: param.label.clone(),
-            on:    value.as_bool().unwrap_or_default(),
-         });
-      },
-      ParamKind::Number {
-         min: Some(min),
-         max: Some(max),
-         ..
-      } if slides(*min, *max) => {
-         node(key + 1, PageKind::Slider {
-            min:   single(*min),
-            max:   single(*max),
-            step:  single(slider_step(*min, *max)),
-            value: single(value.as_f64().unwrap_or(*min)),
-            marks: Vec::new(),
-         })
-      },
-      ParamKind::Number { default, .. } => {
-         field(
-            key + 1,
-            value.as_f64().map_or_else(String::new, written),
-            written(*default),
-         )
-      },
-      ParamKind::Color { default } => {
-         let hex = value.as_str().unwrap_or_default().to_owned();
-         let [r, g, b] = parse_hex(&hex).unwrap_or(*default);
-         let mut row = node(key + 2, PageKind::Row {
-            gap:   Space::Sm,
-            align: Align::Center,
-            wrap:  false,
-         });
-         if drawn(PageControl::Badge) {
-            row.children.push(node(key + 3, PageKind::Badge {
-               text:  hex.clone(),
-               color: Some(u32::from_be_bytes([0, r, g, b])),
-            }));
-         }
-         row.children.push(field(key + 1, hex, to_hex(*default)));
-         row
-      },
-      ParamKind::Select { options } => {
-         let entries = options
-            .iter()
-            .map(|option| {
-               SelectEntry {
-                  value: option.clone(),
-                  label: option.clone(),
-               }
-            })
-            .collect();
-         let selected = value.as_str().map(str::to_owned);
-         let kind = if options.len() <= 3 && drawn(PageControl::Segmented) {
-            PageKind::Segmented { entries, selected }
-         } else {
-            PageKind::Select { entries, selected }
-         };
-         node(key + 1, kind)
-      },
-   };
-   let mut column = node(key, PageKind::Column {
-      gap:   Space::Xs,
-      align: Align::Stretch,
-   });
-   column.children = vec![
-      node(key + 4, PageKind::Text {
-         text:  param.label.clone(),
-         style: TextStyle::Label,
-         color: None,
-      }),
-      control,
-   ];
-   column
-}
-
-fn field(key: u32, text: String, placeholder: String) -> PageNode {
-   if crate::modal::has_entities() {
-      node(key, PageKind::Input {
-         text,
-         placeholder,
-         search: false,
-         multiline: false,
-      })
-   } else {
-      let value = if text.is_empty() { placeholder } else { text };
-      node(key, PageKind::Text {
-         text:  format!("{value} (this Discord build can't edit it here)"),
-         style: TextStyle::Muted,
-         color: None,
-      })
-   }
-}
-
-fn drawn(control: PageControl) -> bool {
-   crate::Desktop.page_control(control).is_ok()
-}
-
-const fn node(key: u32, kind: PageKind) -> PageNode {
-   PageNode {
-      key,
-      kind,
-      children: Vec::new(),
-   }
-}
-
-pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+pub(super) fn draw(ui: &Ui, root: RawDiv) -> RawDiv {
    let supported = mana_theme::is_supported();
-   let root = b.push_div(root, toolbar(b, supported));
    let active = looks::active_file();
-   let cards = gpui_theme::list(&looks::themes_dir())
+   let cards: Vec<RawDiv> = gpui_theme::list(&looks::themes_dir())
       .into_iter()
-      .map(|theme| card(b, theme, active.as_deref(), supported))
+      .map(|theme| {
+         let on = active.as_ref() == Some(&theme.file);
+         card(ui, theme, supported.then_some(on))
+      })
       .collect();
-   b.push_div(
-      root,
-      grid(
-         b,
-         "Themes",
-         cards,
-         "Import a .theme.css file or link, or put one in the themes folder.",
-      ),
-   )
+   let empty = "Import a .theme.css file or link, or put one in the themes folder.";
+   root
+      .with(tools(ui, supported))
+      .with(grid(ui, "Themes", cards.len(), cards, empty))
 }
 
-fn toolbar(b: &Builder, supported: bool) -> RawDiv {
-   let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
-   let mut row = b.h_row(10.0, true);
-   if let Some(about) = b.text_line(
-      "One theme shows at a time. Turning it off brings back Discord's colors.",
-      b.theme.muted,
-      13.0,
-   ) {
-      row = b.push_div(row, about);
-   }
-   let mut actions = b.h_row(6.0, false);
-   for (id, label, variant, action) in [
-      (
+fn tools(ui: &Ui, supported: bool) -> RawDiv {
+   let buttons = ui.buttons(ui.row(6.0), [
+      Button::small(
          "velacord-theme-import-file",
          "+ File",
-         BtnVariant::Primary,
-         Action::ImportThemeFile,
-      ),
-      (
-         "velacord-theme-import-url",
-         "+ URL",
-         BtnVariant::Secondary,
-         Action::ImportThemeUrl,
-      ),
-      (
+         click_apart(import_file),
+      )
+      .primary(),
+      Button::small("velacord-theme-import-url", "+ URL", click(ask_for_link)),
+      Button::small(
          "velacord-theme-folder",
          "Open Folder",
-         BtnVariant::Secondary,
-         Action::OpenThemesFolder,
+         click_apart(|| gpui_theme::open_dir(&looks::themes_dir())),
       ),
-   ] {
-      actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
-   }
-   row = b.push_div(row, actions);
-   bar = b.push_div(bar, row);
-
-   let notice = NOTICE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .map(|notice| {
-         match notice {
-            Notice::Done(text) => (text.clone(), b.theme.positive),
-            Notice::Failed(text) => (text.clone(), b.theme.danger),
-         }
-      });
+   ]);
+   let about = "One theme shows at a time. Turning it off brings back Discord's colors.";
+   let row = ui
+      .spread_row(10.0)
+      .with_all(ui.text(about, ui.colors.muted, 13.0))
+      .with(buttons);
+   let line = |text: &str, color: Hsla| ui.text(text, color, 13.0);
    let unsupported = (!supported).then(|| {
-      (
-         "This Discord build can't be themed, so themes can be managed but not shown.".to_owned(),
-         b.theme.danger,
-      )
+      let text = "This Discord build can't be themed, so themes can be managed but not shown.";
+      line(text, ui.colors.bad)
    });
-   for (text, color) in unsupported.into_iter().chain(notice) {
-      if let Some(line) = b.text_line(&text, color, 13.0) {
-         bar = b.push_div(bar, line);
+   let last = locked(&LAST).clone().map(|last| {
+      match last {
+         Ok(done) => line(&done, ui.colors.good),
+         Err(err) => line(&err, ui.colors.bad),
       }
-   }
-   bar
+   });
+   let bar = ui.card(&Card {
+      gap:   10.0,
+      pad:   12.0,
+      round: 10.0,
+      line:  0.22,
+   });
+   bar.with(row)
+      .with_all(unsupported.flatten())
+      .with_all(last.flatten())
 }
 
-fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) -> RawDiv {
-   let mut desc = theme.description.unwrap_or_default();
-   for part in theme
-      .author
-      .map(|author| format!("by {author}"))
-      .into_iter()
-      .chain([theme.file.clone()])
-   {
-      if !desc.is_empty() {
-         desc.push_str(" · ");
+fn card(ui: &Ui, theme: ThemeFile, on: Option<bool>) -> RawDiv {
+   let ThemeFile {
+      file,
+      name,
+      description,
+      author,
+      settings,
+   } = theme;
+   let mut about = description.unwrap_or_default();
+   let author = author.map(|author| format!("by {author}"));
+   for part in author.iter().chain([&file]) {
+      if !about.is_empty() {
+         about.push_str(" · ");
       }
-      desc.push_str(&part);
+      about.push_str(part);
    }
-   let text = card_text(b, &theme.name, &desc, None);
-   let mut controls = b.h_row(8.0, false);
-   if theme.settings
-      && let Some(gear) = b.icon_button(
-         GEAR_SVG,
-         "\u{2699}",
-         Action::ThemeSettings(theme.file.clone()),
-      )
-   {
-      controls = b.push_div(controls, gear);
-   }
-   controls = b.push_button(
-      controls,
-      &format!("velacord-theme-delete-{}", theme.file),
-      "Delete",
-      BtnVariant::Critical,
-      BtnSize::Small,
-      Action::DeleteTheme(theme.file.clone()),
+   let name = phoenix_runtime::display::display_name(&name);
+   let text = ui.titled((&name, 15.0), (&about, ui.colors.muted, 13.0), 6.0);
+
+   let gear = settings.then(|| {
+      let file = file.clone();
+      let (icon, otherwise) = GEAR;
+      let open = click_apart(move || dialog::open(&file));
+      ui.icon_button(icon, otherwise, open)
+   });
+   let delete_id = format!("velacord-theme-delete-{file}");
+   let switch_id = format!("velacord-theme-{file}");
+   let file = Arc::<str>::from(file);
+   let removed = Arc::clone(&file);
+   let remove = click_apart(move || report(delete(&removed)));
+   let row = ui.row(8.0).with_all(gear.flatten());
+   let row = ui.buttons(
+      row,
+      [Button::small(&delete_id, "Delete", remove).critical()],
    );
-   if supported {
-      controls = b.push_div(
-         controls,
-         b.switch_row(
-            &format!("velacord-theme-{}", theme.file),
-            "",
-            None,
-            active == Some(theme.file.as_str()),
-            Action::ToggleTheme(theme.file),
-         ),
-      );
-   }
-   frame(b, text, controls)
-}
-
-#[cfg(test)]
-mod tests {
-   use super::{
-      decimals,
-      slider_fits,
-      snap,
-      written,
-      written_decimals,
-   };
-
-   #[test]
-   fn fields_write_huge_and_tiny_numbers_short() {
-      assert_eq!(written(1.0e40), "1e40");
-      assert_eq!(written(-5.0e-7), "-5e-7");
-      assert_eq!(written(1.5), "1.5");
-      assert_eq!(written(0.0), "0");
-   }
-
-   #[test]
-   fn slider_values_keep_their_step_decimals() {
-      assert_eq!(decimals(0.25), 1);
-      assert_eq!(decimals(0.001), 3);
-      assert_eq!(decimals(5.0), 0);
-      assert_eq!(decimals(0.0), 0);
-      assert!((snap(f64::from(0.3_f32), 0.0, 1.0) - 0.3).abs() < f64::EPSILON);
-      assert!((snap(12.0, 0.0, 100.0) - 12.0).abs() < f64::EPSILON);
-      let tiny = snap(0.000_000_05, 0.0, 0.000_000_1);
-      assert!((tiny - 0.000_000_05).abs() < 1.0e-18);
-      assert!((snap(1.125, 0.125, 100.125) - 1.125).abs() < f64::EPSILON);
-      assert_eq!(written_decimals(0.125), 3);
-      assert_eq!(written_decimals(100.0), 0);
-   }
-
-   #[test]
-   fn sliders_need_ranges_f32_can_tell_apart() {
-      assert!(slider_fits(0.0, 1.0));
-      assert!(slider_fits(0.0, 0.000_000_01));
-      assert!(!slider_fits(1.0, 1.000_000_01));
-      assert!(!slider_fits(0.0, f64::MAX));
-   }
+   let switch = on.map(|on| {
+      let run = Arc::new(move |on| {
+         let file = Arc::clone(&file);
+         thread::spawn(move || report(turn(&file, on)));
+      });
+      ui.switch(&switch_id, "", None, on, run)
+   });
+   frame(ui, text, row.with_all(switch))
 }

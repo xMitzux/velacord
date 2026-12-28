@@ -1,53 +1,49 @@
 use std::time::Duration;
 
+use phoenix_runtime::MenuTarget;
 use plugin_harness::{
-   Api,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-fn react(emoji: &str, burst: bool) -> Api {
-   Api::React {
-      channel: 500,
-      message: 900,
-      emoji: emoji.to_owned(),
-      burst,
-   }
+const FIRE: &str = "PUT /channels/500/messages/900/reactions/%F0%9F%94%A5/@me";
+const SKULL: &str = "PUT /channels/500/messages/900/reactions/%F0%9F%92%80/@me";
+const SUPER_FIRE: &str = "PUT /channels/500/messages/900/reactions/%F0%9F%94%A5/@me?type=1";
+
+fn react(app: &App, series: &str) {
+   app.set("series", series);
+   app.row(MenuTarget::Message)
+      .press_child(0, &Message::new(900).channel(500));
+   app.wait(Duration::from_millis(600));
 }
 
-scenario!(adds_a_series_one_reaction_at_a_time, |app| {
-   app.setting("series").text("Doom: 🔥💀");
-   app.reply(react("🔥", false), 204);
-   app.reply(react("💀", false), 204);
+#[test]
+fn adds_a_series_one_reaction_at_a_time() {
+   with_plugin(|app| {
+      app.returns(FIRE, 204);
+      app.returns(SKULL, 204);
+      react(app, "Doom: 🔥💀");
+      assert_eq!(app.requests(), [FIRE, SKULL]);
+      assert!(app.toasts().is_empty());
+   });
+}
 
-   app.action()
-      .press_row(0, &Message::new(900).in_channel(500));
-   app.elapse(Duration::from_millis(600));
+#[test]
+fn sends_super_reactions_for_a_line_starting_with_a_bang() {
+   with_plugin(|app| {
+      app.returns(SUPER_FIRE, 204);
+      react(app, "!Doom: 🔥");
+      assert_eq!(app.requests(), [SUPER_FIRE]);
+   });
+}
 
-   assert_eq!(app.requests(), [react("🔥", false), react("💀", false)]);
-   assert_eq!(app.toasts(), [""; 0]);
-});
-
-scenario!(
-   sends_super_reactions_for_a_line_starting_with_a_bang,
-   |app| {
-      app.setting("series").text("!Doom: 🔥");
-      app.reply(react("🔥", true), 204);
-
-      app.action()
-         .press_row(0, &Message::new(900).in_channel(500));
-
-      assert_eq!(app.requests(), [react("🔥", true)]);
-   }
-);
-
-scenario!(stops_at_the_reaction_discord_refuses, |app| {
-   app.setting("series").text("Doom: 🔥💀");
-   app.reply(react("🔥", false), 403);
-
-   app.action()
-      .press_row(0, &Message::new(900).in_channel(500));
-
-   assert_eq!(app.requests(), [react("🔥", false)]);
-   assert_eq!(app.toasts(), ["Stopped at 1 of 2: HTTP 403"]);
-});
+#[test]
+fn stops_at_the_reaction_discord_refuses() {
+   with_plugin(|app| {
+      app.returns(FIRE, 403);
+      react(app, "Doom: 🔥💀");
+      assert_eq!(app.requests(), [FIRE]);
+      assert_eq!(app.toasts(), ["Stopped at 1 of 2: HTTP 403"]);
+   });
+}

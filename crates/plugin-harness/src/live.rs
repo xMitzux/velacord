@@ -1,6 +1,10 @@
 use std::{
+   env,
    fs,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    process::{
       Command,
       Stdio,
@@ -12,334 +16,272 @@ use std::{
    },
 };
 
-use phoenix_runtime::{
-   Chosen,
-   store,
+use misstep::{
+   Result,
+   ResultExt as _,
+   bail,
 };
+use phoenix_runtime::store;
 use serde::Deserialize;
+use serde_json::{
+   Value,
+   json,
+};
 
 use crate::{
-   discord,
-   probe::{
+   checks::{
       self,
-      Error,
-      Plugin,
       Report,
-      Set,
-      ask,
    },
-   recorder::ACCOUNT,
-   server::{
-      Told,
-      Where,
-   },
+   commands,
+   shell::Shell,
+   world::ME,
 };
 
-const START: Duration = Duration::from_secs(180);
-const TAKEN: Duration = Duration::from_secs(20);
-const DRAWN: Duration = Duration::from_secs(10);
+const SIGNS_IN: Duration = Duration::from_secs(180);
+const ARRIVES: Duration = Duration::from_secs(20);
+const OPENS: Duration = Duration::from_secs(10);
+const SETTLES: Duration = Duration::from_secs(4);
+const LOOKS_AGAIN: Duration = Duration::from_millis(250);
 
-const SAID: [&str; 6] = [
+const LONGEST: usize = 4000;
+const MIXED: usize = 24;
+
+const FIXED: [&str; 5] = [
    "",
    "pushed by the harness",
    "**bold** ||spoiler|| `code` <@1> @everyone <#1> <:name:1>",
    "https://example.com/a.gif\nhttps://example.com/b.png",
-   "\u{202e}\u{1f600} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
-   LONGEST,
+   "\u{202E}\u{1F600} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64A}\u{629}",
 ];
-const LONGEST: &str = match str::from_utf8(&[b'x'; 4000]) {
-   Ok(longest) => longest,
-   Err(_) => "",
-};
 
-const PIECES: [&str; 20] = [
-   "hello",
+const PARTS: [&str; 20] = [
+   "hi",
    "**",
    "||",
    "`",
-   "```rs\nfn main() {}\n```",
-   "> ",
-   "# ",
+   "~~",
+   "\n> ",
+   "\n# ",
+   "\n- ",
+   "```js\nlet a = 1;\n```",
    "<@1>",
    "<@&1>",
    "<#1>",
-   "@everyone",
-   "<:name:1>",
-   "<a:name:1>",
-   "<t:0:R>",
-   "https://example.com/post?utm_source=mail&id=3",
-   "[text](https://example.com)",
-   "\u{1f600}",
-   "\u{202e}",
-   "\u{200b}",
-   "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+   "@here",
+   "<a:wave:1> <:wave:1>",
+   "<t:1766700000:R>",
+   "[site](https://example.com)",
+   "https://example.com/a?utm_source=x&b=2",
+   "\u{1F469}\u{200D}\u{1F680}",
+   "\u{202E}\u{200B}",
+   "\u{645}\u{631}\u{62D}\u{628}\u{627}",
 ];
-const JOINS: [&str; 3] = ["", " ", "\n"];
-const RANDOM: usize = 24;
 
-struct Random(u64);
-
-impl Random {
-   fn below(&mut self, limit: usize) -> usize {
-      self.0 ^= self.0 << 13;
-      self.0 ^= self.0 >> 7;
-      self.0 ^= self.0 << 17;
-      usize::try_from(self.0 % limit as u64).unwrap_or_default()
-   }
-
-   fn message(&mut self) -> String {
-      let mut message = String::new();
-      for _ in 0..=self.below(8) {
-         message.push_str(PIECES[self.below(PIECES.len())]);
-         message.push_str(JOINS[self.below(JOINS.len())]);
-      }
-      message
-   }
+pub struct Live<'a> {
+   pub address: &'a str,
+   pub data:    &'a Path,
+   pub server:  &'a str,
+   pub program: &'a str,
+   pub canary:  &'a [u8],
+   pub seed:    u64,
 }
 
-enum Push<'push> {
-   Say(&'push str),
-   Edit(&'push str),
-   Delete,
-}
-
-impl Push<'_> {
-   const fn route(&self) -> &'static str {
-      match self {
-         Self::Say(_) => "/harness/say",
-         Self::Edit(_) => "/harness/edit",
-         Self::Delete => "/harness/delete",
-      }
-   }
-
-   const fn event(&self) -> &'static str {
-      match self {
-         Self::Say(_) => "MESSAGE_CREATE",
-         Self::Edit(_) => "MESSAGE_UPDATE",
-         Self::Delete => "MESSAGE_DELETE",
-      }
-   }
-
-   const fn content(&self) -> &str {
-      match self {
-         Self::Say(content) | Self::Edit(content) => content,
-         Self::Delete => "",
-      }
-   }
-}
-
-pub struct Live<'live> {
-   pub shell:  &'live str,
-   pub data:   &'live Path,
-   pub fake:   &'live str,
-   pub client: &'live str,
-   pub canary: &'live [u8],
-   pub seed:   u64,
-}
-
-fn wait<T>(
-   what: &'static str,
-   limit: Duration,
-   mut step: impl FnMut() -> Option<T>,
-) -> Result<T, Error> {
-   let start = Instant::now();
+fn wait_for<T>(what: &str, limit: Duration, mut look: impl FnMut() -> Option<T>) -> Result<T> {
+   let started = Instant::now();
    loop {
-      if let Some(found) = step() {
+      if let Some(found) = look() {
          return Ok(found);
       }
-      if start.elapsed() > limit {
-         return Err(Error::Never {
-            what,
-            seconds: limit.as_secs(),
-         });
+      if started.elapsed() > limit {
+         bail!("{what} did not happen in {} seconds", limit.as_secs());
       }
-      thread::sleep(Duration::from_millis(250));
+      thread::sleep(LOOKS_AGAIN);
    }
+}
+
+fn mixed(seed: u64) -> String {
+   let mut state = seed;
+   let mut next = move |limit: usize| {
+      state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      usize::try_from((mixed ^ (mixed >> 31)) % limit as u64).unwrap_or_default()
+   };
+   let parts = (0..=next(8)).map(|_| [PARTS[next(PARTS.len())], ["", " ", "\n"][next(3)]].concat());
+   parts.collect()
 }
 
 impl Live<'_> {
-   fn content(&self, id: u64) -> Option<String> {
-      #[derive(Deserialize)]
-      struct Kept {
-         content: String,
-      }
-
-      let cache = self
-         .data
-         .join("store")
-         .join(ACCOUNT.to_string())
-         .join("cache.sqlite");
-      let rows = store::sqlite(&cache, "SELECT v FROM messages WHERE k LIKE ?", &[format!(
-         "%:{id:020}"
-      )])
-      .ok()?;
-      serde_json::from_str::<Kept>(rows.first("v")?.text()?)
-         .ok()
-         .map(|kept| kept.content)
-   }
-
-   fn taken(&self, token: &str, push: &Push<'_>) -> Result<(), Error> {
-      ask(self.shell, token, "POST", "/clear", &[])?;
-      self.push(push)?;
-      let events = format!("/events?match={}", push.event());
-      wait(push.event(), TAKEN, || {
-         ask(self.shell, token, "GET", &events, &[])
-            .ok()
-            .filter(|seen| seen.contains(push.event()))
-      })
-      .map(drop)
-   }
-
-   fn clear_urls(&self, report: &mut Report) -> Result<(), Error> {
-      let id = self.push(&Push::Say("https://example.com/post?utm_source=mail&id=3"))?;
-      let kept = wait("Discord storing a message", TAKEN, || self.content(id))?;
-      if kept != "https://example.com/post?id=3" {
-         report
-            .failures
-            .push("clear-urls left the tracker on a link Discord stored".to_owned());
-      }
-      Ok(())
-   }
-
-   fn push(&self, push: &Push<'_>) -> Result<u64, Error> {
-      let told = ask(
-         self.fake,
-         "",
-         "POST",
-         push.route(),
-         push.content().as_bytes(),
-      )?;
-      serde_json::from_str::<Told>(&told)
-         .map(|told| told.id)
-         .map_err(|_| {
-            Error::Shape {
-               path: push.route().to_owned(),
-            }
-         })
-   }
-
-   fn block_keywords(&self, token: &str, report: &mut Report) -> Result<(), Error> {
-      const SETTING: &str = "/plugins/block-keywords/setting";
-      let set = serde_json::to_vec(&Set {
-         key:   "blockedWords",
-         value: Chosen::Text("spoiler".to_owned()),
-      })
-      .map_err(|_| {
-         Error::Shape {
-            path: SETTING.to_owned(),
-         }
-      })?;
-      ask(self.shell, token, "POST", SETTING, &set)?;
-
-      let blocked = self.push(&Push::Say("a huge SPOILER"))?;
-      let kept = self.push(&Push::Say("nothing to see"))?;
-      wait("Discord storing a message", TAKEN, || {
-         self.content(kept).map(drop)
-      })?;
-      if self.content(blocked).is_some() {
-         report
-            .failures
-            .push("block-keywords let a message with a blocked word into Discord".to_owned());
-      }
-      Ok(())
-   }
-
-   pub fn run(&self) -> Result<Report, Error> {
-      let shell = self.shell;
-      let shape = |path: &str| {
-         Error::Shape {
-            path: path.to_owned(),
-         }
+   pub fn run(&self) -> Result<Report> {
+      let (home, token) = wait_for("the debug shell's token", SIGNS_IN, || self.token())?;
+      let shell = Shell {
+         address: self.address,
+         token:   &token,
       };
-      let homes = [Some(self.data.join("velacord")), std::env::var_os("PHOENIX_HOME").map(Into::into)]
-         .into_iter()
-         .flatten()
-         .chain(
-            std::env::var_os("LOCALAPPDATA").map(|local| std::path::Path::new(&local).join("VelacordData")),
-         )
-         .collect::<Vec<std::path::PathBuf>>();
-      let (home, token) = wait("the debug shell's token", START, || {
-         homes.iter().find_map(|home| {
-            fs::read_to_string(home.join("debug-shell-token"))
-               .ok()
-               .filter(|token| !token.trim().is_empty())
-               .map(|token| (home.clone(), token))
-         })
+      wait_for("the account signing in", SIGNS_IN, || {
+         let guilds = shell.command(&json!({ "type": "list_guilds" })).ok()?;
+         commands::guild_ids(&guilds)?.into_iter().next()
       })?;
-      let token = token.trim();
-      wait("the account signing in", START, || {
-         let guilds = ask(
-            shell,
-            token,
-            "POST",
-            "/commands",
-            br#"{"type":"list_guilds"}"#,
-         )
-         .ok()?;
-         discord::first_guild(&guilds)
-      })?;
-      thread::sleep(probe::SETTLE);
+      thread::sleep(SETTLES);
 
-      let mut report = Report::default();
-      let listed = ask(shell, token, "GET", "/plugins", &[])?;
-      let listed = serde_json::from_str::<Vec<Plugin>>(&listed).map_err(|_| shape("/plugins"))?;
-      let built = fs::read_dir(home.join("plugins"))
-         .into_iter()
-         .flatten()
-         .filter_map(Result::ok)
-         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wasm"))
-         .count();
-      let started = listed
-         .iter()
-         .filter(|plugin| plugin.enabled && plugin.error.is_none())
-         .count();
-      report
-         .notes
-         .push(format!("{started} of {} plugins started", listed.len()));
-      if listed.len() < built {
-         report.failures.push(format!(
-            "the client lists {} plugins of the {built} in its folder",
-            listed.len()
-         ));
+      let mut report = started(shell, &home.join("plugins"))?;
+      report.join(checks::health(shell)?);
+
+      self.open_the_channel()?;
+      report.join(checks::canary(shell, self.canary)?);
+      report.join(checks::buttons(shell)?);
+
+      let longest = "x".repeat(LONGEST);
+      for text in FIXED.into_iter().chain([longest.as_str()]) {
+         self.arrives(shell, "say", text)?;
       }
-      report.take(probe::probe(shell, token)?);
+      self.arrives(shell, "edit", "edited by the harness")?;
+      self.arrives(shell, "delete", "")?;
+      for at in 0..MIXED as u64 {
+         self.arrives(shell, "say", &mixed(self.seed.wrapping_add(at)))?;
+      }
+      report.note(format!("{MIXED} random messages taken"));
 
-      let spot = ask(self.fake, "", "GET", "/harness/channel", &[])?;
-      let spot = serde_json::from_str::<Where>(&spot).map_err(|_| shape("/harness/channel"))?;
-      let link = format!("discord://-/channels/{}/{}", spot.server, spot.channel);
-      let mut second = Command::new(self.client)
-         .arg(&link)
+      self.clear_urls(&mut report)?;
+      self.block_keywords(shell, &mut report)?;
+      report.join(checks::health(shell)?);
+      Ok(report)
+   }
+
+   fn token(&self) -> Option<(PathBuf, String)> {
+      let named = env::var_os("PHOENIX_HOME").map(PathBuf::from);
+      let usual = env::var_os("LOCALAPPDATA").map(|local| Path::new(&local).join("VelacordData"));
+      [Some(self.data.join("velacord")), named, usual]
+         .into_iter()
+         .flatten()
+         .find_map(|home| {
+            let token = fs::read_to_string(home.join("debug-shell-token")).ok()?;
+            let token = token.trim().to_owned();
+            (!token.is_empty()).then_some((home, token))
+         })
+   }
+
+   const fn fake(&self) -> Shell<'_> {
+      Shell {
+         address: self.server,
+         token:   "",
+      }
+   }
+
+   fn open_the_channel(&self) -> Result<()> {
+      #[derive(Deserialize)]
+      struct Spot {
+         server:  u64,
+         channel: u64,
+      }
+
+      let Spot { server, channel } = self.fake().get("/harness/channel")?;
+      let mut opener = Command::new(self.program)
+         .arg(format!("discord://-/channels/{server}/{channel}"))
          .stdout(Stdio::null())
          .stderr(Stdio::null())
          .spawn()
-         .map_err(|source| {
-            Error::Io {
-               path: self.client.to_owned(),
-               source,
-            }
-         })?;
-      thread::spawn(move || second.wait());
-      thread::sleep(DRAWN);
-      report.take(probe::canary(shell, token, self.canary)?);
-      report.take(probe::buttons(shell, token)?);
+         .with_context(|| self.program.to_owned())?;
+      thread::spawn(move || opener.wait());
+      thread::sleep(OPENS);
+      Ok(())
+   }
 
-      let pushes = SAID
-         .iter()
-         .map(|said| Push::Say(said))
-         .chain([Push::Edit("edited by the harness"), Push::Delete]);
-      for push in pushes {
-         self.taken(token, &push)?;
+   fn push(&self, change: &str, text: &str) -> Result<u64> {
+      let path = format!("/harness/{change}");
+      let told = self.fake().ask("POST", &path, text.as_bytes())?;
+      let told = serde_json::from_str::<Value>(&told)?;
+      told["id"]
+         .as_u64()
+         .map_or_else(|| bail!("{path}: that names no message"), Ok)
+   }
+
+   fn arrives(&self, shell: Shell<'_>, change: &str, text: &str) -> Result<()> {
+      let event = match change {
+         "say" => "MESSAGE_CREATE",
+         "edit" => "MESSAGE_UPDATE",
+         _ => "MESSAGE_DELETE",
+      };
+      shell.ask("POST", "/clear", &[])?;
+      self.push(change, text)?;
+      let seen = format!("/events?match={event}");
+      wait_for(event, ARRIVES, || {
+         let events = shell.ask("GET", &seen, &[]).ok()?;
+         events.contains(event).then_some(())
+      })
+   }
+
+   fn stored(&self, message: u64) -> Option<String> {
+      let account = self.data.join("store").join(ME.to_string());
+      let find = "SELECT v FROM messages WHERE k LIKE ?";
+      let rows = store::sqlite(&account.join("cache.sqlite"), find, &[format!(
+         "%:{message:020}"
+      )])
+      .ok()?;
+      let message = serde_json::from_str::<Value>(rows.first("v")?.text()?).ok()?;
+      message["content"].as_str().map(str::to_owned)
+   }
+
+   fn clear_urls(&self, report: &mut Report) -> Result<()> {
+      let id = self.push("say", "https://example.com/post?utm_source=mail&id=3")?;
+      let stored = wait_for("Discord storing a message", ARRIVES, || self.stored(id))?;
+      if stored != "https://example.com/post?id=3" {
+         report.fail("clear-urls left the tracker on a link Discord stored");
       }
-      let mut random = Random(self.seed.max(1));
-      for _ in 0..RANDOM {
-         self.taken(token, &Push::Say(&random.message()))?;
+      Ok(())
+   }
+
+   fn block_keywords(&self, shell: Shell<'_>, report: &mut Report) -> Result<()> {
+      let words = json!({ "key": "blockedWords", "value": "spoiler" });
+      shell.post("/plugins/block-keywords/setting", &words)?;
+      let blocked = self.push("say", "a huge SPOILER")?;
+      let fine = self.push("say", "nothing to see")?;
+      wait_for("Discord storing a message", ARRIVES, || self.stored(fine))?;
+      if self.stored(blocked).is_some() {
+         report.fail("block-keywords let a message with a blocked word into Discord");
       }
-      report.notes.push(format!("{RANDOM} random messages taken"));
+      Ok(())
+   }
+}
 
-      self.clear_urls(&mut report)?;
-      self.block_keywords(token, &mut report)?;
+fn started(shell: Shell<'_>, folder: &Path) -> Result<Report> {
+   let plugins = shell.plugins()?;
+   let running = plugins
+      .iter()
+      .filter(|plugin| plugin.enabled && plugin.error.is_none());
+   let is_plugin = |path: &Path| path.extension().is_some_and(|kind| kind == "wasm");
+   let files = fs::read_dir(folder).into_iter().flatten().flatten();
+   let files = files.filter(|file| is_plugin(&file.path())).count();
 
-      report.take(probe::probe(shell, token)?);
-      Ok(report)
+   let mut report = Report::default();
+   report.note(format!(
+      "{} of {} plugins started",
+      running.count(),
+      plugins.len()
+   ));
+   if plugins.len() < files {
+      report.fail(format!(
+         "the client lists {} plugins of the {files} in its folder",
+         plugins.len()
+      ));
+   }
+   Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_seed_always_gives_the_same_message() {
+      assert_eq!(mixed(7), mixed(7));
+      let messages = (0..MIXED as u64).map(mixed).collect::<Vec<String>>();
+      assert!(
+         messages
+            .iter()
+            .all(|message| !message.is_empty() && message.len() < LONGEST)
+      );
+      assert!(messages.iter().any(|message| *message != messages[0]));
    }
 }

@@ -230,16 +230,16 @@ fn install_picker(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   if items.size > SCRATCH_CAP || found.icon + 2 > items.size {
-      log::warn!("emoji menu: picker item is {:#x} bytes", items.size);
+   if items.bytes > SCRATCH_CAP || found.icon + 2 > items.bytes {
+      log::warn!("emoji menu: picker item is {:#x} bytes", items.bytes);
       return;
    }
    let picker = unsafe {
       Picker {
          found,
-         new: std::mem::transmute::<usize, ItemNewFn>(items.new),
-         text: std::mem::transmute::<usize, TextFn>(items.text),
-         push: std::mem::transmute::<usize, ItemPushFn>(items.push),
+         new: std::mem::transmute::<usize, ItemNewFn>(items.make),
+         text: std::mem::transmute::<usize, TextFn>(items.label),
+         push: std::mem::transmute::<usize, ItemPushFn>(items.add),
       }
    };
    let _ = PICKER.set(picker);
@@ -283,7 +283,7 @@ fn server_items(ix: &crate::located::LazyIndex<'_>) -> phoenix_sigs::Found<ItemM
    crate::located::TARGET_MENUS
       .get(ix)?
       .guild?
-      .items
+      .plain
       .ok_or_else(|| "the server menu has no item rows".to_owned())
 }
 

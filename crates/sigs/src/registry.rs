@@ -1,46 +1,31 @@
-use std::collections::{
-   BTreeMap,
-   HashMap,
-   HashSet,
+use std::{
+   collections::{
+      BTreeMap,
+      BTreeSet,
+      HashMap,
+   },
+   iter,
 };
 
 use phoenix_hook::image::Image;
 
 use crate::{
    Found,
-   GATEWAY_HANDLER_FIELD,
    index::{
       Isa,
       Op,
       Reg,
+      RegSet,
+      Step,
       Value,
       op,
    },
+   pick::Pick,
 };
 
-const SEED: &str = "MESSAGE_CREATE";
-const DOMAIN_SEED: &str = "READY_SUPPLEMENTAL";
-const SPLIT_SEED: &str = "MESSAGE_UPDATE";
-const MAX_NAME: usize = 64;
-
-#[derive(Clone, Copy)]
-enum Descriptor {
-   WithId,
-   WithoutId,
-}
-
-impl Descriptor {
-   const fn words(self) -> usize {
-      match self {
-         Self::WithId => 5,
-         Self::WithoutId => 4,
-      }
-   }
-
-   const fn slice_word(self) -> usize {
-      self.words() - 2
-   }
-}
+const MESSAGES: &str = "MESSAGE_CREATE";
+const EDITS: &str = "MESSAGE_UPDATE";
+const SESSIONS: &str = "READY_SUPPLEMENTAL";
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -78,42 +63,41 @@ pub struct GatewayRegistry {
 
 impl GatewayRegistry {
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
-      let mut entries = locate_primary(image)?;
-      match walk_flat(image, DOMAIN_SEED) {
-         Ok(domain) => {
-            let table = session_table(image, &domain);
-            merge_entries(&mut entries, domain);
-            if let Some(table) = table {
-               merge_entries(&mut entries, table);
+      let tables = Tables {
+         image,
+         word: image.pointer_width,
+      };
+      let mut entries = tables.messages()?;
+      match tables.sessions() {
+         Ok(found) => {
+            for table in found {
+               merge(&mut entries, table);
             }
          },
          Err(Error::NotFound { .. }) => {},
          Err(err) => return Err(err),
       }
-
-      let split_only = !entries.iter().any(|entry| entry.name == SPLIT_SEED);
-      for split in walk_split(image) {
-         if split_only {
+      let lists_edits = entries.iter().any(|entry| entry.name == EDITS);
+      for table in tables.edits() {
+         if !lists_edits {
             entries.retain(|known| {
-               !split
-                  .iter()
-                  .any(|entry| entry.name == known.name && entry.handler != known.handler)
+               let mut same = table.iter().filter(|entry| entry.name == known.name);
+               same.all(|entry| entry.handler == known.handler)
             });
          }
-         merge_entries(&mut entries, split);
+         merge(&mut entries, table);
       }
-
       Ok(Self::from_entries(entries))
    }
 
    #[must_use]
    pub fn from_entries(entries: Vec<GatewayEntry>) -> Self {
-      let by_name = entries
-         .iter()
-         .enumerate()
-         .map(|(index, entry)| (entry.name.clone(), EventId(index)))
-         .collect();
-      Self { entries, by_name }
+      let ids = (0..).map(EventId);
+      let names = entries.iter().map(|entry| entry.name.clone());
+      Self {
+         by_name: names.zip(ids).collect(),
+         entries,
+      }
    }
 
    #[must_use]
@@ -128,77 +112,261 @@ impl GatewayRegistry {
 
    #[must_use]
    pub fn entry(&self, id: EventId) -> &GatewayEntry {
-      &self.entries[id.0]
+      &self.entries[id.index()]
    }
 
    pub fn iter(&self) -> impl Iterator<Item = (EventId, &GatewayEntry)> {
-      self
-         .entries
-         .iter()
-         .enumerate()
-         .map(|(index, entry)| (EventId(index), entry))
+      (0..).map(EventId).zip(&self.entries)
    }
 
    pub fn ok_word(&self, image: &Image<'_>, isa: Isa) -> Found<u64> {
+      let mode = usize::from(isa == Isa::Thumb2);
+      let handlers = self.entries.iter().map(|entry| entry.handler & !mode);
+      let handlers = handlers.collect::<BTreeSet<_>>();
       let functions = image.functions();
       let mut votes = BTreeMap::<u64, usize>::new();
-      let handlers = self
-         .entries
-         .iter()
-         .map(|entry| {
-            if matches!(isa, Isa::Thumb2) { entry.handler & !1 } else { entry.handler }
-         })
-         .collect::<HashSet<usize>>();
-      let mut sorted = handlers.iter().copied().collect::<Vec<usize>>();
-      sorted.sort_unstable();
       for &handler in &handlers {
-         let at = functions.partition_point(|&(start, _)| start <= handler);
-         let listed = at.checked_sub(1).map(|at| functions[at]);
-         let steps = match listed {
-            Some((start, end)) if start == handler => op::decode(image, isa, start, end),
-            Some((_, end)) if end > handler => continue,
+         let behind = functions.partition_point(|&(start, _)| start <= handler);
+         let steps = match functions[..behind].last() {
+            Some(&(start, end)) if start == handler => op::decode(image, isa, start, end),
+            Some(&(_, end)) if handler < end => continue,
             _ => {
-               let next_listed = functions.get(at).map_or(usize::MAX, |&(start, _)| start);
-               let next_handler = sorted
-                  .get(sorted.partition_point(|&start| start <= handler))
-                  .copied()
-                  .unwrap_or(usize::MAX);
-               let bound = next_listed
-                  .min(next_handler)
-                  .min(handler.saturating_add(LONGEST_UNLISTED));
-               flow_ended(op::decode(image, isa, handler, bound))
+               let listed = functions.get(behind).map(|&(start, _)| start);
+               let other = handlers.range(handler + 1..).next().copied();
+               unlisted(image, isa, handler, listed.into_iter().chain(other).min())
             },
          };
-         let mut words = stored_results(&steps, isa).into_iter();
-         if let (Some(word), None) = (words.next(), words.next()) {
+         if let Some(word) = Results::of(isa, &steps).into_iter().lone() {
             *votes.entry(word).or_default() += 1;
          }
       }
-      let mut ranked = votes.into_iter().collect::<Vec<(u64, usize)>>();
-      ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-      match ranked[..] {
-         [] => Err("no handler stores a constant result".to_owned()),
-         [(word, count), (other, next), ..] if count < 2 * next => Err(format!(
-            "handler results split between {word:#x} ({count}) and {other:#x} ({next})"
-         )),
-         [(word, _), ..] => Ok(word),
+      let votes = votes.into_iter().map(|(word, count)| (count, word));
+      votes.ahead("the result of a gateway handler", 2)
+   }
+}
+
+fn merge(into: &mut Vec<GatewayEntry>, table: Vec<GatewayEntry>) {
+   for entry in table {
+      let Some(known) = into.iter_mut().find(|known| known.name == entry.name) else {
+         into.push(entry);
+         continue;
+      };
+      if known.handler == entry.handler {
+         for slot in entry.slots {
+            if !known.slots.contains(&slot) {
+               known.slots.push(slot);
+            }
+         }
       }
    }
 }
 
-const LONGEST_UNLISTED: usize = 64 * 1024;
+fn first_of_run(from: usize, stride: usize, holds: impl Fn(usize) -> bool) -> usize {
+   let before = |at: &usize| at.checked_sub(stride).filter(|&at| holds(at));
+   iter::successors(Some(from), before).last().unwrap_or(from)
+}
 
-fn flow_ended(mut steps: Vec<op::Step>) -> Vec<op::Step> {
-   let bound = steps.last().map_or(0, |step| step.at);
-   let mut reach = 0;
-   let end = steps.iter().position(|step| {
-      match step.op {
-         Op::Jump(target) if target <= step.at || target > bound => return step.at >= reach,
-         Op::Branch(target) | Op::Jump(target) => reach = reach.max(target),
-         Op::Ret => return step.at >= reach,
-         _ => {},
+#[derive(Clone, Copy)]
+enum Domain {
+   Numbered,
+   Plain,
+}
+
+struct Tables<'img> {
+   image: &'img Image<'img>,
+   word:  usize,
+}
+
+impl Tables<'_> {
+   const fn entry_size(&self) -> usize {
+      3 * self.word
+   }
+
+   fn pair(&self, at: usize) -> Option<(usize, usize)> {
+      let first = self.image.read_usize(at)?;
+      Some((first, self.image.read_usize(at + self.word)?))
+   }
+
+   fn name(&self, at: usize, is_letter: impl Fn(&u8) -> bool) -> Option<String> {
+      const LONGEST: usize = 64;
+      let (text, len) = self.pair(at)?;
+      if !(1..=LONGEST).contains(&len) {
+         return None;
       }
-      false
+      let name = self.image.read(text, len)?;
+      let mut letters = name.iter();
+      let is_name = letters.all(|byte| is_letter(byte) || matches!(byte, b'0'..=b'9' | b'_'));
+      is_name.then(|| String::from_utf8(name.to_vec()).ok())?
+   }
+
+   fn handler(&self, slot: usize) -> Option<usize> {
+      let handler = self.image.read_usize(slot + 2 * self.word)?;
+      self.image.is_function(handler).then_some(handler)
+   }
+
+   fn entry(&self, slot: usize) -> Option<GatewayEntry> {
+      Some(GatewayEntry {
+         name:    self.name(slot, u8::is_ascii_uppercase)?,
+         slots:   vec![slot],
+         handler: self.handler(slot)?,
+      })
+   }
+
+   fn first_entry(&self, slot: usize) -> usize {
+      first_of_run(slot, self.entry_size(), |slot| self.entry(slot).is_some())
+   }
+
+   fn table(&self, slot: usize) -> Vec<GatewayEntry> {
+      let slots = (self.first_entry(slot)..).step_by(self.entry_size());
+      slots.map_while(|slot| self.entry(slot)).collect()
+   }
+
+   fn naming(&self, event: &'static str) -> impl Iterator<Item = BTreeSet<usize>> {
+      let texts = self.image.find_bytes_iter(event.as_bytes());
+      texts.map(|text| {
+         let slots = self.image.pointers_to(text).into_iter();
+         let slots = slots.filter(|&slot| {
+            self.image.read_usize(slot + self.word) == Some(event.len())
+               && self.handler(slot).is_some()
+         });
+         slots.collect()
+      })
+   }
+
+   fn messages(&self) -> Result<Vec<GatewayEntry>, Error> {
+      let slots = self.naming(MESSAGES).find(|slots| !slots.is_empty());
+      let slots = slots.ok_or(Error::NotFound { seed: MESSAGES })?;
+      let domains = slots.iter().map(|&slot| {
+         let first = self.first_entry(slot);
+         self.domains_with(first, Domain::Numbered)
+      });
+      if let Some(domains) = domains.collect::<Option<Vec<_>>>() {
+         let mut entries = Vec::new();
+         for table in domains {
+            merge(&mut entries, table);
+         }
+         return Ok(entries);
+      }
+      match Vec::from_iter(slots)[..] {
+         [slot] => Ok(self.table(slot)),
+         ref slots => {
+            Err(Error::Ambiguous {
+               seed:  MESSAGES,
+               slots: slots.to_vec(),
+            })
+         },
+      }
+   }
+
+   fn sessions(&self) -> Result<Vec<Vec<GatewayEntry>>, Error> {
+      let tables = self.naming(SESSIONS).map(|slots| {
+         let tables = slots.into_iter().map(|slot| (slot, self.table(slot)));
+         tables
+            .filter(|(_, table)| table.len() > 1)
+            .collect::<Vec<_>>()
+      });
+      let mut tables = tables.filter(|tables| !tables.is_empty());
+      let mut tables = tables.next().unwrap_or_default().into_iter();
+      let Some((slot, table)) = tables.next() else {
+         return Err(Error::NotFound { seed: SESSIONS });
+      };
+      if !tables.as_slice().is_empty() {
+         let others = tables.map(|(slot, _)| slot);
+         return Err(Error::Ambiguous {
+            seed:  SESSIONS,
+            slots: iter::once(slot).chain(others).collect(),
+         });
+      }
+      let whole = self.session_domains(&table);
+      Ok(iter::once(table).chain(whole).collect())
+   }
+
+   fn session_domains(&self, table: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
+      let slot_of = |entry: &GatewayEntry| entry.slots.first().copied();
+      let seed = slot_of(table.iter().find(|entry| entry.name == SESSIONS)?)?;
+      let slots = table.iter().filter_map(slot_of);
+      let slots = slots.filter(|&slot| slot <= seed);
+      let mut domains = slots.filter_map(|slot| self.domains_with(slot, Domain::Plain));
+      domains.find(|domains| {
+         let mut entries = domains.iter();
+         entries.any(|entry| entry.name == SESSIONS && entry.slots.contains(&seed))
+      })
+   }
+
+   fn edits(&self) -> impl Iterator<Item = Vec<GatewayEntry>> {
+      let slots = self.naming(EDITS).flatten().collect::<BTreeSet<_>>();
+      slots.into_iter().map(|slot| self.table(slot))
+   }
+
+   const fn list_at(&self, domain: Domain) -> usize {
+      match domain {
+         Domain::Numbered => 3 * self.word,
+         Domain::Plain => 2 * self.word,
+      }
+   }
+
+   fn domain(&self, at: usize, domain: Domain) -> Option<Vec<GatewayEntry>> {
+      const LARGEST_NUMBER: usize = 1024;
+      const MOST_ENTRIES: usize = 256;
+      self.name(at, u8::is_ascii_lowercase)?;
+      if matches!(domain, Domain::Numbered)
+         && self.image.read_usize(at + 2 * self.word)? > LARGEST_NUMBER
+      {
+         return None;
+      }
+      let (list, len) = self.pair(at + self.list_at(domain))?;
+      if len > MOST_ENTRIES || !list.is_multiple_of(self.word) {
+         return None;
+      }
+      let entries = (0..len).map(|index| self.entry(list + index * self.entry_size()));
+      entries.collect()
+   }
+
+   fn domains_with(&self, list: usize, kind: Domain) -> Option<Vec<GatewayEntry>> {
+      let list_at = self.list_at(kind);
+      let size = list_at + 2 * self.word;
+      let is_domain = |at: usize| self.domain(at, kind).is_some();
+      let naming = self.image.pointers_to(list).into_iter();
+      let holding = naming.filter_map(|slot| slot.checked_sub(list_at));
+      let holding = holding.filter(|&at| is_domain(at));
+      let firsts = holding.map(|at| first_of_run(at, size, is_domain));
+      let mut entries = Vec::new();
+      let firsts = firsts.collect::<BTreeSet<_>>();
+      for first in firsts {
+         let domains = (first..).step_by(size);
+         let domains = domains.map_while(|at| self.domain(at, kind));
+         let domains = domains.collect::<Vec<_>>();
+         if domains.len() > 1 {
+            let mut table = Vec::new();
+            for domain in domains {
+               merge(&mut table, domain);
+            }
+            merge(&mut entries, table);
+         }
+      }
+      (!entries.is_empty()).then_some(entries)
+   }
+}
+
+fn unlisted(image: &Image<'_>, isa: Isa, start: usize, next: Option<usize>) -> Vec<Step> {
+   const LONGEST: usize = 64 * 1024;
+   let longest = start.saturating_add(LONGEST);
+   let end = next.map_or(longest, |next| next.min(longest));
+   let mut steps = op::decode(image, isa, start, end);
+   let last = steps.last().map_or(0, |step| step.at);
+   let mut reached = 0;
+   let end = steps.iter().position(|step| {
+      let leaves = match step.op {
+         Op::Ret => true,
+         Op::Jump(target) => target <= step.at || last < target,
+         _ => false,
+      };
+      if let Op::Branch(target) | Op::Jump(target) = step.op
+         && !leaves
+      {
+         reached = reached.max(target);
+      }
+      leaves && reached <= step.at
    });
    if let Some(end) = end {
       steps.truncate(end + 1);
@@ -206,349 +374,115 @@ fn flow_ended(mut steps: Vec<op::Step>) -> Vec<op::Step> {
    steps
 }
 
-fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
-   let width = if matches!(isa, Isa::Thumb2) { 4 } else { 8 };
-   let sp = isa.sp();
-   let mut sret = HashSet::from([isa.sret()]);
-   let mut spilled = HashSet::<(Reg, isize)>::new();
-   let mut imms = HashMap::<Reg, u64>::new();
-   let mut words = HashSet::new();
-   let forget = |reg: Reg, sret: &mut HashSet<Reg>, imms: &mut HashMap<Reg, u64>| {
-      sret.remove(&reg);
-      imms.remove(&reg);
-   };
-   for step in steps {
-      sret.retain(|&reg| step.writes & 1 << reg == 0);
-      imms.retain(|&reg, _| step.writes & 1 << reg == 0);
-      spilled.retain(|&(base, _)| base == sp || step.writes & 1 << base == 0);
+struct Results {
+   isa:     Isa,
+   result:  RegSet,
+   spills:  Vec<(Reg, isize)>,
+   numbers: [Option<u64>; 32],
+   words:   BTreeSet<u64>,
+}
+
+impl Results {
+   fn of(isa: Isa, steps: &[Step]) -> BTreeSet<u64> {
+      let mut results = Self {
+         isa,
+         result: RegSet::of(isa.sret()),
+         spills: Vec::new(),
+         numbers: [None; 32],
+         words: BTreeSet::new(),
+      };
+      for step in steps {
+         results.pass(step);
+      }
+      results.words
+   }
+
+   fn forget(&mut self, lost: u32) {
+      self.result.forget(lost);
+      for (reg, number) in self.numbers.iter_mut().enumerate() {
+         if lost >> reg & 1 == 1 {
+            *number = None;
+         }
+      }
+   }
+
+   const fn number(&self, value: Value) -> Option<u64> {
+      match value {
+         Value::Imm(number) => Some(number),
+         Value::Reg(reg) => self.numbers[reg as usize],
+      }
+   }
+
+   fn pass(&mut self, step: &Step) {
+      let sp = self.isa.sp();
+      self.forget(step.writes);
+      self
+         .spills
+         .retain(|&(base, _)| base == sp || !step.sets(base));
       match step.op {
+         Op::Call(_) => self.forget(self.isa.caller_saved()),
+         Op::Offset { reg, .. } => self.forget(1 << reg),
          Op::Imm { reg, value } => {
-            sret.remove(&reg);
-            imms.insert(reg, value);
+            self.forget(1 << reg);
+            self.numbers[usize::from(reg)] = Some(value);
          },
          Op::Move { dst, src } => {
-            let (is_sret, imm) = (sret.contains(&src), imms.get(&src).copied());
-            forget(dst, &mut sret, &mut imms);
-            if is_sret {
-               sret.insert(dst);
-            }
-            if let Some(imm) = imm {
-               imms.insert(dst, imm);
+            let (is_result, number) = (self.result.has(src), self.number(Value::Reg(src)));
+            self.forget(1 << dst);
+            self.numbers[usize::from(dst)] = number;
+            if is_result {
+               self.result.add(dst);
             }
          },
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size,
-         } if size == width && !sret.contains(&base) => {
-            if sret.contains(&reg) {
-               spilled.insert((base, offset));
-            } else {
-               spilled.remove(&(base, offset));
-            }
-         },
-         Op::Store {
-            value,
-            base,
-            offset: 0,
-            size,
-         } if size == width && sret.contains(&base) => {
-            let word = match value {
-               Value::Imm(word) => Some(word),
-               Value::Reg(reg) => imms.get(&reg).copied(),
-            };
-            words.extend(word);
-         },
-         Op::StorePair {
-            values: [first, _],
-            base,
-            offset: 0,
-            size,
-         } if size == width && sret.contains(&base) => words.extend(imms.get(&first).copied()),
          Op::Load {
             reg,
             base,
             offset,
             size,
          } => {
-            forget(reg, &mut sret, &mut imms);
-            if size == width && spilled.contains(&(base, offset)) {
-               sret.insert(reg);
+            self.forget(1 << reg);
+            if self.is_word(size) && self.spills.contains(&(base, offset)) {
+               self.result.add(reg);
             }
          },
-         Op::Offset { reg, .. } => forget(reg, &mut sret, &mut imms),
-         Op::LoadPair { regs, .. } => {
-            for reg in regs {
-               forget(reg, &mut sret, &mut imms);
+         Op::LoadPair {
+            regs: [first, second],
+            ..
+         } => self.forget(1 << first | 1 << second),
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } if self.is_word(size) => {
+            if self.result.has(base) {
+               self.answer(value, offset);
+            } else if let Value::Reg(reg) = value {
+               self.spills.retain(|&spill| spill != (base, offset));
+               if self.result.has(reg) {
+                  self.spills.push((base, offset));
+               }
             }
          },
-         Op::Call(_) => {
-            let clobbered = isa.caller_saved();
-            sret.retain(|&reg| clobbered & (1 << reg) == 0);
-            imms.retain(|&reg, _| clobbered & (1 << reg) == 0);
+         Op::StorePair {
+            values: [first, _],
+            base,
+            offset,
+            size,
+         } if self.is_word(size) && self.result.has(base) => {
+            self.answer(Value::Reg(first), offset);
          },
          _ => {},
       }
    }
-   words
-}
 
-fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
-   seeds.sort_unstable();
-   seeds.dedup();
-   if seeds.is_empty() {
-      return Err(Error::NotFound { seed: SEED });
+   fn is_word(&self, size: u8) -> bool {
+      isize::from(size) == self.isa.word()
    }
 
-   let mut domain_entries = Vec::new();
-   let mut all_domains = true;
-   for &(slot, _) in &seeds {
-      let slice_start = walk_slice_start(image, slot);
-      let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) else {
-         all_domains = false;
-         break;
-      };
-      merge_entries(&mut domain_entries, found);
-   }
-   if all_domains && !domain_entries.is_empty() {
-      return Ok(domain_entries);
-   }
-
-   match seeds.as_slice() {
-      [(slot, _)] => Ok(walk_from_slot(image, *slot)),
-      _ => {
-         Err(Error::Ambiguous {
-            seed:  SEED,
-            slots: seeds.iter().map(|(slot, _)| *slot).collect(),
-         })
-      },
-   }
-}
-
-fn merge_entries(target: &mut Vec<GatewayEntry>, incoming: Vec<GatewayEntry>) {
-   for entry in incoming {
-      if let Some(existing) = target.iter_mut().find(|known| known.name == entry.name) {
-         if existing.handler == entry.handler {
-            for slot in entry.slots {
-               if !existing.slots.contains(&slot) {
-                  existing.slots.push(slot);
-               }
-            }
-         }
-      } else {
-         target.push(entry);
+   fn answer(&mut self, value: Value, offset: isize) {
+      if offset == 0 {
+         self.words.extend(self.number(value));
       }
    }
-}
-
-fn entry(image: &Image<'_>, slot: usize) -> Option<GatewayEntry> {
-   let ptr_size = image.pointer_width;
-   let name = image.read_usize(slot)?;
-   let len = image.read_usize(slot + ptr_size)?;
-   let handler = image.read_usize(slot + 2 * ptr_size)?;
-   if !(1..=MAX_NAME).contains(&len) || !image.is_function(handler) {
-      return None;
-   }
-   let name = image.read(name, len)?;
-   if !name
-      .iter()
-      .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_')
-   {
-      return None;
-   }
-   Some(GatewayEntry {
-      name: String::from_utf8(name.to_vec()).ok()?,
-      slots: vec![slot],
-      handler,
-   })
-}
-
-fn walk_slice_start(image: &Image<'_>, start: usize) -> usize {
-   let stride = 3 * image.pointer_width;
-   let mut first = start;
-   while let Some(previous) = first.checked_sub(stride)
-      && entry(image, previous).is_some()
-   {
-      first = previous;
-   }
-   first
-}
-
-fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
-   let stride = 3 * image.pointer_width;
-   let first = walk_slice_start(image, start);
-   (0..)
-      .map(|index| first + index * stride)
-      .map_while(|slot| entry(image, slot))
-      .collect()
-}
-
-fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut tables = image
-      .find_bytes_iter(seed.as_bytes())
-      .map(|string| {
-         let mut seeds = entries_naming(image, string, seed.len(), 2 * image.pointer_width);
-         seeds.sort_unstable();
-         seeds.dedup();
-         seeds
-            .iter()
-            .map(|&(slot, _)| (slot, walk_from_slot(image, slot)))
-            .filter(|(_, table)| table.len() >= 2)
-            .collect::<Vec<_>>()
-      })
-      .find(|tables| !tables.is_empty())
-      .unwrap_or_default();
-   match tables.len() {
-      1 => Ok(tables.swap_remove(0).1),
-      0 => Err(Error::NotFound { seed }),
-      _ => {
-         Err(Error::Ambiguous {
-            seed,
-            slots: tables.iter().map(|&(slot, _)| slot).collect(),
-         })
-      },
-   }
-}
-
-fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
-   let ptr_size = image.pointer_width;
-   let mut slots = image
-      .find_bytes_iter(SPLIT_SEED.as_bytes())
-      .flat_map(|string| image.pointers_to(string))
-      .filter(|&slot| {
-         image.read_usize(slot + ptr_size) == Some(SPLIT_SEED.len())
-            && image
-               .read_usize(slot + 2 * ptr_size)
-               .is_some_and(|code| image.is_function(code))
-      })
-      .collect::<Vec<_>>();
-   slots.sort_unstable();
-   slots.dedup();
-   slots
-      .into_iter()
-      .map(|slot| walk_from_slot(image, slot))
-      .collect()
-}
-
-fn session_table(image: &Image<'_>, domain: &[GatewayEntry]) -> Option<Vec<GatewayEntry>> {
-   let seed = domain.iter().find(|entry| entry.name == DOMAIN_SEED)?;
-   let seed_slot = *seed.slots.first()?;
-   domain
-      .iter()
-      .filter_map(|entry| entry.slots.first().copied())
-      .filter(|&slot| slot <= seed_slot)
-      .filter_map(|slot| walk_domains_from_slice(image, slot, Descriptor::WithoutId))
-      .find(|table| {
-         table
-            .iter()
-            .any(|entry| entry.name == DOMAIN_SEED && entry.slots.contains(&seed_slot))
-      })
-}
-
-fn walk_domains_from_slice(
-   image: &Image<'_>,
-   slice_start: usize,
-   layout: Descriptor,
-) -> Option<Vec<GatewayEntry>> {
-   let ptr_size = image.pointer_width;
-   let domain_stride = layout.words() * ptr_size;
-   let slice_field = layout.slice_word() * ptr_size;
-
-   let mut starts = image
-      .pointers_to(slice_start)
-      .into_iter()
-      .filter_map(|ptr_slot| ptr_slot.checked_sub(slice_field))
-      .filter(|&desc| domain_entries(image, desc, layout).is_some())
-      .map(|mut first| {
-         while let Some(prev) = first.checked_sub(domain_stride)
-            && domain_entries(image, prev, layout).is_some()
-         {
-            first = prev;
-         }
-         first
-      })
-      .collect::<Vec<_>>();
-   starts.sort_unstable();
-   starts.dedup();
-
-   let mut out = Vec::new();
-   for first in starts {
-      let mut table = Vec::new();
-      let mut domains = 0usize;
-      let mut cur = first;
-      while let Some(slice_entries) = domain_entries(image, cur, layout) {
-         domains += 1;
-         merge_entries(&mut table, slice_entries);
-         cur += domain_stride;
-      }
-      if domains >= 2 {
-         merge_entries(&mut out, table);
-      }
-   }
-   (!out.is_empty()).then_some(out)
-}
-
-fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<Vec<GatewayEntry>> {
-   let ptr_size = image.pointer_width;
-   let name_ptr = image.read_usize(addr)?;
-   let name_len = image.read_usize(addr + ptr_size)?;
-   let known_id = match layout {
-      Descriptor::WithId => image.read_usize(addr + 2 * ptr_size)? <= 1024,
-      Descriptor::WithoutId => true,
-   };
-   let slice = addr + layout.slice_word() * ptr_size;
-   let slice_ptr = image.read_usize(slice)?;
-   let slice_len = image.read_usize(slice + ptr_size)?;
-
-   if !(1..=MAX_NAME).contains(&name_len)
-      || !known_id
-      || slice_len > 256
-      || slice_ptr % ptr_size != 0
-   {
-      return None;
-   }
-   let name = image.read(name_ptr, name_len)?;
-   if !name
-      .iter()
-      .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
-   {
-      return None;
-   }
-   let stride = 3 * ptr_size;
-   let mut out = Vec::with_capacity(slice_len);
-   for index in 0..slice_len {
-      out.push(entry(image, slice_ptr + index * stride)?);
-   }
-   Some(out)
-}
-
-fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usize)> {
-   let ptr_size = image.pointer_width;
-   let field = if field == GATEWAY_HANDLER_FIELD {
-      2 * ptr_size
-   } else {
-      field
-   };
-   image
-      .find_bytes_iter(key.as_bytes())
-      .map(|string| entries_naming(image, string, key.len(), field))
-      .find(|entries| !entries.is_empty())
-      .unwrap_or_default()
-}
-
-fn entries_naming(
-   image: &Image<'_>,
-   string: usize,
-   len: usize,
-   field: usize,
-) -> Vec<(usize, usize)> {
-   image
-      .pointers_to(string)
-      .into_iter()
-      .filter(|&slot| image.read_usize(slot + image.pointer_width) == Some(len))
-      .filter_map(|slot| Some((slot, image.read_usize(slot + field)?)))
-      .filter(|&(_, code)| image.is_function(code))
-      .collect()
 }

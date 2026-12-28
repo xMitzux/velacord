@@ -105,25 +105,25 @@ fn drawn(shape: &Shape) -> Option<RawDiv> {
          s.solid_background(color(shape.fill));
       }
       if let Some((tone, wide)) = shape.border {
-         s.lengths(&s.at.border_widths, gpui_px(wide));
-         s.hsla(s.at.border_color, color(tone));
+         s.lengths(&s.at.border.widths, gpui_px(wide));
+         s.hsla(s.at.border.color, color(tone));
       }
-      s.lengths(&s.at.corner_radii, gpui_px(shape.round));
+      s.lengths(&s.at.border.corners, gpui_px(shape.round));
       if let Some(cursor) = cursor(shape.cursor) {
-         s.set(s.at.mouse_cursor, cursor);
+         s.set(s.at.cursor, cursor);
       }
       if let Some((_, tone, size, weight, align)) = &shape.text {
-         s.set(s.at.overflow_x, HIDDEN);
-         s.set(s.at.overflow_y, HIDDEN);
-         s.set(s.at.align_items, CENTER);
+         s.set(s.at.overflow.x, HIDDEN);
+         s.set(s.at.overflow.y, HIDDEN);
+         s.set(s.at.flex.align, CENTER);
          if *align == Align::Center {
-            s.set(s.at.justify_content, JUSTIFY_CENTER);
+            s.set(s.at.flex.justify, JUSTIFY_CENTER);
          }
-         s.set(s.at.white_space, NOWRAP);
-         s.length(s.at.font_size, gpui_px(*size));
-         s.length(s.at.line_height, gpui_px(size + 4.0));
-         s.hsla(s.at.text_color, color(*tone));
-         if let Some(field) = s.at.font_weight {
+         s.set(s.at.text.wrap, NOWRAP);
+         s.length(s.at.text.size, gpui_px(*size));
+         s.length(s.at.text.line_height, gpui_px(size + 4.0));
+         s.hsla(s.at.text.color, color(*tone));
+         if let Some(field) = s.at.text.weight {
             s.float(field, *weight);
          }
       }

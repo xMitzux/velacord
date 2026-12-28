@@ -1,13 +1,15 @@
 use phoenix_runtime::MountSlot;
 use plugin_harness::{
    App,
-   scenario,
+   with_plugin,
 };
 use serde_json::{
    Value,
    json,
 };
 
+const SHOWN: &str = "Activities: shown";
+const HIDDEN: &str = "Activities: hidden from others";
 const CUSTOM_STATUS: &str = "Custom status (Discord may clear it, set it again after)";
 
 fn activities() -> Value {
@@ -25,41 +27,43 @@ fn only_the_custom_status() -> Value {
 
 fn press_in_menu(app: &App, label: &str) {
    app.button(MountSlot::AccountActions).press();
-   let page = app.page();
-   let at = page
-      .buttons()
-      .iter()
-      .position(|shown| *shown == label)
-      .expect("the menu has that button");
-   page.press(at);
+   app.page().press(label);
 }
 
-scenario!(hides_activities_and_shows_them_again, |app| {
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: shown");
-   assert_eq!(app.presence(&activities()), activities());
+fn others_see(app: &App, label: &str, seen: &Value) {
+   assert_eq!(app.button(MountSlot::AccountActions).label(), label);
+   assert_eq!(&app.presence(&activities()), seen);
+}
 
-   press_in_menu(&app, "Hide now");
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
-   assert_eq!(app.presence(&activities()), only_the_custom_status());
+#[test]
+fn hides_activities_and_shows_them_again() {
+   with_plugin(|app| {
+      others_see(app, SHOWN, &activities());
 
-   press_in_menu(&app, "Show again");
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: shown");
-   assert_eq!(app.presence(&activities()), activities());
-});
+      press_in_menu(app, "Hide now");
+      others_see(app, HIDDEN, &only_the_custom_status());
 
-scenario!(hides_only_what_was_picked, |app| {
-   app.button(MountSlot::AccountActions).press();
-   app.page().check("Music, like Spotify", false);
-   app.page().check(CUSTOM_STATUS, true);
-   press_in_menu(&app, "Hide now");
+      press_in_menu(app, "Show again");
+      others_see(app, SHOWN, &activities());
+   });
+}
 
-   assert_eq!(app.presence(&activities()), json!([{ "type": 2, "name": "Spotify" }]));
-});
+#[test]
+fn hides_only_what_was_picked() {
+   with_plugin(|app| {
+      app.button(MountSlot::AccountActions).press();
+      app.page().check("Music, like Spotify", false);
+      app.page().check(CUSTOM_STATUS, true);
+      press_in_menu(app, "Hide now");
+      others_see(app, HIDDEN, &json!([{ "type": 2, "name": "Spotify" }]));
+   });
+}
 
-scenario!(stays_hidden_after_a_restart, |app| {
-   press_in_menu(&app, "Hide now");
-   app.restart();
-
-   assert_eq!(app.button(MountSlot::AccountActions).label(), "Activities: hidden from others");
-   assert_eq!(app.presence(&activities()), only_the_custom_status());
-});
+#[test]
+fn stays_hidden_after_a_restart() {
+   with_plugin(|app| {
+      press_in_menu(app, "Hide now");
+      app.restart();
+      others_see(app, HIDDEN, &only_the_custom_status());
+   });
+}

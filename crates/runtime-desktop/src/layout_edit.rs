@@ -292,7 +292,7 @@ pub fn overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if failed {
       WAKE.notify_all();
    } else if !hooked {
-      modal::register_escape(window, app);
+      modal::register_escape("velacord-layout", window, app);
    }
    layer
 }

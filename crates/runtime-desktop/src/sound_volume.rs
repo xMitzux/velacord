@@ -1,91 +1,112 @@
-use std::sync::atomic::{
-   AtomicBool,
-   AtomicU32,
-   AtomicUsize,
-   Ordering,
+use std::{
+   ptr,
+   sync::atomic::{
+      AtomicPtr,
+      AtomicU32,
+      Ordering,
+   },
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::sounds;
 
-static FACTOR: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static PLAY: AtomicUsize = AtomicUsize::new(0);
-static HOOKED: AtomicBool = AtomicBool::new(false);
+use crate::{
+   detour,
+   located::{
+      self,
+      LazyIndex,
+   },
+};
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("sounds::play", || phoenix_sigs::locate::sounds::play(ix)) {
-      Ok(play) => {
-         let hooked =
-            unsafe { crate::hook::<usize>(image, play, shim as *const () as usize, "sounds") };
-         if let Some(trampoline) = hooked {
-            PLAY.store(trampoline, Ordering::Release);
-            HOOKED.store(true, Ordering::Release);
-            log::info!("sound volume: hooked @ {play:#x}");
-         }
+const LOUD: u32 = 1.0_f32.to_bits();
+
+static SHARE: AtomicU32 = AtomicU32::new(LOUD);
+static PLAY: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let play = match located::get("sounds::play", || sounds::play(ix)) {
+      Ok(play) => play,
+      Err(err) => {
+         return log::warn!("sound volume: {err}, Discord's sounds stay as loud as they are");
       },
-      Err(err) => log::warn!("sound volume: {err}, sounds keep their volume"),
+   };
+   let own = quieter as *const () as usize;
+   if let Some(original) = unsafe { detour::hook::<*mut ()>(image, play, own, "sound volume") } {
+      PLAY.store(original, Ordering::Release);
+      log::info!("sound volume: hooked at {play:#x}");
    }
 }
 
 pub fn ready() -> bool {
-   HOOKED.load(Ordering::Acquire)
+   !PLAY.load(Ordering::Acquire).is_null()
 }
 
-pub fn set(held: impl IntoIterator<Item = u8>) {
-   let lowest = held
-      .into_iter()
-      .min()
-      .map_or(1.0, |percent| f32::from(percent.min(100)) / 100.0);
-   FACTOR.store(lowest.to_bits(), Ordering::Release);
+fn share(percents: impl IntoIterator<Item = u8>) -> f32 {
+   let quietest = percents.into_iter().fold(100, u8::min);
+   f32::from(quietest) / 100.0
+}
+
+pub fn set(percents: impl IntoIterator<Item = u8>) {
+   SHARE.store(share(percents).to_bits(), Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! quieter {
+   ($volume:literal) => {
+      #[unsafe(naked)]
+      extern "C" fn quieter() {
+         core::arch::naked_asm!(
+            concat!("mulss ", $volume, ", dword ptr [rip + {share}]"),
+            "mov rax, qword ptr [rip + {play}]",
+            "jmp rax",
+            share = sym SHARE,
+            play = sym PLAY,
+         );
+      }
+   };
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+extern "C" fn quieter() {
+   core::arch::naked_asm!(
+      #[cfg(target_os = "macos")]
+      "adrp x16, {share}@PAGE",
+      #[cfg(target_os = "macos")]
+      "ldr s17, [x16, {share}@PAGEOFF]",
+      #[cfg(target_os = "macos")]
+      "adrp x16, {play}@PAGE",
+      #[cfg(target_os = "macos")]
+      "ldr x16, [x16, {play}@PAGEOFF]",
+      #[cfg(not(target_os = "macos"))]
+      "adrp x16, {share}",
+      #[cfg(not(target_os = "macos"))]
+      "ldr s17, [x16, :lo12:{share}]",
+      #[cfg(not(target_os = "macos"))]
+      "adrp x16, {play}",
+      #[cfg(not(target_os = "macos"))]
+      "ldr x16, [x16, :lo12:{play}]",
+      "fmul s0, s0, s17",
+      "br x16",
+      share = sym SHARE,
+      play = sym PLAY,
+   );
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-#[unsafe(naked)]
-extern "C" fn shim() {
-   core::arch::naked_asm!(
-      "mulss xmm3, dword ptr [rip + {factor}]",
-      "jmp qword ptr [rip + {play}]",
-      factor = sym FACTOR,
-      play = sym PLAY,
-   );
-}
-
+quieter!("xmm3");
 #[cfg(all(not(windows), target_arch = "x86_64"))]
-#[unsafe(naked)]
-extern "C" fn shim() {
-   core::arch::naked_asm!(
-      "mulss xmm0, dword ptr [rip + {factor}]",
-      "jmp qword ptr [rip + {play}]",
-      factor = sym FACTOR,
-      play = sym PLAY,
-   );
-}
+quieter!("xmm0");
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[unsafe(naked)]
-extern "C" fn shim() {
-   core::arch::naked_asm!(
-      "adrp x16, {factor}@PAGE",
-      "ldr s16, [x16, {factor}@PAGEOFF]",
-      "fmul s0, s0, s16",
-      "adrp x16, {play}@PAGE",
-      "ldr x16, [x16, {play}@PAGEOFF]",
-      "br x16",
-      factor = sym FACTOR,
-      play = sym PLAY,
-   );
-}
+#[cfg(test)]
+mod tests {
+   use super::share;
 
-#[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
-#[unsafe(naked)]
-extern "C" fn shim() {
-   core::arch::naked_asm!(
-      "adrp x16, {factor}",
-      "ldr s16, [x16, :lo12:{factor}]",
-      "fmul s0, s0, s16",
-      "adrp x16, {play}",
-      "ldr x16, [x16, :lo12:{play}]",
-      "br x16",
-      factor = sym FACTOR,
-      play = sym PLAY,
-   );
+   #[test]
+   fn the_quietest_wish_wins() {
+      assert!((share([80, 30, 55]) - 0.3).abs() < f32::EPSILON);
+      assert!((share([]) - 1.0).abs() < f32::EPSILON);
+      assert!((share([250]) - 1.0).abs() < f32::EPSILON);
+      assert!(share([0]).abs() < f32::EPSILON);
+   }
 }

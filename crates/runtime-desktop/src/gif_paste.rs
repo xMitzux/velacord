@@ -1,92 +1,109 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      Ordering,
-   },
+use std::{
+   panic,
+   slice,
+   str,
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::gif_picker;
 
-type SendFn =
-   unsafe extern "C" fn(usize, usize, *const RawString, usize, usize, usize, usize, usize);
+use crate::{
+   composer::input,
+   detour::Original,
+   discord::RawVec,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
 
-#[repr(C)]
-struct RawString {
-   cap: usize,
-   ptr: *const u8,
-   len: usize,
-}
+type SendFn = unsafe extern "C" fn(usize, usize, *const RawVec, usize, usize, usize, usize, usize);
 
-const LINK_MAX: usize = 4096;
+const LONGEST_LINK: usize = 4 << 10;
 
-static ON: AtomicBool = AtomicBool::new(false);
-static SEND: OnceLock<SendFn> = OnceLock::new();
+static SEND: Original<SendFn> = Original::new();
+static INTO_BOX: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let func = match crate::located::get("gif_picker::gif_send", || gif_picker::gif_send(ix)) {
-      Ok(func) => func,
-      Err(err) => {
-         log::warn!("gif paste: {err}");
-         return;
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match located::get("gif_picker::gif_send", || gif_picker::gif_send(ix)) {
+      Ok(place) => {
+         if unsafe { SEND.at_entry(image, place, picked, "gif send") } {
+            log::info!("gif paste: hooked the send @ {place:#x}");
+         }
       },
-   };
-   if let Some(original) =
-      unsafe { crate::hook::<SendFn>(image, func, send as *const () as usize, "gif send") }
-   {
-      let _ = SEND.set(original);
-      log::info!("gif paste: hooked the send @ {func:#x}");
+      Err(err) => log::warn!("gif paste: {err}"),
    }
 }
 
 pub fn ready() -> bool {
-   SEND.get().is_some() && crate::composer::input::located()
+   input::located() && SEND.is_hooked()
 }
 
 pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
+   INTO_BOX.turn(on);
 }
 
-unsafe fn read(link: *const RawString) -> Option<String> {
-   if link.is_null() {
-      return None;
-   }
-   let raw = unsafe { link.read() };
-   if raw.ptr.is_null() || raw.len > LINK_MAX || raw.len > raw.cap {
-      return None;
-   }
-   let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-   let text = std::str::from_utf8(bytes).ok()?;
-   text.starts_with("https://").then(|| text.to_owned())
+unsafe fn link_in(text: Option<&RawVec>) -> Option<&str> {
+   let text = text.filter(|text| !text.ptr.is_null() && text.len <= text.cap.min(LONGEST_LINK))?;
+   let link = str::from_utf8(unsafe { slice::from_raw_parts(text.ptr, text.len) }).ok()?;
+   link.starts_with("https://").then_some(link)
 }
 
-extern "C" fn send(
+unsafe fn into_message_box(text: *const RawVec) -> bool {
+   let Some(link) = (unsafe { link_in(text.as_ref()) }) else {
+      log::warn!("gif paste: no link where expected");
+      return false;
+   };
+   let channel = input::drawn_channel();
+   if let Some(channel) = channel {
+      input::queue(channel, &format!("{link} "));
+   }
+   channel.is_some()
+}
+
+unsafe extern "C" fn picked(
    pane: usize,
-   a1: usize,
-   link: *const RawString,
-   a3: usize,
-   a4: usize,
-   a5: usize,
-   a6: usize,
-   a7: usize,
+   b: usize,
+   link: *const RawVec,
+   d: usize,
+   e: usize,
+   f: usize,
+   g: usize,
+   h: usize,
 ) {
-   let original = *SEND.wait();
-   let pasted = ON.load(Ordering::Acquire)
-      && std::panic::catch_unwind(|| {
-         let Some(text) = (unsafe { read(link) }) else {
-            log::warn!("gif paste: no link where expected");
-            return false;
-         };
-         let Some(channel) = crate::composer::input::drawn_channel() else {
-            return false;
-         };
-         crate::composer::input::queue(channel, &format!("{text} "));
-         true
-      })
-      .unwrap_or(false);
-   if pasted {
-      return;
+   let send = SEND.function();
+   let kept = INTO_BOX.is_on()
+      && panic::catch_unwind(|| unsafe { into_message_box(link) }).unwrap_or(false);
+   if !kept {
+      unsafe { send(pane, b, link, d, e, f, g, h) }
    }
-   unsafe { original(pane, a1, link, a3, a4, a5, a6, a7) };
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn raw(text: &mut [u8], cap: usize) -> RawVec {
+      RawVec {
+         cap,
+         ptr: text.as_mut_ptr(),
+         len: text.len(),
+      }
+   }
+
+   #[test]
+   fn only_a_whole_https_link_counts() {
+      let mut link = b"https://example.com/cat.gif".to_vec();
+      let mut other = b"http://example.com".to_vec();
+      unsafe {
+         assert_eq!(
+            link_in(Some(&raw(&mut link, 64))),
+            Some("https://example.com/cat.gif")
+         );
+         assert_eq!(link_in(Some(&raw(&mut link, 3))), None);
+         assert_eq!(link_in(Some(&raw(&mut other, 64))), None);
+         assert_eq!(link_in(None), None);
+      }
+   }
 }

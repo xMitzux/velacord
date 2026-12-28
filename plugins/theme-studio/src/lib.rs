@@ -2,6 +2,8 @@ mod color;
 mod design;
 mod kit;
 mod layout;
+#[path = "../../desktop-themes/src/on_light.rs"]
+mod on_light;
 
 use std::cell::RefCell;
 
@@ -1154,7 +1156,7 @@ fn build(state: &State) -> Option<Studio> {
    let shape = kit::card(Some("Buttons and font"), None)?;
    builder.slider(state, &shape, "Round corners, 100 is Discord's own", ROUND)?;
    let font = Node::create_select(FONT, &font_picker(state)).ok()?;
-   labelled(&shape, "Font", &font);
+   labelled(&shape, "Font, shows after you restart Discord", &font);
    page.insert(&shape, None);
 
    let keep = kit::card(Some("Save and share"), None)?;
@@ -1682,7 +1684,7 @@ struct ThemeStudio;
    grants: [],
    description: "Make your own Discord theme: colors, pictures, font, and every area where you want it. Every change shows right away, also with /theme",
    warning: "Saves your themes and a copy of your pictures on this PC and sends nothing. A theme file you save to share holds your pictures too. Turn off other theme and font plugins first, the last one that changes something wins",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "Velacord",
 )]
 impl Plugin for ThemeStudio {

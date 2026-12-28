@@ -1,10 +1,8 @@
-use super::{
-   Expr,
-   Trace,
+use phoenix_hook::arm64::Insn;
+
+use super::views::{
    current_view,
    render_window,
-   trace,
-   unique,
 };
 use crate::{
    Found,
@@ -14,44 +12,25 @@ use crate::{
       Isa,
       Native,
       Op,
+      Place,
       Reg,
       Step,
       Value,
    },
+   locate::{
+      composer,
+      fields,
+      terms::{
+         Moment,
+         Term,
+         evaluate,
+      },
+   },
+   pick::Pick,
 };
 
 const RICH: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
-
-fn steps(ix: &Index<'_>, f: &Func<'_>) -> Vec<Step> {
-   if ix.isa == Isa::Aarch64 {
-      f.flat_steps()
-   } else {
-      f.steps()
-   }
-}
-
-fn callback_steps(ix: &Index<'_>, f: &Func<'_>) -> Vec<Step> {
-   let mut result = Vec::new();
-   for step in steps(ix, f) {
-      if ix.isa == Isa::Aarch64
-         && let Op::Call(target) = step.op
-         && let Ok(stub) = ix.func(target)
-         && stub.size() <= 48
-      {
-         let body = stub.steps();
-         if let Some((last, setup)) = body.split_last()
-            && let Native::Arm64(phoenix_hook::arm64::Insn::Br { rn }) = last.native
-            && setup
-               .iter()
-               .any(|s| matches!(s.op, Op::Load { reg, base: 2, offset: 24, size: 8 } if reg == rn))
-         {
-            result.extend_from_slice(setup);
-         }
-      }
-      result.push(step);
-   }
-   result
-}
+const FOCUS_LOG: &[u8] = b"caret focus state changed";
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ComposerInput {
@@ -61,527 +40,10 @@ pub struct ComposerInput {
    pub field:  Option<usize>,
 }
 
-fn active_window(ix: &Index<'_>) -> Found<usize> {
-   let log = b"caret focus state changed";
-   let f = ix.literal(log).one("rich-text caret focus change")?;
-   let steps = steps(ix, &f);
-   let before = steps
-      .iter()
-      .position(|step| {
-         matches!(step.op, Op::Addr { target, .. }
-      if ix.image.read(target, log.len()) == Some(log))
-      })
-      .ok_or("caret focus log")?;
-   let windows = [parameter(ix, 0).field(0, 8).field(0, 8), parameter(ix, 1)];
-   let apps = [parameter(ix, 3), parameter(ix, 2).field(0, 8)];
-   let mut offsets = Vec::new();
-   let mut checks = Vec::new();
-   let cell = |step: &crate::index::Step, regs: &Trace, window: &Expr| {
-      let Op::Load {
-         base,
-         offset: 16,
-         size: 1,
-         ..
-      } = step.op
-      else {
-         return None;
-      };
-      let Expr::Field(owner, field, 8) = regs.get(base) else {
-         return None;
-      };
-      (*owner == *window)
-         .then(|| usize::try_from(field).ok())
-         .flatten()
-   };
-   trace(ix, &steps[..before], |step, regs| {
-      for window in &windows {
-         offsets.extend(cell(step, regs, window));
-      }
-      if let Op::Call(target) = step.op
-         && windows.contains(&argument(ix, regs, 0))
-         && apps.contains(&argument(ix, regs, 1))
-      {
-         checks.push(target);
-      }
-   });
-   for check in checks {
-      let f = ix.func(check)?;
-      let Some(getter) = f.calls().first().and_then(|&g| ix.func(g).ok()) else {
-         continue;
-      };
-      trace(ix, &getter.steps(), |step, regs| {
-         offsets.extend(cell(step, regs, &parameter(ix, 0)));
-      });
-   }
-   unique(offsets, "rich-text window activation cell")
-}
-
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
-pub struct RichTextFocus {
-   pub observer: usize,
-   pub args:     ObserverArgs,
-   pub entity:   usize,
-   pub handle:   usize,
-   pub focused:  usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub enum ObserverArgs {
-   Captures,
-   Context,
-}
-
-pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
-   let observer = ix
-      .literal(b"caret focus state changed")
-      .one("rich-text caret focus change")?;
-   let forms = [
-      (
-         ObserverArgs::Captures,
-         parameter(ix, 1),
-         parameter(ix, 0).field(0, 8).field(0, 8),
-      ),
-      (ObserverArgs::Context, parameter(ix, 0), parameter(ix, 1)),
-   ];
-   let mut clones = Vec::new();
-   let mut tests = Vec::new();
-   trace(ix, &steps(ix, &observer), |step, regs| {
-      let Op::Call(target) = step.op else { return };
-      let test = forms.iter().find_map(|(args, state, window)| {
-         let Expr::Offset(base, handle) = argument(ix, regs, 0) else {
-            return None;
-         };
-         (argument(ix, regs, 1) == *window && *base == *state)
-            .then(|| Some((*args, usize::try_from(handle).ok()?, target)))
-            .flatten()
-      });
-      if let Some(test) = test {
-         tests.push(test);
-      } else {
-         clones.extend(captured_clone(ix, regs, target));
-      }
-   });
-   let (args, handle, test) = unique(tests, "rich-text focus test")?;
-   let (entity, clone, source) = match args {
-      ObserverArgs::Captures => {
-         clones
-            .first()
-            .copied()
-            .ok_or("rich-text weak entity clone")?
-      },
-      ObserverArgs::Context => context_entity(ix, &observer)?,
-   };
-   if !loads(ix, clone, source, 8) {
-      return Err("the weak entity's id no longer opens it".into());
-   }
-   let window = parameter(ix, 1);
-   let mut focused = None;
-   trace(ix, &steps(ix, &ix.func(test)?), |step, regs| {
-      if focused.is_none()
-         && let Op::Load {
-            base,
-            offset,
-            size: 4,
-            ..
-         } = step.op
-      {
-         let bias = match regs.get(base) {
-            read if read == window => Some(0),
-            Expr::Offset(read, bias) if *read == window => Some(bias),
-            _ => None,
-         };
-         focused = bias.and_then(|bias| usize::try_from(bias.checked_add(offset)?).ok());
-      }
-   });
-   Ok(RichTextFocus {
-      observer: observer.start,
-      args,
-      entity,
-      handle,
-      focused: focused.ok_or("window focus read")?,
-   })
-}
-
-fn captured_clone(ix: &Index<'_>, regs: &Trace, target: usize) -> Option<(usize, usize, usize)> {
-   [0, 1].into_iter().find_map(|source| {
-      let Expr::Field(captures, entity, 8) = argument(ix, regs, source) else {
-         return None;
-      };
-      (*captures == parameter(ix, 0) && entity > 0)
-         .then(|| Some((usize::try_from(entity).ok()?, target, usize::from(source))))
-         .flatten()
-   })
-}
-
-fn context_entity(ix: &Index<'_>, body: &Func<'_>) -> Found<(usize, usize, usize)> {
-   let mut found = Vec::new();
-   for callback in body.callers().iter() {
-      let mut clones = Vec::new();
-      trace(ix, &steps(ix, callback), |step, regs| {
-         let Op::Call(target) = step.op else { return };
-         if target != body.start {
-            if let Some((_, clone, source)) = captured_clone(ix, regs, target) {
-               clones.push((regs.get(ix.isa.sret()), clone, source));
-            }
-            return;
-         }
-         let Expr::Stack(cx) = argument(ix, regs, 2) else {
-            return;
-         };
-         found.extend(clones.iter().filter_map(|(into, clone, source)| {
-            let Expr::Stack(into) = *into else {
-               return None;
-            };
-            Some((usize::try_from(into - cx).ok()?, *clone, *source))
-         }));
-      });
-   }
-   unique(found, "rich-text context entity")
-}
-
-fn loads(ix: &Index<'_>, func: usize, source: usize, offset: isize) -> bool {
-   let Ok(func) = ix.func(func) else {
-      return false;
-   };
-   let mut found = false;
-   trace(ix, &steps(ix, &func), |step, regs| {
-      found |= matches!(step.op, Op::Load { base, offset: at, size: 8, .. }
-         if at == offset && regs.get(base) == parameter(ix, source));
-   });
-   found
-}
-
-fn parameter(ix: &Index<'_>, n: usize) -> Expr {
-   ix.isa.arg(n).map_or(Expr::Unknown, Expr::Arg)
-}
-
-fn argument(ix: &Index<'_>, regs: &Trace, n: u8) -> Expr {
-   ix.isa.arg(usize::from(n)).map_or_else(
-      || regs.load(regs.get(ix.isa.sp()), isize::from(n) * 8, 8),
-      |arg| regs.get(arg),
-   )
-}
-
-struct Update {
-   editor:   Expr,
-   app:      Expr,
-   capture:  Expr,
-   callback: usize,
-   table:    usize,
-   target:   usize,
-}
-
-fn updates(ix: &Index<'_>, f: &Func<'_>, mut visit: impl FnMut(Update)) {
-   trace(ix, &steps(ix, f), |step, regs| {
-      let Op::Call(target) = step.op else { return };
-      let Expr::Imm(name) = argument(ix, regs, 2) else {
-         return;
-      };
-      let Expr::Imm(vtable) = argument(ix, regs, 5) else {
-         return;
-      };
-      let (Ok(name), Ok(vtable)) = (usize::try_from(name), usize::try_from(vtable)) else {
-         return;
-      };
-      let Some(table) = ix.image.read(vtable, 40) else {
-         return;
-      };
-      if ix.image.read(name, RICH.len()) != Some(RICH)
-         || argument(ix, regs, 3) != Expr::Imm(RICH.len() as u64)
-         || table[8..16] != 24_u64.to_le_bytes()
-         || table[16..24] != 8_u64.to_le_bytes()
-      {
-         return;
-      }
-      let Some(callback) = ix.image.read_usize(vtable + 32) else {
-         return;
-      };
-      let closure = argument(ix, regs, 4);
-      let editor = argument(ix, regs, 1);
-      if regs.load(closure.clone(), 8, 8) != editor {
-         return;
-      }
-      visit(Update {
-         editor,
-         app: argument(ix, regs, 0),
-         capture: regs.load(regs.load(closure, 0, 8), 0, 8),
-         callback,
-         table: vtable,
-         target,
-      });
-   });
-}
-
-fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
-   let f = ix.source("chat/author_mention.rs").one("mention author")?;
-   let mut found = Vec::new();
-   updates(ix, &f, |update| {
-      let Expr::Offset(pane, offset) = update.editor else {
-         return;
-      };
-      if *pane != parameter(ix, 0) || update.app != parameter(ix, 3).field(0, 8) {
-         return;
-      }
-      let Ok(offset) = usize::try_from(offset) else {
-         return;
-      };
-      let Ok(callback) = ix.func(update.callback) else {
-         return;
-      };
-      trace(ix, &callback_steps(ix, &callback), |step, regs| {
-         if let Op::Call(insert) = step.op
-            && argument(ix, regs, 0) == parameter(ix, 1)
-            && let cx @ Expr::Stack(_) = argument(ix, regs, 3)
-            && regs.load(cx, 0, 8) == parameter(ix, 3)
-         {
-            found.push((offset, update.target, insert));
-         }
-      });
-   });
-   unique(found, "author mention editor update")
-}
-
-fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
-   let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
-      return false;
-   };
-   let Ok(offset) = isize::try_from(editor) else {
-      return false;
-   };
-   let body = steps(ix, render);
-   let frame = |base: Reg| {
-      base == ix.isa.sp()
-         || match ix.isa {
-            Isa::Aarch64 => base == 29,
-            Isa::Thumb2 => false,
-            #[cfg(desktop_locators)]
-            Isa::X86_64 { .. } => base == 5,
-         }
-   };
-   let mut saved = Vec::new();
-   let mut homes = Vec::new();
-   let mut direct_slots = Vec::new();
-   trace(ix, &body[..body.len().min(95)], |step, regs| {
-      if let Op::Store {
-         base,
-         offset,
-         size: 8,
-         value: Value::Reg(reg),
-      } = step.op
-         && reg == pane
-         && regs.get(reg) == Expr::Arg(pane)
-         && frame(base)
-      {
-         direct_slots.push((base, offset));
-      }
-      if let Op::Move { dst, src } = step.op
-         && regs.get(src) == Expr::Arg(pane)
-         && ix.isa.caller_saved() & (1 << dst) == 0
-      {
-         saved.push(Expr::Arg(dst).offset(offset));
-         homes.push(dst);
-      }
-   });
-   let slots = body
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Store {
-               base,
-               offset,
-               size: 8,
-               value: Value::Reg(reg),
-            } if homes.contains(&reg) && frame(base) => Some((base, offset)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let still_pane = |slot: (Reg, isize), at: usize| {
-      direct_slots.contains(&slot)
-         && body[..at]
-            .iter()
-            .filter(
-               |step| matches!(step.op, Op::Store { base, offset, .. } if (base, offset) == slot),
-            )
-            .count()
-            == 1
-   };
-   body.iter().enumerate().any(|(at, step)| {
-      if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
-         && !matches!(step.op, Op::Imm { value, .. } if value == editor as u64)
-      {
-         return false;
-      }
-      let pane_load = |s: &Step| match s.op {
-         Op::Load {
-            reg,
-            base,
-            offset: slot,
-            size: 8,
-         } if slots.contains(&(base, slot)) || still_pane((base, slot), at) => Some(reg),
-         _ => None,
-      };
-      let reloaded = match step.op {
-         Op::Offset { base: pane, .. } => body[at.saturating_sub(3)..at]
-            .iter()
-            .rev()
-            .find(|s| s.writes & (1 << pane) != 0)
-            .and_then(pane_load)
-            .filter(|&reg| reg == pane)
-            .map(|reg| Expr::Arg(reg).offset(offset))
-            .into_iter()
-            .collect::<Vec<_>>(),
-         Op::Imm { .. } => {
-            let mut written = 0_u32;
-            let mut found = Vec::new();
-            for s in body[..at].iter().rev() {
-               if let Some(reg) = pane_load(s)
-                  && written & (1 << reg) == 0
-                  && ix.isa.caller_saved() & (1 << reg) == 0
-               {
-                  found.push(Expr::Arg(reg).offset(offset));
-               }
-               written |= s.writes;
-            }
-            found
-         },
-         _ => Vec::new(),
-      };
-      let mut clone = None;
-      let mut read = None;
-      let mut direct = false;
-      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
-         if let Op::Call(target) = s.op {
-            direct |= map == Some(target)
-               && clone.as_ref().is_some_and(|out: &Expr| {
-                  [0, 4].into_iter().zip(1..).all(|(field, index)| {
-                     let read = argument(ix, regs, index);
-                     read != Expr::Unknown && read == regs.load(out.clone(), field, 4)
-                  })
-               });
-            if let Some(out) = clone.take()
-               && argument(ix, regs, 0) == out
-            {
-               read = Some(target);
-            } else if saved.contains(&regs.get(pane)) || reloaded.contains(&regs.get(pane))
-            {
-               clone = Some(regs.get(slot));
-            }
-         }
-      });
-      direct
-         || read
-            .and_then(|target| ix.func(target).ok())
-            .is_some_and(|get| {
-               steps(ix, &get).iter().any(|s| {
-                  matches!(s.op, Op::Addr { target, .. }
-            if ix.image.read(target, RICH.len()) == Some(RICH))
-               })
-            })
-   })
-}
-
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 pub enum Insertion {
    Call(usize),
    Update(InsertUpdate),
-}
-
-pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
-   let (editor, update_entity, insert_text) = mention(ix)?;
-   let view = current_view(ix)?;
-   let map = crate::locate::fields::entity_map(ix)
-      .ok()
-      .map(|(_, get)| get);
-   let draws = |render: &Func<'_>| {
-      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
-         && draws_editor(ix, render, editor, map)
-   };
-   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   let field = if draws(&bar) {
-      None
-   } else {
-      Some(
-         ix.literal(b"composer-field")
-            .filter(draws)
-            .one("message box render")?
-            .start,
-      )
-   };
-   let mut wrappers = Vec::new();
-   for site in ix.func(update_entity)?.flat_call_sites() {
-      let Some(f) = ix.function(site) else { continue };
-      if f.size() > 192 {
-         continue;
-      }
-      let calls = steps(ix, &f)
-         .into_iter()
-         .take_while(|s| s.op != Op::Ret)
-         .filter_map(|s| {
-            if let Op::Call(t) = s.op {
-               Some(t)
-            } else {
-               None
-            }
-         })
-         .collect::<Vec<_>>();
-      if calls != [update_entity] {
-         continue;
-      }
-      updates(ix, &f, |update| {
-         if update.editor != parameter(ix, 0)
-            || update.app != parameter(ix, 1)
-            || update.capture != parameter(ix, 2)
-            || update.target != update_entity
-         {
-            return;
-         }
-         if inserts_string(ix, update.callback, insert_text) {
-            wrappers.push(f.start);
-         }
-      });
-   }
-   let insert = if wrappers.is_empty() {
-      Insertion::Update(insert_update(ix)?)
-   } else {
-      Insertion::Call(unique(wrappers, "borrowed composer insert")?)
-   };
-   Ok(ComposerInput {
-      editor,
-      active: active_window(ix)?,
-      insert,
-      field,
-   })
-}
-
-fn inserts_string(ix: &Index<'_>, callback: usize, insert_text: usize) -> bool {
-   let Ok(callback) = ix.func(callback) else {
-      return false;
-   };
-   let string = parameter(ix, 0).field(0, 8).field(0, 8);
-   let (mut inserted, mut calls) = (false, 0);
-   trace(ix, &callback_steps(ix, &callback), |step, regs| {
-      if step.op == Op::Call(insert_text) {
-         calls += 1;
-         inserted |= argument(ix, regs, 0) == parameter(ix, 1)
-            && argument(ix, regs, 1) == string.clone().field(8, 8)
-            && argument(ix, regs, 2) == string.clone().field(16, 8);
-      }
-   });
-   inserted && calls == 1
-}
-
-fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
-   let Ok(callback) = ix.func(callback) else {
-      return false;
-   };
-   let done = parameter(ix, 0).field(16, 8);
-   let mut reported = false;
-   trace(ix, &callback_steps(ix, &callback), |step, regs| {
-      reported |= matches!(step.op, Op::Store { base, offset: 0, size: 1, .. }
-         if regs.get(base) == done);
-   });
-   reported
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -592,37 +54,537 @@ pub struct InsertUpdate {
    pub name_size: usize,
 }
 
-pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
-   let (_, update, insert_text) = mention(ix)?;
-   let mut found = Vec::new();
-   for name in ix.text(RICH) {
-      for f in ix.loaders(name..name + 1).iter() {
-         if !f.calls().contains(&update) {
-            continue;
-         }
-         updates(ix, f, |held| {
-            if held.target == update
-               && inserts_string(ix, held.callback, insert_text)
-               && reports_done(ix, held.callback)
-            {
-               found.push((held.callback, InsertUpdate {
-                  update,
-                  table: held.table,
-                  name,
-                  name_size: RICH.len(),
-               }));
-            }
-         });
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub struct RichTextFocus {
+   pub changed:  usize,
+   pub given:    ObserverArgs,
+   pub editor:   usize,
+   pub handle:   usize,
+   pub in_focus: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum ObserverArgs {
+   Captures,
+   Context,
+}
+
+fn body(ix: &Index<'_>, func: &Func<'_>) -> Vec<Step> {
+   if ix.isa == Isa::Aarch64 {
+      func.flat_steps()
+   } else {
+      func.steps()
+   }
+}
+
+fn callback_body(ix: &Index<'_>, callback: usize) -> Vec<Step> {
+   const VENEER: usize = 48;
+   let func = ix.func(callback);
+   let mut steps = func.map_or_else(|_| Vec::new(), |func| body(ix, &func));
+   if ix.isa != Isa::Aarch64 {
+      return steps;
+   }
+   let setup = |step: &Step| {
+      let veneer = ix.func(step.op.callee()?).ok()?;
+      let mut steps = Some(veneer)
+         .filter(|veneer| veneer.size() <= VENEER)?
+         .steps();
+      let Native::Arm64(Insn::Br { rn }) = steps.pop()?.native else {
+         return None;
+      };
+      let opens = |step: &Step| step.op.load() == Some((rn, Place::word(2, 24)));
+      steps.iter().any(opens).then_some(steps)
+   };
+   for at in (0..steps.len()).rev() {
+      if let Some(setup) = setup(&steps[at]) {
+         steps.splice(at..at, setup);
       }
    }
-   let bodies = found
-      .iter()
-      .filter_map(|&(callback, _)| ix.func(callback).ok())
-      .map(|callback| callback.calls());
-   unique(bodies, "borrowed composer insert callback")?;
-   found
+   steps
+}
+
+fn focus_observer<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+   ix.literal(FOCUS_LOG).one("rich-text caret focus change")
+}
+
+fn active_window(ix: &Index<'_>) -> Found<usize> {
+   let given = |position| Term::given(ix.isa, position);
+   let steps = body(ix, &focus_observer(ix)?);
+   let logs = |step: &Step| {
+      let text = step.op.address();
+      text.is_some_and(|(_, at)| ix.image.read(at, FOCUS_LOG.len()) == Some(FOCUS_LOG))
+   };
+   let before = steps.iter().position(logs).ok_or("no caret focus log")?;
+   let windows = [given(0).word(0).word(0), given(1)];
+   let apps = [given(3), given(2).word(0)];
+   let (mut cells, mut checks) = (Vec::new(), Vec::new());
+   evaluate(ix, &steps[..before], |now| {
+      cells.extend(
+         windows
+            .iter()
+            .filter_map(|window| activation_cell(now, window)),
+      );
+      if windows.contains(&now.arg(0)) && apps.contains(&now.arg(1)) {
+         checks.extend(now.step.op.callee());
+      }
+   });
+   for check in checks {
+      let getter = ix.func(check)?.calls().into_iter().next();
+      let Some(getter) = getter.and_then(|getter| ix.func(getter).ok()) else {
+         continue;
+      };
+      evaluate(ix, &getter.steps(), |now| {
+         cells.extend(activation_cell(now, &given(0)));
+      });
+   }
+   cells.into_iter().alike("rich-text window activation cell")
+}
+
+fn activation_cell(now: &Moment<'_>, window: &Term) -> Option<usize> {
+   const ACTIVE: isize = 16;
+   let (_, place) = now.step.op.load()?;
+   let cell = now.reg(place.base).field_of(window, 8)?;
+   let cell = usize::try_from(cell).ok()?;
+   (place == Place::byte(place.base, ACTIVE)).then_some(cell)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Opened {
+   entity: usize,
+   by:     usize,
+   source: usize,
+}
+
+pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
+   let given = |position| Term::given(ix.isa, position);
+   let observer = focus_observer(ix)?;
+   let forms = [
+      (ObserverArgs::Captures, given(1), given(0).word(0).word(0)),
+      (ObserverArgs::Context, given(0), given(1)),
+   ];
+   let (mut opened, mut tests) = (Vec::new(), Vec::new());
+   evaluate(ix, &body(ix, &observer), |now| {
+      let Some(callee) = now.step.op.callee() else {
+         return;
+      };
+      let test = forms.iter().find_map(|(args, state, window)| {
+         let handle = now.arg(0).past(state).filter(|&by| by != 0)?;
+         let handle = usize::try_from(handle).ok()?;
+         (now.arg(1) == *window).then_some((*args, handle, callee))
+      });
+      match test {
+         Some(test) => tests.push(test),
+         None => opened.extend(captured(ix, now, callee)),
+      }
+   });
+   let (args, handle, test) = tests.into_iter().alike("rich-text focus test")?;
+   let weak = match args {
+      ObserverArgs::Captures => {
+         opened
+            .into_iter()
+            .next()
+            .ok_or("no rich-text entity is opened")?
+      },
+      ObserverArgs::Context => context_entity(ix, &observer)?,
+   };
+   if !reads_id(ix, weak) {
+      return Err("the weak entity's id no longer opens it".to_owned());
+   }
+   let mut focused = None;
+   evaluate(ix, &body(ix, &ix.func(test)?), |now| {
+      let load = now.step.op.load().filter(|(_, place)| place.size == 4);
+      let field = load.and_then(|(_, place)| {
+         let field = now
+            .reg(place.base)
+            .past(&given(1))?
+            .checked_add(place.offset)?;
+         usize::try_from(field).ok()
+      });
+      focused = focused.or(field);
+   });
+   Ok(RichTextFocus {
+      changed: observer.start,
+      given: args,
+      editor: weak.entity,
+      handle,
+      in_focus: focused.ok_or("the focus test reads nothing from the window")?,
+   })
+}
+
+fn captured(ix: &Index<'_>, now: &Moment<'_>, by: usize) -> Option<Opened> {
+   let captures = Term::given(ix.isa, 0);
+   [0, 1].into_iter().find_map(|source| {
+      let entity = now
+         .arg(source)
+         .field_of(&captures, 8)
+         .filter(|&at| at > 0)?;
+      Some(Opened {
+         entity: usize::try_from(entity).ok()?,
+         by,
+         source,
+      })
+   })
+}
+
+fn context_entity(ix: &Index<'_>, observer: &Func<'_>) -> Found<Opened> {
+   let mut found = Vec::new();
+   for callback in observer.callers().iter() {
+      let mut opened = Vec::new();
+      evaluate(ix, &body(ix, callback), |now| {
+         let Some(callee) = now.step.op.callee() else {
+            return;
+         };
+         if callee != observer.start {
+            let into = now.reg(ix.isa.sret());
+            opened.extend(captured(ix, now, callee).map(|weak| (into, weak)));
+            return;
+         }
+         let Term::Stack(context) = now.arg(2) else {
+            return;
+         };
+         found.extend(opened.iter().filter_map(|&(ref into, weak)| {
+            let Term::Stack(into) = *into else {
+               return None;
+            };
+            let entity = usize::try_from(into - context).ok()?;
+            Some(Opened { entity, ..weak })
+         }));
+      });
+   }
+   found.into_iter().alike("rich-text context entity")
+}
+
+fn reads_id(ix: &Index<'_>, weak: Opened) -> bool {
+   let Ok(func) = ix.func(weak.by) else {
+      return false;
+   };
+   let source = Term::given(ix.isa, weak.source);
+   let mut reads = false;
+   evaluate(ix, &body(ix, &func), |now| {
+      let load = now.step.op.load();
+      reads |= load.is_some_and(|(_, place)| {
+         place == Place::word(place.base, 8) && now.reg(place.base) == source
+      });
+   });
+   reads
+}
+
+struct Update {
+   editor:   Term,
+   app:      Term,
+   capture:  Term,
+   callback: usize,
+   table:    usize,
+   target:   usize,
+}
+
+fn updates(ix: &Index<'_>, func: &Func<'_>) -> Vec<Update> {
+   let mut updates = Vec::new();
+   evaluate(ix, &body(ix, func), |now| {
+      updates.extend(update_at(ix, now));
+   });
+   updates
+}
+
+fn update_at(ix: &Index<'_>, now: &Moment<'_>) -> Option<Update> {
+   const CLOSURE: (usize, usize) = (24, 8);
+   const CALL: usize = 32;
+   let target = now.step.op.callee()?;
+   let address = |position| usize::try_from(now.arg(position).number()?).ok();
+   let (name, size, table) = (address(2)?, address(3)?, address(5)?);
+   let layout = ix.vtable(table).map(|table| (table.size, table.align));
+   let named = size == RICH.len() && ix.image.read(name, size) == Some(RICH);
+   if !named || layout != Some(CLOSURE) {
+      return None;
+   }
+   let (editor, closure) = (now.arg(1), now.arg(4));
+   (now.read(&closure, 8, 8) == editor).then_some(Update {
+      editor,
+      app: now.arg(0),
+      capture: now.read(&now.read(&closure, 0, 8), 0, 8),
+      callback: ix.image.read_usize(table + CALL)?,
+      table,
+      target,
+   })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mention {
+   editor: usize,
+   update: usize,
+   insert: usize,
+}
+
+fn mention(ix: &Index<'_>) -> Found<Mention> {
+   let given = |position| Term::given(ix.isa, position);
+   let author = ix.source("chat/author_mention.rs").one("mention author")?;
+   let mut found = Vec::new();
+   for update in updates(ix, &author) {
+      let editor = update.editor.past(&given(0)).filter(|&at| at != 0);
+      let Some(editor) = editor.and_then(|at| usize::try_from(at).ok()) else {
+         continue;
+      };
+      if update.app != given(3).word(0) {
+         continue;
+      }
+      evaluate(ix, &callback_body(ix, update.callback), |now| {
+         let context = now.arg(3);
+         if let Some(insert) = now.step.op.callee()
+            && matches!(context, Term::Stack(_))
+            && now.arg(0) == given(1)
+            && now.read(&context, 0, 8) == given(3)
+         {
+            found.push(Mention {
+               editor,
+               update: update.target,
+               insert,
+            });
+         }
+      });
+   }
+   found.into_iter().alike("author mention editor update")
+}
+
+type Slot = (Reg, isize);
+
+struct Pane {
+   reg:    Reg,
+   editor: isize,
+   homes:  Vec<Reg>,
+   spills: Vec<Slot>,
+   first:  Vec<Slot>,
+}
+
+impl Pane {
+   fn of(ix: &Index<'_>, steps: &[Step], editor: usize) -> Option<Self> {
+      const HEAD: usize = 95;
+      let reg = ix.isa.slot_arg(0)?;
+      let frame = [ix.isa.sp(), if ix.isa == Isa::Aarch64 { 29 } else { 5 }];
+      let stored = |step: &Step| {
+         let (value, place) = step.op.store()?;
+         let Value::Reg(value) = value else {
+            return None;
+         };
+         let framed = place.size == 8 && frame.contains(&place.base);
+         framed.then_some((value, (place.base, place.offset)))
+      };
+      let pane = Term::Arg(reg);
+      let (mut homes, mut first) = (Vec::new(), Vec::new());
+      evaluate(ix, &steps[..steps.len().min(HEAD)], |now| {
+         let spill = stored(now.step).filter(|&(value, _)| value == reg && now.reg(reg) == pane);
+         first.extend(spill.map(|(_, slot)| slot));
+         if let Op::Move { dst, src } = now.step.op
+            && now.reg(src) == pane
+            && kept(ix.isa, dst)
+         {
+            homes.push(dst);
+         }
+      });
+      let spills = steps.iter().filter_map(stored);
+      let spills = spills.filter(|(value, _)| homes.contains(value));
+      Some(Self {
+         reg,
+         editor: isize::try_from(editor).ok()?,
+         spills: spills.map(|(_, slot)| slot).collect(),
+         homes,
+         first,
+      })
+   }
+
+   fn loaded(&self, before: &[Step], step: &Step) -> Option<Reg> {
+      let (reg, place) = step.op.load().filter(|(_, place)| place.size == 8)?;
+      let slot = (place.base, place.offset);
+      let is_slot = |step: &&Step| {
+         let stored = step.op.store();
+         stored.is_some_and(|(_, place)| (place.base, place.offset) == slot)
+      };
+      let holds = self.spills.contains(&slot)
+         || self.first.contains(&slot) && before.iter().filter(is_slot).count() == 1;
+      holds.then_some(reg)
+   }
+
+   fn reloaded(&self, isa: Isa, before: &[Step], step: &Step) -> Vec<Reg> {
+      const REACH: usize = 3;
+      if let Op::Offset { base, .. } = step.op {
+         let near = before.iter().rev().take(REACH);
+         let last = near.clone().find(|step| step.sets(base));
+         let reg = last.and_then(|step| self.loaded(before, step));
+         return reg.filter(|&reg| reg == base).into_iter().collect();
+      }
+      let (mut written, mut regs) = (0_u32, Vec::new());
+      for step in before.iter().rev() {
+         let reg = self.loaded(before, step);
+         regs.extend(reg.filter(|&reg| written & 1 << reg == 0 && kept(isa, reg)));
+         written |= step.writes;
+      }
+      regs
+   }
+
+   const fn names_editor(&self, step: &Step) -> bool {
+      match step.op {
+         Op::Offset { offset, .. } => offset == self.editor,
+         Op::Imm { value, .. } => value.cast_signed() == self.editor as i64,
+         _ => false,
+      }
+   }
+}
+
+const fn kept(isa: Isa, reg: Reg) -> bool {
+   isa.caller_saved() & 1 << reg == 0
+}
+
+fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize, map: Option<usize>) -> bool {
+   const REACH: usize = 20;
+   let steps = body(ix, render);
+   let (Some(slot), Some(pane)) = (ix.isa.slot(), Pane::of(ix, &steps, editor)) else {
+      return false;
+   };
+   let sites = (0..steps.len()).filter(|&at| pane.names_editor(&steps[at]));
+   sites.into_iter().any(|at| {
+      let holders = pane.reloaded(ix.isa, &steps[..at], &steps[at]);
+      let editors = holders.iter().chain(&pane.homes);
+      let editors = editors
+         .map(|&reg| Term::Arg(reg).moved(pane.editor))
+         .collect::<Vec<_>>();
+      let (mut handle, mut asked, mut looked_up) = (None::<Term>, None, false);
+      evaluate(ix, &steps[at..steps.len().min(at + REACH)], |now| {
+         let Some(callee) = now.step.op.callee() else {
+            return;
+         };
+         let before = handle.take();
+         if let Some(handle) = &before {
+            let id = [(0, 1), (4, 2)].map(|(field, position)| {
+               let given = now.arg(position);
+               given != Term::Unknown && given == now.read(handle, field, 4)
+            });
+            looked_up |= map == Some(callee) && id == [true; 2];
+         }
+         if before.is_some_and(|handle| now.arg(0) == handle) {
+            asked = Some(callee);
+         } else if editors.contains(&now.reg(pane.reg)) {
+            handle = Some(now.reg(slot));
+         }
+      });
+      let names_state = |func: Func<'_>| {
+         let steps = body(ix, &func);
+         let mut loaded = steps.iter().filter_map(|step| step.op.address());
+         loaded.any(|(_, text)| ix.image.read(text, RICH.len()) == Some(RICH))
+      };
+      looked_up || asked.is_some_and(|asked| ix.func(asked).is_ok_and(names_state))
+   })
+}
+
+pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
+   let mention = mention(ix)?;
+   let view = current_view(ix)?;
+   let map = fields::entity_map(ix).ok().map(|(_, get)| get);
+   let draws = |render: &Func<'_>| {
+      render_window(ix, render.start, view) == Ok(3)
+         && draws_editor(ix, render, mention.editor, map)
+   };
+   let bar = ix.func(composer::composer_buttons(ix)?)?;
+   let field = if draws(&bar) {
+      None
+   } else {
+      let fields = ix.literal(b"composer-field").filter(draws);
+      Some(fields.one("message box render")?.start)
+   };
+   let insert = match borrowed_insert(ix, mention)? {
+      Some(insert) => Insertion::Call(insert),
+      None => Insertion::Update(insert_update(ix)?),
+   };
+   Ok(ComposerInput {
+      editor: mention.editor,
+      active: active_window(ix)?,
+      insert,
+      field,
+   })
+}
+
+fn borrowed_insert(ix: &Index<'_>, mention: Mention) -> Found<Option<usize>> {
+   const WRAPPER: usize = 192;
+   let given = [0, 1, 2].map(|position| Term::given(ix.isa, position));
+   let mut wrappers = Vec::new();
+   for site in ix.func(mention.update)?.flat_call_sites() {
+      let Some(func) = ix.function(site).filter(|func| func.size() <= WRAPPER) else {
+         continue;
+      };
+      let steps = body(ix, &func);
+      let straight = steps.iter().take_while(|step| step.op != Op::Ret);
+      let calls = straight.filter_map(|step| step.op.callee());
+      if !calls.eq([mention.update]) {
+         continue;
+      }
+      let passes_on = updates(ix, &func).into_iter().any(|update| {
+         update.target == mention.update
+            && inserts_string(ix, update.callback, mention.insert)
+            && [update.editor, update.app, update.capture] == given
+      });
+      wrappers.extend(passes_on.then_some(func.start));
+   }
+   if wrappers.is_empty() {
+      return Ok(None);
+   }
+   wrappers
       .into_iter()
-      .min_by_key(|&(callback, update)| (callback, update.table, update.name))
-      .map(|(_, update)| update)
-      .ok_or_else(|| "no borrowed composer insert update".to_owned())
+      .alike("borrowed composer insert")
+      .map(Some)
+}
+
+fn inserts_string(ix: &Index<'_>, callback: usize, insert: usize) -> bool {
+   let string = Term::given(ix.isa, 0).word(0).word(0);
+   let wanted = [Term::given(ix.isa, 1), string.word(8), string.word(16)];
+   let mut inserts = Vec::new();
+   evaluate(ix, &callback_body(ix, callback), |now| {
+      if now.is_call_to(insert) {
+         inserts.push([0, 1, 2].map(|position| now.arg(position)) == wanted);
+      }
+   });
+   inserts == [true]
+}
+
+fn reports_done(ix: &Index<'_>, callback: usize) -> bool {
+   let done = Term::given(ix.isa, 0).word(16);
+   let mut reports = false;
+   evaluate(ix, &callback_body(ix, callback), |now| {
+      let store = now.step.op.store();
+      reports |= store.is_some_and(|(_, place)| {
+         place == Place::byte(place.base, 0) && now.reg(place.base) == done
+      });
+   });
+   reports
+}
+
+pub fn insert_update(ix: &Index<'_>) -> Found<InsertUpdate> {
+   let mention = mention(ix)?;
+   let mut found = Vec::new();
+   for name in ix.text(RICH) {
+      for func in ix.funcs(ix.uses(name)).iter() {
+         if !func.calls().contains(&mention.update) {
+            continue;
+         }
+         let inserts = updates(ix, func).into_iter().filter(|held| {
+            held.target == mention.update
+               && inserts_string(ix, held.callback, mention.insert)
+               && reports_done(ix, held.callback)
+         });
+         found.extend(inserts.map(|held| (held.callback, held.table, name)));
+      }
+   }
+   let callbacks = found
+      .iter()
+      .filter_map(|&(callback, ..)| ix.func(callback).ok());
+   callbacks
+      .map(|callback| callback.calls())
+      .alike("borrowed composer insert callback")?;
+   let (_, table, name) = found
+      .into_iter()
+      .min()
+      .ok_or("no borrowed composer insert update")?;
+   Ok(InsertUpdate {
+      update: mention.update,
+      table,
+      name,
+      name_size: RICH.len(),
+   })
 }

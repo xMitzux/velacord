@@ -1,23 +1,27 @@
 use std::env;
 
+fn cargo_says(name: &str) -> String {
+   env::var(name).unwrap_or_else(|error| panic!("cargo sets {name}: {error}"))
+}
+
 pub fn aliases() {
-   println!("cargo::rerun-if-changed=build.rs");
-   println!("cargo::rerun-if-changed=../platform.rs");
-   let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("set by cargo");
-   let os = env::var("CARGO_CFG_TARGET_OS").expect("set by cargo");
-   let x86_desktop = arch == "x86_64" && matches!(os.as_str(), "windows" | "linux" | "macos");
-   let arm64_desktop = arch == "aarch64" && matches!(os.as_str(), "macos" | "linux" | "windows");
-   let desktop_locators = arch == "x86_64" || os == "macos" || arm64_desktop;
-   let inline_hooks = x86_desktop || arm64_desktop;
-   for (name, on) in [
-      ("x86_desktop", x86_desktop),
-      ("arm64_desktop", arm64_desktop),
-      ("desktop_locators", desktop_locators),
-      ("inline_hooks", inline_hooks),
-   ] {
-      println!("cargo::rustc-check-cfg=cfg({name})");
-      if on {
-         println!("cargo::rustc-cfg={name}");
-      }
+   println!("cargo:rerun-if-changed=build.rs");
+   println!("cargo:rerun-if-changed=../platform.rs");
+
+   let system = cargo_says("CARGO_CFG_TARGET_OS");
+   let intel = cargo_says("CARGO_CFG_TARGET_ARCH") == "x86_64";
+   let arm = cargo_says("CARGO_CFG_TARGET_ARCH") == "aarch64";
+   let desktop = ["windows", "linux", "macos"].contains(&system.as_str());
+
+   alias("x86_desktop", intel && desktop);
+   alias("arm64_desktop", arm && desktop);
+   alias("inline_hooks", (intel || arm) && desktop);
+   alias("desktop_locators", intel || arm && desktop || system == "macos");
+}
+
+fn alias(name: &str, applies: bool) {
+   println!("cargo:rustc-check-cfg=cfg({name})");
+   if applies {
+      println!("cargo:rustc-cfg={name}");
    }
 }

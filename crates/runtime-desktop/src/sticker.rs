@@ -1,196 +1,226 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      Ordering,
-   },
-};
+use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::{
-   CodePatch,
-   sticker::{
+use phoenix_sigs::locate::sticker::{
+   self,
+   PickerClose,
+};
+
+use crate::{
+   detour::{
+      Original,
+      function_at,
+      guarded,
+   },
+   host::word_at,
+   located::{
       self,
-      PickerClose,
+      LazyIndex,
+   },
+   switches::{
+      CodeSwitch,
+      Flag,
    },
 };
 
 type SendFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize, usize, usize, usize, usize);
 type QueueFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize);
 type DropFn = unsafe extern "C" fn(*mut u8);
-type NotifyFn = unsafe extern "C" fn(usize, u32, u32);
+type ChangedFn = unsafe extern "C" fn(app: usize, view: u32, generation: u32);
 
-const CHANNEL_TAG: usize = 0;
-const CHANNEL_SOME: u32 = 1;
-const CHANNEL_ID: usize = 8;
-const STICKER_ID: usize = 0x18;
-
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SEND: OnceLock<SendFn> = OnceLock::new();
-static QUEUE: OnceLock<QueueFn> = OnceLock::new();
-static GATES: OnceLock<Vec<CodePatch>> = OnceLock::new();
-static LOCKS: OnceLock<Vec<CodePatch>> = OnceLock::new();
+static SEND: Original<SendFn> = Original::new();
+static QUEUE: Original<QueueFn> = Original::new();
 static CLOSE: OnceLock<PickerClose> = OnceLock::new();
-static UPSELLS: OnceLock<Vec<CodePatch>> = OnceLock::new();
+static GATES: CodeSwitch = CodeSwitch::new("sticker gates");
+static LOCKS: CodeSwitch = CodeSwitch::new("sticker locks");
+static UPSELLS: CodeSwitch = CodeSwitch::new("sticker upsells");
+static IS_ON: Flag = Flag::off();
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("sticker::locked_gates", || sticker::locked_gates(ix)) {
-      Ok(gates) => {
-         let _ = GATES.set(gates);
-      },
-      Err(err) => log::warn!("sticker gates: {err}, stickers needing Nitro show the ad"),
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   GATES.found(
+      located::get("sticker::locked_gates", || sticker::locked_gates(ix)),
+      "stickers needing Nitro show the ad",
+   );
+   let locks = located::get("sticker::lock_badges2", || sticker::lock_badges(ix));
+   if let Ok(locks) = &locks {
+      log::info!("sticker locks: {} lock badges found", locks.len());
    }
-   match crate::located::get("sticker::lock_badges2", || sticker::lock_badges(ix)) {
-      Ok(locks) => {
-         log::info!("sticker locks: {} lock badges found", locks.len());
-         let _ = LOCKS.set(locks);
-      },
-      Err(err) => log::warn!("sticker locks: {err}, locked stickers keep their lock"),
-   }
-   match crate::located::get("sticker::picker_upsells2", || sticker::picker_upsells(ix)) {
-      Ok(upsells) => {
-         let _ = UPSELLS.set(upsells);
-      },
-      Err(err) => log::warn!("sticker upsells: {err}, locked packs keep the Nitro look"),
-   }
-   match crate::located::get("sticker::picker_close3", || sticker::picker_close(ix)) {
+   LOCKS.found(locks, "locked stickers keep their lock");
+   UPSELLS.found(
+      located::get("sticker::picker_upsells2", || sticker::picker_upsells(ix)),
+      "locked packs keep the Nitro look",
+   );
+   match located::get("sticker::picker_close3", || sticker::picker_close(ix)) {
       Ok(close) => {
-         let _ = CLOSE.set(close);
+         CLOSE.get_or_init(|| close);
       },
       Err(err) => log::warn!("sticker picker: {err}, it stays open after a plugin sends a sticker"),
    }
-   let func = match crate::located::get("sticker::sticker_send", || sticker::sticker_send(ix)) {
-      Ok(func) => func,
-      Err(err) => {
-         log::warn!("sticker send: {err}, stickers go straight to Phoenix");
-         return;
+   match located::get("sticker::sticker_send", || sticker::sticker_send(ix)) {
+      Ok(place) => {
+         if unsafe { SEND.at_entry(image, place, sent, "sticker send") } {
+            log::info!("sticker send: hooked @ {place:#x}");
+         }
       },
-   };
-   if let Some(original) =
-      unsafe { crate::hook::<SendFn>(image, func, send as *const () as usize, "sticker send") }
-   {
-      let _ = SEND.set(original);
-      log::info!("sticker send: hooked @ {func:#x}");
+      Err(err) => {
+         return log::warn!("sticker send: {err}, stickers go straight to Phoenix");
+      },
    }
-   let func = match crate::located::get("sticker::sticker_queue", || sticker::sticker_queue(ix)) {
-      Ok(func) => func,
+   match located::get("sticker::sticker_queue", || sticker::sticker_queue(ix)) {
+      Ok(place) => {
+         if unsafe { QUEUE.at_entry(image, place, queued, "sticker queue") } {
+            log::info!("sticker queue: hooked @ {place:#x}");
+         }
+      },
       Err(err) => {
          log::warn!("sticker queue: {err}, stickers from the picker go straight to Phoenix");
-         return;
       },
-   };
-   if let Some(original) =
-      unsafe { crate::hook::<QueueFn>(image, func, queue as *const () as usize, "sticker queue") }
-   {
-      let _ = QUEUE.set(original);
-      log::info!("sticker queue: hooked @ {func:#x}");
    }
 }
 
-pub fn set_active(active: bool) {
-   if ACTIVE.swap(active, Ordering::AcqRel) == active {
+pub fn set_active(on: bool) {
+   if !IS_ON.turn(on) {
       return;
    }
-   let Some(state) = phoenix_runtime::state() else {
-      return;
-   };
-   let write = |patches: &[CodePatch], what: &str| {
-      for patch in patches {
-         let bytes = if active { patch.patched } else { patch.shipped };
-         if let Err(err) = unsafe { state.image.write_code(patch.site, &bytes[..patch.len]) } {
-            log::error!("{what}: {err}");
-         }
+   let switches = [
+      SEND.is_hooked().then_some(&GATES),
+      Some(&LOCKS),
+      Some(&UPSELLS),
+   ];
+   for switch in switches.into_iter().flatten() {
+      if on {
+         switch.join();
+      } else {
+         switch.leave();
       }
-   };
-   if let (Some(gates), Some(_)) = (GATES.get(), SEND.get()) {
-      write(gates, "sticker gates");
-   }
-   if let Some(locks) = LOCKS.get() {
-      write(locks, "sticker locks");
-   }
-   if let Some(upsells) = UPSELLS.get() {
-      write(upsells, "sticker upsells");
    }
 }
 
-unsafe fn close_picker(pane: *mut u8, cx: usize) {
-   let Some(close) = CLOSE.get() else {
-      return;
-   };
-   if pane.is_null() || cx == 0 {
-      return;
-   }
-   let _ = std::panic::catch_unwind(|| unsafe {
-      let field = pane.wrapping_offset(close.field);
-      let tag = field.cast::<u32>().read_unaligned();
-      if u64::from(tag) == close.none {
-         return;
+#[derive(Debug, PartialEq, Eq)]
+struct Pick {
+   sticker: u64,
+   channel: u64,
+}
+
+impl Pick {
+   unsafe fn read(pane: *const u8, sticker: *const u8) -> Option<Self> {
+      const HAS_CHANNEL: u32 = 1;
+      const CHANNEL: usize = 8;
+      const STICKER: usize = 24;
+
+      if pane.is_null() || sticker.is_null() {
+         return None;
       }
-      std::mem::transmute::<usize, DropFn>(close.drop)(field);
-      field.cast::<u64>().write_unaligned(close.none);
-      let cx = cx as *const u8;
-      std::mem::transmute::<usize, NotifyFn>(close.notify)(
-         cx.cast::<usize>().read_unaligned(),
-         cx.add(8).cast::<u32>().read_unaligned(),
-         cx.add(0xC).cast::<u32>().read_unaligned(),
-      );
-   });
+      let (has_channel, channel, sticker) = unsafe {
+         (
+            pane.cast::<u32>().read_unaligned(),
+            word_at(pane, CHANNEL),
+            word_at(sticker, STICKER),
+         )
+      };
+      let pick = Self {
+         sticker: snowflake(sticker as u64)?,
+         channel: snowflake(channel as u64)?,
+      };
+      (has_channel == HAS_CHANNEL).then_some(pick)
+   }
 }
 
 fn snowflake(id: u64) -> Option<u64> {
-   (id > u64::from(u32::MAX) && id < 1 << 63).then_some(id)
+   const LEAST: u64 = 1 << 32;
+   const END: u64 = 1 << 63;
+
+   (LEAST..END).contains(&id).then_some(id)
 }
 
-unsafe fn read(pane: *const u8, sticker: *const u8) -> Option<(u64, u64)> {
-   if pane.is_null() || sticker.is_null() {
-      return None;
-   }
-   let (tag, channel, id) = unsafe {
-      (
-         pane.add(CHANNEL_TAG).cast::<u32>().read_unaligned(),
-         pane.add(CHANNEL_ID).cast::<u64>().read_unaligned(),
-         sticker.add(STICKER_ID).cast::<u64>().read_unaligned(),
-      )
+fn is_taken(pane: *const u8, sticker: *const u8) -> bool {
+   let ask = || {
+      let Some(pick) = (unsafe { Pick::read(pane, sticker) }) else {
+         log::warn!("sticker send: no sticker and channel where expected");
+         return false;
+      };
+      phoenix_runtime::wasm_sticker_pick(pick.sticker, Some(pick.channel))
    };
-   (tag == CHANNEL_SOME).then_some(())?;
-   Some((snowflake(id)?, snowflake(channel)?))
+   IS_ON.is_on() && guarded(ask).unwrap_or(false)
 }
 
-fn taken(pane: *const u8, sticker: *const u8) -> bool {
-   ACTIVE.load(Ordering::Acquire)
-      && std::panic::catch_unwind(|| {
-         let Some((id, channel)) = (unsafe { read(pane, sticker) }) else {
-            log::warn!("sticker send: no sticker and channel where expected");
-            return false;
-         };
-         phoenix_runtime::wasm_sticker_pick(id, Some(channel))
-      })
-      .unwrap_or(false)
+unsafe fn close_picker(pane: *mut u8, context: usize) {
+   let Some(found) = CLOSE.get().filter(|_| !pane.is_null() && context != 0) else {
+      return;
+   };
+   guarded(|| unsafe {
+      let picker = pane.offset(found.field);
+      if u64::from(picker.cast::<u32>().read_unaligned()) == found.none {
+         return;
+      }
+      function_at::<DropFn>(found.drop)(picker);
+      picker.cast::<u64>().write_unaligned(found.none);
+      let context = std::ptr::with_exposed_provenance::<u8>(context);
+      let [view, generation] = context.add(8).cast::<[u32; 2]>().read_unaligned();
+      function_at::<ChangedFn>(found.notify)(word_at(context, 0), view, generation);
+   });
 }
 
-extern "C" fn send(
+unsafe extern "C" fn sent(
    pane: *mut u8,
    sticker: *mut u8,
-   a2: usize,
-   a3: usize,
-   a4: usize,
-   a5: usize,
-   a6: usize,
-   a7: usize,
+   a: usize,
+   b: usize,
+   context: usize,
+   c: usize,
+   d: usize,
+   e: usize,
 ) {
-   let original = *SEND.wait();
-   if taken(pane, sticker) {
-      unsafe { close_picker(pane, a4) };
-      return;
+   if is_taken(pane, sticker) {
+      unsafe { close_picker(pane, context) };
+   } else {
+      unsafe { SEND.function()(pane, sticker, a, b, context, c, d, e) };
    }
-   unsafe { original(pane, sticker, a2, a3, a4, a5, a6, a7) };
 }
 
-extern "C" fn queue(pane: *mut u8, sticker: *mut u8, a2: usize, a3: usize) {
-   let original = *QUEUE.wait();
-   if taken(pane, sticker) {
-      unsafe { close_picker(pane, a3) };
-      return;
+unsafe extern "C" fn queued(pane: *mut u8, sticker: *mut u8, a: usize, context: usize) {
+   if is_taken(pane, sticker) {
+      unsafe { close_picker(pane, context) };
+   } else {
+      unsafe { QUEUE.function()(pane, sticker, a, context) };
    }
-   unsafe { original(pane, sticker, a2, a3) };
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const CHANNEL: u64 = 1_204_532_249_635_065_858;
+   const STICKER: u64 = 749_054_660_769_218_631;
+
+   fn read(tag: u64, channel: u64, sticker: u64) -> Option<Pick> {
+      let pane = [tag, channel];
+      let sticker = [0, 0, 0, sticker];
+      unsafe { Pick::read(pane.as_ptr().cast(), sticker.as_ptr().cast()) }
+   }
+
+   #[test]
+   fn a_pick_needs_a_sticker_and_a_channel() {
+      let pick = Pick {
+         sticker: STICKER,
+         channel: CHANNEL,
+      };
+      assert_eq!(read(1, CHANNEL, STICKER), Some(pick));
+      assert_eq!(read(0, CHANNEL, STICKER), None);
+      assert_eq!(read(2, CHANNEL, STICKER), None);
+      assert_eq!(read(1, 7, STICKER), None);
+      assert_eq!(read(1, CHANNEL, 7), None);
+      assert_eq!(
+         unsafe { Pick::read([1_u64, 2].as_ptr().cast(), std::ptr::null()) },
+         None
+      );
+   }
+
+   #[test]
+   fn an_id_is_neither_small_nor_negative() {
+      assert_eq!(snowflake(u64::from(u32::MAX)), None);
+      assert_eq!(snowflake(1 << 32), Some(1 << 32));
+      assert_eq!(snowflake((1 << 63) - 1), Some((1 << 63) - 1));
+      assert_eq!(snowflake(1 << 63), None);
+   }
 }

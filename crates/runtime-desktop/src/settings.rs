@@ -1,17 +1,11 @@
 use std::{
    cell::Cell,
-   ffi::{
-      CStr,
-      c_void,
-   },
+   ffi::c_void,
    ptr,
    sync::{
       OnceLock,
       atomic::{
-         AtomicBool,
          AtomicU8,
-         AtomicU16,
-         AtomicUsize,
          Ordering,
       },
    },
@@ -19,143 +13,73 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   Found,
    index::Isa,
-   locate::settings as locate,
+   locate::settings::{
+      self as locate,
+      PageArg,
+      Push,
+      SectionArgs,
+      SettingsTitle,
+      SidebarRows,
+   },
 };
 
-use crate::gpui::{
-   self,
-   RawAnyElement,
-   RcFnVtbl,
-   Scratch,
-   SharedString,
-   Tab,
+use crate::{
+   detour::{
+      Original,
+      function_at,
+      guarded,
+   },
+   gpui::{
+      self,
+      RawAnyElement,
+      RcFnVtbl,
+      Scratch,
+      SharedString,
+      Tab,
+   },
+   host::{
+      Parts,
+      word_at,
+   },
+   located::{
+      LazyIndex,
+      get,
+   },
+   sret_wrap,
+   switches::Flag,
 };
 
-static PHOENIX_PAGE: AtomicU8 = AtomicU8::new(0);
+const LARGEST_ENTRY: usize = 0x200;
+const LARGEST_CLICK: usize = 0x40;
+const MOST_ROWS: usize = 0x400;
+const PAGES: usize = Tab::ALL.len();
 
-fn phoenix_page() -> u8 {
-   PHOENIX_PAGE.load(Ordering::Acquire)
-}
-
-const MAX_ENTRY: usize = 0x200;
-const MAX_ROWS: usize = 0x400;
-const MAX_CLOSURE: usize = 0x40;
-
-const SECTION_KEY: &CStr = c"VELACORD_SETTINGS_SECTION";
-const SECTION_TEXT: &CStr = c"Velacord Settings";
-
-type RenderFn = unsafe extern "C" fn(
-   sret: *mut RawAnyElement,
-   host_state: *mut c_void,
-   host_data: *mut c_void,
-   host_vtable: *const c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
+type Any = *mut c_void;
+type SectionFn = unsafe extern "C" fn(
+   out: *mut RawAnyElement,
+   state: Any,
+   data: Any,
+   table: *const c_void,
+   window: Any,
+   cx: Any,
 ) -> *mut RawAnyElement;
-
-#[repr(C)]
-struct CapturedRender {
-   host_state:  *mut c_void,
-   host_data:   *mut c_void,
-   host_vtable: *const c_void,
-   window:      *mut c_void,
-   cx:          *mut c_void,
-}
-
-type CapturedRenderFn = unsafe extern "C" fn(
-   sret: *mut RawAnyElement,
-   span: u32,
-   captured: *const CapturedRender,
-) -> *mut RawAnyElement;
-
+type BoxedSectionFn =
+   unsafe extern "C" fn(*mut RawAnyElement, u32, *const Section) -> *mut RawAnyElement;
 type SidebarFn = unsafe extern "C" fn(
-   sret: *mut RawAnyElement,
-   host_state: *mut c_void,
-   host_data: *mut c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
+   out: *mut RawAnyElement,
+   state: Any,
+   data: Any,
+   window: Any,
+   cx: Any,
 ) -> *mut RawAnyElement;
-
-const SIDEBAR_ARGS: usize = 5;
-
-type PageChangedFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
-
-type SetterFn = unsafe extern "C" fn(state: *mut c_void, page: u8, cx: *mut c_void);
-
-type SelectFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void, usize) -> usize;
-
+type PageChangedFn = unsafe extern "C" fn(Any, Any) -> usize;
+type SetPageFn = unsafe extern "C" fn(state: Any, page: u8, cx: Any);
+type ClickRowFn = unsafe extern "C" fn(state: Any, page: usize, cx: Any, spare: usize) -> usize;
 type SelectedFn = unsafe extern "C" fn(u8) -> u8;
-
-type NameFn = unsafe extern "C" fn(sret: *mut c_void, page: u8) -> *mut c_void;
-
-type TranslateFn = unsafe extern "C" fn(
-   sret: *mut c_void,
-   key: *const u8,
-   key_len: usize,
-   hash: u64,
-   default: *const Untranslated,
-) -> *mut c_void;
-
-#[repr(C)]
-struct Untranslated {
-   text: *const u8,
-   len:  usize,
-   one:  usize,
-   zero: usize,
-}
-
-type HeaderFn = unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> *mut c_void;
-
-struct Title {
-   name:      NameFn,
-   translate: TranslateFn,
-}
-
-const UNTITLED: u16 = 0x100;
-
-const NO_PAGE: u8 = u8::MAX;
-
-struct SelectedCall {
-   at:        usize,
-   call:      u32,
-   rewritten: AtomicBool,
-}
-
-impl SelectedCall {
-   const UNSELECTED: u32 = 0x5280_0000 | ((NO_PAGE as u32) << 5);
-
-   fn show(&self, open: bool) {
-      if self.rewritten.swap(open, Ordering::AcqRel) == open {
-         return;
-      }
-      let Some(state) = phoenix_runtime::state() else {
-         return;
-      };
-      let word = if open { Self::UNSELECTED } else { self.call };
-      if let Err(err) = unsafe { state.image.write_code(self.at, &word.to_le_bytes()) } {
-         log::warn!("desktop settings: selected-page call rewrite failed: {err}");
-      }
-   }
-}
-
-type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8);
-
-type GrowFn = unsafe extern "C" fn(*mut c_void);
-
-struct Grow {
-   grow: GrowFn,
-   size: usize,
-}
-
-#[repr(C)]
-struct List {
-   cap: usize,
-   ptr: *mut u8,
-   len: usize,
-}
-
+type PushFn = unsafe extern "C" fn(list: *mut u8, entry: *mut u8);
+type GrowFn = unsafe extern "C" fn(list: *mut u8);
+type HeadingFn = unsafe extern "C" fn(*mut u8, *const Heading) -> *mut u8;
 type RowFn = unsafe extern "C" fn(
    out: *mut u8,
    id: *const u8,
@@ -164,16 +88,33 @@ type RowFn = unsafe extern "C" fn(
    icon: u16,
    selected: bool,
    danger: bool,
-   closure: *const u8,
+   click: *const u8,
 ) -> *mut u8;
+type NameFn = unsafe extern "C" fn(out: Any, page: u8) -> Any;
+type HeaderFn = unsafe extern "C" fn(Any, usize, usize, usize, usize) -> Any;
+type TranslateFn = unsafe extern "C" fn(
+   out: Any,
+   key: *const u8,
+   key_len: usize,
+   hash: u64,
+   otherwise: *const Untranslated,
+) -> Any;
 
-struct Rows {
-   row:          RowFn,
-   click_vtable: usize,
-   click_offset: usize,
-   icon:         u16,
-   click:        RcFnVtbl,
-   group:        Option<Group>,
+#[repr(C)]
+struct Section {
+   state:  Any,
+   data:   Any,
+   table:  *const c_void,
+   window: Any,
+   cx:     Any,
+}
+
+#[repr(C)]
+struct Untranslated {
+   text: *const u8,
+   len:  usize,
+   one:  usize,
+   zero: usize,
 }
 
 #[repr(C)]
@@ -186,769 +127,78 @@ struct Heading {
    hash:     u64,
 }
 
-type HeadingFn = unsafe extern "C" fn(*mut u8, *const Heading) -> *mut u8;
-static ORIG_HEADING: OnceLock<HeadingFn> = OnceLock::new();
-
-thread_local! {
-   static AFTER_EXPERIENCE: Cell<bool> = const { Cell::new(false) };
-   static NEXT_CATEGORY: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
-   static SELECTING: Cell<bool> = const { Cell::new(false) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+   OwnRows,
+   PhoenixPage,
 }
 
-struct Group {
-   heading:   HeadingFn,
+struct Growing {
+   grow:  GrowFn,
+   bytes: usize,
+}
+
+struct Category {
    after:     usize,
    kind:      usize,
    separator: u32,
-   icons:     [u16; 5],
-   clicks:    [RcFnVtbl; 5],
+   icons:     [u16; PAGES],
+   clicks:    [RcFnVtbl; PAGES],
    list_at:   Option<isize>,
 }
 
-pub fn has_sidebar_pages() -> bool {
-   MODE.get() == Some(&Mode::Entry) && ROWS.get().is_some_and(|rows| rows.group.is_some())
+struct Rows {
+   row:          RowFn,
+   set_page:     SetPageFn,
+   icon:         u16,
+   click:        RcFnVtbl,
+   click_offset: usize,
+   log_out:      usize,
+   growing:      Option<Growing>,
+   category:     Option<Category>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-   Entry,
-   TakeOver,
+struct SelectedCall {
+   at:       usize,
+   call:     u32,
+   replaced: Flag,
 }
 
-static MODE: OnceLock<Mode> = OnceLock::new();
-static OPEN: AtomicBool = AtomicBool::new(false);
-static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
-static ORIG_CAPTURED_SECTION: OnceLock<CapturedRenderFn> = OnceLock::new();
-static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
-static GROW: OnceLock<Grow> = OnceLock::new();
-static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
-static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
-static TITLE: OnceLock<Title> = OnceLock::new();
-static ORIG_HEADER: OnceLock<HeaderFn> = OnceLock::new();
-static TITLE_PAGE: AtomicU16 = AtomicU16::new(UNTITLED);
-static UNSELECT: AtomicBool = AtomicBool::new(false);
-static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
+static SECTION: Original<SectionFn> = Original::new();
+static BOXED_SECTION: Original<BoxedSectionFn> = Original::new();
+static SIDEBAR: Original<SidebarFn> = Original::new();
+static PAGE_CHANGED: Original<PageChangedFn> = Original::new();
+static CLICK_ROW: Original<ClickRowFn> = Original::new();
+static PUSH: Original<PushFn> = Original::new();
+static HEADING: Original<HeadingFn> = Original::new();
+static NAME: Original<NameFn> = Original::new();
+static HEADER: Original<HeaderFn> = Original::new();
+static SELECTED: Original<SelectedFn> = Original::new();
+
+static PLACE: OnceLock<Place> = OnceLock::new();
+static PAGE_AT: OnceLock<usize> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
-static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
-static SETTER: OnceLock<SetterFn> = OnceLock::new();
-static ORIG_SELECT: OnceLock<SelectFn> = OnceLock::new();
-static PENDING: AtomicBool = AtomicBool::new(false);
-static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
-static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
-static HEADER_TAKES_PAGE: AtomicBool = AtomicBool::new(false);
+static TRANSLATE: OnceLock<TranslateFn> = OnceLock::new();
+static HEADER_PAGE: OnceLock<PageArg> = OnceLock::new();
+static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
+static PHOENIX: AtomicU8 = AtomicU8::new(0);
+static OPEN: Flag = Flag::off();
+static MOVE_TO_PHOENIX: Flag = Flag::off();
+
+thread_local! {
+   static PAST_CATEGORY: Cell<bool> = const { Cell::new(false) };
+   static NEXT_HEADING: Cell<*mut u8> = const { Cell::new(ptr::null_mut()) };
+   static MOVING: Cell<bool> = const { Cell::new(false) };
+   static NOTHING_SELECTED: Cell<bool> = const { Cell::new(false) };
+   static TITLED: Cell<Option<u8>> = const { Cell::new(None) };
+}
 
 pub fn hooked() -> bool {
-   ORIG_SECTION.get().is_some() || ORIG_CAPTURED_SECTION.get().is_some()
+   SECTION.is_hooked() || BOXED_SECTION.is_hooked()
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   if !patch_page_visibility(image, ix) || !gpui::locate(ix) {
-      return;
-   }
-   gpui::locate_select(ix);
-   gpui::hosted::locate(ix);
-   let Some(page_offset) = hook_section(
-      image,
-      crate::located::get("locate::settings_section", || locate::settings_section(ix)),
-   ) else {
-      return;
-   };
-   if install_entry(image, ix, page_offset) {
-      let _ = MODE.set(Mode::Entry);
-      log::info!(
-         "desktop settings: Velacord has its own entry, page {} stays Phoenix",
-         phoenix_page()
-      );
-   } else {
-      relabel(image, ix);
-   }
-}
-
-fn found<T>(result: Found<T>) -> Option<T> {
-   result
-      .map_err(|err| log::warn!("desktop settings: {err}"))
-      .ok()
-}
-
-fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   const NAME: &[u8] = b"Vela   ";
-   const SUFFIX: &[u8] = b"VELA   ";
-   const _: () = assert!(NAME.len() == b"Phoenix".len());
-   const _: () = assert!(SUFFIX.len() == b"PHOENIX".len());
-
-   let Some(label) = found(crate::located::get("locate::settings_label", || {
-      locate::settings_label(ix)
-   })) else {
-      return;
-   };
-   let written = unsafe {
-      image
-         .write_code(label.name, NAME)
-         .and_then(|()| image.write_code(label.suffix, SUFFIX))
-   };
-   match written {
-      Ok(()) => {
-         let _ = MODE.set(Mode::TakeOver);
-         log::info!("desktop settings: page {} is Velacord", phoenix_page());
-      },
-      Err(err) => log::warn!("desktop settings: relabel failed: {err}"),
-   }
-}
-
-fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
-   let Some(guards) = found(crate::located::get("locate::settings_visibility", || {
-      locate::settings_visibility(ix)
-   })) else {
-      return false;
-   };
-   for guard in guards {
-      PHOENIX_PAGE.store(guard.page(), Ordering::Release);
-      let written = if let Isa::X86_64 { .. } = Isa::HOST {
-         unsafe { image.write_code(guard.imm8(), &[guard.span - 1]) }
-      } else {
-         let Some(cmp) = image.read_u32(guard.cmp) else {
-            log::warn!(
-               "desktop settings: visibility guard {:#x} unmapped",
-               guard.cmp
-            );
-            continue;
-         };
-         let lowered = guard.lowered(cmp).to_le_bytes();
-         unsafe { image.write_code(guard.cmp, &lowered) }
-      };
-      match written {
-         Ok(()) => {
-            log::info!(
-               "desktop settings: page {} visible @ {:#x}",
-               guard.page(),
-               guard.cmp
-            );
-         },
-         Err(err) => log::warn!("desktop settings: visibility patch failed: {err}"),
-      }
-   }
-   true
-}
-
-fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Option<usize> {
-   let section = found(section)?;
-   const FAILED: &str = "desktop settings: section hook failed";
-   match section.args {
-      locate::SectionArgs::Direct => {
-         let detour = section_detour as *const () as usize;
-         let orig = unsafe { crate::hook_sret::<RenderFn>(image, section.func, detour, FAILED) }?;
-         let _ = ORIG_SECTION.set(orig);
-      },
-      locate::SectionArgs::Captured => {
-         let detour = captured_section_detour as *const () as usize;
-         let orig =
-            unsafe { crate::hook_sret::<CapturedRenderFn>(image, section.func, detour, FAILED) }?;
-         let _ = ORIG_CAPTURED_SECTION.set(orig);
-      },
-   }
-   PAGE_OFFSET.store(section.page_offset, Ordering::Release);
-   log::info!(
-      "desktop settings: hooked section render @ {:#x} (page offset {:#x})",
-      section.func,
-      section.page_offset
-   );
-   Some(section.page_offset)
-}
-
-fn sidebar_group(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   rows: &locate::SidebarRows,
-   size: usize,
-   align: usize,
-) -> Option<Group> {
-   let group = found(crate::located::get(
-      "locate::settings_sidebar_group",
-      || locate::settings_sidebar_group(ix, rows),
-   ))?;
-   found(ix.hookable(group.heading))?;
-   let heading = unsafe {
-      crate::hook_sret::<HeadingFn>(
-         image,
-         group.heading,
-         heading_detour as *const () as usize,
-         "desktop settings: category hook failed",
-      )
-   }?;
-   let _ = ORIG_HEADING.set(heading);
-   let callbacks = [
-      page_clicked::<0> as *const c_void,
-      page_clicked::<1> as *const c_void,
-      page_clicked::<2> as *const c_void,
-      page_clicked::<3> as *const c_void,
-      page_clicked::<4> as *const c_void,
-   ];
-   Some(Group {
-      heading,
-      after: group.after,
-      kind: group.kind,
-      separator: group.separator,
-      icons: group.icons,
-      clicks: callbacks.map(|callback| RcFnVtbl::sized(callback, size, align)),
-      list_at: group.list_at,
-   })
-}
-
-fn install_entry(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   page_offset: usize,
-) -> bool {
-   let (Some(rows), Some(changed)) = (
-      found(crate::located::get("locate::settings_sidebar_rows", || {
-         locate::settings_sidebar_rows(ix, page_offset)
-      })),
-      found(crate::located::get("locate::settings_page_changed", || {
-         locate::settings_page_changed(ix, page_offset)
-      })),
-   ) else {
-      return false;
-   };
-   if rows.entry_size > MAX_ENTRY {
-      log::warn!(
-         "desktop settings: sidebar entries are {:#x} bytes",
-         rows.entry_size
-      );
-      return false;
-   }
-   let (Some(size), Some(align)) = (
-      image.read_usize(rows.click_vtable + 8),
-      image.read_usize(rows.click_vtable + 16),
-   ) else {
-      log::warn!("desktop settings: Log Out's click unmapped");
-      return false;
-   };
-   if size > MAX_CLOSURE {
-      log::warn!("desktop settings: Log Out's click captures {size:#x} bytes");
-      return false;
-   }
-   if let locate::Push::Call(push) = rows.push
-      && found(ix.hookable(push)).is_none()
-   {
-      return false;
-   }
-   let (Some(_), Some(row), Some(pages)) = (
-      found(ix.hookable(changed)),
-      found(crate::sret_wrap(rows.row).map_err(str::to_owned)),
-      found(crate::located::get("locate::settings_page_select", || {
-         locate::settings_page_select(ix, page_offset, changed)
-      })),
-   ) else {
-      return false;
-   };
-   let _ = SETTER.set(unsafe { std::mem::transmute::<usize, SetterFn>(pages.setter) });
-   if let locate::Push::Inline { grow } = rows.push {
-      let _ = GROW.set(Grow {
-         grow: unsafe { std::mem::transmute::<usize, GrowFn>(grow) },
-         size: rows.entry_size,
-      });
-   }
-   let group = sidebar_group(image, ix, &rows, size, align);
-   if group.is_none() && matches!(rows.push, locate::Push::Inline { .. }) {
-      return false;
-   }
-   let _ = ROWS.set(Rows {
-      row: unsafe { std::mem::transmute::<usize, RowFn>(row) },
-      click_vtable: rows.click_vtable,
-      click_offset: rows.click_offset,
-      icon: rows.gear,
-      click: RcFnVtbl::sized(entry_clicked as *const c_void, size, align),
-      group,
-   });
-   let Some(orig) = (unsafe {
-      crate::hook::<PageChangedFn>(
-         image,
-         changed,
-         page_changed_detour as *const () as usize,
-         "desktop settings: page-changed hook failed",
-      )
-   }) else {
-      return false;
-   };
-   let _ = ORIG_PAGE_CHANGED.set(orig);
-   hook_select(image, ix, pages.select);
-   if let locate::Push::Call(push) = rows.push {
-      let Some(orig) = (unsafe {
-         crate::hook::<PushFn>(
-            image,
-            push,
-            push_detour as *const () as usize,
-            "desktop settings: sidebar push hook failed",
-         )
-      }) else {
-         return false;
-      };
-      let _ = ORIG_PUSH.set(orig);
-   }
-   log::info!(
-      "desktop settings: sidebar rows through {:x?}, page changes @ {changed:#x}",
-      rows.push
-   );
-   if !hook_unselect(image, ix, &rows) {
-      log::warn!("desktop settings: the active page stays selected beside Velacord");
-   } else if !hook_title(image, ix, page_offset) {
-      log::warn!("desktop settings: the active page's title stays beside Velacord");
-   }
-   true
-}
-
-fn hook_select(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, select: usize) {
-   if found(ix.hookable(select)).is_none() {
-      log::warn!("desktop settings: page 24's own row stays under Velacord");
-      return;
-   }
-   if let Some(orig) = unsafe {
-      crate::hook::<SelectFn>(
-         image,
-         select,
-         select_detour as *const () as usize,
-         "desktop settings: row select hook failed",
-      )
-   } {
-      let _ = ORIG_SELECT.set(orig);
-   }
-}
-
-fn hook_title(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   page_offset: usize,
-) -> bool {
-   let Some(title) = found(crate::located::get("locate::settings_title", || {
-      locate::settings_title(ix, page_offset)
-   })) else {
-      return false;
-   };
-   let Some(translate) = found(crate::sret_wrap(title.translate).map_err(str::to_owned)) else {
-      return false;
-   };
-   let translate = unsafe { std::mem::transmute::<usize, TranslateFn>(translate) };
-   let name = if let Isa::X86_64 { .. } = Isa::HOST {
-      unsafe {
-         crate::hook_call::<NameFn>(
-            image,
-            title.call,
-            title_call_detour as *const () as usize,
-            "desktop settings: title call hook failed",
-         )
-      }
-   } else {
-      hook_header(image, ix, &title)
-   };
-   name.is_some_and(|name| TITLE.set(Title { name, translate }).is_ok())
-}
-
-fn hook_header(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   title: &locate::SettingsTitle,
-) -> Option<NameFn> {
-   found(ix.hookable(title.name))?;
-   found(ix.hookable(title.header))?;
-   let name = unsafe {
-      crate::hook_sret::<NameFn>(
-         image,
-         title.name,
-         name_detour as *const () as usize,
-         "desktop settings: page-name hook failed",
-      )
-   }?;
-   let header = unsafe {
-      crate::hook_sret::<HeaderFn>(
-         image,
-         title.header,
-         header_detour as *const () as usize,
-         "desktop settings: header hook failed",
-      )
-   }?;
-   HEADER_STATE_ARG.store(title.state_arg, Ordering::Release);
-   HEADER_TAKES_PAGE.store(title.takes_page, Ordering::Release);
-   let _ = ORIG_HEADER.set(header);
-   Some(name)
-}
-
-fn velacord_title(sret: *mut c_void, title: &Title) -> *mut c_void {
-   const HASH: u64 = 0x5355_4E42_4952_4400;
-   let tab = gpui::selected_tab();
-   let key = tab.id();
-   let name = tab.title();
-
-   let default = Untranslated {
-      text: name.as_ptr(),
-      len:  name.len(),
-      one:  1,
-      zero: 0,
-   };
-   unsafe {
-      (title.translate)(
-         sret,
-         key.as_ptr(),
-         key.len(),
-         HASH + tab as u64,
-         &raw const default,
-      )
-   }
-}
-
-unsafe extern "C" fn title_call_detour(sret: *mut c_void, page: u8) -> *mut c_void {
-   let Some(title) = TITLE.get() else {
-      return sret;
-   };
-   if OPEN.load(Ordering::Acquire) {
-      return velacord_title(sret, title);
-   }
-   unsafe { (title.name)(sret, page) }
-}
-
-unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
-   let Some(title) = TITLE.get() else {
-      return sret;
-   };
-   if u16::from(page) == TITLE_PAGE.load(Ordering::Acquire) {
-      return velacord_title(sret, title);
-   }
-   unsafe { (title.name)(sret, page) }
-}
-
-unsafe extern "C" fn header_detour(
-   sret: *mut c_void,
-   a0: usize,
-   a1: usize,
-   a2: usize,
-   a3: usize,
-) -> *mut c_void {
-   let Some(orig) = ORIG_HEADER.get().copied() else {
-      return sret;
-   };
-   let arg = [a0, a1, a2, a3]
-      .get(HEADER_STATE_ARG.load(Ordering::Acquire))
-      .copied();
-   if OPEN.load(Ordering::Acquire)
-      && let Some(arg) = arg
-   {
-      let page = if HEADER_TAKES_PAGE.load(Ordering::Acquire) {
-         Some(arg.to_le_bytes()[0])
-      } else {
-         let state = ptr::with_exposed_provenance_mut::<u8>(arg);
-         (!state.is_null()).then(|| unsafe { *state.add(PAGE_OFFSET.load(Ordering::Acquire)) })
-      };
-      if let Some(page) = page {
-         TITLE_PAGE.store(u16::from(page), Ordering::Release);
-      }
-   }
-   let out = unsafe { orig(sret, a0, a1, a2, a3) };
-   TITLE_PAGE.store(UNTITLED, Ordering::Release);
-   out
-}
-
-fn hook_unselect(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   rows: &locate::SidebarRows,
-) -> bool {
-   let Some(_) = found(ix.hookable(rows.sidebar)) else {
-      return false;
-   };
-   if let Some(args) = rows.sidebar_args.filter(|&args| args > SIDEBAR_ARGS) {
-      log::warn!("desktop settings: the sidebar takes {args} arguments");
-      return false;
-   }
-   if !hook_selected(image, ix, rows) {
-      return false;
-   }
-   let Some(orig) = (unsafe {
-      crate::hook_sret::<SidebarFn>(
-         image,
-         rows.sidebar,
-         sidebar_detour as *const () as usize,
-         "desktop settings: sidebar hook failed",
-      )
-   }) else {
-      return false;
-   };
-   let _ = ORIG_SIDEBAR.set(orig);
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::watch(crate::redraw::Target::Settings);
-   true
-}
-
-fn hook_selected(
-   image: &Image<'static>,
-   ix: &crate::located::LazyIndex<'_>,
-   rows: &locate::SidebarRows,
-) -> bool {
-   const BL: (u32, u32) = (0xFC00_0000, 0x9400_0000);
-
-   let detour = selected_detour as *const () as usize;
-   let orig = match (ix.hookable(rows.selected), rows.selected_via, Isa::HOST) {
-      (Ok(_), ..) => {
-         unsafe {
-            crate::hook::<SelectedFn>(
-               image,
-               rows.selected,
-               detour,
-               "desktop settings: selected-page hook failed",
-            )
-         }
-      },
-      (Err(_), Some(slot), _) => {
-         unsafe { image.swap_words(&[(slot, detour)]) }
-            .map_err(|err| log::warn!("desktop settings: selected-page swap failed: {err}"))
-            .ok()
-            .and_then(|old| old.first().copied())
-            .map(|old| unsafe { std::mem::transmute::<usize, SelectedFn>(old) })
-      },
-      (Err(_), None, Isa::Aarch64) => {
-         let Some(call) = image
-            .read_u32(rows.selected_call)
-            .filter(|&word| word & BL.0 == BL.1)
-         else {
-            log::warn!(
-               "desktop settings: {:#x} is no call of the selected-page map",
-               rows.selected_call
-            );
-            return false;
-         };
-         let _ = SELECTED_CALL.set(SelectedCall {
-            at: rows.selected_call,
-            call,
-            rewritten: AtomicBool::new(false),
-         });
-         return true;
-      },
-      (Err(err), ..) => {
-         log::warn!("desktop settings: {err}");
-         None
-      },
-   };
-   orig.is_some_and(|orig| ORIG_SELECTED.set(orig).is_ok())
-}
-
-unsafe extern "C" fn sidebar_detour(
-   sret: *mut RawAnyElement,
-   host_state: *mut c_void,
-   host_data: *mut c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
-) -> *mut RawAnyElement {
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
-   let Some(orig) = ORIG_SIDEBAR.get().copied() else {
-      return sret;
-   };
-   AFTER_EXPERIENCE.set(false);
-   NEXT_CATEGORY.set(ptr::null_mut());
-   if PENDING.swap(false, Ordering::AcqRel) {
-      select_phoenix(host_state, cx);
-   }
-   let open = OPEN.load(Ordering::Acquire);
-   if let Some(call) = SELECTED_CALL.get() {
-      call.show(open);
-   }
-   UNSELECT.store(open, Ordering::Release);
-   let out = unsafe { orig(sret, host_state, host_data, window, cx) };
-   UNSELECT.store(false, Ordering::Release);
-   out
-}
-
-unsafe extern "C" fn selected_detour(page: u8) -> u8 {
-   if UNSELECT.load(Ordering::Acquire) {
-      return NO_PAGE;
-   }
-   let Some(orig) = ORIG_SELECTED.get().copied() else {
-      return page;
-   };
-   unsafe { orig(page) }
-}
-
-fn select_phoenix(state: *mut c_void, cx: *mut c_void) {
-   let Some(setter) = SETTER.get().copied() else {
-      return;
-   };
-   if state.is_null() || cx.is_null() {
-      return;
-   }
-   let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
-   if page == phoenix_page() {
-      return;
-   }
-   SELECTING.set(true);
-   unsafe { setter(state, phoenix_page(), cx) };
-   SELECTING.set(false);
-}
-
-unsafe extern "C" fn select_detour(
-   state: *mut c_void,
-   page: usize,
-   cx: *mut c_void,
-   spare: usize,
-) -> usize {
-   PENDING.store(false, Ordering::Release);
-   if OPEN.swap(false, Ordering::AcqRel) {
-      refresh();
-      phoenix_runtime::offer_pending_restart();
-   }
-   let Some(orig) = ORIG_SELECT.get().copied() else {
-      return 0;
-   };
-   unsafe { orig(state, page, cx, spare) }
-}
-
-unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   if !SELECTING.get() && OPEN.swap(false, Ordering::AcqRel) {
-      phoenix_runtime::offer_pending_restart();
-   }
-   let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
-      return 0;
-   };
-   unsafe { orig(state, cx) }
-}
-
-unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *mut u8 {
-   let Some(orig) = ORIG_HEADING.get() else {
-      return out;
-   };
-   let result = unsafe { orig(out, heading) };
-   if let Some(group) = ROWS.get().and_then(|rows| rows.group.as_ref()) {
-      if heading as usize == group.after {
-         AFTER_EXPERIENCE.set(true);
-      } else if AFTER_EXPERIENCE.replace(false) {
-         if let (Some(list_at), Some(rows)) = (group.list_at, ROWS.get()) {
-            let list = out.wrapping_offset(list_at).cast::<c_void>();
-            let _ = std::panic::catch_unwind(|| push_velacord(push_inline, list, rows));
-         } else {
-            NEXT_CATEGORY.set(out);
-         }
-      }
-   }
-   result
-}
-
-unsafe extern "C" fn push_inline(list: *mut c_void, entry: *mut u8) {
-   let Some(grow) = GROW.get() else {
-      return;
-   };
-   let rows = list.cast::<List>();
-   unsafe {
-      let len = (*rows).len;
-      if len > (*rows).cap || len > MAX_ROWS {
-         log::warn!("desktop settings: the sidebar list reads {len} rows, adding none");
-         return;
-      }
-      if len == (*rows).cap {
-         (grow.grow)(list);
-      }
-      ptr::copy_nonoverlapping(entry, (*rows).ptr.add(len * grow.size), grow.size);
-      (*rows).len = len + 1;
-   }
-}
-
-unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
-   let Some(orig) = ORIG_PUSH.get().copied() else {
-      return;
-   };
-   if let Some(rows) = ROWS.get() {
-      let insert = if rows.group.is_some() {
-         let next = NEXT_CATEGORY.get() == entry;
-         if next {
-            NEXT_CATEGORY.set(ptr::null_mut());
-         }
-         next
-      } else {
-         (unsafe {
-            entry
-               .add(rows.click_offset)
-               .cast::<usize>()
-               .read_unaligned()
-         }) == rows.click_vtable
-      };
-      if insert {
-         let _ = std::panic::catch_unwind(|| push_velacord(orig, list, rows));
-      }
-   }
-   unsafe { orig(list, entry) };
-}
-
-fn push_velacord(push: PushFn, list: *mut c_void, rows: &Rows) {
-   if let Some(group) = &rows.group {
-      let mut entry = Scratch::<MAX_ENTRY>::zeroed();
-      let heading = Heading {
-         kind:     group.kind,
-         key:      SECTION_KEY.as_ptr().cast(),
-         key_len:  SECTION_KEY.count_bytes(),
-         text:     SECTION_TEXT.as_ptr().cast(),
-         text_len: SECTION_TEXT.count_bytes(),
-         hash:     0x5355_4E42_4752_4F55,
-      };
-      unsafe {
-         (group.heading)(entry.as_mut_ptr(), &raw const heading);
-         push(list, entry.as_mut_ptr());
-      }
-      for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
-         if tab.shown() {
-            push_page(push, list, rows, tab, icon, click);
-         }
-      }
-      let mut separator = Scratch::<MAX_ENTRY>::zeroed();
-      separator.put(0, group.separator);
-      unsafe { push(list, separator.as_mut_ptr()) };
-   } else {
-      push_page(push, list, rows, Tab::General, rows.icon, &rows.click);
-   }
-}
-
-fn push_page(push: PushFn, list: *mut c_void, rows: &Rows, tab: Tab, icon: u16, click: &RcFnVtbl) {
-   let id = tab.id();
-   let mut entry = Scratch::<MAX_ENTRY>::zeroed();
-   let closure = Scratch::<MAX_CLOSURE>::zeroed();
-   let label = SharedString::from_static(tab.title());
-   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
-   unsafe {
-      (rows.row)(
-         entry.as_mut_ptr(),
-         id.as_ptr(),
-         id.len(),
-         &raw const label,
-         icon,
-         open,
-         false,
-         closure.as_ptr(),
-      );
-      entry.put(rows.click_offset, ptr::from_ref(click));
-      push(list, entry.as_mut_ptr());
-   }
-}
-
-unsafe extern "C" fn page_clicked<const PAGE: usize>(
-   _self: *const u64,
-   _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
-   gpui::select_tab(Tab::ALL[PAGE]);
-   open();
-   crate::modal::force_redraw();
-}
-
-unsafe extern "C" fn entry_clicked(
-   _self: *const u64,
-   _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
-   open();
-}
-
-fn open() {
-   PENDING.store(true, Ordering::Release);
-   OPEN.store(true, Ordering::Release);
-   refresh();
-   crate::accessories::invalidate_discord_windows();
+pub fn has_sidebar_pages() -> bool {
+   PLACE.get() == Some(&Place::OwnRows) && ROWS.get().is_some_and(|rows| rows.category.is_some())
 }
 
 pub fn refresh() {
@@ -958,71 +208,775 @@ pub fn refresh() {
    crate::modal::force_redraw();
 }
 
-unsafe fn show_section(
-   sret: *mut RawAnyElement,
-   host_state: *mut c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
-) -> bool {
+type Done<T = ()> = Result<T, String>;
+
+fn sure(hooked: bool, otherwise: &str) -> Done {
+   hooked.then_some(()).ok_or_else(|| otherwise.to_owned())
+}
+
+fn phoenix() -> u8 {
+   PHOENIX.load(Ordering::Acquire)
+}
+
+unsafe fn page_of(state: *const c_void) -> Option<u8> {
+   let at = *PAGE_AT.get()?;
+   (!state.is_null()).then(|| unsafe { state.cast::<u8>().add(at).read() })
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   if let Err(err) = take_place(image, ix) {
+      log::warn!("desktop settings: {err}");
+   }
+}
+
+fn take_place(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+   show_phoenix_page(image, ix)?;
+   if !gpui::locate(ix) {
+      return Ok(());
+   }
+   gpui::locate_select(ix);
+   gpui::hosted::locate(ix);
+   let page_at = hook_section(image, ix)?;
+   let place = match add_rows(image, ix, page_at) {
+      Ok(()) => Place::OwnRows,
+      Err(err) => {
+         log::warn!("desktop settings: {err}, Velacord takes over Phoenix's page");
+         rename_phoenix(image, ix)?;
+         Place::PhoenixPage
+      },
+   };
+   PLACE.get_or_init(|| place);
+   log::info!(
+      "desktop settings: page {} is {}",
+      phoenix(),
+      if place == Place::OwnRows {
+         "still Phoenix, Velacord has its own rows"
+      } else {
+         "Velacord"
+      }
+   );
+   Ok(())
+}
+
+fn show_phoenix_page(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+   let guards = get("locate::settings_visibility", || {
+      locate::settings_visibility(ix)
+   })?;
+   for guard in guards {
+      PHOENIX.store(guard.page(), Ordering::Release);
+      let written = if matches!(Isa::HOST, Isa::X86_64 { .. }) {
+         unsafe { image.write_code(guard.imm8(), &[guard.span - 1]) }
+      } else if let Some(compare) = image.read_u32(guard.cmp) {
+         let lowered = guard.lowered(compare);
+         unsafe { image.write_code(guard.cmp, &lowered.to_le_bytes()) }
+      } else {
+         log::warn!("desktop settings: no code at {:#x}", guard.cmp);
+         continue;
+      };
+      if let Err(err) = written {
+         log::warn!(
+            "desktop settings: page {} stays hidden: {err}",
+            guard.page()
+         );
+      }
+   }
+   Ok(())
+}
+
+fn rename_phoenix(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done {
+   let label = get("locate::settings_label", || locate::settings_label(ix))?;
+   let names: [(usize, &[u8; 7]); 2] = [(label.name, b"Vela   "), (label.id.brand, b"VELA   ")];
+   for (at, name) in names {
+      unsafe { image.write_code(at, name) }.map_err(|err| format!("renaming the page: {err}"))?;
+   }
+   Ok(())
+}
+
+fn hook_section(image: &Image<'static>, ix: &LazyIndex<'_>) -> Done<usize> {
+   const WHAT: &str = "desktop settings, page";
+   let section = get("locate::settings_section", || locate::settings_section(ix))?;
+   PAGE_AT.get_or_init(|| section.page_at);
+   let hooked = unsafe {
+      match section.args {
+         SectionArgs::Direct => SECTION.at_builder(image, section.draw, draw_section, WHAT),
+         SectionArgs::Captured => {
+            BOXED_SECTION.at_builder(image, section.draw, draw_boxed_section, WHAT)
+         },
+      }
+   };
+   sure(hooked, "Velacord has no place for its page")?;
+   log::info!(
+      "desktop settings: hooked section render @ {:#x} (page offset {:#x})",
+      section.draw,
+      section.page_at
+   );
+   Ok(section.page_at)
+}
+
+const fn fits(entry: usize, click: usize) -> bool {
+   entry <= LARGEST_ENTRY && click <= LARGEST_CLICK
+}
+
+fn add_rows(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done {
+   let rows = get("locate::settings_sidebar_rows", || {
+      locate::settings_sidebar_rows(ix, page_at)
+   })?;
+   let changed = get("locate::settings_page_changed", || {
+      locate::settings_page_changed(ix, page_at)
+   })?;
+   let click = [8, 16].map(|at| image.read_usize(rows.row.click.vtable + at));
+   let [Some(size), Some(align)] = click else {
+      return Err("the click of Log Out can't be read".to_owned());
+   };
+   if !fits(rows.row.bytes, size) {
+      return Err(format!(
+         "sidebar rows of {:#x} bytes with a click of {size:#x} are too large",
+         rows.row.bytes
+      ));
+   }
+   if let Push::Call(push) = rows.push {
+      ix.hookable(push)?;
+   }
+   ix.hookable(changed)?;
+   let row = sret_wrap(rows.row.build)?;
+   let pages = get("locate::settings_page_select", || {
+      locate::settings_page_select(ix, page_at, changed)
+   })?;
+   let growing = match rows.push {
+      Push::Inline { grow } => {
+         Some(Growing {
+            grow:  function_at(grow),
+            bytes: rows.row.bytes,
+         })
+      },
+      Push::Call(_) => None,
+   };
+   let category = match add_category(image, ix, &rows, [size, align]) {
+      Err(err) if growing.is_some() => return Err(err),
+      category => {
+         category
+            .inspect_err(|err| log::warn!("desktop settings: {err}, Velacord gets one row"))
+            .ok()
+      },
+   };
+   ROWS.get_or_init(|| {
+      Rows {
+         row: function_at(row),
+         set_page: function_at(pages.set_page),
+         icon: rows.row.gear,
+         click: RcFnVtbl::sized(row_clicked as *const c_void, size, align),
+         click_offset: rows.row.click.at,
+         log_out: rows.row.click.vtable,
+         growing,
+         category,
+      }
+   });
+   let watched =
+      unsafe { PAGE_CHANGED.at_entry(image, changed, page_changed, "desktop settings, new page") };
+   sure(watched, "Velacord's rows would never close")?;
+   if let Err(err) = ix.hookable(pages.click_row) {
+      log::warn!("desktop settings: {err}, Phoenix's own row stays under Velacord");
+   } else {
+      unsafe { CLICK_ROW.at_entry(image, pages.click_row, click_row, "desktop settings, rows") };
+   }
+   if let Push::Call(push) = rows.push {
+      let hooked = unsafe { PUSH.at_entry(image, push, push_entry, "desktop settings, sidebar") };
+      sure(hooked, "the sidebar takes no rows")?;
+   }
+   log::info!(
+      "desktop settings: sidebar rows through {:x?}, page changes @ {changed:#x}",
+      rows.push
+   );
+   let beside = unselect_others(image, ix, &rows)
+      .map_err(|err| format!("{err}, the active page stays selected beside Velacord"))
+      .and_then(|()| {
+         own_title(image, ix, page_at)
+            .map_err(|err| format!("{err}, the active page's title stays beside Velacord"))
+      });
+   if let Err(err) = beside {
+      log::warn!("desktop settings: {err}");
+   }
+   Ok(())
+}
+
+fn add_category(
+   image: &Image<'static>,
+   ix: &LazyIndex<'_>,
+   rows: &SidebarRows,
+   [size, align]: [usize; 2],
+) -> Done<Category> {
+   let category = get("locate::settings_sidebar_group", || {
+      locate::settings_sidebar_group(ix, rows)
+   })?;
+   ix.hookable(category.heading)?;
+   let hooked = unsafe {
+      HEADING.at_builder(
+         image,
+         category.heading,
+         draw_heading,
+         "desktop settings, categories",
+      )
+   };
+   sure(hooked, "Velacord has no category of its own")?;
+   let clicks: [unsafe extern "C" fn(*const u64, *const c_void, Any, Any); PAGES] = [
+      page_clicked::<0>,
+      page_clicked::<1>,
+      page_clicked::<2>,
+      page_clicked::<3>,
+      page_clicked::<4>,
+   ];
+   Ok(Category {
+      after:     category.experience.at,
+      kind:      category.experience.kind,
+      separator: category.separator,
+      icons:     category.icons,
+      clicks:    clicks.map(|click| RcFnVtbl::sized(click as *const c_void, size, align)),
+      list_at:   category.list_at,
+   })
+}
+
+fn unselect_others(image: &Image<'static>, ix: &LazyIndex<'_>, rows: &SidebarRows) -> Done {
+   const ARGUMENTS: usize = 5;
+   ix.hookable(rows.draw)?;
+   if let Some(more) = rows.stack_args.filter(|&count| count > ARGUMENTS) {
+      return Err(format!("the sidebar takes {more} arguments"));
+   }
+   hook_selected(image, ix, rows)?;
+   let hooked = unsafe {
+      SIDEBAR.at_builder(
+         image,
+         rows.draw,
+         draw_sidebar,
+         "desktop settings, whole sidebar",
+      )
+   };
+   sure(hooked, "the sidebar is out of reach")?;
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::watch(crate::redraw::Target::Settings);
+   Ok(())
+}
+
+fn hook_selected(image: &Image<'static>, ix: &LazyIndex<'_>, rows: &SidebarRows) -> Done {
+   const WHAT: &str = "desktop settings, selected page";
+   let is_hooked = match (ix.hookable(rows.selected.map), rows.selected.slot) {
+      (Ok(_), _) => unsafe { SELECTED.at_entry(image, rows.selected.map, selected, WHAT) },
+      (Err(_), Some(slot)) => unsafe { SELECTED.at_slot(slot, selected, WHAT) },
+      (Err(_), None) if matches!(Isa::HOST, Isa::Aarch64) => {
+         let call = image
+            .read_u32(rows.selected.call)
+            .filter(|&word| SelectedCall::is_call(word))
+            .ok_or_else(|| format!("no call at {:#x}", rows.selected.call))?;
+         SELECTED_CALL.get_or_init(|| {
+            SelectedCall {
+               at: rows.selected.call,
+               call,
+               replaced: Flag::off(),
+            }
+         });
+         return Ok(());
+      },
+      (Err(err), None) => return Err(err),
+   };
+   if is_hooked {
+      Ok(())
+   } else {
+      Err("the selected page is out of reach".into())
+   }
+}
+
+impl SelectedCall {
+   const NO_PAGE: u32 = 0x5280_0000 | ((u8::MAX as u32) << 5);
+
+   const fn is_call(word: u32) -> bool {
+      word >> 26 == 0b10_0101
+   }
+
+   fn answer_nothing(&self, nothing: bool) {
+      let Some(state) = phoenix_runtime::state().filter(|_| self.replaced.turn(nothing)) else {
+         return;
+      };
+      let word = if nothing { Self::NO_PAGE } else { self.call };
+      if let Err(err) = unsafe { state.image.write_code(self.at, &word.to_le_bytes()) } {
+         log::warn!("desktop settings: the selected page stays as it is: {err}");
+      }
+   }
+}
+
+fn own_title(image: &Image<'static>, ix: &LazyIndex<'_>, page_at: usize) -> Done {
+   let title = get("locate::settings_title", || {
+      locate::settings_title(ix, page_at)
+   })?;
+   let translate = sret_wrap(title.name.translate)?;
+   TRANSLATE.get_or_init(|| function_at(translate));
+   let hooked = if matches!(Isa::HOST, Isa::X86_64 { .. }) {
+      unsafe {
+         NAME.at_call(
+            image,
+            title.name.call,
+            name_when_open,
+            "desktop settings, title",
+         )
+      }
+   } else {
+      hook_header(image, ix, &title)?
+   };
+   sure(hooked, "the title is out of reach")
+}
+
+fn hook_header(image: &Image<'static>, ix: &LazyIndex<'_>, title: &SettingsTitle) -> Done<bool> {
+   ix.hookable(title.name.func)?;
+   ix.hookable(title.header.draw)?;
+   HEADER_PAGE.get_or_init(|| title.header.page);
+   Ok(unsafe {
+      NAME.at_builder(
+         image,
+         title.name.func,
+         name_in_header,
+         "desktop settings, page name",
+      ) && HEADER.at_builder(
+         image,
+         title.header.draw,
+         draw_header,
+         "desktop settings, header",
+      )
+   })
+}
+
+unsafe fn velacord_name(out: Any) -> Any {
+   const FIRST: u64 = 0x5355_4E42_4952_4400;
+   let tab = gpui::selected_tab();
+   let (id, title) = (tab.id(), tab.title());
+   let untranslated = Untranslated {
+      text: title.as_ptr(),
+      len:  title.len(),
+      one:  1,
+      zero: 0,
+   };
+   let hash = FIRST + tab as u64;
+   unsafe { TRANSLATE.wait()(out, id.as_ptr(), id.len(), hash, &raw const untranslated) }
+}
+
+unsafe extern "C" fn name_when_open(out: Any, page: u8) -> Any {
+   unsafe {
+      if OPEN.is_on() {
+         velacord_name(out)
+      } else {
+         NAME.function()(out, page)
+      }
+   }
+}
+
+unsafe extern "C" fn name_in_header(out: Any, page: u8) -> Any {
+   unsafe {
+      if TITLED.get() == Some(page) {
+         velacord_name(out)
+      } else {
+         NAME.function()(out, page)
+      }
+   }
+}
+
+unsafe extern "C" fn draw_header(out: Any, a: usize, b: usize, c: usize, d: usize) -> Any {
+   let known = HEADER_PAGE.get().filter(|_| OPEN.is_on());
+   let page = known.and_then(|known| {
+      let argument = *[a, b, c, d].get(known.argument)?;
+      if known.is_page {
+         Some(argument.to_le_bytes()[0])
+      } else {
+         unsafe { page_of(ptr::with_exposed_provenance(argument)) }
+      }
+   });
+   TITLED.set(page);
+   let drawn = unsafe { HEADER.function()(out, a, b, c, d) };
+   TITLED.set(None);
+   drawn
+}
+
+unsafe extern "C" fn draw_sidebar(
+   out: *mut RawAnyElement,
+   state: Any,
+   data: Any,
+   window: Any,
+   cx: Any,
+) -> *mut RawAnyElement {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+   }
+   PAST_CATEGORY.set(false);
+   NEXT_HEADING.set(ptr::null_mut());
+   if MOVE_TO_PHOENIX.turn(false) {
+      unsafe { move_to_phoenix(state, cx) };
+   }
+   let open = OPEN.is_on();
+   if let Some(call) = SELECTED_CALL.get() {
+      call.answer_nothing(open);
+   }
+   NOTHING_SELECTED.set(open);
+   let drawn = unsafe { SIDEBAR.function()(out, state, data, window, cx) };
+   NOTHING_SELECTED.set(false);
+   drawn
+}
+
+unsafe extern "C" fn selected(page: u8) -> u8 {
+   if NOTHING_SELECTED.get() {
+      return u8::MAX;
+   }
+   unsafe { SELECTED.function()(page) }
+}
+
+unsafe fn move_to_phoenix(state: Any, cx: Any) {
+   let page = unsafe { page_of(state) };
+   if let Some(rows) = ROWS.get()
+      && !cx.is_null()
+      && page.is_some_and(|page| page != phoenix())
+   {
+      MOVING.set(true);
+      unsafe { (rows.set_page)(state, phoenix(), cx) };
+      MOVING.set(false);
+   }
+}
+
+unsafe extern "C" fn click_row(state: Any, page: usize, cx: Any, spare: usize) -> usize {
+   MOVE_TO_PHOENIX.turn(false);
+   if OPEN.turn(false) {
+      refresh();
+      phoenix_runtime::offer_pending_restart();
+   }
+   unsafe { CLICK_ROW.function()(state, page, cx, spare) }
+}
+
+unsafe extern "C" fn page_changed(state: Any, cx: Any) -> usize {
+   if !MOVING.get() && OPEN.turn(false) {
+      phoenix_runtime::offer_pending_restart();
+   }
+   unsafe { PAGE_CHANGED.function()(state, cx) }
+}
+
+unsafe extern "C" fn draw_heading(out: *mut u8, heading: *const Heading) -> *mut u8 {
+   let drawn = unsafe { HEADING.function()(out, heading) };
+   let Some((rows, category)) = ROWS
+      .get()
+      .and_then(|rows| Some((rows, rows.category.as_ref()?)))
+   else {
+      return drawn;
+   };
+   if heading.addr() == category.after {
+      PAST_CATEGORY.set(true);
+   } else if PAST_CATEGORY.replace(false) {
+      if let (Some(at), Some(growing)) = (category.list_at, &rows.growing) {
+         let list = out.wrapping_offset(at);
+         guarded(|| rows.add_velacord(|entry| unsafe { growing.push(list, entry) }));
+      } else {
+         NEXT_HEADING.set(out);
+      }
+   }
+   drawn
+}
+
+unsafe extern "C" fn push_entry(list: *mut u8, entry: *mut u8) {
+   let push = PUSH.function();
+   if let Some(rows) = ROWS.get() {
+      let ours_first = if rows.category.is_some() {
+         let next = NEXT_HEADING.get() == entry;
+         if next {
+            NEXT_HEADING.set(ptr::null_mut());
+         }
+         next
+      } else {
+         unsafe { word_at(entry, rows.click_offset) == rows.log_out }
+      };
+      if ours_first {
+         guarded(|| rows.add_velacord(|entry| unsafe { push(list, entry) }));
+      }
+   }
+   unsafe { push(list, entry) }
+}
+
+impl Growing {
+   unsafe fn push(&self, list: *mut u8, entry: *const u8) {
+      let mut held = unsafe { Parts::at(list) };
+      if held.len > held.cap || held.len > MOST_ROWS {
+         log::warn!(
+            "desktop settings: the sidebar says it has {} rows, Velacord adds none",
+            held.len
+         );
+         return;
+      }
+      unsafe {
+         if held.len == held.cap {
+            (self.grow)(list);
+            held = Parts::at(list);
+         }
+         let free = held.start().add(held.len * self.bytes);
+         ptr::copy_nonoverlapping(entry, free, self.bytes);
+         held.len += 1;
+         held.write(list);
+      }
+   }
+}
+
+type Entry = Scratch<LARGEST_ENTRY>;
+
+impl Rows {
+   fn add_velacord(&self, push: impl Fn(*mut u8)) {
+      let Some(category) = &self.category else {
+         return push(
+            self
+               .entry(Tab::General, self.icon, &self.click, OPEN.is_on())
+               .as_mut_ptr(),
+         );
+      };
+      push(category.heading().as_mut_ptr());
+      let pages = Tab::ALL
+         .into_iter()
+         .zip(category.icons)
+         .zip(&category.clicks);
+      for ((tab, icon), click) in pages.filter(|((tab, _), _)| tab.shown()) {
+         let selected = OPEN.is_on() && gpui::selected_tab() == tab;
+         push(self.entry(tab, icon, click, selected).as_mut_ptr());
+      }
+      let mut separator = Entry::zeroed();
+      separator.put(0, category.separator);
+      push(separator.as_mut_ptr());
+   }
+
+   fn entry(&self, tab: Tab, icon: u16, click: &RcFnVtbl, selected: bool) -> Entry {
+      let mut entry = Entry::zeroed();
+      let captured = Scratch::<LARGEST_CLICK>::zeroed();
+      let label = SharedString::from_static(tab.title());
+      let id = tab.id();
+      unsafe {
+         (self.row)(
+            entry.as_mut_ptr(),
+            id.as_ptr(),
+            id.len(),
+            &raw const label,
+            icon,
+            selected,
+            false,
+            captured.as_ptr(),
+         );
+      }
+      entry.put(self.click_offset, ptr::from_ref(click));
+      entry
+   }
+}
+
+impl Category {
+   fn heading(&self) -> Entry {
+      const KEY: &str = "VELACORD_SETTINGS_SECTION\0";
+      const TITLE: &str = "Velacord Settings\0";
+      let heading = Heading {
+         kind:     self.kind,
+         key:      KEY.as_ptr(),
+         key_len:  KEY.len() - 1,
+         text:     TITLE.as_ptr(),
+         text_len: TITLE.len() - 1,
+         hash:     0x5355_4E42_4752_4F55,
+      };
+      let mut entry = Entry::zeroed();
+      unsafe { HEADING.function()(entry.as_mut_ptr(), &raw const heading) };
+      entry
+   }
+}
+
+unsafe extern "C" fn page_clicked<const PAGE: usize>(
+   _captured: *const u64,
+   _event: *const c_void,
+   _window: Any,
+   _app: Any,
+) {
+   gpui::select_tab(Tab::ALL[PAGE]);
+   open();
+   crate::modal::force_redraw();
+}
+
+unsafe extern "C" fn row_clicked(
+   _captured: *const u64,
+   _event: *const c_void,
+   _window: Any,
+   _app: Any,
+) {
+   open();
+}
+
+fn open() {
+   MOVE_TO_PHOENIX.turn(true);
+   OPEN.turn(true);
+   refresh();
+   crate::accessories::invalidate_discord_windows();
+}
+
+unsafe fn velacord_drawn(out: *mut RawAnyElement, state: Any, window: Any, cx: Any) -> bool {
    let app = if cx.is_null() {
       ptr::null_mut()
    } else {
-      unsafe { *(cx.cast::<*mut c_void>()) }
+      unsafe { cx.cast::<Any>().read() }
    };
-   #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
-      crate::redraw::observe_app(app);
-      crate::redraw::capture(crate::redraw::Target::Settings, window);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      {
+         crate::redraw::observe_app(app);
+         crate::redraw::capture(crate::redraw::Target::Settings, window);
+      }
+      crate::mana_theme::flush_pending(app);
    }
-   if !app.is_null() {
-      unsafe { crate::mana_theme::flush_pending(app) };
+   if out.is_null() || state.is_null() {
+      return false;
    }
-   if !host_state.is_null() && !sret.is_null() {
-      let offset = PAGE_OFFSET.load(Ordering::Acquire);
-      let page = unsafe { *host_state.cast::<u8>().add(offset) };
-      let show = match MODE.get().copied() {
-         Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
-         Some(Mode::TakeOver) => page == phoenix_page(),
-         None => false,
-      };
-      if show {
-         let rendered = std::panic::catch_unwind(|| gpui::render_velacord_page(sret, window, app))
-            .unwrap_or(false);
-         return rendered;
+   let ours = PLACE.get().is_some_and(|place| {
+      match place {
+         Place::OwnRows => OPEN.is_on(),
+         Place::PhoenixPage => (unsafe { page_of(state) }) == Some(phoenix()),
+      }
+   });
+   ours && guarded(|| gpui::render_velacord_page(out, window, app)) == Some(true)
+}
+
+unsafe extern "C" fn draw_section(
+   out: *mut RawAnyElement,
+   state: Any,
+   data: Any,
+   table: *const c_void,
+   window: Any,
+   cx: Any,
+) -> *mut RawAnyElement {
+   unsafe {
+      if velacord_drawn(out, state, window, cx) {
+         out
+      } else {
+         SECTION.function()(out, state, data, table, window, cx)
       }
    }
-   false
 }
 
-unsafe extern "C" fn captured_section_detour(
-   sret: *mut RawAnyElement,
+unsafe extern "C" fn draw_boxed_section(
+   out: *mut RawAnyElement,
    span: u32,
-   captured: *const CapturedRender,
+   section: *const Section,
 ) -> *mut RawAnyElement {
-   if let Some(render) = unsafe { captured.as_ref() }
-      && unsafe { show_section(sret, render.host_state, render.window, render.cx) }
-   {
-      return sret;
+   unsafe {
+      let ours = section
+         .as_ref()
+         .is_some_and(|section| velacord_drawn(out, section.state, section.window, section.cx));
+      if ours {
+         out
+      } else {
+         BOXED_SECTION.function()(out, span, section)
+      }
    }
-   let Some(orig) = ORIG_CAPTURED_SECTION.get().copied() else {
-      return sret;
-   };
-   unsafe { orig(sret, span, captured) }
 }
 
-unsafe extern "C" fn section_detour(
-   sret: *mut RawAnyElement,
-   host_state: *mut c_void,
-   host_data: *mut c_void,
-   host_vtable: *const c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
-) -> *mut RawAnyElement {
-   if unsafe { show_section(sret, host_state, window, cx) } {
-      return sret;
-   }
-   let Some(orig) = ORIG_SECTION.get().copied() else {
-      return sret;
+#[cfg(test)]
+mod tests {
+   use std::cell::RefCell;
+
+   use super::*;
+   use crate::host::tests::{
+      heap,
+      open_bytes,
    };
-   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+
+   const BYTES: usize = 48;
+   const CLICK_AT: usize = 40;
+
+   thread_local! {
+      static DRAWN: RefCell<Vec<(String, u16, bool)>> = const { RefCell::new(Vec::new()) };
+   }
+
+   unsafe extern "C" fn grow(list: *mut u8) {
+      unsafe { heap().room(list, 4, BYTES, 8) }.expect("room");
+   }
+
+   unsafe extern "C" fn row(
+      out: *mut u8,
+      id: *const u8,
+      len: usize,
+      _label: *const SharedString,
+      icon: u16,
+      selected: bool,
+      danger: bool,
+      _click: *const u8,
+   ) -> *mut u8 {
+      let id = unsafe { crate::host::text_at(id, len) }.expect("an id");
+      assert!(!danger);
+      DRAWN.with_borrow_mut(|drawn| drawn.push((id.to_owned(), icon, selected)));
+      unsafe { out.write(u8::try_from(icon).expect("a small icon")) };
+      out
+   }
+
+   unsafe extern "C" fn set_page(_state: Any, _page: u8, _cx: Any) {}
+
+   fn rows() -> Rows {
+      Rows {
+         row,
+         set_page,
+         icon: 7,
+         click: RcFnVtbl::sized(row_clicked as *const c_void, 8, 8),
+         click_offset: CLICK_AT,
+         log_out: 0,
+         growing: None,
+         category: None,
+      }
+   }
+
+   #[test]
+   fn a_row_joins_a_full_list_and_keeps_the_others() {
+      let growing = Growing { grow, bytes: BYTES };
+      let rows = rows();
+      let mut list = Parts::empty(8);
+      let at = (&raw mut list).cast::<u8>();
+      for _ in 0..5 {
+         rows.add_velacord(|entry| unsafe { growing.push(at, entry) });
+      }
+      let held = unsafe { Parts::at(at) };
+      assert_eq!((held.len, held.cap), (5, 8));
+      let entries = unsafe { std::slice::from_raw_parts(held.start(), 5 * BYTES) };
+      for entry in entries.chunks_exact(BYTES) {
+         assert_eq!(entry[0], 7);
+         let click = unsafe { word_at(entry.as_ptr(), CLICK_AT) };
+         assert_eq!(click, (&raw const rows.click).addr());
+      }
+      unsafe { heap().free(held.start(), held.cap * BYTES, 8) };
+      assert_eq!(open_bytes(), 0);
+      let drawn = DRAWN.take();
+      assert_eq!(drawn.len(), 5);
+      assert_eq!(drawn[0], ("velacord-settings".to_owned(), 7, false));
+   }
+
+   #[test]
+   fn a_broken_list_is_left_alone() {
+      let growing = Growing { grow, bytes: BYTES };
+      for (cap, len) in [(1, 2), (MOST_ROWS + 9, MOST_ROWS + 1)] {
+         let broken = Parts { cap, ptr: 8, len };
+         let mut list = broken;
+         unsafe { growing.push((&raw mut list).cast(), [0; BYTES].as_ptr()) };
+         assert_eq!(list, broken);
+      }
+   }
+
+   #[test]
+   fn arm_calls_are_told_apart_and_answered_with_no_page() {
+      assert!(SelectedCall::is_call(0x9400_1234));
+      assert!(SelectedCall::is_call(0x97FF_FFFF));
+      assert!(!SelectedCall::is_call(0x1400_1234));
+      assert!(!SelectedCall::is_call(0xD65F_03C0));
+      assert_eq!(SelectedCall::NO_PAGE, 0x5280_1FE0);
+   }
+
+   #[test]
+   fn a_page_is_only_read_from_a_state() {
+      PAGE_AT.get_or_init(|| 3);
+      let state = [0_u8, 0, 0, 24];
+      assert_eq!(unsafe { page_of(state.as_ptr().cast()) }, Some(24));
+      assert_eq!(unsafe { page_of(ptr::null()) }, None);
+   }
+
+   #[test]
+   fn only_rows_that_fit_our_copy_are_taken() {
+      assert!(fits(LARGEST_ENTRY, LARGEST_CLICK));
+      assert!(!fits(LARGEST_ENTRY + 1, 8));
+      assert!(!fits(8, LARGEST_CLICK + 1));
+   }
 }

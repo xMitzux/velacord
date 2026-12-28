@@ -7,312 +7,325 @@ use std::{
       c_long,
       c_void,
    },
+   mem,
    ptr,
-   sync::OnceLock,
+   slice,
+   sync::LazyLock,
 };
 
 use phoenix_runtime::fetch::{
-   FetchError,
    LIMIT,
    Request,
    Response,
    TIMEOUT_MS,
 };
 
-#[cfg(target_os = "linux")]
-const LIBCURL: &CStr = c"libcurl.so.4";
-#[cfg(target_os = "macos")]
-const LIBCURL: &CStr = c"/usr/lib/libcurl.4.dylib";
+use super::Trouble;
 
-const CURL_GLOBAL_DEFAULT: c_long = 3;
-const CURLPROTO_HTTP: c_long = 1;
-const CURLPROTO_HTTPS: c_long = 2;
-
-const CURLOPT_WRITEDATA: c_int = 10_001;
-const CURLOPT_URL: c_int = 10_002;
-const CURLOPT_POSTFIELDS: c_int = 10_015;
-const CURLOPT_USERAGENT: c_int = 10_018;
-const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
-const CURLOPT_LOW_SPEED_TIME: c_int = 20;
-const CURLOPT_HTTPHEADER: c_int = 10_023;
-const CURLOPT_HEADERDATA: c_int = 10_029;
-const CURLOPT_CUSTOMREQUEST: c_int = 10_036;
-const CURLOPT_NOBODY: c_int = 44;
-const CURLOPT_FOLLOWLOCATION: c_int = 52;
-const CURLOPT_MAXREDIRS: c_int = 68;
-const CURLOPT_NOSIGNAL: c_int = 99;
-const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
-const CURLOPT_PROTOCOLS: c_int = 181;
-const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
-const CURLOPT_WRITEFUNCTION: c_int = 20_011;
-const CURLOPT_HEADERFUNCTION: c_int = 20_079;
-const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30_120;
-const CURLINFO_RESPONSE_CODE: c_int = 0x0020_0002;
-
-const CURLE_UNSUPPORTED_PROTOCOL: c_int = 1;
-const CURLE_URL_MALFORMAT: c_int = 3;
+const LIBRARY: &CStr = if cfg!(target_os = "macos") {
+   c"/usr/lib/libcurl.4.dylib"
+} else {
+   c"libcurl.so.4"
+};
 
 type Easy = *mut c_void;
-type Slist = *mut c_void;
-type WriteFn = extern "C" fn(*const c_char, usize, usize, *mut c_void) -> usize;
+type Lines = *mut c_void;
+type Taker = extern "C" fn(*const u8, usize, usize, *mut Answer) -> usize;
+
+mod option {
+   use std::ffi::c_int;
+
+   pub const LOW_SPEED_LIMIT: c_int = 19;
+   pub const LOW_SPEED_TIME: c_int = 20;
+   pub const NOBODY: c_int = 44;
+   pub const FOLLOWLOCATION: c_int = 52;
+   pub const MAXREDIRS: c_int = 68;
+   pub const NOSIGNAL: c_int = 99;
+   pub const CONNECTTIMEOUT_MS: c_int = 156;
+   pub const PROTOCOLS: c_int = 181;
+   pub const REDIR_PROTOCOLS: c_int = 182;
+   pub const WRITEDATA: c_int = 10_001;
+   pub const URL: c_int = 10_002;
+   pub const POSTFIELDS: c_int = 10_015;
+   pub const USERAGENT: c_int = 10_018;
+   pub const HTTPHEADER: c_int = 10_023;
+   pub const HEADERDATA: c_int = 10_029;
+   pub const CUSTOMREQUEST: c_int = 10_036;
+   pub const WRITEFUNCTION: c_int = 20_011;
+   pub const HEADERFUNCTION: c_int = 20_079;
+   pub const POSTFIELDSIZE_LARGE: c_int = 30_120;
+}
+
+const EVERYTHING: c_long = 3;
+const HTTP: c_long = 1;
+const HTTPS: c_long = 2;
+const RESPONSE_CODE: c_int = 0x20_0002;
+const MOST_REDIRECTS: c_long = 10;
+const UNSUPPORTED_PROTOCOL: c_int = 1;
+const MALFORMED_URL: c_int = 3;
 
 struct Curl {
-   easy_init:      unsafe extern "C" fn() -> Easy,
-   easy_setopt:    unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
-   easy_perform:   unsafe extern "C" fn(Easy) -> c_int,
-   easy_getinfo:   unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
-   easy_cleanup:   unsafe extern "C" fn(Easy),
-   easy_strerror:  unsafe extern "C" fn(c_int) -> *const c_char,
-   slist_append:   unsafe extern "C" fn(Slist, *const c_char) -> Slist,
-   slist_free_all: unsafe extern "C" fn(Slist),
+   open:    unsafe extern "C" fn() -> Easy,
+   set:     unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
+   perform: unsafe extern "C" fn(Easy) -> c_int,
+   ask:     unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
+   close:   unsafe extern "C" fn(Easy),
+   explain: unsafe extern "C" fn(c_int) -> *const c_char,
+   append:  unsafe extern "C" fn(Lines, *const c_char) -> Lines,
+   forget:  unsafe extern "C" fn(Lines),
 }
 
-pub unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
+static CURL: LazyLock<Option<Curl>> = LazyLock::new(|| unsafe { Curl::load() });
+
+pub unsafe fn sym<T>(library: *mut c_void, name: &CStr) -> Option<T> {
    const { assert!(size_of::<T>() == size_of::<*mut c_void>()) };
-   let found = unsafe { libc::dlsym(lib, name.as_ptr()) };
-   (!found.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&found) })
+   let place = unsafe { libc::dlsym(library, name.as_ptr()) };
+   (!place.is_null()).then(|| unsafe { mem::transmute_copy(&place) })
 }
 
-fn curl() -> Option<&'static Curl> {
-   static CURL: OnceLock<Option<Curl>> = OnceLock::new();
-   CURL
-      .get_or_init(|| {
-         let curl = unsafe {
-            let lib = libc::dlopen(LIBCURL.as_ptr(), libc::RTLD_NOW);
-            if lib.is_null() {
-               log::warn!(
-                  "fetch: {} is not installed, HTTP is off",
-                  LIBCURL.to_string_lossy()
-               );
-               return None;
-            }
-            let global_init: unsafe extern "C" fn(c_long) -> c_int = sym(lib, c"curl_global_init")?;
-            if global_init(CURL_GLOBAL_DEFAULT) != 0 {
-               return None;
-            }
-            Curl {
-               easy_init:      sym(lib, c"curl_easy_init")?,
-               easy_setopt:    sym(lib, c"curl_easy_setopt")?,
-               easy_perform:   sym(lib, c"curl_easy_perform")?,
-               easy_getinfo:   sym(lib, c"curl_easy_getinfo")?,
-               easy_cleanup:   sym(lib, c"curl_easy_cleanup")?,
-               easy_strerror:  sym(lib, c"curl_easy_strerror")?,
-               slist_append:   sym(lib, c"curl_slist_append")?,
-               slist_free_all: sym(lib, c"curl_slist_free_all")?,
-            }
+impl Curl {
+   unsafe fn load() -> Option<Self> {
+      unsafe {
+         let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_NOW);
+         if library.is_null() {
+            let name = LIBRARY.to_string_lossy();
+            log::warn!("fetch: {name} is not installed, HTTP is off");
+            return None;
+         }
+         let prepare: unsafe extern "C" fn(c_long) -> c_int = sym(library, c"curl_global_init")?;
+         let curl = Self {
+            open:    sym(library, c"curl_easy_init")?,
+            set:     sym(library, c"curl_easy_setopt")?,
+            perform: sym(library, c"curl_easy_perform")?,
+            ask:     sym(library, c"curl_easy_getinfo")?,
+            close:   sym(library, c"curl_easy_cleanup")?,
+            explain: sym(library, c"curl_easy_strerror")?,
+            append:  sym(library, c"curl_slist_append")?,
+            forget:  sym(library, c"curl_slist_free_all")?,
          };
-         Some(curl)
+         (prepare(EVERYTHING) == 0).then_some(curl)
+      }
+   }
+
+   fn worked(&self, code: c_int) -> Result<(), Trouble> {
+      if code == 0 {
+         return Ok(());
+      }
+      let why = unsafe { CStr::from_ptr((self.explain)(code)) };
+      Err(Trouble::Other(format!("curl: {}", why.to_string_lossy())))
+   }
+}
+
+struct Call<'a> {
+   curl:  &'a Curl,
+   easy:  Easy,
+   lines: Lines,
+}
+
+impl Drop for Call<'_> {
+   fn drop(&mut self) {
+      unsafe {
+         (self.curl.close)(self.easy);
+         (self.curl.forget)(self.lines);
+      }
+   }
+}
+
+impl<'a> Call<'a> {
+   fn open(curl: &'a Curl) -> Result<Self, Trouble> {
+      let easy = unsafe { (curl.open)() };
+      if easy.is_null() {
+         return Err(Trouble::Other("curl_easy_init failed".to_owned()));
+      }
+      Ok(Self {
+         curl,
+         easy,
+         lines: ptr::null_mut(),
       })
-      .as_ref()
-}
+   }
 
-struct Handle<'a>(&'a Curl, Easy);
+   fn number(&self, option: c_int, value: c_long) -> Result<(), Trouble> {
+      self
+         .curl
+         .worked(unsafe { (self.curl.set)(self.easy, option, value) })
+   }
 
-impl Drop for Handle<'_> {
-   fn drop(&mut self) {
-      unsafe { (self.0.easy_cleanup)(self.1) };
+   fn place<T>(&self, option: c_int, value: *const T) -> Result<(), Trouble> {
+      self
+         .curl
+         .worked(unsafe { (self.curl.set)(self.easy, option, value.cast::<c_void>()) })
+   }
+
+   fn taker(&self, option: c_int, taker: Taker) -> Result<(), Trouble> {
+      self.place(option, taker as *const c_void)
+   }
+
+   fn line(&mut self, line: &str) -> Result<(), Trouble> {
+      let line = CString::new(line).map_err(|_| Trouble::Other("bad header".to_owned()))?;
+      let lines = unsafe { (self.curl.append)(self.lines, line.as_ptr()) };
+      if lines.is_null() {
+         return Err(Trouble::Other("curl_slist_append failed".to_owned()));
+      }
+      self.lines = lines;
+      Ok(())
+   }
+
+   fn headers(&mut self, headers: &[(String, String)]) -> Result<(), Trouble> {
+      let mut has_type = false;
+      for (name, value) in headers {
+         has_type |= name.eq_ignore_ascii_case("content-type");
+         self.line(&if value.is_empty() {
+            format!("{name};")
+         } else {
+            format!("{name}: {value}")
+         })?;
+      }
+      if !has_type {
+         self.line("Content-Type:")?;
+      }
+      self.line("Expect:")?;
+      self.place(option::HTTPHEADER, self.lines)
+   }
+
+   fn status(&self) -> Result<i32, Trouble> {
+      let mut status: c_long = 0;
+      self
+         .curl
+         .worked(unsafe { (self.curl.ask)(self.easy, RESPONSE_CODE, &raw mut status) })?;
+      Ok(i32::try_from(status).unwrap_or(0))
    }
 }
 
-struct Headers<'a>(&'a Curl, Slist);
-
-impl Drop for Headers<'_> {
-   fn drop(&mut self) {
-      unsafe { (self.0.slist_free_all)(self.1) };
-   }
-}
-
-struct Sink {
+#[derive(Default)]
+struct Answer {
    headers:   Vec<(String, String)>,
    body:      Vec<u8>,
    too_large: bool,
 }
 
-extern "C" fn write_header(
-   data: *const c_char,
-   size: usize,
-   count: usize,
-   sink: *mut c_void,
-) -> usize {
-   let len = size.saturating_mul(count);
-   let sink = unsafe { &mut *sink.cast::<Sink>() };
+impl Answer {
+   fn header(&mut self, line: &str) {
+      let line = line.trim_end_matches(['\r', '\n']);
+      if line.starts_with("HTTP/") {
+         self.headers.clear();
+      } else if line.starts_with([' ', '\t']) {
+         if let Some((_, value)) = self.headers.last_mut() {
+            value.push(' ');
+            value.push_str(line.trim());
+         }
+      } else if let Some((name, value)) = line.split_once(':') {
+         let header = (name.trim().to_owned(), value.trim().to_owned());
+         self.headers.push(header);
+      }
+   }
+}
+
+const unsafe fn part<'a>(start: *const u8, len: usize) -> &'a [u8] {
    if len == 0 {
-      return 0;
+      return &[];
    }
-   let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
-   let line = String::from_utf8_lossy(bytes);
-   let line = line.trim_end_matches(['\r', '\n']);
-   if line.starts_with("HTTP/") {
-      sink.headers.clear();
-   } else if line.starts_with([' ', '\t']) {
-      if let Some((_, value)) = sink.headers.last_mut() {
-         value.push(' ');
-         value.push_str(line.trim());
-      }
-   } else if let Some((name, value)) = line.split_once(':') {
-      sink
-         .headers
-         .push((name.trim().to_owned(), value.trim().to_owned()));
-   }
-   len
+   unsafe { slice::from_raw_parts(start, len) }
 }
 
-extern "C" fn write_body(
-   data: *const c_char,
-   size: usize,
-   count: usize,
-   sink: *mut c_void,
-) -> usize {
-   let len = size.saturating_mul(count);
-   let sink = unsafe { &mut *sink.cast::<Sink>() };
-   if sink.body.len().saturating_add(len) > LIMIT {
-      sink.too_large = true;
-      return 0;
-   }
-   if len > 0 {
-      sink
-         .body
-         .extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) });
-   }
-   len
+extern "C" fn take_header(start: *const u8, size: usize, count: usize, to: *mut Answer) -> usize {
+   let line = unsafe { part(start, size * count) };
+   unsafe { &mut *to }.header(&String::from_utf8_lossy(line));
+   line.len()
 }
 
-#[expect(clippy::too_many_lines, reason = "one curl request, opened to closed")]
-pub fn send(request: &Request) -> Result<Response, FetchError> {
-   let url = request.url.as_str();
-   let fail = |message: String| {
-      FetchError::Platform {
-         url: url.to_owned(),
-         message,
-      }
-   };
-   let not_http = || {
-      FetchError::NotHttp {
-         url: url.to_owned(),
-      }
-   };
-   let curl =
-      curl().ok_or_else(|| fail(format!("{} is not available", LIBCURL.to_string_lossy())))?;
-   let url_cstr = CString::new(url).map_err(|_| not_http())?;
+extern "C" fn take_body(start: *const u8, size: usize, count: usize, to: *mut Answer) -> usize {
+   let (part, answer) = unsafe { (part(start, size * count), &mut *to) };
+   if answer.body.len() + part.len() > LIMIT {
+      answer.too_large = true;
+      return 0;
+   }
+   answer.body.extend_from_slice(part);
+   part.len()
+}
+
+pub(super) fn exchange(request: &Request) -> Result<Response, Trouble> {
+   let curl = CURL
+      .as_ref()
+      .ok_or_else(|| Trouble::Other(format!("{} is not available", LIBRARY.to_string_lossy())))?;
+   let url = CString::new(request.url.as_str()).map_err(|_| Trouble::NotHttp)?;
    let method = CString::new(request.method.as_str())
-      .map_err(|_| fail("the method has a NUL byte".to_owned()))?;
+      .map_err(|_| Trouble::Other("the method has a NUL byte".to_owned()))?;
+   let body = request.body.as_deref().unwrap_or_default();
+   let size = c_long::try_from(body.len()).map_err(|_| Trouble::TooLarge)?;
 
-   let mut headers = Headers(curl, ptr::null_mut());
-   let mut lines = Vec::with_capacity(request.headers.len() + 2);
-   for (name, value) in &request.headers {
-      lines.push(if value.is_empty() {
-         format!("{name};")
-      } else {
-         format!("{name}: {value}")
-      });
+   let mut answer = Answer::default();
+   let to = &raw mut answer;
+   let mut call = Call::open(curl)?;
+   call.headers(&request.headers)?;
+   call.place(option::URL, url.as_ptr())?;
+   call.place(option::USERAGENT, c"Velacord".as_ptr())?;
+   for (option, value) in [
+      (option::PROTOCOLS, HTTP | HTTPS),
+      (option::REDIR_PROTOCOLS, HTTPS),
+      (option::FOLLOWLOCATION, request.follow_redirects.into()),
+      (option::MAXREDIRS, MOST_REDIRECTS),
+      (option::NOSIGNAL, 1),
+      (option::CONNECTTIMEOUT_MS, TIMEOUT_MS.into()),
+      (option::LOW_SPEED_LIMIT, 1),
+      (option::LOW_SPEED_TIME, (TIMEOUT_MS / 1000).into()),
+   ] {
+      call.number(option, value)?;
    }
-   if !request
-      .headers
-      .iter()
-      .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-   {
-      lines.push("Content-Type:".to_owned());
-   }
-   lines.push("Expect:".to_owned());
-   for line in lines {
-      let line = CString::new(line).map_err(|_| fail("bad header".to_owned()))?;
-      let next = unsafe { (curl.slist_append)(headers.1, line.as_ptr()) };
-      if next.is_null() {
-         return Err(fail("curl_slist_append failed".to_owned()));
-      }
-      headers.1 = next;
-   }
-
-   let easy = Handle(curl, unsafe { (curl.easy_init)() });
-   if easy.1.is_null() {
-      return Err(fail("curl_easy_init failed".to_owned()));
-   }
-   let set_ptr = |option: c_int, value: *const c_void| {
-      unsafe { (curl.easy_setopt)(easy.1, option, value) }
-   };
-   let set_long = |option: c_int, value: c_long| {
-      unsafe { (curl.easy_setopt)(easy.1, option, value) }
-   };
-
-   let mut sink = Sink {
-      headers:   Vec::new(),
-      body:      Vec::new(),
-      too_large: false,
-   };
-   let empty: &[u8] = &[];
-   let is_get = request.method.eq_ignore_ascii_case("GET");
-   let is_head = request.method.eq_ignore_ascii_case("HEAD");
-   let is_post = request.method.eq_ignore_ascii_case("POST");
-   let body = request.body.as_deref().unwrap_or(empty);
-   let body_len = i64::try_from(body.len()).map_err(|_| {
-      FetchError::TooLarge {
-         url: url.to_owned(),
-      }
-   })?;
-
-   let mut codes = vec![
-      set_ptr(CURLOPT_URL, url_cstr.as_ptr().cast()),
-      set_long(CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS),
-      set_long(CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS),
-      set_long(
-         CURLOPT_FOLLOWLOCATION,
-         c_long::from(request.follow_redirects),
-      ),
-      set_long(CURLOPT_MAXREDIRS, 10),
-      set_long(CURLOPT_NOSIGNAL, 1),
-      set_long(CURLOPT_CONNECTTIMEOUT_MS, c_long::from(TIMEOUT_MS)),
-      set_long(CURLOPT_LOW_SPEED_LIMIT, 1),
-      set_long(CURLOPT_LOW_SPEED_TIME, c_long::from(TIMEOUT_MS / 1000)),
-      set_ptr(CURLOPT_USERAGENT, c"Velacord".as_ptr().cast()),
-      set_ptr(CURLOPT_HTTPHEADER, headers.1.cast_const()),
-      set_ptr(
-         CURLOPT_WRITEFUNCTION,
-         (write_body as WriteFn) as *const c_void,
-      ),
-      set_ptr(CURLOPT_WRITEDATA, (&raw mut sink).cast_const().cast()),
-      set_ptr(
-         CURLOPT_HEADERFUNCTION,
-         (write_header as WriteFn) as *const c_void,
-      ),
-      set_ptr(CURLOPT_HEADERDATA, (&raw mut sink).cast_const().cast()),
-   ];
-   if is_head {
-      codes.push(set_long(CURLOPT_NOBODY, 1));
-   } else if !is_get {
-      codes.push(set_long(CURLOPT_POSTFIELDSIZE_LARGE, body_len));
-      codes.push(set_ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()));
-   }
-   if !is_get && !is_head && !is_post {
-      codes.push(set_ptr(CURLOPT_CUSTOMREQUEST, method.as_ptr().cast()));
-   }
-   let curl_err = |code: c_int| {
-      let text = unsafe { CStr::from_ptr((curl.easy_strerror)(code)) };
-      fail(format!("curl: {}", text.to_string_lossy()))
-   };
-   if let Some(&code) = codes.iter().find(|&&code| code != 0) {
-      return Err(curl_err(code));
+   call.taker(option::HEADERFUNCTION, take_header)?;
+   call.place(option::HEADERDATA, to)?;
+   call.taker(option::WRITEFUNCTION, take_body)?;
+   call.place(option::WRITEDATA, to)?;
+   match request.method.to_ascii_uppercase().as_str() {
+      "GET" => {},
+      "HEAD" => call.number(option::NOBODY, 1)?,
+      name => {
+         call.number(option::POSTFIELDSIZE_LARGE, size)?;
+         call.place(option::POSTFIELDS, body.as_ptr())?;
+         if name != "POST" {
+            call.place(option::CUSTOMREQUEST, method.as_ptr())?;
+         }
+      },
    }
 
-   let code = unsafe { (curl.easy_perform)(easy.1) };
-   if sink.too_large {
-      return Err(FetchError::TooLarge {
-         url: url.to_owned(),
-      });
+   let code = unsafe { (curl.perform)(call.easy) };
+   let status = call.status();
+   drop(call);
+   if answer.too_large {
+      return Err(Trouble::TooLarge);
    }
-   match code {
-      0 => {},
-      CURLE_UNSUPPORTED_PROTOCOL | CURLE_URL_MALFORMAT => return Err(not_http()),
-      _ => return Err(curl_err(code)),
+   if matches!(code, UNSUPPORTED_PROTOCOL | MALFORMED_URL) {
+      return Err(Trouble::NotHttp);
    }
-
-   let mut status: c_long = 0;
-   let code = unsafe { (curl.easy_getinfo)(easy.1, CURLINFO_RESPONSE_CODE, &raw mut status) };
-   if code != 0 {
-      return Err(curl_err(code));
-   }
+   curl.worked(code)?;
+   let Answer { headers, body, .. } = answer;
    Ok(Response {
-      status:  i32::try_from(status).unwrap_or(0),
-      headers: sink.headers,
-      body:    sink.body,
+      status: status?,
+      headers,
+      body,
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_the_last_answers_headers_stay() {
+      let mut answer = Answer::default();
+      for line in [
+         "HTTP/1.1 302 Found\r\n",
+         "Location: /a\r\n",
+         "\r\n",
+         "HTTP/2 200\r\n",
+         "X-One: a:b \r\n",
+         "\tmore\r\n",
+         "odd\r\n",
+      ] {
+         answer.header(line);
+      }
+      assert_eq!(answer.headers, [(
+         "X-One".to_owned(),
+         "a:b more".to_owned()
+      )]);
+   }
 }

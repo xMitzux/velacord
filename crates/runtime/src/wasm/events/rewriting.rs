@@ -4,6 +4,10 @@ use phoenix_sigs::registry::EventId;
 
 use super::{
    Payload,
+   keepers::{
+      self,
+      KEEPERS,
+   },
    listeners,
 };
 use crate::{
@@ -88,6 +92,13 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
    };
    let everyone_sees_it = matches!(name, "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK");
    let targets = listeners(event, true, &parsed);
+   let deleted = keepers::deleted(name, &parsed);
+   if let Some(message) = deleted {
+      KEEPERS.ask(
+         message,
+         targets.iter().map(super::Target::session).collect(),
+      );
+   }
    let mut dropped = false;
    let mut rewrite = Rewrite {
       original: json,
@@ -114,6 +125,8 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
             return Rewritten::Dropped;
          }
          dropped = true;
+      } else if let Some(message) = deleted {
+         KEEPERS.declined(message, &Arc::downgrade(&session));
       }
       if !doc.edited() {
          continue;
@@ -123,7 +136,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
          return rewrite.finish(false);
       }
    }
-   if dropped {
+   if dropped && deleted.is_none_or(|message| KEEPERS.still_kept(message)) {
       Rewritten::Dropped
    } else {
       rewrite.finish(true)

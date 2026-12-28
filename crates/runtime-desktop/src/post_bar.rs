@@ -48,7 +48,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let fill = crate::located::get("post_bar::fill", || post_bar::post_fill(ix));
    let _ = STYLE.set(unsafe { std::mem::transmute::<usize, StyleFn>(found.style) });
    let Some(orig) = (unsafe {
-      crate::hook_call::<NameFn>(image, found.named, name_detour as *const () as usize, "post bar")
+      crate::detour::hook_call::<NameFn>(image, found.named, name_detour as *const () as usize, "post bar")
    }) else {
       return;
    };
@@ -68,7 +68,7 @@ fn install_fill(image: &Image<'static>, found: post_bar::PostFill) {
       )
    });
    let Some(orig) = (unsafe {
-      crate::hook_call::<ShowFn>(image, found.shown, show_detour as *const () as usize, "post bar fill")
+      crate::detour::hook_call::<ShowFn>(image, found.shown, show_detour as *const () as usize, "post bar fill")
    }) else {
       return;
    };
@@ -110,7 +110,7 @@ unsafe extern "C" fn name_detour(bar: *mut c_void, name: *const u8, len: usize) 
       && let Some(style) = Style::over(unsafe { style(&raw mut bar) })
    {
       if SHOW.get().is_some() {
-         style.lengths(&style.at.border_widths, crate::gpui::gpui_px(0.0));
+         style.lengths(&style.at.border.widths, crate::gpui::gpui_px(0.0));
       }
       if let Some(solid) = style.read_solid_background().and_then(|over| covered(over, under)) {
          style.solid_background(solid);

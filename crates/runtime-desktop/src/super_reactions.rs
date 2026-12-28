@@ -5,10 +5,6 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
    },
    time::{
       Duration,
@@ -19,75 +15,111 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::reactions::{
    self,
-   BurstEntry,
    ReactionPoll,
 };
 
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
+
 type PollFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void);
-type EntryFn = unsafe extern "C" fn(usize, u64, u64, usize, usize, usize, usize, usize);
-type CheckFn = unsafe extern "C" fn(*const c_void, *const CheckArgs, usize) -> bool;
+type ClickFn = unsafe extern "C" fn(usize, u64, u64, usize, usize, usize, usize, usize);
+type ReactedFn = unsafe extern "C" fn(*const c_void, *const Asked, usize) -> bool;
 
 #[repr(C)]
-struct CheckArgs {
+struct Asked {
    channel: *const u64,
    message: *const u64,
    emoji:   *const c_void,
    burst:   *mut u8,
 }
 
-const UNRESUMED: u8 = 0;
-const MARK_TTL: Duration = Duration::from_secs(60);
+struct Clicks(Mutex<Vec<([u64; 2], Instant)>>);
 
-const DETOURS: [PollFn; 4] = [detour::<0>, detour::<1>, detour::<2>, detour::<3>];
-static POLLS: [OnceLock<(PollFn, ReactionPoll)>; 4] = [
-   OnceLock::new(),
-   OnceLock::new(),
-   OnceLock::new(),
-   OnceLock::new(),
-];
-static ENTRY: OnceLock<EntryFn> = OnceLock::new();
-static CHECK: OnceLock<CheckFn> = OnceLock::new();
-static ON: AtomicBool = AtomicBool::new(false);
-static MARKS: Mutex<Vec<(u64, u64, Instant)>> = Mutex::new(Vec::new());
+impl Clicks {
+   const REMEMBERED: Duration = Duration::from_secs(60);
 
-thread_local! {
-   static REMOVE_NORMAL: Cell<bool> = const { Cell::new(false) };
+   const fn none() -> Self {
+      Self(Mutex::new(Vec::new()))
+   }
+
+   fn key(channel: u64, message: u64) -> [u64; 2] {
+      [channel.min(message), channel.max(message)]
+   }
+
+   fn with<T>(&self, now: Instant, then: impl FnOnce(&mut Vec<([u64; 2], Instant)>) -> T) -> T {
+      let mut clicks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+      clicks.retain(|&(_, at)| now.saturating_duration_since(at) < Self::REMEMBERED);
+      then(&mut clicks)
+   }
+
+   fn add(&self, channel: u64, message: u64, now: Instant) {
+      self.with(now, |clicks| {
+         clicks.push((Self::key(channel, message), now));
+      });
+   }
+
+   fn take(&self, channel: u64, message: u64, now: Instant) -> bool {
+      let wanted = Self::key(channel, message);
+      self.with(now, |clicks| {
+         let at = clicks.iter().position(|&(key, _)| key == wanted);
+         at.map(|at| clicks.remove(at)).is_some()
+      })
+   }
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let polls = match crate::located::get("reactions::reaction_polls", || {
+const MOST: usize = 4;
+const NOT_STARTED: u8 = 0;
+
+const STEPS: [PollFn; MOST] = [step::<0>, step::<1>, step::<2>, step::<3>];
+static POLLS: [Original<PollFn>; MOST] = [const { Original::new() }; MOST];
+static FIELDS: OnceLock<Vec<ReactionPoll>> = OnceLock::new();
+static CLICK: Original<ClickFn> = Original::new();
+static REACTED: Original<ReactedFn> = Original::new();
+static ALWAYS_SUPER: Flag = Flag::off();
+static CLICKS: Clicks = Clicks::none();
+
+thread_local! {
+   static HAD_NORMAL: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let polls = match located::get("reactions::reaction_polls", || {
       reactions::reaction_polls(ix)
    }) {
-      Ok(polls) => polls,
-      Err(err) => {
-         log::warn!("super reactions: {err}, reactions keep their kind");
-         return;
+      Ok(polls) if polls.len() <= MOST => polls,
+      Ok(polls) => {
+         return log::warn!(
+            "super reactions: {} reaction futures are more than {MOST}",
+            polls.len()
+         );
       },
+      Err(err) => return log::warn!("super reactions: {err}, reactions keep their kind"),
    };
-   if polls.len() > DETOURS.len() {
-      log::warn!(
-         "super reactions: {} reaction futures, expected at most {}",
-         polls.len(),
-         DETOURS.len()
-      );
-      return;
-   }
-   match crate::located::get("reactions::burst_entry", || {
+   match located::get("reactions::burst_entry", || {
       reactions::burst_entry(ix, &polls)
    }) {
-      Ok(found) => install_entry(image, found),
+      Ok(found) => unsafe {
+         if REACTED.at_entry(
+            image,
+            found.has_reacted,
+            reacted,
+            "super reactions, has-reacted check",
+         ) && CLICK.at_entry(image, found.entry, clicked, "super reactions, click")
+         {
+            log::info!("super reactions: hooked the click @ {:#x}", found.entry);
+         }
+      },
       Err(err) => log::warn!("super reactions: {err}, they draw plain until Discord's echo"),
    }
-   for ((poll, detour), slot) in polls.into_iter().zip(DETOURS).zip(&POLLS) {
-      if let Some(original) = unsafe {
-         crate::hook_sret::<PollFn>(
-            image,
-            poll.poll,
-            detour as *const () as usize,
-            "super reactions",
-         )
-      } {
-         let _ = slot.set((original, poll));
+   let polls = FIELDS.get_or_init(|| polls);
+   for ((original, step), poll) in POLLS.iter().zip(STEPS).zip(polls) {
+      if unsafe { original.at_builder(image, poll.poll, step, "super reactions") } {
          log::info!(
             "super reactions: hooked the reaction future @ {:#x}",
             poll.poll
@@ -96,43 +128,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-fn install_entry(image: &Image<'static>, found: BurstEntry) {
-   let Some(check) = (unsafe {
-      crate::hook::<CheckFn>(
-         image,
-         found.has_reacted,
-         has_reacted as *const () as usize,
-         "super reactions: has-reacted check",
-      )
-   }) else {
-      return;
-   };
-   let _ = CHECK.set(check);
-   if let Some(original) = unsafe {
-      crate::hook::<EntryFn>(
-         image,
-         found.entry,
-         entry as *const () as usize,
-         "super reactions: pane entry",
-      )
-   } {
-      let _ = ENTRY.set(original);
-      log::info!(
-         "super reactions: hooked the pane entry @ {:#x}",
-         found.entry
-      );
-   }
-}
-
 pub fn ready() -> bool {
-   POLLS.iter().any(|slot| slot.get().is_some())
+   POLLS.iter().any(Original::is_hooked)
 }
 
 pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
+   ALWAYS_SUPER.turn(on);
 }
 
-unsafe extern "C" fn entry(
+const fn is_no(argument: usize) -> bool {
+   argument.to_le_bytes()[0] == 0
+}
+
+unsafe extern "C" fn clicked(
    pane: usize,
    channel: u64,
    message: u64,
@@ -142,71 +150,84 @@ unsafe extern "C" fn entry(
    add_only: usize,
    cx: usize,
 ) {
-   let original = *ENTRY.wait();
-   let burst = if ON.load(Ordering::Acquire) && burst.to_le_bytes()[0] == 0 {
-      if add_only.to_le_bytes()[0] == 0 {
-         mark(channel, message);
-      }
-      1
-   } else {
-      burst
-   };
-   unsafe { original(pane, channel, message, emoji, burst, location, add_only, cx) }
+   let click = CLICK.function();
+   let turns_super = ALWAYS_SUPER.is_on() && is_no(burst);
+   if turns_super && is_no(add_only) {
+      CLICKS.add(channel, message, Instant::now());
+   }
+   let burst = if turns_super { 1 } else { burst };
+   unsafe { click(pane, channel, message, emoji, burst, location, add_only, cx) }
 }
 
-unsafe extern "C" fn has_reacted(
-   client: *const c_void,
-   args: *const CheckArgs,
-   caller: usize,
-) -> bool {
-   let original = *CHECK.wait();
-   REMOVE_NORMAL.set(false);
-   let (channel, message, burst) = unsafe { (*(*args).channel, *(*args).message, (*args).burst) };
-   if !unmark(channel, message) {
-      return unsafe { original(client, args, caller) };
-   }
-   let normal = unsafe {
-      *burst = 0;
-      let normal = original(client, args, caller);
-      *burst = 1;
-      normal
+unsafe extern "C" fn reacted(client: *const c_void, asked: *const Asked, caller: usize) -> bool {
+   let check = REACTED.function();
+   let ask = || unsafe { check(client, asked, caller) };
+   let (channel, message, burst) = unsafe {
+      let asked = &*asked;
+      (*asked.channel, *asked.message, asked.burst)
    };
-   REMOVE_NORMAL.set(normal);
+   let ours = CLICKS.take(channel, message, Instant::now());
+   HAD_NORMAL.set(false);
+   if !ours {
+      return ask();
+   }
+   unsafe { burst.write(0) };
+   let normal = ask();
+   unsafe { burst.write(1) };
+   HAD_NORMAL.set(normal);
    normal
 }
 
-unsafe extern "C" fn detour<const N: usize>(out: *mut u8, future: *mut u8, cx: *mut c_void) {
-   let &(original, found) = POLLS[N].wait();
-   let remove_normal = REMOVE_NORMAL.take();
-   unsafe {
-      let burst = future.offset(found.burst);
-      let add = *future.offset(found.burst + 1);
-      if *future.offset(found.state) == UNRESUMED {
-         if remove_normal && add == 0 {
-            *burst = 0;
-         } else if ON.load(Ordering::Acquire) && add == 1 {
-            *burst = 1;
-         }
-      }
+const fn kind(adds: u8, had_normal: bool, always_super: bool) -> Option<u8> {
+   match adds {
+      0 if had_normal => Some(0),
+      1 if always_super => Some(1),
+      _ => None,
    }
-   unsafe { original(out, future, cx) }
 }
 
-fn mark(channel: u64, message: u64) {
-   let mut marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner);
-   marks.retain(|&(_, _, at)| at.elapsed() < MARK_TTL);
-   marks.push((channel, message, Instant::now()));
+unsafe extern "C" fn step<const N: usize>(out: *mut u8, future: *mut u8, cx: *mut c_void) {
+   let poll = POLLS[N].function();
+   let had_normal = HAD_NORMAL.take();
+   let fields = FIELDS.wait()[N];
+   unsafe {
+      let burst = future.offset(fields.burst);
+      if future.offset(fields.state).read() == NOT_STARTED
+         && let Some(kind) = kind(burst.add(1).read(), had_normal, ALWAYS_SUPER.is_on())
+      {
+         burst.write(kind);
+      }
+      poll(out, future, cx);
+   }
 }
 
-fn unmark(channel: u64, message: u64) -> bool {
-   let mut marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner);
-   marks.retain(|&(_, _, at)| at.elapsed() < MARK_TTL);
-   let Some(at) = marks
-      .iter()
-      .position(|&(a, b, _)| (a, b) == (channel, message) || (b, a) == (channel, message))
-   else {
-      return false;
-   };
-   marks.remove(at);
-   true
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_click_is_taken_once_in_either_order_and_expires() {
+      let clicks = Clicks::none();
+      let start = Instant::now();
+      clicks.add(1, 2, start);
+      assert!(!clicks.take(1, 3, start));
+      assert!(clicks.take(2, 1, start));
+      assert!(!clicks.take(1, 2, start));
+      clicks.add(1, 2, start);
+      assert!(!clicks.take(1, 2, start + Duration::from_secs(61)));
+   }
+
+   #[test]
+   fn removing_a_normal_reaction_stays_normal() {
+      assert_eq!(kind(0, true, true), Some(0));
+      assert_eq!(kind(0, false, true), None);
+      assert_eq!(kind(1, false, true), Some(1));
+      assert_eq!(kind(1, true, false), None);
+   }
+
+   #[test]
+   fn only_the_lowest_byte_is_the_answer() {
+      assert!(is_no(0xAB00));
+      assert!(!is_no(0x1));
+   }
 }

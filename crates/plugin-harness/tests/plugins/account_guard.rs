@@ -2,72 +2,77 @@ use std::time::Duration;
 
 use plugin_harness::{
    App,
-   scenario,
+   with_plugin,
 };
-use serde_json::json;
+use serde_json::{
+   Value,
+   json,
+};
 
-fn signed_in(app: &App) {
-   app.dispatch("READY", &json!({
-      "session_id": "session",
-      "user": {
-         "id": app.me().to_string(),
-         "username": "me",
-         "email": "me@example.com",
-         "phone": null,
-         "mfa_enabled": true,
-         "flags": 0,
-      },
-   }));
-}
+const LIKELY_SPAM: u64 = 1 << 20;
 
-fn titles(app: &App) -> Vec<String> {
-   app.elapse(Duration::from_millis(3_500));
-   app.banners().into_iter().map(|banner| banner.title).collect()
-}
-
-scenario!(warns_when_two_factor_login_is_turned_off_elsewhere, |app| {
-   signed_in(app);
-   app.dispatch("USER_UPDATE", &json!({
+fn warnings_after(app: &App, change: Value) -> Vec<String> {
+   let me = json!({
       "id": app.me().to_string(),
       "username": "me",
-      "mfa_enabled": false,
-   }));
-
-   assert_eq!(titles(app), ["Two-factor authentication was turned off"]);
-});
-
-scenario!(warns_when_the_email_or_username_changes, |app| {
-   signed_in(app);
-   app.dispatch("USER_UPDATE", &json!({
-      "id": app.me().to_string(),
-      "username": "someone-else",
-      "email": "thief@example.com",
+      "email": "me@example.com",
+      "phone": null,
       "mfa_enabled": true,
-   }));
+      "flags": 0,
+   });
+   app.happens(("READY", json!({ "session_id": "session", "user": me })));
+   app.happens(("USER_UPDATE", change));
+   app.wait(Duration::from_millis(3_500));
+   app.banners()
+      .into_iter()
+      .map(|banner| banner.title)
+      .collect()
+}
 
-   assert_eq!(titles(app), [
-      "Your account email was changed",
-      "Your username was changed",
-   ]);
-});
+#[test]
+fn warns_when_two_factor_login_is_turned_off_elsewhere() {
+   with_plugin(|app| {
+      let change = json!({ "id": app.me().to_string(), "username": "me", "mfa_enabled": false });
+      assert_eq!(warnings_after(app, change), [
+         "Two-factor authentication was turned off"
+      ]);
+   });
+}
 
-scenario!(warns_when_discord_flags_the_account_as_spam, |app| {
-   signed_in(app);
-   app.dispatch("USER_UPDATE", &json!({
-      "id": app.me().to_string(),
-      "flags": 1 << 20,
-   }));
+#[test]
+fn warns_when_the_email_or_username_changes() {
+   with_plugin(|app| {
+      let warnings = warnings_after(
+         app,
+         json!({
+            "id": app.me().to_string(),
+            "username": "someone-else",
+            "email": "thief@example.com",
+            "mfa_enabled": true,
+         }),
+      );
+      assert_eq!(warnings, [
+         "Your account email was changed",
+         "Your username was changed"
+      ]);
+   });
+}
 
-   assert_eq!(titles(app), ["Discord marked your account as likely spam"]);
-});
+#[test]
+fn warns_when_discord_flags_the_account_as_spam() {
+   with_plugin(|app| {
+      let change = json!({ "id": app.me().to_string(), "flags": LIKELY_SPAM });
+      assert_eq!(warnings_after(app, change), [
+         "Discord marked your account as likely spam"
+      ]);
+   });
+}
 
-scenario!(ignores_someone_elses_profile_update, |app| {
-   signed_in(app);
-   app.dispatch("USER_UPDATE", &json!({
-      "id": (app.me() + 1).to_string(),
-      "username": "other",
-      "mfa_enabled": false,
-   }));
-
-   assert!(titles(app).is_empty());
-});
+#[test]
+fn ignores_someone_elses_profile_update() {
+   with_plugin(|app| {
+      let them = (app.me() + 1).to_string();
+      let change = json!({ "id": them, "username": "other", "mfa_enabled": false });
+      assert!(warnings_after(app, change).is_empty());
+   });
+}

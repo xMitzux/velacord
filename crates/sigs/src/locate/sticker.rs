@@ -15,6 +15,7 @@ use crate::{
       Value,
    },
    locate::CodePatch,
+   pick::Pick,
 };
 
 const NO_SELECT: isize = 0x5A;
@@ -45,11 +46,12 @@ const PICKERS: [Picker; 3] = [
 ];
 
 pub fn sticker_send(ix: &Index<'_>) -> Found<usize> {
-   let span = ix
-      .literal(b"::chat_send_sticker_now::{{closure}}")
-      .one("sticker send span")?;
-   let update = span.callers().one("sticker send update")?;
-   update.callers().one("sticker send").map(|func| func.start)
+   const SPAN: &[u8] = b"::chat_send_sticker_now::{{closure}}";
+   let mut func = ix.literal(SPAN).one("sticker send span")?;
+   for caller in ["sticker send update", "sticker send"] {
+      func = func.callers().one(caller)?;
+   }
+   Ok(func.start)
 }
 
 pub fn sticker_queue(ix: &Index<'_>) -> Found<usize> {
@@ -409,11 +411,19 @@ fn stored_icons(func: &Func<'_>) -> Vec<u64> {
       .collect()
 }
 
-fn x86_jump(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
+fn is_near_jump(ix: &Index<'_>, branch: Step) -> Found<bool> {
    match ix.image.read(branch.at, 2) {
-      Some(&[0x0F, near]) if near & 0xF0 == 0x80 => CodePatch::at(ix, branch.at, &[0x90, 0xE9]),
-      Some(&[short, _]) if short & 0xF0 == 0x70 => CodePatch::at(ix, branch.at, &[0xEB]),
+      Some(&[0x0F, 0x80..=0x8F]) => Ok(true),
+      Some(&[0x70..=0x7F, _]) => Ok(false),
       _ => Err(format!("{:#x} is no conditional jump", branch.at)),
+   }
+}
+
+fn x86_jump(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
+   if is_near_jump(ix, branch)? {
+      CodePatch::at(ix, branch.at, &[0x90, 0xE9])
+   } else {
+      CodePatch::at(ix, branch.at, &[0xEB])
    }
 }
 
@@ -483,80 +493,86 @@ fn never(ix: &Index<'_>, branch: Step) -> Found<CodePatch> {
 
 const ARM64_NOP: u32 = 0xD503_201F;
 
-fn gates(ix: &Index<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> {
-   let steps = press.steps();
-   let reach = if !ix.image.has_function_starts() {
-      2
-   } else {
-      1
-   };
-   let tested = |at: usize, offset: isize| -> Option<(Step, Option<Reg>)> {
-      match steps[at].op {
+struct FlagTest {
+   branch: Step,
+   target: usize,
+   held:   Option<Reg>,
+}
+
+impl FlagTest {
+   fn first(steps: &[Step], flag: isize, reach: usize) -> Option<Self> {
+      let (read, after) = steps.split_first()?;
+      let (held, branch) = match read.op {
          Op::CmpMem {
-            offset: off,
+            offset,
             size: 1,
             value: 0,
             ..
-         } if off == offset => Some((*steps.get(at + 1)?, None)),
+         } if offset == flag => (None, after.first()?),
          Op::Load {
             reg,
-            offset: off,
+            offset,
             size: 1,
             ..
-         } if off == offset => {
-            let branch = steps[at + 1..].iter().take(reach).find(|step| {
-               matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Call(_) | Op::Ret)
-                  || step.writes & (1 << reg) != 0
-            })?;
-            matches!(branch.op, Op::Branch(_)).then_some((*branch, Some(reg)))
+         } if offset == flag => {
+            let is_over = |step: &&Step| {
+               let leaves = matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Call(_) | Op::Ret);
+               leaves || step.sets(reg)
+            };
+            (Some(reg), after.iter().take(reach).find(is_over)?)
          },
-         _ => None,
-      }
-   };
-   (0..steps.len()).find_map(|at| {
-      let (needs_nitro, first) = tested(at, picker.needs_nitro)?;
-      let Op::Branch(second) = needs_nitro.op else {
+         _ => return None,
+      };
+      let Op::Branch(target) = branch.op else {
          return None;
       };
-      let next = steps.iter().position(|step| step.at == second)?;
-      let spills = steps[next..]
-         .iter()
-         .take_while(|step| matches!(step.op, Op::Store { base, .. } if base == ix.isa.sp()))
-         .count();
-      let (no_select, again) = tested(next + spills, NO_SELECT)?;
-      (branches_on(needs_nitro, first, false) && branches_on(no_select, again, picker.exits_on_set))
-         .then_some([needs_nitro, no_select])
-   })
+      Some(Self {
+         branch: *branch,
+         target,
+         held,
+      })
+   }
+
+   const fn branches_if(&self, set: bool) -> bool {
+      match (self.branch.native, self.held) {
+         #[cfg(desktop_locators)]
+         (Native::X86(iced_x86::Mnemonic::Jne), None) => set,
+         #[cfg(desktop_locators)]
+         (Native::X86(iced_x86::Mnemonic::Je), None) => !set,
+         (
+            Native::Arm64(Insn::Tbz {
+               rt,
+               bit: 0,
+               nonzero,
+               ..
+            }),
+            Some(reg),
+         ) => rt == reg && nonzero == set,
+         _ => false,
+      }
+   }
 }
 
-fn branches_on(branch: Step, reg: Option<Reg>, set: bool) -> bool {
-   match (branch.native, reg) {
-      #[cfg(desktop_locators)]
-      (Native::X86(mnemonic), None) => {
-         use iced_x86::Mnemonic;
-         mnemonic == if set { Mnemonic::Jne } else { Mnemonic::Je }
-      },
-      (
-         Native::Arm64(Insn::Tbz {
-            rt,
-            bit: 0,
-            nonzero,
-            ..
-         }),
-         Some(reg),
-      ) => rt == reg && nonzero == set,
-      _ => false,
-   }
+fn gates(ix: &Index<'_>, press: &Func<'_>, picker: Picker) -> Option<[Step; 2]> {
+   let steps = press.steps();
+   let reach = if ix.image.has_function_starts() { 1 } else { 2 };
+   let spills = |step: &&Step| matches!(step.op, Op::Store { base, .. } if base == ix.isa.sp());
+   (0..steps.len()).find_map(|at| {
+      let nitro = FlagTest::first(&steps[at..], picker.needs_nitro, reach)?;
+      let shown = steps.iter().skip_while(|step| step.at != nitro.target);
+      let shown = shown.skip_while(spills).copied().collect::<Vec<_>>();
+      let select = FlagTest::first(&shown, NO_SELECT, reach)?;
+      let fits = nitro.branches_if(false) && select.branches_if(picker.exits_on_set);
+      fits.then_some([nitro.branch, select.branch])
+   })
 }
 
 #[cfg(desktop_locators)]
 fn x86_cond(ix: &Index<'_>, branch: Step, cond: u8) -> Found<CodePatch> {
-   match ix.image.read(branch.at, 2) {
-      Some(&[0x0F, near]) if near & 0xF0 == 0x80 => {
-         CodePatch::at(ix, branch.at + 1, &[0x80 | cond])
-      },
-      Some(&[short, _]) if short & 0xF0 == 0x70 => CodePatch::at(ix, branch.at, &[0x70 | cond]),
-      _ => Err(format!("{:#x} is no conditional jump", branch.at)),
+   if is_near_jump(ix, branch)? {
+      CodePatch::at(ix, branch.at + 1, &[0x80 | cond])
+   } else {
+      CodePatch::at(ix, branch.at, &[0x70 | cond])
    }
 }
 
@@ -701,17 +717,9 @@ fn row_glow(ix: &Index<'_>, steps: &[Step]) -> Option<(Step, usize)> {
          .iter()
          .take_while(|step| step.at < target)
          .collect::<Vec<_>>();
-      let calls = skipped
-         .iter()
-         .filter_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
-         })
-         .collect::<Vec<_>>();
+      let calls = skipped.iter().filter_map(|step| step.op.callee());
       if skipped.len() <= GLOW_REACH
-         && let [callee] = calls[..]
+         && let Some(callee) = calls.lone()
          && ix.func(callee).is_ok_and(|func| func.callers().len() > 2)
       {
          found.push((pair[1], callee));

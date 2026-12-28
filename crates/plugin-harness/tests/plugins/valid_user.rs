@@ -1,60 +1,76 @@
 use plugin_harness::{
-   Api,
    App,
-   Event,
+   Json,
    Message,
-   Received,
-   scenario,
+   with_plugin,
 };
+use serde_json::json;
 
 const WRITER: u64 = 100_000_000_000_000_001;
 const STRANGER: u64 = 100_000_000_000_000_002;
+const PROFILE: &str = "GET /users/100000000000000002/profile";
 
-fn mentioning(app: &App, message: u64, users: &[u64]) -> Received {
-   let content = users
-      .iter()
-      .map(|user| format!("<@{user}>"))
-      .collect::<Vec<String>>()
-      .join(" ");
-   app.receive(
-      Event::MessageCreate,
-      &Message::new(message).saying(&content),
-   )
-   .expect("Discord takes the message")
+fn mentioned(message: &Json) -> Vec<u64> {
+   let ids = message.each("/mentions", "id").into_iter();
+   ids.map(|id| id.as_str().and_then(|id| id.parse().ok()).expect("an ID"))
+      .collect()
 }
 
-scenario!(names_someone_who_wrote_earlier, |app| {
-   let earlier = Message::new(900).by(WRITER).saying("hi");
-   app.receive(Event::MessageCreate, &earlier)
-      .expect("Discord takes the message");
+fn mention(app: &App, people: &[u64]) -> Vec<u64> {
+   let text = people
+      .iter()
+      .map(|person| format!("<@{person}> "))
+      .collect::<String>();
+   let shown = app.passes_on(&Message::new(901).text(text.trim_end()));
+   mentioned(&shown.expect("Discord takes the message"))
+}
 
-   assert_eq!(mentioning(app, 901, &[WRITER]).mentions(), [WRITER]);
-   assert_eq!(app.requests(), []);
-});
+fn asked_once_for_the_stranger(app: &App) {
+   let query = "with_mutual_guilds=false&with_mutual_friends=false";
+   assert_eq!(app.requests(), [format!("{PROFILE}?{query}")]);
+}
 
-scenario!(fetches_someone_unknown_then_updates_the_message, |app| {
-   app.reply(Api::Profile { user: STRANGER }, 200);
+#[test]
+fn names_someone_who_wrote_earlier() {
+   with_plugin(|app| {
+      let earlier = app.passes_on(&Message::new(900).author(WRITER).text("hi"));
+      assert!(earlier.is_some());
 
-   assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
+      assert_eq!(mention(app, &[WRITER]), [WRITER]);
+      assert!(app.requests().is_empty());
+   });
+}
 
-   let edited = app.edited().expect("the plugin updates the message");
-   assert_eq!(edited.mentions(), [STRANGER]);
-   assert_eq!(mentioning(app, 902, &[STRANGER]).mentions(), [STRANGER]);
-   assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
-});
+#[test]
+fn fetches_someone_unknown_then_updates_the_message() {
+   with_plugin(|app| {
+      let stranger = json!({ "id": STRANGER.to_string(), "username": "stranger" });
+      app.answers(PROFILE, json!({ "user": stranger }));
+      assert!(mention(app, &[STRANGER]).is_empty());
 
-scenario!(asks_once_for_someone_discord_does_not_know, |app| {
-   app.reply(Api::Profile { user: STRANGER }, 404);
+      let update = app.late_update().expect("the plugin updates the message");
+      assert_eq!(mentioned(&update), [STRANGER]);
+      assert_eq!(mention(app, &[STRANGER]), [STRANGER]);
+      asked_once_for_the_stranger(app);
+   });
+}
 
-   assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
-   assert!(app.edited().is_none());
-   assert!(mentioning(app, 902, &[STRANGER]).mentions().is_empty());
-   assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);
-});
+#[test]
+fn asks_once_for_someone_discord_does_not_know() {
+   with_plugin(|app| {
+      app.returns(PROFILE, 404);
+      assert!(mention(app, &[STRANGER]).is_empty());
+      assert!(app.late_update().is_none());
+      assert!(mention(app, &[STRANGER]).is_empty());
+      asked_once_for_the_stranger(app);
+   });
+}
 
-scenario!(asks_for_nobody_in_a_message_that_mentions_many, |app| {
-   let many = [STRANGER, STRANGER + 1, STRANGER + 2, STRANGER + 3];
-
-   assert!(mentioning(app, 901, &many).mentions().is_empty());
-   assert_eq!(app.requests(), []);
-});
+#[test]
+fn asks_for_nobody_in_a_message_that_mentions_many() {
+   with_plugin(|app| {
+      let many = [STRANGER, STRANGER + 1, STRANGER + 2, STRANGER + 3];
+      assert!(mention(app, &many).is_empty());
+      assert!(app.requests().is_empty());
+   });
+}

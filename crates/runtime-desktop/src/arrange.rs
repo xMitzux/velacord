@@ -89,6 +89,7 @@ const COLUMN_REVERSE: u8 = 3;
 const AT_BOTTOM: u8 = 1;
 const AT_TOP: u8 = 2;
 const ICON_PX: f32 = 40.0;
+const FOLDER_ROUND: f32 = 16.0;
 const BAR_PARTS: u8 = 2;
 const SCROLLBAR_PX: f32 = 24.0;
 const ROOMY_PX: f32 = 24000.0;
@@ -244,8 +245,8 @@ unsafe extern "C" fn page_detour(
          if emptied {
             put(&style, Some(Rect::default()), [0.0; 2]);
          }
-         style.set(style.at.overflow_x, VISIBLE);
-         style.set(style.at.overflow_y, VISIBLE);
+         style.set(style.at.overflow.x, VISIBLE);
+         style.set(style.at.overflow.y, VISIBLE);
       }
       if let (Some(style), Some(solved)) = (MEMBERS_STYLE.take().and_then(Style::over), layout::solved()) {
          let rect = solved.rect(ScreenPart::Members);
@@ -307,8 +308,8 @@ unsafe extern "C" fn div_detour(out: *mut RawDiv, place: *const c_void) -> *mut 
    if own_bar() && is_jump_mark(place) && !built.is_null() {
       style_div(unsafe { &mut *built }, |style| {
          style.lengths(&style.at.max_size, gpui_px(0.0));
-         style.set(style.at.overflow_x, OVERFLOW_HIDDEN);
-         style.set(style.at.overflow_y, OVERFLOW_HIDDEN);
+         style.set(style.at.overflow.x, OVERFLOW_HIDDEN);
+         style.set(style.at.overflow.y, OVERFLOW_HIDDEN);
          style.float(style.at.opacity, 0.0);
       });
    }
@@ -337,7 +338,7 @@ unsafe extern "C" fn div_detour(out: *mut RawDiv, place: *const c_void) -> *mut 
             style.lengths(&style.at.padding, gpui_px(gap));
          }
       } else if left {
-         style.set(style.at.flex_direction, ROW_REVERSE);
+         style.set(style.at.flex.direction, ROW_REVERSE);
       }
    });
    built
@@ -584,6 +585,11 @@ pub fn draw_bar<T>(draw: impl FnOnce() -> T) -> T {
    drawn
 }
 
+pub fn folder_corners() -> f32 {
+   let corners = if ROUND.load(Ordering::Acquire) { FOLDER_PX / 2.0 } else { FOLDER_ROUND };
+   corners * icons()
+}
+
 pub fn icons() -> f32 {
    f32::from_bits(ICONS.load(Ordering::Acquire))
 }
@@ -691,7 +697,7 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
          .filter_map(|seen| Style::over(seen.style))
          .any(|style| {
             let [wide, tall] = style.at.size.map(|side| px_of(style.read_length(side)));
-            style.read(style.at.flex_direction) == COLUMN && wide.is_some() && tall.is_none()
+            style.read(style.at.flex.direction) == COLUMN && wide.is_some() && tall.is_none()
          });
    if own_bar() && !flat() {
       for style in seen
@@ -703,9 +709,9 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
          match (wide, tall) {
             (Some(wide), None) if wide >= TILE_PX => style.length(style.at.size[0], gpui_px(bar_px())),
             (Some(wide), None) if folder => style.length(style.at.size[0], gpui_px((wide * icons()).round())),
-            (None, None) if folder && style.read(style.at.flex_direction) == COLUMN => {
+            (None, None) if folder && style.read(style.at.flex.direction) == COLUMN => {
                let grown = (ICON_PX * icons()).round() - ICON_PX;
-               style.lengths(&style.at.gap, gpui_px(AROUND_FOLDER + extra_room() + grown));
+               style.lengths(&style.at.flex.gap, gpui_px(AROUND_FOLDER + extra_room() + grown));
                style.length(style.at.margin[2], gpui_px(grown));
             },
             _ => {},
@@ -721,20 +727,20 @@ pub fn watch_entry<T>(draw: impl FnOnce() -> T) -> (T, Entry) {
          .filter_map(|seen| Some((seen.part, Style::over(seen.style)?)))
       {
          let [wide, tall] = style.at.size.map(|side| px_of(style.read_length(side)));
-         let column = style.read(style.at.flex_direction) == COLUMN;
+         let column = style.read(style.at.flex.direction) == COLUMN;
          if part == Part::Folder && !icon_done && !column && tall.is_none() && wide.is_some() {
             style.length(style.at.max_size[0], gpui_px(icon + spacing()));
             icon_done = true;
          }
          if column {
-            style.set(style.at.flex_direction, IN_ROW);
+            style.set(style.at.flex.direction, IN_ROW);
             if wide.is_some() {
-               style.lengths(&style.at.gap, gpui_px(0.0));
+               style.lengths(&style.at.flex.gap, gpui_px(0.0));
                style.length(style.at.min_size[1], gpui_px(icon + AROUND_FOLDER));
-               style.set(style.at.align_items, ALIGN_CENTER);
+               style.set(style.at.flex.align, ALIGN_CENTER);
             } else {
                let closer = gpui_px(icon + spacing() - TILE_PX);
-               style.lengths(&style.at.gap, closer);
+               style.lengths(&style.at.flex.gap, closer);
                style.length(style.at.margin[1], closer);
                style.length(style.at.inset[0], gpui_px((ICON_PX - icon) / 2.0));
             }
@@ -1360,7 +1366,7 @@ fn paint(div: &mut RawDiv, id: &[u8]) {
          style.solid_background(argb_to_hsla(color));
       }
       if round > 0.0 {
-         style.lengths(&style.at.corner_radii, gpui_px(round));
+         style.lengths(&style.at.border.corners, gpui_px(round));
       }
       if gap > 0.0 && (id != b"member-list-aside" || SIDE.get().is_none()) {
          style.lengths(&style.at.margin, gpui_px(gap));
@@ -1522,7 +1528,7 @@ unsafe fn widen(root: *mut u8, plain: bool) {
       return;
    };
    slot.length(slot.at.size[0], gpui_px(rail + room));
-   slot.float(slot.at.flex_shrink, 0.0);
+   slot.float(slot.at.flex.shrink, 0.0);
    let Some(body) = (unsafe { children(root, found) })
       .last()
       .and_then(|&column| unsafe { children(column, found) }.last().copied())
@@ -1851,7 +1857,7 @@ fn shield(color: [f32; 4], size: [f32; 2], round: f32) -> Option<RawAnyElement> 
       style.lengths(&[style.at.inset[0], style.at.inset[3]], gpui_px(0.0));
       style.length(style.at.size[0], gpui_px(size[0]));
       style.length(style.at.size[1], gpui_px(size[1]));
-      style.lengths(&style.at.corner_radii, gpui_px(round));
+      style.lengths(&style.at.border.corners, gpui_px(round));
       style.solid_background(color);
    });
    crate::modal::block_mouse(&mut shield);
@@ -1872,7 +1878,7 @@ fn shape(div: &mut RawDiv, part: ScreenPart) {
       lay_under(div, [rect.left + edge, rect.top], [wide, tall], round.unwrap_or(0.0));
    }
    if let Some(round) = round {
-      style_div(div, |style| style.lengths(&style.at.corner_radii, gpui_px(round)));
+      style_div(div, |style| style.lengths(&style.at.border.corners, gpui_px(round)));
    }
    if piece.pictured
       && let Some(shown) = crate::picture::shown(Some(part))
@@ -1939,8 +1945,8 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
          if let Some(bar) = solved.rect(ScreenPart::Servers) {
             style_div(div, |style| {
                style.length(style.at.max_size[1], gpui_px(bar.tall));
-               style.set(style.at.overflow_x, OVERFLOW_HIDDEN);
-               style.set(style.at.overflow_y, OVERFLOW_HIDDEN);
+               style.set(style.at.overflow.x, OVERFLOW_HIDDEN);
+               style.set(style.at.overflow.y, OVERFLOW_HIDDEN);
             });
          }
       },
@@ -1953,7 +1959,7 @@ fn place_part(div: &mut RawDiv, id: &[u8], solved: &Solved) {
                   style.length(style.at.min_size[0], gpui_px(rect.wide));
                }
                if let Some(round) = round {
-                  style.lengths(&style.at.corner_radii, gpui_px(limited(round, rect.wide.min(rect.tall) / 2.0)));
+                  style.lengths(&style.at.border.corners, gpui_px(limited(round, rect.wide.min(rect.tall) / 2.0)));
                }
             });
          }
@@ -2015,11 +2021,11 @@ unsafe fn turn(root: *mut u8, servers: bool, channels: bool) {
    let flat = FLAT.load(Ordering::Acquire);
    if flat != 0 {
       let way = if flat == AT_BOTTOM { COLUMN_REVERSE } else { COLUMN };
-      unsafe { styled(root, found, |style| style.set(style.at.flex_direction, way)) };
+      unsafe { styled(root, found, |style| style.set(style.at.flex.direction, way)) };
       if let Some(bar) = unsafe { bar_style(root, found) } {
          bar.length(bar.at.size[0], crate::gpui::W_FULL);
          bar.length(bar.at.size[1], gpui_px(bar_px()));
-         bar.float(bar.at.flex_shrink, 0.0);
+         bar.float(bar.at.flex.shrink, 0.0);
       }
       if let Some(&column) = unsafe { children(root, found) }.last() {
          unsafe {
@@ -2027,15 +2033,15 @@ unsafe fn turn(root: *mut u8, servers: bool, channels: bool) {
                style.length(style.at.size[1], crate::gpui::W_FULL);
                style.length(style.at.size[0], crate::gpui::W_FULL);
                style.length(style.at.min_size[1], gpui_px(0.0));
-               style.float(style.at.flex_shrink, 1.0);
+               style.float(style.at.flex.shrink, 1.0);
             })
          };
       }
    } else if servers {
-      unsafe { styled(root, found, |style| style.set(style.at.flex_direction, ROW_REVERSE)) };
+      unsafe { styled(root, found, |style| style.set(style.at.flex.direction, ROW_REVERSE)) };
    }
    if channels {
-      unsafe { styled(body, found, |style| style.set(style.at.flex_direction, ROW_REVERSE)) };
+      unsafe { styled(body, found, |style| style.set(style.at.flex.direction, ROW_REVERSE)) };
    }
    let rail = RAIL.get().map_or(0.0, |rail| unsafe { rail() });
    for child in unsafe { children(body, found) } {

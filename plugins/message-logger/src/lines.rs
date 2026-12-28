@@ -29,10 +29,20 @@ fn swallows_the_rest(text: &str) -> bool {
    last.starts_with('#') || last.starts_with("-# ") || text.trim_end().ends_with("```")
 }
 
+fn right_to_left(text: &str) -> bool {
+   text
+      .chars()
+      .any(|letter| matches!(u32::from(letter), 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC))
+}
+
+fn before_the_note(text: &str) -> &'static str {
+   if right_to_left(text) { "\n" } else { " \u{b7} " }
+}
+
 fn with_markdown(change: &Change) -> String {
    let time = time_mark(change.at);
    if change.removed {
-      return format!("Removed {} \u{b7} {time}", escaped(&change.text));
+      return format!("Removed {}{}{time}", escaped(&change.text), before_the_note(&change.text));
    }
    if change.text.trim().is_empty() {
       return format!("{EMPTY} \u{b7} edited {time}");
@@ -40,17 +50,17 @@ fn with_markdown(change: &Change) -> String {
    if swallows_the_rest(&change.text) {
       return format!("{}\nedited {time}", change.text);
    }
-   format!("{} \u{b7} edited {time}", change.text)
+   format!("{}{}edited {time}", change.text, before_the_note(&change.text))
 }
 
 fn without_markdown(change: &Change, names: &impl Known, clock: Clock, time: fn(u64) -> String) -> String {
    let time = time(change.at);
    if change.removed {
-      return format!("Removed {} \u{b7} {time}", change.text);
+      return format!("Removed {}{}{time}", change.text, before_the_note(&change.text));
    }
    let text = markup::plain(&change.text, names, clock);
    let text = if text.trim().is_empty() { EMPTY } else { text.as_str() };
-   format!("{text} \u{b7} edited {time}")
+   format!("{text}{}edited {time}", before_the_note(text))
 }
 
 pub fn earlier_marked(changes: &[Change]) -> String {
@@ -112,6 +122,28 @@ mod tests {
       assert_eq!(
          earlier_marked(&[change("my_cool_file.png, @everyone", true)]),
          "Removed my\\_cool\\_file.png, \\@everyone \u{b7} <t:1765000000:t>"
+      );
+   }
+
+   #[test]
+   fn text_from_right_to_left_gets_the_note_on_its_own_line() {
+      let changes = [
+         change("\u{645}\u{631}\u{62d}\u{628}\u{627}", false),
+         change("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", true),
+      ];
+      assert_eq!(
+         earlier_marked(&changes),
+         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited <t:1765000000:t>\nRemoved \
+          \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n<t:1765000000:t>"
+      );
+      let clock = Clock {
+         now:    0,
+         offset: |_| None,
+      };
+      assert_eq!(
+         earlier_plain(&changes, &Nobody, clock, |_| "05:46".to_owned()),
+         "\u{645}\u{631}\u{62d}\u{628}\u{627}\nedited 05:46\nRemoved \
+          \u{5e9}\u{5dc}\u{5d5}\u{5dd}\n05:46"
       );
    }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use iced_x86::{
    Decoder,
    DecoderOptions,
@@ -14,6 +16,7 @@ mod unnamed;
 use self::flow::{
    Abi,
    Body,
+   Compare,
    Flow,
    Val,
    decode,
@@ -27,131 +30,166 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
+      last_write,
    },
    locate::{
-      self,
       debug_layout,
       header,
       serde_layout,
+      stack_arity,
    },
-   only,
+   pick::Pick,
 };
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FavoriteMedia {
-   pub build:               usize,
-   pub string_from_slice:   Option<usize>,
-   pub accessory:           usize,
-   pub gif_format:          u8,
-   pub animated_call:       usize,
-   pub embed_animated_call: usize,
-   pub render:              usize,
-   #[serde(default)]
-   pub render_extra:        bool,
-   pub clickable:           usize,
-   #[serde(default)]
-   pub click_item:          Option<usize>,
-   pub animation:           usize,
-   pub item_size:           usize,
-   pub url:                 usize,
-   pub favorite:            usize,
-   pub width:               usize,
-   pub height:              usize,
-   pub kind:                usize,
-   pub image_kind:          u8,
-   pub gif:                 GifLayout,
-   pub video:               Option<VideoStar>,
-   pub poster:              Option<PosterStar>,
+   pub build:     usize,
+   pub stride:    usize,
+   pub item:      MediaItem,
+   pub picture:   u8,
+   pub gif:       GifLayout,
+   pub copy_text: Option<usize>,
+   pub animated:  [usize; 2],
+   pub draw:      Renderer,
+   pub click:     ClickMaker,
+   pub star:      StarMaker,
+   pub video:     Option<VideoStar>,
+   pub poster:    Option<PosterStar>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Renderer {
+   pub func:    usize,
+   pub is_long: bool,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClickMaker {
+   pub func: usize,
+   pub item: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StarMaker {
+   pub make: usize,
+   pub gif:  u8,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MediaItem {
+   pub url:       usize,
+   pub kind:      usize,
+   pub size:      [usize; 2],
+   pub animation: usize,
+   pub favorite:  usize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GifLayout {
+   pub bytes:   usize,
    pub url:     usize,
    pub src:     usize,
-   pub width:   usize,
-   pub height:  usize,
-   pub video:   usize,
-   pub size:    usize,
-   #[serde(default)]
    pub gif_src: Option<usize>,
+   pub size:    [usize; 2],
+   pub video:   usize,
 }
 
 pub const GIF_CAP: usize = 0x80;
 
 impl GifLayout {
    fn new([url, src, width, height, video]: [usize; 5], gif_src: Option<usize>) -> Found<Self> {
-      let mut fields = vec![(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
-      fields.extend(gif_src.map(|at| (at, 24)));
-      let size = fields
-         .iter()
-         .map(|&(at, len)| at + len)
-         .max()
-         .unwrap_or_default()
-         .next_multiple_of(8);
-      validate_ranges(size, &mut fields)?;
-      if size > GIF_CAP {
-         return Err(format!("GifFavorite is {size:#x} bytes"));
+      const STRING: usize = 24;
+      let mut fields = vec![
+         (url, STRING),
+         (src, STRING),
+         (width, 4),
+         (height, 4),
+         (video, 1),
+      ];
+      fields.extend(gif_src.map(|at| (at, STRING)));
+      let end = fields.iter().map(|(at, len)| at + len).max().unwrap_or(0);
+      let bytes = end.next_multiple_of(align_of::<usize>());
+      if bytes > GIF_CAP {
+         return Err(format!("a GifFavorite takes {bytes:#x} bytes"));
       }
+      lie_apart(bytes, &fields)?;
       Ok(Self {
+         bytes,
          url,
          src,
-         width,
-         height,
-         video,
-         size,
          gif_src,
+         size: [width, height],
+         video,
       })
    }
 }
 
-struct ItemFields {
-   url:       usize,
-   favorite:  usize,
-   kind:      usize,
-   animation: usize,
-   width:     usize,
-   height:    usize,
-   gif:       GifLayout,
+struct Fields {
+   item: MediaItem,
+   gif:  GifLayout,
 }
 
-fn serde_fields(ix: &Index<'_>) -> Found<ItemFields> {
-   let fields = serde_layout::serializer(ix, b"MediaItem", &[
+const GIF_FIELDS: [&[u8]; 5] = [b"url", b"src", b"width", b"height", b"video"];
+
+impl Fields {
+   fn named(
+      item: impl Fn(&[u8]) -> Found<usize>,
+      gif: impl Fn(&[u8]) -> Found<usize>,
+      gif_src: Option<usize>,
+   ) -> Found<Self> {
+      let mut parts = [0; GIF_FIELDS.len()];
+      for (part, name) in parts.iter_mut().zip(GIF_FIELDS) {
+         *part = gif(name)?;
+      }
+      Ok(Self {
+         gif:  GifLayout::new(parts, gif_src)?,
+         item: MediaItem {
+            url:       item(b"url")?,
+            favorite:  item(b"gif_favorite")?,
+            animation: item(b"animation")?,
+            size:      [item(b"width")?, item(b"height")?],
+            kind:      item(b"kind")?,
+         },
+      })
+   }
+}
+
+fn serde_fields(ix: &Index<'_>) -> Found<Fields> {
+   let item = serde_layout::serializer(ix, b"MediaItem", &[
       b"url",
       b"kind",
       b"playable",
       b"gif_favorite",
-   ])?
-   .steps();
-   let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
-   let names: [&[u8]; 5] = [b"url", b"src", b"width", b"height", b"video"];
-   let gif_fields = serde_layout::serializer(ix, b"GifFavorite", &names)?.steps();
-   let mut offsets = [0; 5];
-   for (offset, name) in offsets.iter_mut().zip(names) {
-      *offset = serde_layout::offset(ix, &gif_fields, name)?;
+   ])?;
+   let gif = serde_layout::serializer(ix, b"GifFavorite", &GIF_FIELDS)?;
+   let found = Fields::named(|name| item.offset(name), |name| gif.offset(name), None)?;
+   let writers = [
+      item.writer(b"url")?,
+      gif.writer(b"url")?,
+      gif.writer(b"src")?,
+   ];
+   let string = writers.into_iter().alike("writer of the media URLs")?;
+   if !serde_layout::serializes_string(ix, string)? {
+      return Err(format!(
+         "{string:#x} writes media URLs, but not as a String"
+      ));
    }
-   let found = ItemFields {
-      url:       field(b"url")?,
-      favorite:  field(b"gif_favorite")?,
-      kind:      field(b"kind")?,
-      animation: field(b"animation")?,
-      width:     field(b"width")?,
-      height:    field(b"height")?,
-      gif:       GifLayout::new(offsets, None)?,
-   };
-   let string = serde_layout::field_serializer(ix, &gif_fields, b"url")?;
-   if serde_layout::field_serializer(ix, &fields, b"url")? != string
-      || serde_layout::field_serializer(ix, &gif_fields, b"src")? != string
-      || !serde_layout::serializes_string(ix, string)?
-   {
-      return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
-   }
-   if !fields.windows(4).any(|window| {
-      matches!(window[0].op, Op::Load { reg, offset, size: 8, .. }
-         if usize::try_from(offset).ok() == Some(found.favorite)
-            && window[1..].iter().any(|s| matches!(s.op,
-               Op::Cmp { reg: compared, value: u64::MAX } if compared == reg)))
-   }) {
-      return Err("MediaItem optional String niche changed".to_owned());
+   let steps = item.func.steps();
+   let tests_niche = steps.iter().enumerate().any(|(at, step)| {
+      let load = step.op.load().filter(|(_, place)| place.size == 8);
+      let load = load.filter(|(_, place)| place.field() == Some(found.item.favorite));
+      let next = steps[at + 1..].iter().take(3).map(|step| step.op);
+      load.is_some_and(|(reg, _)| {
+         let niche = Op::Cmp {
+            reg,
+            value: u64::MAX,
+         };
+         next.clone().any(|op| op == niche)
+      })
+   });
+   if !tests_niche {
+      return Err("no favorite of a MediaItem is tested for its niche".to_owned());
    }
    Ok(found)
 }
@@ -176,7 +214,7 @@ pub fn gif_debug_layout(ix: &Index<'_>) -> Found<debug_layout::Layout> {
    Ok(gif)
 }
 
-fn debug_fields(ix: &Index<'_>) -> Found<ItemFields> {
+fn debug_fields(ix: &Index<'_>) -> Found<Fields> {
    let media = debug_layout::layout(ix, b"MediaItem")?;
    let gif = gif_debug_layout(ix)?;
    let fmt = |field: debug_layout::Field| {
@@ -188,87 +226,53 @@ fn debug_fields(ix: &Index<'_>) -> Found<ItemFields> {
    if fmt(media.field(b"url")?)? != string || fmt(media.field(b"gif_favorite")?)? == string {
       return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
    }
-   let mut offsets = [0; 5];
-   for (offset, name) in
-      offsets
-         .iter_mut()
-         .zip([b"url".as_slice(), b"src", b"width", b"height", b"video"])
-   {
-      *offset = gif.offset(name)?;
-   }
-   Ok(ItemFields {
-      url:       media.offset(b"url")?,
-      favorite:  media.offset(b"gif_favorite")?,
-      kind:      media.offset(b"kind")?,
-      animation: media.offset(b"animation")?,
-      width:     media.offset(b"width")?,
-      height:    media.offset(b"height")?,
-      gif:       GifLayout::new(offsets, gif.offset(b"gif_src").ok())?,
-   })
+   Fields::named(
+      |name| media.offset(name),
+      |name| gif.offset(name),
+      gif.offset(b"gif_src").ok(),
+   )
 }
 
 pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    let abi = Abi::of(ix.isa)?;
-   let ItemFields {
-      url,
-      favorite,
-      kind,
-      animation,
-      width,
-      height,
-      gif,
-   } = serde_fields(ix)
+   let fields = serde_fields(ix)
       .or_else(|serde| debug_fields(ix).map_err(|debug| format!("{serde}; {debug}")))
       .or_else(|named| unnamed::fields(ix, abi).map_err(|err| format!("{named}; {err}")))?;
-
+   let Fields { item, gif } = fields;
    let (build, attachment, test) = media_builder(ix, abi, &gif)?;
-   let string_from_slice = string_constructor(ix, abi, attachment).ok();
-   let animated_call = animated_check(ix, abi, build, test)?;
-   let embed_animated_call = embed_animated_check(ix, abi, build, test)?;
-   let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
-   let video = video_star(ix, abi, accessory, animated).ok();
-   let (render, render_extra) = attachment_renderer(ix, animation)?;
-   let poster = video
-      .as_ref()
-      .and_then(|video| poster_star(ix, abi, render, video).ok());
-   let item_size = item_stride(ix, abi, build)?;
-   let (clickable, click_item) = match clickable_wrapper(ix, abi, render) {
-      Ok(wrapper) => (wrapper, None),
-      Err(wrapper) => {
-         let (click, item) = captured_click(ix, abi, render, favorite..item_size)
-            .map_err(|captured| format!("{wrapper}; {captured}"))?;
-         (click, Some(item))
-      },
-   };
-   let image_kind = media_kind(ix, b"image", b"Image")?;
-   validate_ranges(item_size, &mut [
-      (url, 24),
-      (favorite, gif.size),
+   let (star, animated) = star_maker(ix, abi)?;
+   let video = video_star(ix, abi, star.make, animated).ok();
+   let draw = attachment_renderer(ix, item.animation)?;
+   let poster = video.as_ref();
+   let poster = poster.and_then(|video| poster_star(ix, abi, draw.func, video).ok());
+   let stride = item_stride(ix, abi, build)?;
+   let click = clickable_wrapper(ix, abi, draw.func).or_else(|wrapper| {
+      captured_click(ix, abi, draw.func, item.favorite..stride)
+         .map_err(|captured| format!("{wrapper}; {captured}"))
+   })?;
+   let [width, height] = item.size;
+   lie_apart(stride, &[
+      (item.favorite, gif.bytes),
+      (item.url, 24),
+      (item.animation, 24),
       (width, 8),
       (height, 8),
-      (kind, 1),
-      (animation, 24),
+      (item.kind, 1),
    ])?;
    Ok(FavoriteMedia {
       build: build.start,
-      string_from_slice,
-      accessory,
-      gif_format,
-      animated_call,
-      embed_animated_call,
-      render,
-      render_extra,
-      clickable,
-      click_item,
-      animation,
-      item_size,
-      url,
-      favorite,
-      width,
-      height,
-      kind,
-      image_kind,
+      stride,
+      item,
       gif,
+      copy_text: string_constructor(ix, abi, attachment).ok(),
+      animated: [
+         animated_check(ix, abi, build, test)?,
+         embed_animated_check(ix, abi, build, test)?,
+      ],
+      picture: media_kind(ix, b"image", b"Image")?,
+      draw,
+      click,
+      star,
       video,
       poster,
    })
@@ -278,170 +282,162 @@ pub const VIDEO_DIV_CAP: usize = 0x200;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoStar {
-   pub render:       usize,
-   pub finish:       usize,
-   pub children:     usize,
-   pub div_size:     usize,
-   pub context:      usize,
-   pub no_accessory: u32,
-   pub favorite:     usize,
-   pub id:           usize,
-   pub src:          usize,
-   pub size:         usize,
+   pub draw:      usize,
+   pub finish:    usize,
+   pub add:       usize,
+   pub div_bytes: usize,
+   pub place:     StarPlace,
+   pub favorite:  usize,
+   pub id:        usize,
+   pub src:       usize,
+   pub size:      usize,
 }
 
-const SRET: usize = 0;
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StarPlace {
+   pub at:      usize,
+   pub nowhere: u32,
+}
+
 const COMPONENT: usize = 1;
 
+const fn frame_slot(value: Option<Val>) -> Option<i64> {
+   match value {
+      Some(Val::Frame(at)) => Some(at),
+      _ => None,
+   }
+}
+
+const fn own_field(value: Option<Val>) -> Option<i64> {
+   match value {
+      Some(Val::Field(COMPONENT, at)) => Some(at),
+      _ => None,
+   }
+}
+
+const fn own_field_address(value: Option<Val>) -> Option<i64> {
+   match value {
+      Some(Val::FieldAddr(COMPONENT, at)) => Some(at),
+      _ => None,
+   }
+}
+
+fn at_offset(value: i64) -> Found<usize> {
+   usize::try_from(value).map_err(|_| format!("no field lies at {value:#x}"))
+}
+
 fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Found<VideoStar> {
-   let sites = ix
-      .call_sites(accessory)
-      .into_iter()
-      .filter_map(|site| Some((ix.function(site)?.start, site)))
+   let sites = ix.call_sites(accessory).into_iter();
+   let callers = sites.filter_map(|site| Some((ix.function(site)?.start, site)));
+   let (render, select) = callers
       .filter(|&(start, _)| start != animated)
-      .collect();
-   let (render, select) = only(sites, "video accessory callers")?;
-   let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
+      .agreed("caller of the video accessory")?;
+   let body = Body::at(ix, abi, render).ok_or("the video render is unreadable")?;
    let flow = body.flow(ix);
-   let call = flow
-      .calls
-      .iter()
-      .find(|c| body.code[c.index].ip() == select as u64)
-      .ok_or("video accessory call is not an instruction")?;
-   let field_addr = |n| {
-      match call.int(n) {
-         Some(Val::FieldAddr(COMPONENT, at)) => Some(at),
-         _ => None,
-      }
+   let mut calls = flow.calls.iter();
+   let call = calls
+      .find(|call| body.site(call) == Ok(select))
+      .ok_or("no instruction selects the video accessory")?;
+   let (Some(out), Some(context), Some(favorite), Some(id)) = (
+      frame_slot(call.int(0)),
+      own_field_address(call.int(1)),
+      own_field_address(call.int(2)),
+      own_field(call.int(3)),
+   ) else {
+      return Err(format!(
+         "the video accessory is selected from {:x?}",
+         &call.ints()[..4]
+      ));
    };
-   let context = field_addr(1).ok_or("video accessory has no context")?;
-   let favorite = field_addr(2).ok_or("video accessory has no metadata")?;
-   let Some(Val::Frame(out)) = call.int(0) else {
-      return Err("video accessory has no slot".to_owned());
-   };
-   let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
-      return Err("video accessory id is not a field".to_owned());
-   };
-   let no_accessory = flow
-      .compares
-      .iter()
-      .find(|c| c.value == Some(Val::Field(COMPONENT, context)))
-      .and_then(|c| u32::try_from(c.imm?).ok())
-      .ok_or("video render does not test its context")?;
+   let mut tests = flow.compares.iter();
+   let no_accessory = tests
+      .find(|test| own_field(test.value) == Some(context))
+      .and_then(|test| u32::try_from(test.imm?).ok())
+      .ok_or("the video render never tests its context")?;
    let (finish, children) = player_finish(&body, &flow, out)?;
    let (src, size) = media_args(&flow, id)?;
    Ok(VideoStar {
-      render,
-      finish,
-      children,
-      div_size: div_size(ix, children)?,
-      context: at_offset(context)?,
-      no_accessory,
+      div_bytes: div_size(ix, children)?,
+      place: StarPlace {
+         at:      at_offset(context)?,
+         nowhere: no_accessory,
+      },
       favorite: at_offset(favorite)?,
       id: at_offset(id)?,
+      draw: render,
+      finish,
+      add: children,
       src,
       size,
    })
 }
 
-fn at_usize(value: u64) -> Found<usize> {
-   usize::try_from(value).map_err(|_| format!("{value:#x} is out of range"))
-}
-
-fn at_offset(value: i64) -> Found<usize> {
-   usize::try_from(value).map_err(|_| format!("{value:#x} is not a field offset"))
-}
-
 fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
-   let field = |v: Option<Val>| {
-      match v {
-         Some(Val::Field(COMPONENT, at)) => Some(at),
-         _ => None,
-      }
+   let sizes = |call: &flow::Call| {
+      let fields = call.floats().iter().copied().map(own_field);
+      let fields = fields.collect::<Vec<_>>();
+      let widths = fields.windows(3).filter_map(|run| {
+         let width = run[0]?;
+         (run[1..] == [Some(width + 4), Some(width + 8)]).then_some(width)
+      });
+      widths.collect::<Vec<_>>()
    };
-   let sized = |c: &flow::Call| {
-      c.floats()
-         .windows(3)
-         .filter_map(|w| {
-            let width = field(w[0])?;
-            (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
-         })
-         .collect::<Vec<_>>()
-   };
-   let size = only(flow.calls.iter().flat_map(sized).collect(), "video sizes")?;
-   let src = flow
-      .calls
-      .iter()
-      .filter(|c| sized(c).contains(&size))
-      .flat_map(|c| c.ints().windows(2))
-      .filter_map(|w| {
-         let (ptr, len) = (field(w[0])?, field(w[1])?);
-         (len == ptr + 8 && id != len)
-            .then(|| ptr.checked_sub(8))
-            .flatten()
-      })
-      .collect();
-   Ok((at_offset(only(src, "video sources")?)?, at_offset(size)?))
+   let size = flow.calls.iter().flat_map(sizes).agreed("video size")?;
+   let fitting = flow.calls.iter().filter(|call| sizes(call).contains(&size));
+   let pairs = fitting.flat_map(|call| call.ints().windows(2));
+   let sources = pairs.filter_map(|pair| {
+      let (text, len) = (own_field(pair[0])?, own_field(pair[1])?);
+      let is_string = len == text + 8 && len != id;
+      is_string.then_some(text - 8)
+   });
+   let source = sources.agreed("video source")?;
+   Ok((at_offset(source)?, at_offset(size)?))
 }
 
 fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
-   let mut player = Vec::new();
-   let mut animated = 0;
-   for (at, call) in flow.calls.iter().enumerate() {
-      if call.int(0) != Some(Val::Arg(SRET)) || !matches!(call.int(1), Some(Val::Frame(_))) {
-         continue;
-      }
-      let (Some(earlier), Some(last)) = (
-         at.checked_sub(2).and_then(|n| flow.calls.get(n)),
-         at.checked_sub(1).and_then(|n| flow.calls.get(n)),
-      ) else {
-         continue;
-      };
-      if (earlier.index..last.index).any(|n| body.slot(n) == Some(out)) {
-         animated += 1;
-      } else {
-         player.push((body.code[call.index].ip(), last.target));
-      }
+   const RESULT: Option<Val> = Some(Val::Arg(0));
+   let finishes = flow.calls.windows(3).filter(|calls| {
+      let finish = &calls[2];
+      finish.int(0) == RESULT && frame_slot(finish.int(1)).is_some()
+   });
+   let (animated, players): (Vec<_>, Vec<_>) = finishes.partition(|calls| {
+      let mut between = calls[0].index..calls[1].index;
+      between.any(|at| body.slot(at) == Some(out))
+   });
+   if animated.len() != 1 {
+      return Err(format!("{} videos finish animated", animated.len()));
    }
-   if animated != 1 {
-      return Err(format!("{animated} animated video finishes"));
-   }
-   let (finish, children) = crate::one("video player finish", &player)?;
-   Ok((
-      at_usize(finish)?,
-      children.ok_or("video children call has no target")?,
-   ))
+   let player = players.into_iter().single("finish of a video player")?;
+   let children = player[1]
+      .target
+      .ok_or("the children of a video player go nowhere")?;
+   Ok((body.site(&player[2])?, children))
 }
 
 fn div_size(ix: &Index<'_>, children: usize) -> Found<usize> {
-   let len = ix.isa.arg(2).ok_or("no third argument register")?;
-   let sizes = ix
-      .function(children)
-      .filter(|func| func.size() <= 256)
-      .ok_or("video children is not a small function")?
-      .steps()
+   const SMALL: usize = 256;
+   let len = ix.isa.takes(2)?;
+   let func = ix.function(children).filter(|func| func.size() <= SMALL);
+   let steps = func
+      .ok_or("the children of a video are no small function")?
+      .steps();
+   let moved = steps
       .iter()
-      .filter_map(|s| {
-         match s.op {
-            Op::Imm { reg, value }
-               if reg == len && matches!(s.native, Native::X86(Mnemonic::Mov)) =>
-            {
-               usize::try_from(value).ok()
-            },
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   match sizes[..] {
-      [size] if size <= VIDEO_DIV_CAP => Ok(size),
-      _ => Err(format!("video root copies {sizes:?} bytes")),
-   }
+      .filter(|step| matches!(step.native, Native::X86(Mnemonic::Mov)));
+   let lens = moved
+      .filter_map(|step| step.op.constant())
+      .filter(|&(reg, _)| reg == len);
+   let (_, size) = lens.single("length of the copied video root")?;
+   let size = usize::try_from(size).ok();
+   size
+      .filter(|&size| size <= VIDEO_DIV_CAP)
+      .ok_or_else(|| format!("the video root is over {VIDEO_DIV_CAP:#x} bytes"))
 }
 
 fn named_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
    const ANCHOR: &[u8] = b"EmbedThumbnail";
-   let mut found = Vec::new();
    const REACH: usize = 0x40;
+   let mut found = Vec::new();
    let sites = ix
       .text(ANCHOR)
       .into_iter()
@@ -534,7 +530,7 @@ fn named_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
          (word == name).then(|| u8::try_from(value).ok()).flatten()
       }));
    }
-   only(found, "MediaKind names")
+   found.into_iter().agreed("MediaKind name")
 }
 
 fn media_kind(ix: &Index<'_>, name: &[u8], shown: &[u8]) -> Found<u8> {
@@ -543,36 +539,53 @@ fn media_kind(ix: &Index<'_>, name: &[u8], shown: &[u8]) -> Found<u8> {
 }
 
 fn serde_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
-   let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?
-      .into_iter()
-      .filter(|func| {
-         func.steps().iter().any(|s| {
-            matches!(s.op, Op::Addr { target, .. }
-               if ix.image.read(target, 15) == Some(b"embed_thumbnail"))
-         })
-      })
-      .collect::<Vec<_>>();
-   let value = serde_layout::variant(ix, crate::one("MediaKind serializer", &kinds)?, name)?;
-   u8::try_from(value).map_err(|_| format!("MediaKind discriminant {value} is not a byte"))
+   let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?.into_iter();
+   let of_embeds = |op: Op| {
+      op.address()
+         .is_some_and(|(_, at)| reads_as(ix, at, b"embed_thumbnail"))
+   };
+   let kind = kinds
+      .map(|written| written.func)
+      .filter(|func| func.has(of_embeds))
+      .single("MediaKind serializer")?;
+   let value = serde_layout::variant(ix, kind, name)?;
+   u8::try_from(value).map_err(|_| format!("MediaKind {value:#x} does not fit a byte"))
 }
 
-fn validate_ranges(size: usize, ranges: &mut [(usize, usize)]) -> Found<()> {
-   ranges.sort_unstable_by_key(|&(start, _)| start);
-   let mut end = 0;
-   for &(start, len) in ranges.iter() {
-      if start < end {
-         return Err("media fields overlap".to_owned());
-      }
-      end = start
-         .checked_add(len)
-         .filter(|&end| end <= size)
-         .ok_or("media fields extend outside their allocation")?;
+fn lie_apart(size: usize, fields: &[(usize, usize)]) -> Found<()> {
+   let mut fields = fields.to_vec();
+   fields.sort_unstable();
+   let mut free = 0;
+   for (at, len) in fields {
+      let end = at.checked_add(len).filter(|&end| end <= size);
+      free = match end {
+         Some(end) if at >= free => end,
+         Some(_) => return Err(format!("the media field at {at:#x} overlaps another")),
+         None => {
+            return Err(format!(
+               "the media field at {at:#x} leaves its {size:#x} bytes"
+            ));
+         },
+      };
    }
    Ok(())
 }
 
-fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
-   let render = ix.literal(b"media-anim-").one("animated media renderer")?;
+fn reads_as(ix: &Index<'_>, at: usize, text: &[u8]) -> bool {
+   ix.image.read(at, text.len()) == Some(text)
+}
+
+fn is_text(ix: &Index<'_>, at: Option<Val>, len: Option<Val>, text: &[u8]) -> bool {
+   let Some(Val::Addr(at)) = at else {
+      return false;
+   };
+   len == Some(Val::Imm(text.len() as u64))
+      && usize::try_from(at).is_ok_and(|at| reads_as(ix, at, text))
+}
+
+fn star_maker(ix: &Index<'_>, abi: Abi) -> Found<(StarMaker, usize)> {
+   const ANIMATED: &[u8] = b"media-anim-";
+   let render = ix.literal(ANIMATED).one("renderer of animated media")?;
    let mut selectors = render
       .calls()
       .into_iter()
@@ -581,8 +594,8 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
    if selectors.is_empty() {
       selectors = dyn_selectors(ix, abi, render);
    }
-   let (target, format) = only(selectors, "GIF accessory selectors")?;
-   Ok((target, format, render.start))
+   let (make, gif) = selectors.into_iter().agreed("GIF accessory selectors")?;
+   Ok((StarMaker { make, gif }, render.start))
 }
 
 const MAX_SLOT: usize = 0x1000;
@@ -713,54 +726,53 @@ fn dyn_selectors(ix: &Index<'_>, abi: Abi, render: Func<'_>) -> Vec<(usize, u8)>
    selectors
 }
 
-fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<(usize, bool)> {
+fn attachment_renderer(ix: &Index<'_>, animation: usize) -> Found<Renderer> {
    let render = ix
       .literal(b"media-{}")
       .filter(|func| renderer_abi(ix, *func, animation).is_some())
       .one("attachment media renderer")?;
-   let extra = renderer_abi(ix, render, animation).ok_or("attachment media renderer changed")?;
-   Ok((render.start, extra))
+   let is_long = renderer_abi(ix, render, animation).ok_or("attachment media renderer changed")?;
+   Ok(Renderer {
+      func: render.start,
+      is_long,
+   })
 }
 
-fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<usize> {
-   let flag = abi.reg(1);
-   let writes = |insn: &Instruction| {
-      insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == flag
-   };
+fn called_by_renderer<'ix>(
+   ix: &'ix Index<'ix>,
+   render: usize,
+) -> Found<impl Iterator<Item = Func<'ix>>> {
+   const LARGEST: usize = 1024;
    let render = ix
       .function(render)
-      .ok_or("attachment renderer is not a function")?;
-   let found = render
-      .calls()
-      .into_iter()
-      .filter_map(|callee| {
-         let code = ix
-            .function(callee)
-            .filter(|func| func.size() <= 1024)
-            .and_then(|func| decode(ix, func))?;
-         code.iter().enumerate().find_map(|(at, load)| {
-            let loads_byte = writes(load)
-               && load.op1_kind() == OpKind::Memory
-               && load.memory_size().size() == 1
-               && matches!(load.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx);
-            if !loads_byte {
-               return None;
-            }
-            let rest = &code[at + 1..];
-            let invert = rest.iter().position(|i| writes(i) || flow::is_call(i))?;
-            let inverts = rest[invert].mnemonic() == Mnemonic::Xor
-               && writes(&rest[invert])
-               && rest[invert].try_immediate(1).is_ok_and(|imm| imm == 1);
-            if !inverts {
-               return None;
-            }
-            let rest = &rest[invert + 1..];
-            let call = rest.iter().position(|i| writes(i) || flow::is_call(i))?;
-            flow::callee(ix, &rest[call])
-         })
+      .ok_or("no function renders attachments")?;
+   let callees = render.calls().into_iter();
+   let callees = callees.filter_map(|callee| ix.function(callee));
+   Ok(callees.filter(|func| func.size() <= LARGEST))
+}
+
+fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<ClickMaker> {
+   let flag = abi.reg(1);
+   let sets = |insn: &Instruction| insn.op0_register().full_register() == flag;
+   let loads = |insn: &Instruction| {
+      matches!(insn.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx)
+         && insn.op1_kind() == OpKind::Memory
+         && insn.memory_size().size() == 1
+   };
+   let inverts = |insn: &Instruction| {
+      insn.mnemonic() == Mnemonic::Xor && insn.try_immediate(1).is_ok_and(|imm| imm == 1)
+   };
+   let wrapped = called_by_renderer(ix, render)?.filter_map(|func| {
+      let code = decode(ix, func)?;
+      let touching = code.iter().filter(|insn| sets(insn) || flow::is_call(insn));
+      let touching = touching.collect::<Vec<_>>();
+      touching.windows(3).find_map(|next| {
+         let inverted = sets(next[0]) && loads(next[0]) && sets(next[1]) && inverts(next[1]);
+         flow::callee(ix, next[2]).filter(|_| inverted)
       })
-      .collect();
-   only(found, "attachment media click wrappers")
+   });
+   let func = wrapped.agreed("click wrapper of attachment media")?;
+   Ok(ClickMaker { func, item: None })
 }
 
 fn captured_click(
@@ -768,56 +780,50 @@ fn captured_click(
    abi: Abi,
    render: usize,
    tail: std::ops::Range<usize>,
-) -> Found<(usize, usize)> {
-   let render = ix
-      .function(render)
-      .ok_or("attachment renderer is not a function")?;
-   let found = render
-      .calls()
-      .into_iter()
-      .filter_map(|callee| {
-         let func = ix.function(callee).filter(|func| func.size() <= 1024)?;
-         let body = Body::new(ix, abi, func)?;
-         let code = &body.code;
-         let invert = code.iter().position(|insn| {
-            insn.mnemonic() == Mnemonic::Xor
-               && insn.op0_kind() == OpKind::Register
-               && insn.op0_register().size() == 1
-               && insn.try_immediate(1).is_ok_and(|imm| imm == 1)
-         })?;
-         let flag = code[invert].op0_register().full_register();
-         let loaded = code[..invert].iter().rev().take(6).any(|insn| {
-            insn.op0_kind() == OpKind::Register
-               && insn.op0_register().full_register() == flag
-               && insn.op1_kind() == OpKind::Memory
-               && insn.memory_size().size() == 1
-         });
-         let flow = body.flow(ix);
-         let call = flow.calls.iter().find(|call| call.index > invert)?;
-         let Some(Val::Frame(captures)) = call.int(1) else {
-            return None;
-         };
-         let target = call.target.filter(|&target| tests_captured_flag(ix, abi, target))?;
-         let setup = &code[invert + 1..call.index];
-         let stored = setup.iter().any(|insn| {
-            insn.mnemonic() == Mnemonic::Mov
-               && insn.op0_kind() == OpKind::Memory
-               && insn.memory_size().size() == 1
-               && insn.op1_kind() == OpKind::Register
-               && insn.op1_register().full_register() == flag
-         });
-         if !loaded || !stored {
-            return None;
-         }
-         let item = only(
-            captured_items(&body, invert..call.index, captures, &tail),
-            "captured media items",
-         )
-         .ok()?;
-         Some((target, item))
-      })
-      .collect();
-   only(found, "captured media clicks")
+) -> Found<ClickMaker> {
+   let clicks = called_by_renderer(ix, render)?.filter_map(|func| {
+      let body = Body::new(ix, abi, func)?;
+      let code = &body.code;
+      let invert = code.iter().position(|insn| {
+         insn.mnemonic() == Mnemonic::Xor
+            && insn.op0_kind() == OpKind::Register
+            && insn.op0_register().size() == 1
+            && insn.try_immediate(1).is_ok_and(|imm| imm == 1)
+      })?;
+      let flag = code[invert].op0_register().full_register();
+      let loaded = code[..invert].iter().rev().take(6).any(|insn| {
+         insn.op0_kind() == OpKind::Register
+            && insn.op0_register().full_register() == flag
+            && insn.op1_kind() == OpKind::Memory
+            && insn.memory_size().size() == 1
+      });
+      let flow = body.flow(ix);
+      let call = flow.calls.iter().find(|call| call.index > invert)?;
+      let Some(Val::Frame(captures)) = call.int(1) else {
+         return None;
+      };
+      let target = call
+         .target
+         .filter(|&target| tests_captured_flag(ix, abi, target))?;
+      let setup = &code[invert + 1..call.index];
+      let stored = setup.iter().any(|insn| {
+         insn.mnemonic() == Mnemonic::Mov
+            && insn.op0_kind() == OpKind::Memory
+            && insn.memory_size().size() == 1
+            && insn.op1_kind() == OpKind::Register
+            && insn.op1_register().full_register() == flag
+      });
+      if !loaded || !stored {
+         return None;
+      }
+      let items = captured_items(&body, invert..call.index, captures, &tail).into_iter();
+      Some((target, items.agreed("captured media item").ok()?))
+   });
+   let (func, item) = clicks.agreed("click on captured media")?;
+   Ok(ClickMaker {
+      func,
+      item: Some(item),
+   })
 }
 
 fn captured_items(
@@ -896,214 +902,169 @@ fn tests_captured_flag(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
                && test.memory_displacement64() == 0
                && test.try_immediate(1).is_ok_and(|imm| imm <= 1)
          })
-         && head.get(at + 2).is_some_and(|branch| {
-            matches!(branch.mnemonic(), Mnemonic::Jne | Mnemonic::Je)
-         })
+         && head
+            .get(at + 2)
+            .is_some_and(|branch| matches!(branch.mnemonic(), Mnemonic::Jne | Mnemonic::Je))
    })
 }
 
 fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
-   let (ints, play) = match ix.isa {
+   let (args, play) = match ix.isa {
       Isa::X86_64 { win64: true } => (17, 0x68),
       _ => (14, 0x20),
    };
-   let steps = func.steps();
-   let mut reads_play = false;
-   crate::index::flow::walk(ix.isa, &steps, |_, step, vals| {
-      if let Op::Load {
-         base,
-         offset,
-         size: 1,
-         ..
-      } = step.op
-         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
-      {
-         reads_play |= at + offset == play && matches!(step.native, Native::X86(Mnemonic::Mov));
-      }
+   let body = func.body();
+   let moves = body
+      .lines()
+      .filter(|line| matches!(line.step.native, Native::X86(Mnemonic::Mov)));
+   let mut flags = moves
+      .filter_map(|line| Some((line, line.op().load()?.1)))
+      .filter(|(_, place)| place.size == 1);
+   let plays = flags.any(|(line, place)| line.on_stack(place) == Some(play));
+   let mut compared = body.steps.iter().filter_map(|step| step.op.compares());
+   let animated = compared.any(|(place, value)| {
+      place.size == 8 && value == u64::MAX && place.field() == Some(animation)
    });
-   let animated = steps.iter().any(|s| {
-      matches!(s.op, Op::CmpMem { offset, size: 8, value: u64::MAX, .. }
-         if usize::try_from(offset).ok() == Some(animation))
-   });
-   if !reads_play || !animated {
+   if !plays || !animated {
       return None;
    }
-   match locate::stack_arity(ix, &func)? {
-      arity if arity == ints => Some(false),
-      arity if arity == ints + 1 => Some(true),
+   match stack_arity(ix, &func)?.checked_sub(args)? {
+      0 => Some(false),
+      1 => Some(true),
       _ => None,
    }
 }
 
 fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
-   const OUT: usize = 0;
-   const METADATA: usize = 2;
-   const FORMAT: usize = 4;
-   const SELECTED: usize = 6;
-   const CONTEXT: usize = 7;
-   if func.size() > 256 {
+   const SMALL: usize = 256;
+   const OUT: Option<Val> = Some(Val::Arg(0));
+   const METADATA: Option<Val> = Some(Val::Arg(2));
+   const FORMAT: Option<Val> = Some(Val::Arg(4));
+   const FORWARDED: [usize; 6] = [0, 1, 2, 3, 6, 7];
+   if func.size() > SMALL {
       return None;
    }
    let body = Body::new(ix, abi, func)?;
    let flow = body.flow(ix);
-   let branch = |n: usize, mnemonic| {
-      body
-         .code
-         .get(n + 1)
-         .filter(|insn| insn.mnemonic() == mnemonic)
-         .map(Instruction::near_branch_target)
+   let skips = |test: &Compare, on: Mnemonic| {
+      let branch = body.code.get(test.index + 1)?;
+      (branch.mnemonic() == on).then(|| branch.near_branch_target())
    };
-   let gate = flow.compares.iter().find(|c| {
-      c.value == Some(Val::Arg(FORMAT)) && c.size == 1 && branch(c.index, Mnemonic::Jne).is_some()
-   })?;
-   let skipped = branch(gate.index, Mnemonic::Jne)?;
-   let forwards = flow.calls.iter().any(|c| {
-      (0..4).all(|n| c.int(n) == Some(Val::Arg(n)))
-         && c.int(4) == Some(Val::Arg(SELECTED))
-         && c.int(5) == Some(Val::Arg(CONTEXT))
+   let tested = |value: Option<Val>| flow.compares.iter().filter(move |test| test.value == value);
+   let (format, skipped) = tested(FORMAT)
+      .filter(|test| test.size == 1)
+      .find_map(|test| Some((test.imm, skips(test, Mnemonic::Jne)?)))?;
+   let needs_metadata =
+      tested(METADATA).any(|test| test.imm.is_none() && skips(test, Mnemonic::Je) == Some(skipped));
+   let forwards = flow.calls.iter().any(|call| {
+      let mut passed = FORWARDED.iter().enumerate();
+      passed.all(|(n, &arg)| call.int(n) == Some(Val::Arg(arg)))
    });
-   let null = flow.compares.iter().any(|c| {
-      c.imm.is_none()
-         && c.value == Some(Val::Arg(METADATA))
-         && branch(c.index, Mnemonic::Je) == Some(skipped)
+   let empties = flow.stores.iter().any(|store| {
+      let empties = store.base == OUT && store.value == 0;
+      empties && (store.offset, store.size) == (0, 8) && body.code[store.index].ip() == skipped
    });
-   let empty = flow.stores.iter().any(|s| {
-      body.code[s.index].ip() == skipped
-         && s.base == Some(Val::Arg(OUT))
-         && s.offset == 0
-         && s.size == 8
-         && s.value == 0
-   });
-   (forwards && null && empty)
-      .then(|| u8::try_from(gate.imm?).ok())
-      .flatten()
+   let format = format.filter(|_| needs_metadata && forwards && empties)?;
+   u8::try_from(format).ok()
 }
 
-fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
-   func
-      .loads()
-      .into_iter()
-      .any(|at| ix.image.read(at, prefix.len()) == Some(prefix))
+fn loads_text(func: &Func<'_>, text: &[u8]) -> bool {
+   let loads = func.loads();
+   loads.iter().any(|&at| reads_as(func.index(), at, text))
 }
 
 fn format_checks(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Vec<(usize, usize)> {
-   const FORMAT: &[u8] = b"gif";
    let Some(body) = Body::new(ix, abi, func) else {
       return Vec::new();
    };
-   body
-      .flow(ix)
+   let flow = body.flow(ix);
+   let checks = flow
       .calls
       .iter()
-      .filter(|call| {
-         matches!(call.int(2), Some(Val::Addr(at))
-            if usize::try_from(at)
-               .is_ok_and(|at| ix.image.read(at, FORMAT.len()) == Some(FORMAT)))
-            && call.int(3) == Some(Val::Imm(FORMAT.len() as u64))
-      })
-      .filter_map(|call| {
-         let site = usize::try_from(body.code[call.index].ip()).ok()?;
-         Some((site, call.target?))
-      })
+      .filter(|call| is_text(ix, call.int(2), call.int(3), GIF));
+   checks
+      .filter_map(|call| Some((body.site(call).ok()?, call.target?)))
       .collect()
 }
+
+const GIF: &[u8] = b"gif";
 
 fn media_builder<'a>(
    ix: &'a Index<'a>,
    abi: Abi,
    gif: &GifLayout,
 ) -> Found<(Func<'a>, Func<'a>, usize)> {
-   let checks = ix
-      .literal(b"gif")
-      .filter(|func| loads_prefix(ix, func, b"gif"));
-   let starts = checks.iter().map(|func| func.start).collect::<Vec<_>>();
-   let mut formats = checks
-      .callers()
-      .into_iter()
-      .chain(checks)
-      .collect::<Vec<_>>();
-   formats.sort_unstable_by_key(|func| func.start);
-   formats.dedup_by_key(|func| func.start);
-   let attachment = formats
+   const SMALL: usize = 256;
+   let checks = ix.literal(GIF).filter(|func| loads_text(func, GIF));
+   let callers = checks.callers();
+   let formats = ix.funcs(checks.iter().chain(callers.iter()).map(|func| func.start));
+   let attachment = *formats
       .iter()
-      .filter(|func| fills_favorite(ix, func, gif))
-      .copied()
-      .collect::<Vec<_>>();
-   let attachment = crate::one("attachment favorite builder", &attachment)?;
-   let tests = formats
-      .iter()
-      .filter(|func| {
-         func.start != attachment.start
-            && func.size() < 256
-            && (starts.contains(&func.start)
-               || func
-                  .steps()
-                  .iter()
-                  .any(|s| matches!(s.op, Op::Jump(to) if starts.contains(&to))))
-      })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
+      .filter(|func| fills_favorite(func, gif))
+      .single("attachment favorite builder")?;
+   let enters_check = |op: Op| matches!(op, Op::Jump(to) if checks.starts_with(to));
+   let is_test = |func: &Func<'_>| {
+      let checks = checks.starts_with(func.start) || func.has(enters_check);
+      checks && func.start != attachment.start && func.size() < SMALL
+   };
+   let tests = formats.filter(is_test);
    let lists = attachment
       .callers()
-      .filter(|func| loads_prefix(ix, func, b".gif"));
-   let is_tested = |func: &Func<'_>| func.calls().iter().any(|c| tests.contains(c));
+      .filter(|func| loads_text(func, b".gif"));
+   let is_tested = |func: &Func<'_>| func.calls().iter().any(|&call| tests.starts_with(call));
    if !lists.iter().any(is_tested) {
       let build = lists.one("media list builder")?;
-      let checks = format_checks(ix, abi, build)
-         .into_iter()
+      let checks = format_checks(ix, abi, build).into_iter();
+      let test = checks
          .map(|(_, target)| target)
-         .collect();
-      return Ok((build, attachment, only(checks, "inlined animated format check")?));
+         .agreed("inlined animated format check")?;
+      return Ok((build, attachment, test));
    }
    let build = lists.filter(is_tested).one("media list builder")?;
-   let calls = build.calls();
-   let test = tests
-      .into_iter()
-      .filter(|test| calls.contains(test))
-      .collect();
-   Ok((build, attachment, only(test, "animated format check")?))
+   let called = build.calls().into_iter();
+   let test = called
+      .filter(|&call| tests.starts_with(call))
+      .agreed("animated format check")?;
+   Ok((build, attachment, test))
 }
 
-fn fills_favorite(ix: &Index<'_>, func: &Func<'_>, gif: &GifLayout) -> bool {
+fn fills_favorite(func: &Func<'_>, gif: &GifLayout) -> bool {
+   let isa = func.index().isa;
    let steps = func.steps();
-   let stores = |at: usize, len: u8, on: Reg| {
-      steps.iter().any(|s| {
-         matches!(s.op, Op::Store { offset, size, base, .. }
-            if base == on && size == len && usize::try_from(offset).ok() == Some(at))
+   let stores = steps.iter().filter_map(|step| step.op.store());
+   let sizes = |base: Reg| {
+      gif.size.iter().all(|&at| {
+         stores
+            .clone()
+            .any(|(_, place)| (place.base, place.size) == (base, 4) && place.field() == Some(at))
       })
    };
-   steps.iter().any(|s| {
-      matches!(s.op, Op::Store { offset, size: 1, value, base }
-         if usize::try_from(offset).ok() == Some(gif.video)
-            && base != ix.isa.sp()
-            && ix.isa.is_zero(value)
-            && stores(gif.width, 4, base)
-            && stores(gif.height, 4, base))
+   stores.clone().any(|(value, place)| {
+      let is_video = place.size == 1 && place.field() == Some(gif.video);
+      is_video && isa.is_zero(value) && place.base != isa.sp() && sizes(place.base)
    })
 }
 
 fn check_sites(ix: &Index<'_>, abi: Abi, func: Func<'_>, test: usize) -> Vec<usize> {
-   let named = format_checks(ix, abi, func)
-      .into_iter()
+   let checks = format_checks(ix, abi, func).into_iter();
+   let named = checks
       .filter(|&(_, target)| target == test)
       .map(|(site, _)| site)
       .collect::<Vec<_>>();
    if !named.is_empty() {
       return named;
    }
-   func
-      .steps()
-      .iter()
-      .filter(|s| s.op == Op::Call(test))
-      .map(|s| s.at)
+   let steps = func.steps().into_iter();
+   steps
+      .filter(|step| step.op == Op::Call(test))
+      .map(|step| step.at)
       .collect()
 }
 
 fn animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
-   crate::one(
-      "builder call to the animated format check",
-      &check_sites(ix, abi, build, test),
-   )
+   check_sites(ix, abi, build, test)
+      .into_iter()
+      .single("builder call to the animated format check")
 }
 
 fn embed_animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) -> Found<usize> {
@@ -1114,28 +1075,34 @@ fn embed_animated_check(ix: &Index<'_>, abi: Abi, build: Func<'_>, test: usize) 
          .filter(|&callee| callee != test && callee != build.start)
          .filter_map(|callee| ix.function(callee))
          .filter(|func| {
-            !private || func.callers().iter().all(|caller| caller.start == build.start)
+            !private
+               || func
+                  .callers()
+                  .iter()
+                  .all(|caller| caller.start == build.start)
          })
          .flat_map(|func| check_sites(ix, abi, func, test))
-         .collect::<Vec<_>>()
+         .agreed("embed call to the animated format check")
    };
-   let what = "embed calls to the animated format check";
-   only(sites(false), what).or_else(|_| only(sites(true), what))
+   sites(false).or_else(|_| sites(true))
 }
 
-pub const POSTER_ELEMENT_CAP: usize = 0x200;
 pub const POSTER_CONTEXT_CAP: usize = 0x400;
+pub const POSTER_ELEMENT_CAP: usize = 0x200;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PosterStar {
-   pub cover:         usize,
-   pub node_new:      usize,
-   pub component:     usize,
-   pub push:          usize,
-   pub element_size:  usize,
-   pub context_clone: usize,
-   pub context_drop:  usize,
-   pub context_size:  usize,
+   pub cover: usize,
+   pub blank: usize,
+   pub wrap:  usize,
+   pub add:   usize,
+   pub place: PlaceCalls,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PlaceCalls {
+   pub copy: usize,
+   pub free: usize,
 }
 
 pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
@@ -1143,513 +1110,412 @@ pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
       .video
       .as_ref()
       .ok_or("the video star is not located")?;
-   poster_star(ix, Abi::of(ix.isa)?, found.render, video)
+   poster_star(ix, Abi::of(ix.isa)?, found.draw.func, video)
 }
 
 fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
-   let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
+   let body = Body::at(ix, abi, render).ok_or("the attachment renderer is unreadable")?;
    let flow = body.flow(ix);
-   let at = video_builder_call(ix, &body, &flow)?;
-   let Some(Val::Frame(out)) = flow.calls[at].int(0) else {
-      return Err("video builder has no return slot".to_owned());
+   let builds = video_builder_call(ix, &body, &flow)?;
+   let [build, push, ..] = &flow.calls[builds..] else {
+      return Err("the renderer ends with the video component".to_owned());
    };
-   let push = flow
-      .calls
-      .get(at + 1)
-      .filter(|c| c.int(1) == Some(Val::Frame(out)))
-      .and_then(|c| c.target)
-      .ok_or("video component is not pushed into a node")?;
-   let builder_at = flow.calls[at].target.ok_or("video builder is unreadable")?;
-   let builder = Body::at(ix, abi, builder_at).ok_or("video builder is unreadable")?;
+   let place = build
+      .int(0)
+      .filter(|&place| frame_slot(Some(place)).is_some());
+   let place = place.ok_or("the video component is built outside the frame")?;
+   let push = push.target.filter(|_| push.int(1) == Some(place));
+   let push = push.ok_or("no node takes the video component")?;
+
+   let builder = build.target.and_then(|at| Body::at(ix, abi, at));
+   let builder = builder.ok_or("the video builder is unreadable")?;
    let builder_flow = builder.flow(ix);
-   let (context_clone, context_size) =
-      context_clone(&builder_flow).map_err(|err| format!("{err} ({builder_at:#x})"))?;
+   let (context_clone, context_size) = context_clone(&builder_flow)?;
    if context_size > POSTER_CONTEXT_CAP {
-      return Err(format!("accessory context is {context_size:#x} bytes"));
+      return Err(format!(
+         "the accessory context takes {context_size:#x} bytes"
+      ));
    }
-   let ret = builder
+   let returns = |insn: &Instruction| insn.mnemonic() == Mnemonic::Ret;
+   let end = builder
       .code
       .iter()
-      .rposition(|i| i.mnemonic() == Mnemonic::Ret)
-      .ok_or("video builder never returns")?;
-   let wrapper = builder_flow
-      .calls
-      .iter()
-      .rev()
-      .find(|c| c.index < ret)
-      .and_then(|c| c.target)
-      .ok_or("video builder makes no component")?;
+      .rposition(returns)
+      .ok_or("the video builder never returns")?;
+   let mut before_end = builder_flow.calls.iter().rev();
+   let wrapper = before_end.find(|call| call.index < end);
+   let wrapper = wrapper.and_then(|call| call.target);
+   let wrapper = wrapper.ok_or("the video builder wraps no component")?;
    let (keyed, vtable) = keyed_component(ix, abi, wrapper)?;
-   let shared = ix
-      .function(keyed)
-      .and_then(|f| f.calls().first().copied())
-      .ok_or("keyed component constructor makes no calls")?;
+   let keying = ix.function(keyed).map(|func| func.calls());
+   let shared = keying.and_then(|calls| calls.first().copied());
+   let shared = shared.ok_or("the keyed component is made without a call")?;
+   let cover = play_cover(ix, abi, (&body, &flow), shared)?;
+   let wrap = node_component(ix, abi, keyed)?;
+   let blank = node_new(ix, render)?;
+   component_fits(ix, push)?;
    Ok(PosterStar {
-      cover: play_cover(ix, abi, &body, &flow, shared)?,
-      node_new: node_new(ix, render)?,
-      component: node_component(ix, abi, keyed)?,
-      push,
-      element_size: element_size(ix, push)?,
-      context_clone,
-      context_drop: context_drop(ix, vtable, video.context)?,
-      context_size,
+      cover,
+      blank,
+      wrap,
+      add: push,
+      place: PlaceCalls {
+         copy: context_clone,
+         free: context_drop(ix, vtable, video.place.at)?,
+      },
    })
 }
 
-fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> {
-   let creators = ix
-      .literal(b"media-{}-{}")
-      .into_iter()
-      .map(|f| f.start)
-      .collect::<Vec<_>>();
-   let code = &body.code;
-   let found = code
-      .windows(4)
-      .enumerate()
-      .filter(|(_, w)| {
-         let ors_al = (w[2].op0_register() == Register::AL && w[2].op1_kind() == OpKind::Register)
-            || (w[2].op1_kind() == OpKind::Register
-               && w[2].op1_register() == Register::AL
-               && w[2].op0_kind() == OpKind::Register);
-         w[0].mnemonic() == Mnemonic::Cmp
-            && w[0].op1_kind() == OpKind::Immediate8
-            && w[0].immediate8() == 4
-            && w[1].mnemonic() == Mnemonic::Sete
-            && w[1].op0_register() == Register::AL
-            && w[2].mnemonic() == Mnemonic::Or
-            && ors_al
-            && w[2].op0_register() != w[2].op1_register()
-            && (w[0].op0_kind() != OpKind::Register
-               || ![w[2].op0_register(), w[2].op1_register()].contains(&w[0].op0_register()))
-            && w[3].mnemonic() == Mnemonic::Je
-      })
-      .filter_map(|(at, _)| {
-         let end = code[at + 4..]
-            .iter()
-            .take(80)
-            .position(|i| matches!(i.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp))
-            .map_or(at + 84, |n| at + 4 + n);
-         flow.calls.iter().position(|c| {
-            c.index > at + 3
-               && c.index < end.min(code.len())
-               && c.target.is_some_and(|t| creators.contains(&t))
-         })
-      })
-      .collect();
-   only(found, "video builder calls")
+fn picks_video(test: &[Instruction]) -> bool {
+   const VIDEO: u8 = 4;
+   const AL: Register = Register::AL;
+   let [compare, set, merge, skip] = test else {
+      return false;
+   };
+   let mnemonics = [compare, set, merge, skip].map(Instruction::mnemonic);
+   let ([AL, other] | [other, AL]) = [merge.op0_register(), merge.op1_register()] else {
+      return false;
+   };
+   let compared = compare.op0_register();
+   mnemonics == [Mnemonic::Cmp, Mnemonic::Sete, Mnemonic::Or, Mnemonic::Je]
+      && (compare.op1_kind(), compare.immediate8()) == (OpKind::Immediate8, VIDEO)
+      && set.op0_register() == AL
+      && ![AL, Register::None].contains(&other)
+      && ![AL, other].contains(&compared)
 }
 
-fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize) -> Found<usize> {
-   let inline = cover_id(ix, abi, flow, shared).and_then(|id| cover(body, flow, id));
-   if inline.is_ok() {
-      return inline;
-   }
-   let called = flow
-      .calls
-      .iter()
-      .filter_map(|c| c.target)
-      .collect::<Vec<_>>();
-   let mut helpers = ix
-      .text(PLAY_COVER)
-      .into_iter()
-      .flat_map(|at| ix.loads_of(at..at + 1))
-      .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
-      .filter(|start| called.contains(start))
-      .collect::<Vec<_>>();
-   helpers.sort_unstable();
-   helpers.dedup();
-   let sites = helpers
-      .into_iter()
-      .filter_map(|helper| {
-         let body = Body::at(ix, abi, helper)?;
-         let flow = body.flow(ix);
-         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
+fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> {
+   const TEST: usize = 4;
+   const REACH: usize = 80;
+   let creators = ix.literal(b"media-{}-{}");
+   let tests = body.code.windows(TEST).enumerate();
+   let picked = tests.filter(|(_, test)| picks_video(test));
+   let builders = picked.filter_map(|(at, _)| {
+      let from = at + TEST;
+      let mut arm = body.code[from..].iter().take(REACH);
+      let end = arm.position(|insn| matches!(insn.mnemonic(), Mnemonic::Ret | Mnemonic::Jmp));
+      let arm = from..from + end.unwrap_or(REACH);
+      flow.calls.iter().position(|call| {
+         let creates = call
+            .target
+            .is_some_and(|target| creators.starts_with(target));
+         creates && arm.contains(&call.index)
       })
-      .collect::<Vec<_>>();
-   if sites.is_empty() {
-      return inline;
-   }
-   only(sites, "play cover helpers")
+   });
+   builders.agreed("video builder call")
+}
+
+fn play_cover(
+   ix: &Index<'_>,
+   abi: Abi,
+   (body, flow): (&Body, &Flow),
+   shared: usize,
+) -> Found<usize> {
+   let within = |body: &Body, flow: &Flow| cover(body, flow, cover_id(ix, abi, flow, shared)?);
+   within(body, flow).or_else(|inline| {
+      let is_called = |func: &Func<'_>| {
+         let mut calls = flow.calls.iter();
+         calls.any(|call| call.target == Some(func.start))
+      };
+      let helpers = ix.text_users(PLAY_COVER).filter(is_called).into_iter();
+      let covers = helpers.filter_map(|helper| {
+         let body = Body::new(ix, abi, helper)?;
+         within(&body, &body.flow(ix)).ok()
+      });
+      match covers.settled()[..] {
+         [] => Err(inline),
+         [cover] => Ok(cover),
+         ref covers => Err(format!("{} helpers make a play cover", covers.len())),
+      }
+   })
 }
 
 const PLAY_COVER: &[u8] = b"attachment-play-cover";
 
 fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize> {
-   const ID: &[u8] = PLAY_COVER;
-   let more = abi.reg(3);
-   let sites = flow
-      .calls
-      .iter()
-      .enumerate()
-      .filter(|(_, c)| {
-         matches!(c.int(1), Some(Val::Addr(at))
-            if usize::try_from(at).is_ok_and(|at| ix.image.read(at, ID.len()) == Some(ID)))
-            && c.int(2) == Some(Val::Imm(ID.len() as u64))
-      })
-      .filter_map(|(at, c)| {
-         let callee = ix.function(c.target?)?;
-         let head = decode(ix, callee)?;
-         let head = &head[..head.iter().position(flow::is_call)?];
-         let three = !head.iter().any(|i| {
-            (0..i.op_count()).any(|n| {
-               i.op_kind(n) == OpKind::Register && i.op_register(n).full_register() == more
-            })
-         });
-         let makes_id = callee.calls().iter().position(|&call| call == shared);
-         three.then_some((at, makes_id?))
-      })
+   let fourth = abi.reg(3);
+   let mentions = |insn: &Instruction| {
+      let mut operands = 0..insn.op_count();
+      operands.any(|op| insn.op_register(op).full_register() == fourth)
+   };
+   let id_made_by = |maker: usize| {
+      let maker = ix.function(maker)?;
+      let code = decode(ix, maker)?;
+      let head = &code[..code.iter().position(flow::is_call)?];
+      let takes_three = !head.iter().any(mentions);
+      let made = maker.calls().iter().position(|&call| call == shared);
+      made.filter(|_| takes_three)
+   };
+   let calls = flow.calls.iter().enumerate();
+   let named = calls.filter(|(_, call)| is_text(ix, call.int(1), call.int(2), PLAY_COVER));
+   let ids = named
+      .filter_map(|(at, call)| Some((id_made_by(call.target?)?, at)))
       .collect::<Vec<_>>();
-   let first = sites
-      .iter()
-      .filter(|&&(_, made)| made == 0)
-      .map(|&(at, _)| at)
-      .collect();
-   let second = sites
-      .iter()
-      .filter(|&&(_, made)| made == 1)
-      .map(|&(at, _)| at)
-      .collect();
-   only(first, "play cover ids").or_else(|err| only(second, "play cover ids").map_err(|_| err))
+   let made = |nth: usize| {
+      let ids = ids.iter().filter(|&&(made, _)| made == nth);
+      ids.map(|&(_, at)| at).agreed("play cover id")
+   };
+   made(0).or_else(|err| made(1).map_err(|_| err))
 }
 
 fn cover(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
-   let Some(cover @ Val::Ret(_)) = flow.calls[id].int(0) else {
-      return Err("play cover is not a node handle".to_owned());
+   let handle = |value: Option<Val>| value.filter(|value| matches!(value, Val::Ret(_)));
+   let named = &flow.calls[id];
+   let node = handle(named.int(0)).ok_or("the play cover is no node handle")?;
+   let adds = flow.calls[id + 1..].iter().filter(|call| {
+      let child = handle(call.int(1));
+      call.int(0) == Some(node) && child.is_some_and(|child| child != node)
+   });
+   let adds = adds.collect::<Vec<_>>();
+   let counts = adds.iter().filter_map(|add| add.target).tally();
+   let mut repeated = counts.iter().take_while(|&&(count, _)| count >= 2);
+   let last = match (repeated.next(), repeated.count()) {
+      (None, _) => adds.last().copied(),
+      (Some(&(_, adder)), 0) => {
+         let mut adds = adds.iter().rev().copied();
+         adds.find(|add| add.target == Some(adder))
+      },
+      (_, more) => return Err(format!("{} functions fill the play cover", more + 1)),
    };
-   let adds = flow.calls[id + 1..]
-      .iter()
-      .filter(|c| c.int(0) == Some(cover) && matches!(c.int(1), Some(Val::Ret(_))))
-      .filter(|c| c.int(1) != Some(cover))
-      .collect::<Vec<_>>();
-   let mut targets = adds.iter().filter_map(|c| c.target).collect::<Vec<_>>();
-   targets.sort_unstable();
-   let repeated = targets
-      .chunk_by(|a, b| a == b)
-      .filter(|calls| calls.len() >= 2)
-      .map(|calls| calls[0])
-      .collect::<Vec<_>>();
-   let child = match (&repeated[..], &adds[..]) {
-      ([], []) => return at_usize(body.code[flow.calls[id].index].ip()),
-      ([], [.., last]) => return at_usize(body.code[last.index].ip()),
-      (&[child], _) => child,
-      (..) => return Err(format!("{} play cover child adders", repeated.len())),
-   };
-   let last = adds
-      .iter()
-      .rev()
-      .find(|c| c.target == Some(child))
-      .ok_or("play cover gets no children")?;
-   at_usize(body.code[last.index].ip())
+   body.site(last.unwrap_or(named))
 }
 
 fn node_new(ix: &Index<'_>, render: usize) -> Found<usize> {
-   let this = ix.isa.arg(0).ok_or("no first argument register")?;
-   let steps = ix
+   const NEAR: usize = 3;
+   let this = ix.isa.takes(0)?;
+   let render = ix
       .function(render)
-      .ok_or("attachment renderer is not a function")?
-      .steps();
-   let calls = steps
+      .ok_or("no function renders attachments")?;
+   let steps = render.steps();
+   let mut calls = BTreeMap::<usize, Vec<bool>>::new();
+   for (at, step) in steps.iter().enumerate() {
+      if let Some(callee) = step.op.callee() {
+         let near = &steps[at.saturating_sub(NEAR)..at];
+         let takes_this = last_write(near, this).is_some();
+         calls.entry(callee).or_default().push(takes_this);
+      }
+   }
+   let bare = calls
       .iter()
-      .enumerate()
-      .filter_map(|(at, s)| {
-         match s.op {
-            Op::Call(callee) => Some((at, callee)),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let sets_first = |at: usize| {
-      steps[at.saturating_sub(3)..at]
-         .iter()
-         .any(|s| s.writes & 1 << this != 0)
-   };
-   let mut targets = calls
-      .iter()
-      .map(|&(_, callee)| callee)
-      .filter(|&callee| {
-         calls
-            .iter()
-            .filter(|&&(_, other)| other == callee)
-            .all(|&(at, _)| !sets_first(at))
-      })
-      .collect::<Vec<_>>();
-   targets.sort_unstable();
-   let found = targets
-      .chunk_by(|a, b| a == b)
-      .filter(|calls| calls.len() >= 2)
-      .map(|calls| calls[0])
+      .filter(|(_, takes)| takes.len() >= 2 && !takes.contains(&true));
+   bare
+      .map(|(&callee, _)| callee)
       .filter(|&callee| pooled(ix, callee))
-      .collect::<Vec<_>>();
-   crate::one("node constructor", &found)
+      .single("node constructor")
 }
 
-fn pooled(ix: &Index<'_>, mut func: usize) -> bool {
+fn pooled(ix: &Index<'_>, func: usize) -> bool {
    const THUNKS: usize = 4;
-   for _ in 0..THUNKS {
-      let Ok(head) = ix.func(func).map(|f| f.head(4)) else {
-         break;
-      };
-      let Some((jump, target)) = head.iter().enumerate().find_map(|(at, s)| {
-         match s.op {
-            Op::Jump(target) => Some((at, target)),
-            _ => None,
-         }
-      }) else {
-         break;
-      };
-      let frame = head[..jump].iter().all(|s| {
-         matches!(s.native, Native::X86(Mnemonic::Push | Mnemonic::Pop))
-            || matches!(s.op, Op::Move { src, .. } if src == ix.isa.sp())
-      });
-      if !frame {
-         break;
-      }
-      func = target;
-   }
-   let Ok(head) = ix.func(func).map(|f| f.head(24)) else {
+   let frames = |step: &Step| {
+      matches!(step.native, Native::X86(Mnemonic::Push | Mnemonic::Pop))
+         || matches!(step.op, Op::Move { src, .. } if src == ix.isa.sp())
+   };
+   let tail = |&thunk: &usize| {
+      let head = ix.func(thunk).ok()?.head(4);
+      let jump = head
+         .iter()
+         .position(|step| matches!(step.op, Op::Jump(_)))?;
+      head[jump]
+         .op
+         .goes_to()
+         .filter(|_| head[..jump].iter().all(frames))
+   };
+   let jumped = std::iter::successors(Some(func), tail).take(THUNKS + 1);
+   let Some(func) = jumped.last().and_then(|func| ix.func(func).ok()) else {
       return false;
    };
-   header::takes_nothing(ix, func)
-      && head
-         .iter()
-         .position(|s| matches!(s.op, Op::Call(_)))
-         .and_then(|call| head.get(call + 1))
-         .is_some_and(|s| matches!(s.native, Native::X86(Mnemonic::Test)))
+   let head = func.head(24);
+   let mut after_call = head.iter().skip_while(|step| step.op.callee().is_none());
+   let tested = after_call.nth(1);
+   header::takes_nothing(ix, func.start)
+      && tested.is_some_and(|step| matches!(step.native, Native::X86(Mnemonic::Test)))
 }
 
 fn context_clone(flow: &Flow) -> Found<(usize, usize)> {
-   flow
-      .calls
-      .iter()
-      .find_map(|call| {
-         let (Some(Val::Frame(slot)), Some(Val::Arg(_) | Val::Ret(_))) = (call.int(0), call.int(1))
-         else {
-            return None;
-         };
-         let size = flow.copies.iter().find_map(|copy| {
-            match (copy.src, copy.len) {
-               (Some(Val::Frame(from)), Some(Val::Imm(len)))
-                  if from == slot && copy.index > call.index =>
-               {
-                  usize::try_from(len).ok()
-               },
-               _ => None,
-            }
-         })?;
-         Some((call.target?, size))
-      })
-      .ok_or_else(|| "video builder does not clone its accessory context".to_owned())
+   let clones = flow.calls.iter().filter(|call| {
+      let from = call.int(1);
+      frame_slot(call.int(0)).is_some() && matches!(from, Some(Val::Arg(_) | Val::Ret(_)))
+   });
+   let mut copied = clones.filter_map(|call| {
+      let mut later = flow.copies.iter().filter(|copy| copy.index > call.index);
+      let size = later.find_map(|copy| {
+         match copy.len {
+            Some(Val::Imm(len)) if copy.src == call.int(0) => usize::try_from(len).ok(),
+            _ => None,
+         }
+      });
+      call.target.zip(size)
+   });
+   copied
+      .next()
+      .ok_or_else(|| "the video builder clones no accessory context".to_owned())
 }
 
 fn keyed_component(ix: &Index<'_>, abi: Abi, wrapper: usize) -> Found<(usize, usize)> {
    const VTABLE: usize = 4;
-   let body = Body::at(ix, abi, wrapper).ok_or("video component wrapper is unreadable")?;
-   body
-      .flow(ix)
-      .calls
-      .iter()
-      .find_map(|c| {
-         match c.int(VTABLE) {
-            Some(Val::Addr(vtable)) => Some((c.target?, usize::try_from(vtable).ok()?)),
-            _ => None,
-         }
-      })
-      .ok_or_else(|| "video component wrapper passes no closure vtable".to_owned())
+   let body = Body::at(ix, abi, wrapper).ok_or("the component wrapper is unreadable")?;
+   let calls = body.flow(ix).calls;
+   let mut keyed = calls.iter().filter_map(|call| {
+      match call.int(VTABLE) {
+         Some(Val::Addr(vtable)) => call.target.zip(usize::try_from(vtable).ok()),
+         _ => None,
+      }
+   });
+   keyed
+      .next()
+      .ok_or_else(|| "the component wrapper hands over no closure".to_owned())
 }
 
 fn returning_calls(func: Func<'_>) -> Vec<usize> {
-   let end = func
-      .steps()
-      .iter()
-      .rev()
-      .find(|s| s.op == Op::Ret)
-      .map_or(func.end, |s| s.at);
-   func
-      .calls_at()
-      .into_iter()
-      .filter(|&(site, _)| site < end)
-      .map(|(_, callee)| callee)
-      .collect()
+   let steps = func.steps();
+   let last = steps.iter().rposition(|step| step.op == Op::Ret);
+   let end = last.map_or(func.end, |at| steps[at].at);
+   let calls = func.calls_at().into_iter();
+   let returning = calls.take_while(|&(site, _)| site < end);
+   returning.map(|(_, callee)| callee).collect()
 }
 
 fn node_component(ix: &Index<'_>, abi: Abi, keyed: usize) -> Found<usize> {
-   let calls = returning_calls(
-      ix.function(keyed)
-         .ok_or("keyed component constructor is not a function")?,
-   );
-   let (Some(&key), Some(&element)) = (calls.first(), calls.last()) else {
-      return Err("keyed component constructor makes no calls".to_owned());
+   const NODE_ALIGN: Option<Val> = Some(Val::Imm(8));
+   let calls = ix.function(keyed).map_or_else(Vec::new, returning_calls);
+   let [key, .., element] = calls[..] else {
+      return Err("the keyed component makes fewer than two calls".to_owned());
    };
    let boxes_node = |boxer: usize| {
-      Body::at(ix, abi, boxer).is_some_and(|body| {
-         body
-            .flow(ix)
-            .calls
-            .iter()
-            .any(|c| c.int(0) == Some(Val::Imm(8)))
-      })
+      let calls = Body::at(ix, abi, boxer).map(|body| body.flow(ix).calls);
+      let calls = calls.unwrap_or_default();
+      calls.iter().any(|call| call.int(0) == NODE_ALIGN)
    };
-   let mut found = ix
-      .call_sites(element)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|f| f.start != keyed)
-      .filter(|f| {
-         let mut calls = returning_calls(*f);
-         calls.sort_unstable();
-         calls.dedup();
-         calls.len() == 3
-            && calls.contains(&key)
-            && calls.contains(&element)
-            && calls
-               .iter()
-               .find(|&&c| c != key && c != element)
-               .is_some_and(|&boxer| boxes_node(boxer))
-      })
-      .map(|f| f.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   found
-      .into_iter()
-      .min_by_key(|&start| start.abs_diff(keyed))
-      .ok_or_else(|| "node component constructors matched 0 times".to_owned())
+   let is_twin = |func: &Func<'_>| {
+      let calls = returning_calls(*func).into_iter().settled();
+      let mut others = calls.iter().filter(|&&call| call != key && call != element);
+      calls.len() == 3
+         && [key, element].iter().all(|call| calls.contains(call))
+         && others.next().is_some_and(|&boxer| boxes_node(boxer))
+   };
+   let twins = ix.funcs(ix.call_sites(element)).into_iter();
+   let twins = twins.filter(|func| func.start != keyed && is_twin(func));
+   twins
+      .map(|func| func.start)
+      .min_by_key(|start| start.abs_diff(keyed))
+      .ok_or_else(|| "no constructor boxes a node like the keyed component".to_owned())
 }
 
 fn context_drop(ix: &Index<'_>, vtable: usize, context: usize) -> Found<usize> {
    const RBP: Reg = 5;
-   let this = ix.isa.arg(0).ok_or("no first argument register")?;
-   let drop = ix
-      .image
-      .read_usize(vtable)
-      .and_then(|drop| ix.function(drop))
-      .ok_or("video closure drop is unreadable")?;
-   let found = drop
-      .steps()
-      .windows(2)
-      .filter_map(|w| {
-         match (w[0].op, w[1].op) {
-            (Op::Offset { reg, base, offset }, Op::Call(callee))
-               if reg == this
-                  && base != ix.isa.sp()
-                  && base != RBP
-                  && usize::try_from(offset).ok() == Some(context) =>
-            {
-               Some(callee)
-            },
-            _ => None,
-         }
-      })
-      .collect();
-   only(found, "accessory context drops")
+   let this = ix.isa.takes(0)?;
+   let drop = ix.vtable(vtable).and_then(|table| ix.function(table.drop));
+   let steps = drop.ok_or("nothing drops the video closure")?.steps();
+   let drops = steps.windows(2).filter_map(|pair| {
+      let Op::Offset { reg, base, offset } = pair[0].op else {
+         return None;
+      };
+      let on_closure = reg == this && ![ix.isa.sp(), RBP].contains(&base);
+      let is_context = on_closure && usize::try_from(offset) == Ok(context);
+      pair[1].op.callee().filter(|_| is_context)
+   });
+   drops.agreed("drop of the accessory context")
 }
 
-fn element_size(ix: &Index<'_>, push: usize) -> Found<usize> {
-   let steps = ix
-      .function(push)
-      .and_then(|f| ix.function(*f.calls().first()?))
-      .ok_or("component push makes no calls")?
-      .steps();
-   locate::copies(ix, &steps, &locate::regs_of(ix, &steps))
-      .first()
-      .map(|copy| copy.len)
-      .filter(|&size| (0x20..=POSTER_ELEMENT_CAP).contains(&size))
-      .ok_or_else(|| "component element size is unknown".to_owned())
+fn component_fits(ix: &Index<'_>, push: usize) -> Found<()> {
+   const SIZES: std::ops::RangeInclusive<usize> = 0x20..=POSTER_ELEMENT_CAP;
+   let push = ix.function(push).ok_or("no function pushes components")?;
+   let callee = push.calls().first().and_then(|&callee| ix.function(callee));
+   let body = callee.ok_or("a pushed component goes nowhere")?.body();
+   let copied = body.copies(ix).next();
+   if copied.is_some_and(|copy| SIZES.contains(&copy.len)) {
+      Ok(())
+   } else {
+      Err("nothing tells the size of a component element".to_owned())
+   }
 }
 
 fn string_constructor(ix: &Index<'_>, abi: Abi, attachment: Func<'_>) -> Found<usize> {
-   let copies = Body::new(ix, abi, attachment)
-      .ok_or("attachment favorite builder is unreadable")?
-      .flow(ix)
-      .calls
-      .iter()
-      .filter(|call| {
-         matches!(call.int(0), Some(Val::Frame(_)))
-            && call.int(1) == Some(Val::Arg(1))
-            && call.int(2) == Some(Val::Arg(2))
+   let body = Body::new(ix, abi, attachment).ok_or("the favorite builder is unreadable")?;
+   let calls = body.flow(ix).calls;
+   let copies = |target: usize| {
+      calls.iter().any(|call| {
+         call.target == Some(target)
+            && frame_slot(call.int(0)).is_some()
+            && [1, 2].iter().all(|&n| call.int(n) == Some(Val::Arg(n)))
       })
-      .filter_map(|call| call.target)
-      .collect::<Vec<_>>();
+   };
    let direct = returning_calls(attachment);
-   let calls = direct
-      .iter()
-      .filter_map(|&callee| ix.function(callee))
-      .flat_map(returning_calls)
-      .chain(direct.iter().copied())
-      .collect::<Vec<_>>();
-   let twice = direct
-      .iter()
-      .copied()
-      .filter(|callee| copies.contains(callee))
-      .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)
-      .collect();
-   only(twice, "twice-called String constructor")
+   let callees = direct.iter().filter_map(|&callee| ix.function(callee));
+   let indirect = callees.flat_map(returning_calls);
+   let calls = indirect.chain(direct.iter().copied()).collect::<Vec<_>>();
+   let twice = direct.into_iter().filter(|&callee| {
+      let times = calls.iter().filter(|&&call| call == callee).count();
+      times == 2 && copies(callee)
+   });
+   twice.agreed("String constructor called twice")
 }
 
 fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
-   let args = abi
-      .regs()
-      .iter()
-      .filter_map(|reg| u8::try_from(reg.number()).ok())
-      .collect::<Vec<_>>();
-   let strides = |func: Func<'_>| {
-      let steps = func.steps();
-      decode(ix, func)
-         .into_iter()
-         .flatten()
-         .filter(|insn| {
-            insn.mnemonic() == Mnemonic::Imul
-               && matches!(
-                  insn.op2_kind(),
-                  OpKind::Immediate32 | OpKind::Immediate32to64
-               )
-         })
-         .map(|insn| insn.immediate32())
-         .filter(|&size| {
-            size > 128
-               && steps.iter().any(|s| {
-                  matches!(s.op, Op::Imm { reg, value } if value == u64::from(size) && args.contains(&reg))
-               })
-         })
-         .map(|size| size as usize)
-         .collect::<Vec<_>>()
+   const SMALLEST: u32 = 128;
+   const VEC_HELPER: usize = 160;
+   let is_arg = |reg: Reg| {
+      let mut args = abi.regs().iter();
+      args.any(|arg| arg.number() == usize::from(reg))
    };
-   let mut sizes = build
+   let strides = |func: Func<'_>| {
+      let passed = func.steps().into_iter();
+      let passed = passed.filter_map(|step| step.op.constant());
+      let passed = passed.filter(|&(reg, _)| is_arg(reg)).collect::<Vec<_>>();
+      let code = decode(ix, func).unwrap_or_default().into_iter();
+      let factors = code.filter(|insn| {
+         let by_constant = matches!(
+            insn.op2_kind(),
+            OpKind::Immediate32 | OpKind::Immediate32to64
+         );
+         by_constant && insn.mnemonic() == Mnemonic::Imul
+      });
+      let sizes = factors
+         .map(|insn| insn.immediate32())
+         .filter(|&size| size > SMALLEST);
+      let sizes = sizes.filter(|&size| passed.iter().any(|&(_, value)| value == size.into()));
+      sizes.map(|size| size as usize).collect::<Vec<_>>()
+   };
+   let helpers = build
       .calls()
       .into_iter()
-      .filter_map(|callee| ix.function(callee))
-      .filter(|func| func.size() <= 160)
+      .filter_map(|callee| ix.function(callee));
+   let mut sizes = helpers
+      .filter(|func| func.size() <= VEC_HELPER)
       .flat_map(strides)
       .collect::<Vec<_>>();
    if sizes.is_empty() {
       sizes = strides(build);
    }
-   only(sizes, "media vector strides")
+   sizes.into_iter().agreed("stride of the media list")
 }
 
 #[cfg(test)]
 mod tests {
-   use super::{
-      GifLayout,
-      validate_ranges,
-   };
+   use super::*;
 
    #[test]
-   fn media_fields_cannot_overlap_or_leave_the_allocation() {
-      assert!(validate_ranges(32, &mut [(24, 8), (0, 24)]).is_ok());
-      assert!(validate_ranges(32, &mut [(0, 24), (16, 8)]).is_err());
-      assert!(validate_ranges(32, &mut [(24, 9)]).is_err());
-      assert!(validate_ranges(usize::MAX, &mut [(usize::MAX - 3, 8)]).is_err());
+   fn fields_share_no_byte_and_stay_inside() {
+      let touching = [(24, 8), (0, 24)];
+      let overlapping = [(0, 24), (16, 8)];
+      let too_long = [(24, 9)];
+      let wrapping = [(usize::MAX - 3, 8)];
+      assert_eq!(lie_apart(32, &touching), Ok(()));
+      for (size, fields) in [
+         (32, &overlapping[..]),
+         (32, &too_long),
+         (usize::MAX, &wrapping),
+      ] {
+         assert!(lie_apart(size, fields).is_err(), "{fields:x?}");
+      }
    }
 
    #[test]
-   fn gif_favorite_size_covers_its_last_field() {
-      assert_eq!(GifLayout::new([0, 24, 48, 52, 56], None).unwrap().size, 64);
-      assert!(GifLayout::new([0, 16, 48, 52, 56], None).is_err());
-      assert_eq!(
-         GifLayout::new([0, 24, 72, 76, 80], Some(48)).unwrap().size,
-         88
-      );
-      assert!(GifLayout::new([0, 24, 48, 52, 56], Some(40)).is_err());
+   fn a_gif_favorite_ends_behind_its_last_field() {
+      let size = |fields, gif_src| GifLayout::new(fields, gif_src).map(|gif| gif.bytes).ok();
+      assert_eq!(size([0, 24, 48, 52, 56], None), Some(64));
+      assert_eq!(size([0, 24, 72, 76, 80], Some(48)), Some(88));
+      assert_eq!(size([0, 16, 48, 52, 56], None), None);
+      assert_eq!(size([0, 24, 48, 52, 56], Some(40)), None);
    }
 }

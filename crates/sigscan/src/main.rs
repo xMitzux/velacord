@@ -149,10 +149,10 @@ fn overview(image: &Image<'_>, index: &Index<'_>) -> misstep::Result<()> {
    }
 
    if let Ok(http) = locate::http::http_transport(index) {
-      let [alloc, dealloc] = [http.host_alloc, http.host_dealloc]
+      let [alloc, dealloc] = [http.heap.alloc, http.heap.free]
          .map(|addr| addr.map_or_else(|| "none".to_owned(), |addr| format!("{addr:#010x}")));
-      let (send, sends) = (http.send_fn, http.send_slots.len());
-      let (poll, polls) = (http.poll_fn, http.poll_slots.len());
+      let (send, sends) = (http.send.func, http.send.slots.len());
+      let (poll, polls) = (http.poll.func, http.poll.slots.len());
       println!(
          "http:     send={send:#010x} ({sends} slots), poll={poll:#010x} ({polls} slots), \
           alloc={alloc}, dealloc={dealloc}"

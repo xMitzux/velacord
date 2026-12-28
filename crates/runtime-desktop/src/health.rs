@@ -1,16 +1,23 @@
-use std::sync::{
-   Mutex,
-   PoisonError,
+use std::sync::Mutex;
+
+use phoenix_runtime::console;
+use serde::Serialize;
+
+use crate::{
+   safe_mode,
+   switches::locked,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+const KEPT_IN_SAFE_MODE: [&str; 3] = ["build_expiry", "installed_build", "restart"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
    Critical,
    Feature,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Patch {
    pub name:  &'static str,
    pub kind:  Kind,
@@ -18,167 +25,188 @@ pub struct Patch {
    pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct PatchHealth {
    pub patches: Vec<Patch>,
-}
-
-impl PatchHealth {
-   fn record(&mut self, name: &'static str, kind: Kind, outcome: Result<(), String>) {
-      let patch = Patch {
-         name,
-         kind,
-         error: outcome.err(),
-      };
-      match self.patches.iter_mut().find(|known| known.name == name) {
-         Some(known) => *known = patch,
-         None => self.patches.push(patch),
-      }
-   }
-
-   fn failed(&self, kind: Kind) -> impl Iterator<Item = &Patch> {
-      self
-         .patches
-         .iter()
-         .filter(move |patch| patch.kind == kind && patch.error.is_some())
-   }
-
-   #[must_use]
-   pub fn critical_failures(&self) -> Vec<Patch> {
-      self.failed(Kind::Critical).cloned().collect()
-   }
-
-   #[must_use]
-   pub fn feature_failures(&self) -> Vec<Patch> {
-      self.failed(Kind::Feature).cloned().collect()
-   }
 }
 
 static HEALTH: Mutex<PatchHealth> = Mutex::new(PatchHealth {
    patches: Vec::new(),
 });
 
-fn health() -> std::sync::MutexGuard<'static, PatchHealth> {
-   HEALTH.lock().unwrap_or_else(PoisonError::into_inner)
+impl PatchHealth {
+   fn note(&mut self, patch: Patch) {
+      let mut known = self.patches.iter_mut();
+      match known.find(|known| known.name == patch.name) {
+         Some(known) => *known = patch,
+         None => self.patches.push(patch),
+      }
+   }
+
+   fn failed(&self, kind: Kind) -> Vec<Patch> {
+      let failed = |patch: &&Patch| patch.kind == kind && patch.error.is_some();
+      self.patches.iter().filter(failed).cloned().collect()
+   }
+
+   #[must_use]
+   pub fn critical_failures(&self) -> Vec<Patch> {
+      self.failed(Kind::Critical)
+   }
+
+   #[must_use]
+   pub fn feature_failures(&self) -> Vec<Patch> {
+      self.failed(Kind::Feature)
+   }
 }
 
 pub fn require(ok: bool, error: &str) -> Result<(), String> {
-   if ok { Ok(()) } else { Err(error.to_owned()) }
+   ok.then_some(()).ok_or_else(|| error.to_owned())
+}
+
+pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
+   let error = outcome.err();
+   if let Some(error) = &error {
+      log::warn!("patch health: {name} ({kind:?}) failed: {error}");
+   }
+   locked(&HEALTH).note(Patch { name, kind, error });
 }
 
 pub fn critical(name: &'static str, outcome: Result<(), String>) {
    record(name, Kind::Critical, outcome);
 }
 
-pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
-   if let Err(err) = &outcome {
-      log::warn!("patch health: {name} ({kind:?}) failed: {err}");
-   }
-   health().record(name, kind, outcome);
-}
-
-const KEPT_IN_SAFE_MODE: [&str; 3] = ["build_expiry", "installed_build", "restart"];
-
 pub fn feature(name: &'static str, install: impl FnOnce()) {
-   if crate::safe_mode::features_off() && !KEPT_IN_SAFE_MODE.contains(&name) {
+   if safe_mode::features_off() && !KEPT_IN_SAFE_MODE.contains(&name) {
       log::info!("safe mode: {name} stays off");
       return;
    }
-   let before = phoenix_runtime::console::problems();
+   let before = console::problems();
    install();
-   let logged = phoenix_runtime::console::problems().wrapping_sub(before);
-   let outcome = if logged == 0 {
-      Ok(())
-   } else {
-      Err(format!("{logged} warning(s) while installing, see the log"))
+   let outcome = match console::problems().wrapping_sub(before) {
+      0 => Ok(()),
+      count => Err(format!("{count} warning(s) while installing, see the log")),
    };
    record(name, Kind::Feature, outcome);
 }
 
 #[must_use]
 pub fn snapshot() -> PatchHealth {
-   health().clone()
+   locked(&HEALTH).clone()
+}
+
+pub fn names(patches: &[Patch]) -> String {
+   let names: Vec<_> = patches.iter().map(|patch| patch.name).collect();
+   names.join(", ")
 }
 
 pub fn log_summary() {
    let health = snapshot();
-   let names = |patches: Vec<Patch>| {
-      patches
-         .iter()
-         .map(|patch| patch.name)
-         .collect::<Vec<_>>()
-         .join(", ")
-   };
-   let (critical, feature) = (health.critical_failures(), health.feature_failures());
-   if critical.is_empty() && feature.is_empty() {
+   let (critical, features) = (health.critical_failures(), health.feature_failures());
+   if critical.is_empty() && features.is_empty() {
       log::info!("patch health: all {} patches ok", health.patches.len());
-   } else {
-      log::warn!(
-         "patch health: critical failed [{}], features failed [{}]",
-         names(critical),
-         names(feature)
-      );
+      return;
    }
+   log::warn!(
+      "patch health: critical failed [{}], features failed [{}]",
+      names(&critical),
+      names(&features)
+   );
 }
 
-#[cfg(test)]
-mod tests {
-   use super::{
-      Kind,
-      PatchHealth,
+fn friendly_name(name: &str) -> String {
+   let known = match name {
+      "avatar_viewer" => "saving avatars",
+      "builtin_commands" => "built-in slash commands",
+      "client_commands" => "some plugin actions",
+      "completions" => "command suggestions",
+      "composer_buttons" => "buttons next to the message box",
+      "context_menu" => "right-click menu rows",
+      "favorite_media" => "favorite buttons on pictures",
+      "gif_picker" => "GIF picker extras",
+      "message" => "extra message actions",
+      "own_buttons" => "buttons on your own activity",
+      "server_list" => "server list buttons",
+      "user_panel" => "plugin panels above your account",
+      other => return other.replace('_', " "),
    };
-
-   #[test]
-   fn sorts_failures_by_kind() {
-      let mut health = PatchHealth::default();
-      health.record("access_gate", Kind::Critical, Ok(()));
-      health.record("gateway", Kind::Critical, Err("no registry".to_owned()));
-      health.record("badges", Kind::Feature, Err("moved".to_owned()));
-      health.record("emoji", Kind::Feature, Ok(()));
-      let names = |patches: Vec<super::Patch>| patches.iter().map(|p| p.name).collect::<Vec<_>>();
-      assert_eq!(names(health.critical_failures()), ["gateway"]);
-      assert_eq!(names(health.feature_failures()), ["badges"]);
-   }
-
-   #[test]
-   fn a_later_record_replaces_the_earlier_one() {
-      let mut health = PatchHealth::default();
-      health.record("modal", Kind::Critical, Ok(()));
-      health.record(
-         "modal",
-         Kind::Critical,
-         Err("hook installed but did not render".to_owned()),
-      );
-      assert_eq!(health.patches.len(), 1);
-      assert_eq!(health.critical_failures().len(), 1);
-   }
-}
-
-#[must_use]
-pub fn friendly_name(name: &str) -> String {
-   match name {
-      "completions" => "command suggestions".to_owned(),
-      "client_commands" => "some plugin actions".to_owned(),
-      "builtin_commands" => "built-in slash commands".to_owned(),
-      "message" => "extra message actions".to_owned(),
-      "avatar_viewer" => "saving avatars".to_owned(),
-      "favorite_media" => "favorite buttons on pictures".to_owned(),
-      "user_panel" => "plugin panels above your account".to_owned(),
-      "context_menu" => "right-click menu rows".to_owned(),
-      "composer_buttons" => "buttons next to the message box".to_owned(),
-      "server_list" => "server list buttons".to_owned(),
-      "gif_picker" => "GIF picker extras".to_owned(),
-      "own_buttons" => "buttons on your own activity".to_owned(),
-      other => other.replace('_', " "),
-   }
+   known.to_owned()
 }
 
 #[must_use]
 pub fn friendly_list(names: &[&str]) -> String {
-   let names: Vec<String> = names.iter().map(|name| friendly_name(name)).collect();
-   match names.as_slice() {
-      [] => String::new(),
-      [one] => one.clone(),
-      [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+   let Some((last, others)) = names.split_last() else {
+      return String::new();
+   };
+   let last = friendly_name(last);
+   if others.is_empty() {
+      return last;
+   }
+   let others: Vec<_> = others.iter().map(|name| friendly_name(name)).collect();
+   format!("{} and {last}", others.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn health(patches: &[(&'static str, Kind, Option<&str>)]) -> PatchHealth {
+      let mut health = PatchHealth::default();
+      for &(name, kind, error) in patches {
+         let error = error.map(str::to_owned);
+         health.note(Patch { name, kind, error });
+      }
+      health
+   }
+
+   #[test]
+   fn failures_are_sorted_by_how_bad_they_are() {
+      let health = health(&[
+         ("access_gate", Kind::Critical, None),
+         ("gateway", Kind::Critical, Some("no registry")),
+         ("badges", Kind::Feature, Some("moved")),
+         ("emoji", Kind::Feature, None),
+         ("stream", Kind::Feature, Some("gone")),
+      ]);
+      assert_eq!(names(&health.critical_failures()), "gateway");
+      assert_eq!(names(&health.feature_failures()), "badges, stream");
+   }
+
+   #[test]
+   fn the_last_word_about_a_patch_counts() {
+      let health = health(&[
+         ("modal", Kind::Critical, None),
+         ("modal", Kind::Critical, Some("it did not render")),
+      ]);
+      assert_eq!(health.patches.len(), 1);
+      assert_eq!(names(&health.critical_failures()), "modal");
+   }
+
+   #[test]
+   fn a_patch_without_an_error_says_nothing_about_one() {
+      let health = health(&[
+         ("modal", Kind::Critical, None),
+         ("emoji", Kind::Feature, Some("moved")),
+      ]);
+      let json = serde_json::to_string(&health.patches).unwrap();
+      assert_eq!(
+         json,
+         r#"[{"name":"modal","kind":"critical"},{"name":"emoji","kind":"feature","error":"moved"}]"#
+      );
+   }
+
+   #[test]
+   fn a_list_of_features_reads_like_a_sentence() {
+      assert_eq!(friendly_list(&[]), "");
+      assert_eq!(friendly_list(&["completions"]), "command suggestions");
+      assert_eq!(
+         friendly_list(&["image_zoom", "message", "gif_picker"]),
+         "image zoom, extra message actions and GIF picker extras"
+      );
+   }
+
+   #[test]
+   fn what_is_required_and_missing_names_the_reason() {
+      assert_eq!(require(true, "gone"), Ok(()));
+      assert_eq!(require(false, "gone"), Err("gone".to_owned()));
    }
 }

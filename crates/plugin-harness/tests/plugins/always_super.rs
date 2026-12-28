@@ -2,24 +2,26 @@ use phoenix_runtime::{
    MountSlot,
    Tweak,
 };
-use plugin_harness::{
-   scenario,
-};
+use plugin_harness::with_plugin;
 
-scenario!(holds_super_reactions_until_switched_off, |app| {
-   assert_eq!(app.tweaks(), [Tweak::SuperReactions]);
+#[test]
+fn holds_super_reactions_until_switched_off() {
+   with_plugin(|app| {
+      assert_eq!(app.tweaks(), [Tweak::SuperReactions]);
 
-   app.setting("enabled").switch(false);
+      app.set("enabled", false);
+      assert_eq!(app.tweaks(), []);
+   });
+}
 
-   assert_eq!(app.tweaks(), []);
-});
+#[test]
+fn switches_off_from_the_chat_bar() {
+   with_plugin(|app| {
+      let label = || app.button(MountSlot::ComposerActions).label().to_owned();
+      assert_eq!(label(), "Always super (on)");
 
-scenario!(switches_off_from_the_chat_bar, |app| {
-   let button = || app.button(MountSlot::ComposerActions);
-   assert_eq!(button().label(), "Always super (on)");
-
-   button().press();
-
-   assert_eq!(button().label(), "Always super (off)");
-   assert_eq!(app.tweaks(), []);
-});
+      app.button(MountSlot::ComposerActions).press();
+      assert_eq!(label(), "Always super (off)");
+      assert_eq!(app.tweaks(), []);
+   });
+}

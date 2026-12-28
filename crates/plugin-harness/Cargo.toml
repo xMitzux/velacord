@@ -1,12 +1,11 @@
 [package]
 name = "plugin-harness"
-description = "Runs built plugins against the stand-in and a recording platform, and prints what they did"
+description = "Starts finished plugins beside a pretend Discord and lists what each of them does"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 
 [dependencies]
-flub            = { workspace = true }
 libc            = { workspace = true }
 log             = { workspace = true }
 misstep         = { workspace = true }
@@ -16,13 +15,10 @@ phoenix-sigs    = { workspace = true }
 rusqlite        = { workspace = true }
 base64          = { workspace = true }
 serde           = { workspace = true }
-serde_ignored   = { workspace = true }
 serde_json      = { workspace = true }
 sha1_smol       = { workspace = true }
 syn             = { features = [ "full" ], workspace = true }
 
-# Run with `cargo test -p plugin-harness --test plugins`, since it needs built plugins and a Discord
-# build's events.
 [[test]]
 name = "plugins"
 path = "tests/plugins/main.rs"

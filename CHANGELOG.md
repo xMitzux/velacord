@@ -2,6 +2,38 @@
 
 All notable changes to Velacord. Versions are named after their build date.
 
+## Beta, Update 40
+
+The second half of the big rewrite. Like Update 39, this is mostly work on the inside: Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, post it in #bug-reports.
+
+### The rewrite
+- After Update 39, two big parts of the core still came from Sunbird, the project Velacord is built on: the one that finds the right places inside Discord, and the one that puts things into Discord's window. Both are now written again from scratch.
+- The installers for macOS and Linux are new too.
+- A small part is still from Sunbird, mostly the interface between Velacord and its plugins. The README and the NOTICE file say so, like before.
+
+### macOS and Linux
+- **macOS:** the install command from the website stopped right away with "syntax error near unexpected token". The script used something that the older shell on a Mac can't read. The new one runs in that shell.
+- **macOS:** Velacord.app has Velacord's logo now instead of a sun.
+- **Linux:** if Discord runs as an AppImage and you restarted it from Velacord, it closed and didn't come back. It does now.
+
+### Fixed along the way
+- **Message Vault** also saved your own deleted messages from servers you hadn't picked. Now it only saves those from the servers you picked and from your direct messages. What it saved before stays until you delete it. All of it is on your PC only.
+- **Message Logger together with Message Vault:** a message you deleted could disappear for a few seconds, come back in red and sometimes end up at the very bottom of the chat. It stays in its place now.
+- **Remove Deleted Message** takes the message out of the chat right away. Before, it stayed there until something else happened in Discord.
+- **Message Logger:** in the earlier versions of an edited message, Arabic and Hebrew text got mixed up with "edited" and the time. Those have their own line now.
+- **Platform Indicators with two accounts signed in:** after a start, the devices of your other account could show up next to your own name.
+- **DM Categories:** Esc closes the menu of a category.
+- **Better Folders:** with "Folder icon" on "Never", the second bar has rounded corners at the top too.
+
+### Security
+- **Pictures in a plugin's own window:** Velacord saves them in its picture folder, but it didn't check the end of the file name strictly enough. A harmful plugin could have used that to create a new file in another folder without asking you. It couldn't overwrite or read files that way. Velacord checks the name now. No plugin in the catalog did this. The gap was there since December 14.
+
+### Small changes
+- **Light themes (Latte in Desktop Themes, Paper in Theme Studio):** code, reactions, buttons and icons have dark text now. Before, some of it was white on a light background.
+- **Desktop Themes:** type /themes-folder to open the folder for your own themes.
+- **Theme Studio** says next to "Font" that a new font shows after you restart Discord. Until then, some text keeps the old one.
+- **If you write plugins:** `set-folder-icon`, which puts a picture on a server folder, works now. Before, it could crash Discord. No plugin in the catalog uses it.
+
 ## Beta, new Windows installer
 
 December 27, 2026. Only the Windows launcher changed. Velacord itself and the plugins are the same as in Update 39.

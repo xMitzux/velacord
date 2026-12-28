@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use crate::{
    Found,
    index::{
@@ -7,6 +9,8 @@ use crate::{
    locate::http::vtable_slots,
 };
 
+const FUTURE: RangeInclusive<usize> = 1..=0x1_0000;
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GuildAfk {
    pub move_poll:       usize,
@@ -14,27 +18,34 @@ pub struct GuildAfk {
 }
 
 pub fn dm_idle(ix: &Index<'_>) -> Found<usize> {
-   poll_of(ix, ix.literal(b"call_idle_disconnect").one("call idle disconnect")?)
+   let label = "call_idle_disconnect";
+   ix.literal(label.as_bytes())
+      .one(label)
+      .and_then(|func| future_around(ix, func))
 }
 
 pub fn guild_afk(ix: &Index<'_>) -> Found<GuildAfk> {
-   let traced = ix.tracing("libdiscord_ops_voice::guild_afk_timeout");
-   let traced_with = |marker: &[u8], what| ix.literal(marker).and(&traced).one(what);
+   let module = ix.tracing("libdiscord_ops_voice::guild_afk_timeout");
+   let logging = |label: &str| {
+      let func = ix.literal(label.as_bytes()).and(&module).one(label)?;
+      future_around(ix, func)
+   };
+   let (move_poll, disconnect_poll) = (logging("afk move")?, logging("afk disconnect")?);
    Ok(GuildAfk {
-      move_poll:       poll_of(ix, traced_with(b"afk move", "guild AFK move")?)?,
-      disconnect_poll: poll_of(ix, traced_with(b"afk disconnect", "guild AFK disconnect")?)?,
+      move_poll,
+      disconnect_poll,
    })
 }
 
-fn poll_of(ix: &Index<'_>, func: Func<'_>) -> Found<usize> {
-   let is_poll = |start| !vtable_slots(ix.image, start, 1..=0x1_0000).is_empty();
-   if is_poll(func.start) {
-      return Ok(func.start);
+fn future_around(ix: &Index<'_>, logs: Func<'_>) -> Found<usize> {
+   let is_poll = |func: &Func<'_>| !vtable_slots(ix, func.start, FUTURE).is_empty();
+   if is_poll(&logs) {
+      return Ok(logs.start);
    }
-   let caller = func.callers().one(&format!("caller of {func:?}"))?;
-   if is_poll(caller.start) {
-      Ok(caller.start)
-   } else {
-      Err(format!("neither {func:?} nor its caller {caller:?} is a Future::poll"))
-   }
+   let outer = logs
+      .callers()
+      .one(&format!("the function around {logs:?}"))?;
+   is_poll(&outer)
+      .then_some(outer.start)
+      .ok_or_else(|| format!("{logs:?} and {outer:?} around it are no Future::poll"))
 }

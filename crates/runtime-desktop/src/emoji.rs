@@ -1,77 +1,79 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      Ordering,
-   },
-};
+use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate;
 
-type CheckFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
 
-const ARGS: usize = 8;
+type ReasonFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
 
-const CHAT: u8 = 3;
-const PREMIUM_LOCKED: u8 = 2;
-const USABLE: u8 = 0xFF;
+const IN_A_MESSAGE: u8 = 3;
+const NEEDS_NITRO: u8 = 2;
+const NO_REASON: u8 = u8::MAX;
 
-static UNLOCKED: AtomicBool = AtomicBool::new(false);
-static CHECK: OnceLock<(CheckFn, usize, usize)> = OnceLock::new();
+struct Context {
+   argument:  usize,
+   intention: usize,
+}
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("locate::emoji_check", || locate::emoji_check(ix)) {
+static REASON: Original<ReasonFn> = Original::new();
+static CONTEXT: OnceLock<Context> = OnceLock::new();
+static UNLOCKED: Flag = Flag::off();
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match located::get("locate::emoji_check", || locate::emoji_check(ix)) {
       Ok(found) => found,
-      Err(err) => {
-         log::warn!("emoji check: {err}, Nitro-locked emojis stay locked");
-         return;
-      },
+      Err(err) => return log::warn!("emoji check: {err}, Nitro-locked emojis stay locked"),
    };
-   if found.args > ARGS || found.context >= found.args {
-      log::warn!(
-         "emoji check: {} arguments with the context at {}, Nitro-locked emojis stay locked",
-         found.args,
-         found.context
+   if !(found.context + 1..=8).contains(&found.args) {
+      return log::warn!(
+         "emoji check: context in argument {} of {}, Nitro-locked emojis stay locked",
+         found.context,
+         found.args
       );
-      return;
    }
-   let trampoline =
-      match unsafe { image.hook_entry(found.func, unavailable_reason as *const () as usize) } {
-         Ok(trampoline) => trampoline,
-         Err(err) => {
-            log::warn!("emoji check: {err}");
-            return;
-         },
-      };
-   let original = unsafe { std::mem::transmute::<usize, CheckFn>(trampoline) };
-   let _ = CHECK.set((original, found.context, found.intention));
-   log::info!("emoji check: hooked @ {:#x}", found.func);
+   CONTEXT.get_or_init(|| {
+      Context {
+         argument:  found.context,
+         intention: found.intention,
+      }
+   });
+   if unsafe { REASON.at_entry(image, found.func, reason, "emoji check") } {
+      log::info!("emoji check: hooked @ {:#x}", found.func);
+   }
 }
 
 pub fn unlock(on: bool) {
-   UNLOCKED.store(on, Ordering::Release);
+   UNLOCKED.turn(on);
 }
 
-extern "C" fn unavailable_reason(
-   a0: usize,
-   a1: usize,
-   a2: usize,
-   a3: usize,
-   a4: usize,
-   a5: usize,
-   a6: usize,
-   a7: usize,
+unsafe extern "C" fn reason(
+   a: usize,
+   b: usize,
+   c: usize,
+   d: usize,
+   e: usize,
+   f: usize,
+   g: usize,
+   h: usize,
 ) -> u8 {
-   let &(original, slot, intention) = CHECK.wait();
-   let reason = unsafe { original(a0, a1, a2, a3, a4, a5, a6, a7) };
-   if reason != PREMIUM_LOCKED || !UNLOCKED.load(Ordering::Acquire) {
-      return reason;
+   let ask = REASON.function();
+   let reason = unsafe { ask(a, b, c, d, e, f, g, h) };
+   if reason == NEEDS_NITRO
+      && UNLOCKED.is_on()
+      && let Some(context) = CONTEXT.get()
+   {
+      let at = [a, b, c, d, e, f, g, h][context.argument] as *const u8;
+      if unsafe { *at.byte_add(context.intention) } == IN_A_MESSAGE {
+         return NO_REASON;
+      }
    }
-   let context = [a0, a1, a2, a3, a4, a5, a6, a7][slot] as *const u8;
-   if unsafe { *context.add(intention) } == CHAT {
-      USABLE
-   } else {
-      reason
-   }
+   reason
 }

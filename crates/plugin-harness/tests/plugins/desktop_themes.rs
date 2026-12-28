@@ -1,27 +1,39 @@
 use phoenix_runtime::Look;
-use plugin_harness::scenario;
+use plugin_harness::{
+   App,
+   with_plugin,
+};
 
-scenario!(puts_a_preset_on_and_takes_it_off, |app| {
-   assert!(app.looks().is_empty());
+fn css(app: &App) -> Option<String> {
+   match &app.looks()[..] {
+      [] => None,
+      [Look::ThemeCss(css)] => Some(css.clone()),
+      looks => panic!("more than one theme is on: {looks:?}"),
+   }
+}
 
-   app.setting("theme").pick("Midnight");
-   let looks = app.looks();
-   let [Look::ThemeCss(css)] = &looks[..] else {
-      panic!("one theme is on, not {looks:?}");
-   };
-   assert!(css.contains("--"), "{css}");
+#[test]
+fn puts_a_preset_on_and_takes_it_off() {
+   with_plugin(|app| {
+      assert_eq!(css(app), None);
 
-   app.setting("theme").pick("off");
-   assert!(app.looks().is_empty());
-});
+      app.set("theme", "Midnight");
+      let midnight = css(app).expect("a theme is on");
+      assert!(midnight.contains("--"), "{midnight}");
 
-scenario!(swaps_one_preset_for_another, |app| {
-   app.setting("theme").pick("Midnight");
-   let midnight = app.looks();
+      app.set("theme", "off");
+      assert_eq!(css(app), None);
+   });
+}
 
-   app.setting("theme").pick("Catppuccin Latte");
+#[test]
+fn swaps_one_preset_for_another() {
+   with_plugin(|app| {
+      app.set("theme", "Midnight");
+      let midnight = css(app);
 
-   let latte = app.looks();
-   assert_eq!(latte.len(), 1);
-   assert_ne!(format!("{latte:?}"), format!("{midnight:?}"));
-});
+      app.set("theme", "Catppuccin Latte");
+      let latte = css(app);
+      assert!(latte.is_some() && latte != midnight);
+   });
+}

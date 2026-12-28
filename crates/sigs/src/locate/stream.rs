@@ -11,22 +11,15 @@ use crate::{
       Op,
       Reg,
    },
+   pick::Pick,
 };
-
-const TABLE_HEAD: [u8; 48] = {
-   let mut head = [0; 48];
-   let mut row = 0;
-   while row < 3 {
-      head[row * 16 + 4] = [60, 30, 15][row];
-      head[row * 16 + 8] = 0xFF;
-      head[row * 16 + 11] = 1;
-      row += 1;
-   }
-   head
-};
-const TABLE_LEN: usize = 18 * 16;
 
 pub const STREAM_FEATURES: [u8; 2] = [0x0D, 0x0E];
+
+const QUALITY_ROW: usize = 16;
+const QUALITY_ROWS: usize = 18;
+const FIRST_FRAME_RATES: [u8; 3] = [60, 30, 15];
+const PERK_FLAGS: [u64; 2] = [0x00A0_0000, 0x4000_0000];
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum HdGate {
@@ -42,150 +35,133 @@ pub struct StreamQuality {
    pub stream_high: u8,
 }
 
+struct Tier {
+   check: usize,
+   mid:   u8,
+   high:  u8,
+}
+
 pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
-   let (perks, stream_mid, stream_high) = locate_perks(ix)?;
+   let users = quality_table_users(ix);
+   let tier = users
+      .iter()
+      .filter_map(|&at| tier_check(ix, ix.func(at).ok()?))
+      .single("stream quality check")?;
    Ok(StreamQuality {
-      hd: locate_hd(ix)?,
-      perks,
-      stream_mid,
-      stream_high,
+      hd:          hd_gate(ix)?,
+      perks:       perks_builder(ix, &users, tier.check)?,
+      stream_mid:  tier.mid,
+      stream_high: tier.high,
    })
 }
 
 pub(super) fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
    let steps = func.steps();
-   imms.iter().all(|&imm| {
-      steps
-         .iter()
-         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == imm))
-   })
+   let set = steps
+      .iter()
+      .filter_map(|step| step.op.constant())
+      .map(|(_, value)| value);
+   imms
+      .iter()
+      .all(|imm| set.clone().any(|value| value == *imm))
 }
 
-fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
+fn hd_gate(ix: &Index<'_>) -> Found<HdGate> {
+   const FIRST_CALLS: usize = 3;
+   const DEPTH: usize = 4;
    let banner = ix
       .literal(b"Stream in HD resolution")
       .one("HD stream banner")?;
-   let mut near: BTreeSet<usize> = banner.calls().into_iter().take(3).collect();
-   let imms = STREAM_FEATURES.map(u64::from);
-   let arg = ix.isa.arg(1).ok_or("no second argument register")?;
-   for depth in 1..=4 {
-      let inner: Vec<usize> = near
-         .iter()
-         .flat_map(|&at| ix.func(at).map_or_default(|func| func.calls()))
-         .collect();
-      near.extend(inner);
-      if depth < 2 {
-         continue;
-      }
-      let checks: Vec<usize> = near
-         .iter()
-         .copied()
-         .filter(|&at| {
-            ix.func(at).is_ok_and(|func| {
-               let calls = func.calls();
-               calls
-                  .iter()
-                  .any(|call| calls.iter().filter(|&other| other == call).count() >= 2)
-                  && has_imms(func, &imms)
-                  || offsets_feature(func, arg)
-            })
-         })
-         .collect();
+   let feature = ix.isa.takes(1)?;
+   let inside = |near: &BTreeSet<usize>| {
+      let funcs = near.iter().filter_map(|&at| ix.func(at).ok());
+      funcs.flat_map(|func| func.calls()).collect::<Vec<_>>()
+   };
+   let mut near = banner
+      .calls()
+      .into_iter()
+      .take(FIRST_CALLS)
+      .collect::<BTreeSet<_>>();
+   near.extend(inside(&near));
+   for _ in 1..DEPTH {
+      near.extend(inside(&near));
+      let funcs = || near.iter().filter_map(|&at| ix.func(at).ok());
+      let checks = funcs()
+         .filter(|func| checks_both_features(func) || offsets_feature(func, feature))
+         .collect::<Vec<_>>();
       if !checks.is_empty() {
-         return crate::one("stream HD check", &checks).map(HdGate::Check);
+         let check = checks.into_iter().single("stream HD check")?;
+         return Ok(HdGate::Check(check.start));
       }
-      let features: Vec<usize> = near
-         .iter()
-         .filter_map(|&at| {
-            let mut high = false;
-            for step in ix.func(at).ok()?.steps() {
-               match step.op {
-                  Op::Imm { reg, value } if reg == arg => high = value == imms[1],
-                  Op::Call(target) if high => return Some(target),
-                  Op::Call(_) => high = false,
-                  _ => {},
-               }
-            }
-            None
-         })
-         .collect::<BTreeSet<_>>()
-         .into_iter()
-         .collect();
-      if !features.is_empty() {
-         return crate::one("stream feature check", &features).map(HdGate::Feature);
+      let asks = funcs()
+         .filter_map(|func| asks_for_high(&func, feature))
+         .settled();
+      if !asks.is_empty() {
+         let ask = asks.into_iter().single("stream feature check")?;
+         return Ok(HdGate::Feature(ask));
       }
    }
-   Err("stream feature check matched 0 times".into())
+   Err(format!(
+      "no stream feature check within {DEPTH} calls of the HD banner"
+   ))
 }
 
-fn offsets_feature(func: Func<'_>, arg: Reg) -> bool {
-   let mut feature = false;
-   let mut mid = None;
+fn checks_both_features(func: &Func<'_>) -> bool {
+   let mut calls = func.calls();
+   calls.sort_unstable();
+   calls.windows(2).any(|pair| pair[0] == pair[1])
+      && has_imms(*func, &STREAM_FEATURES.map(u64::from))
+}
+
+fn offsets_feature(func: &Func<'_>, arg: Reg) -> bool {
+   let [mid, _] = STREAM_FEATURES;
+   let (mut passes_feature, mut holds_mid) = (false, None);
    for step in func.steps() {
-      match (step.op, step.native) {
-         (Op::Offset { reg, offset, .. }, _) if reg == arg => {
-            feature = offset == isize::from(STREAM_FEATURES[0]);
+      match step.op {
+         Op::Call(_) if passes_feature => return true,
+         Op::Offset { reg, offset, .. } if reg == arg => passes_feature = offset == mid.into(),
+         Op::Imm { reg, value } if value == u64::from(mid) => holds_mid = Some(reg),
+         _ => {
+            if let Native::Arm64(Insn::Csinc { rd, rn, rm, .. }) = step.native
+               && rd == arg
+            {
+               passes_feature = rn == rm && holds_mid == Some(rn);
+            }
          },
-         (Op::Imm { reg, value }, _) if value == u64::from(STREAM_FEATURES[0]) => mid = Some(reg),
-         (_, Native::Arm64(Insn::Csinc { rd, rn, rm, .. })) if rd == arg => {
-            feature = rn == rm && mid == Some(rn);
-         },
-         (Op::Call(_), _) if feature => return true,
-         (Op::Call(_), _) => feature = false,
-         _ => {},
       }
    }
    false
 }
 
-fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
-   let users: BTreeSet<usize> = ix
-      .image
-      .find_data(&TABLE_HEAD)
-      .into_iter()
-      .flat_map(|table| ix.loads_of(table..table + TABLE_LEN))
-      .filter_map(|(site, _)| Some(ix.function(site)?.start))
-      .collect();
-   let meets: Vec<(usize, u8, u8)> = users
-      .iter()
-      .filter_map(|&at| {
-         let (mid, high) = perk_offsets(ix, ix.func(at).ok()?)?;
-         Some((at, mid, high))
-      })
-      .collect();
-   let (check, mid, high) = crate::one("stream quality check", &meets)?;
-   let builders: BTreeSet<usize> = users
-      .iter()
-      .copied()
-      .chain(
-         ix.call_sites(check)
-            .into_iter()
-            .filter_map(|site| Some(ix.function(site)?.start)),
-      )
-      .filter_map(|at| ix.func(at).ok())
-      .flat_map(|func| func.calls())
-      .filter(|&at| {
-         ix.func(at)
-            .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]))
-      })
-      .collect();
-   let mut ranked = builders
-      .into_iter()
-      .map(|at| (ix.call_sites(at).len(), at))
-      .collect::<Vec<_>>();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   match ranked[..] {
-      [(_, perks)] => Ok((perks, mid, high)),
-      [(most, perks), (next, _), ..] if most > next => Ok((perks, mid, high)),
-      _ => Err(format!("perks builder matched {} times", ranked.len())),
-   }
+fn asks_for_high(func: &Func<'_>, arg: Reg) -> Option<usize> {
+   let high = u64::from(STREAM_FEATURES[1]);
+   let mut passes_high = false;
+   func.steps().iter().find_map(|step| {
+      match step.op {
+         Op::Imm { reg, value } if reg == arg => passes_high = value == high,
+         Op::Call(callee) => return std::mem::take(&mut passes_high).then_some(callee),
+         _ => {},
+      }
+      None
+   })
 }
 
-fn perk_offsets(ix: &Index<'_>, func: Func<'_>) -> Option<(u8, u8)> {
-   let arg = ix.isa.arg(0)?;
-   let mut offsets = Vec::new();
-   for step in func.head(12) {
-      if let Op::Load {
+fn quality_table_users(ix: &Index<'_>) -> Vec<usize> {
+   let mut head = [0; QUALITY_ROW * FIRST_FRAME_RATES.len()];
+   for (row, rate) in head.chunks_mut(QUALITY_ROW).zip(FIRST_FRAME_RATES) {
+      (row[4], row[8], row[11]) = (rate, 0xFF, 1);
+   }
+   let tables = ix.text(&head).into_iter();
+   let sites = tables.flat_map(|at| ix.each_load(at..at + QUALITY_ROW * QUALITY_ROWS));
+   ix.funcs(sites.map(|(site, _)| site)).starts()
+}
+
+fn tier_check(ix: &Index<'_>, func: Func<'_>) -> Option<Tier> {
+   const HEAD: usize = 12;
+   let perks = ix.isa.arg(0)?;
+   let mut flags = Vec::<u8>::new();
+   for step in func.head(HEAD) {
+      let (Op::Load {
          base,
          offset,
          size: 1,
@@ -202,16 +178,48 @@ fn perk_offsets(ix: &Index<'_>, func: Func<'_>) -> Option<(u8, u8)> {
          offset,
          size: 1,
          ..
-      } = step.op
-         && base == arg
-         && let Ok(offset) = u8::try_from(offset)
-         && !offsets.contains(&offset)
-      {
-         offsets.push(offset);
-      }
+      }) = step.op
+      else {
+         continue;
+      };
+      let flag = u8::try_from(offset)
+         .ok()
+         .filter(|flag| base == perks && !flags.contains(flag));
+      flags.extend(flag);
    }
-   match offsets[..] {
-      [mid, high] => Some((mid, high)),
-      _ => None,
+   let [mid, high] = flags[..] else {
+      return None;
+   };
+   Some(Tier {
+      check: func.start,
+      mid,
+      high,
+   })
+}
+
+fn perks_builder(ix: &Index<'_>, users: &[usize], check: usize) -> Found<usize> {
+   let askers = ix.funcs(
+      ix.call_sites(check)
+         .into_iter()
+         .chain(users.iter().copied()),
+   );
+   let mut builders = askers
+      .into_iter()
+      .flat_map(|func| func.calls())
+      .settled()
+      .into_iter()
+      .filter(|&at| ix.func(at).is_ok_and(|func| has_imms(func, &PERK_FLAGS)))
+      .map(|at| (ix.call_sites(at).len(), at))
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   match builders[..] {
+      [.., (next, _), (most, _)] if most == next => {
+         Err(format!(
+            "{} perks builders are used {most} times",
+            builders.len()
+         ))
+      },
+      [.., (_, builder)] => Ok(builder),
+      [] => Err("nothing builds the stream perks".to_owned()),
    }
 }

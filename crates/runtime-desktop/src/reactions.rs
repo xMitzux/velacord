@@ -2,59 +2,62 @@ use std::sync::OnceLock;
 
 use phoenix_sigs::{
    index::Isa,
-   locate::reactions,
+   locate::reactions::{
+      self,
+      SHIPPED,
+   },
+};
+
+use crate::located::{
+   self,
+   LazyIndex,
 };
 
 pub const MOST: u8 = 20;
 
-static TAKE: OnceLock<usize> = OnceLock::new();
+static SHOWN: OnceLock<usize> = OnceLock::new();
 
-pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("reactions::quick_reaction_take", || {
+pub fn install(ix: &LazyIndex<'_>) {
+   match located::get("reactions::quick_reaction_take", || {
       reactions::quick_reaction_take(ix)
    }) {
-      Ok(at) => {
-         let _ = TAKE.set(at);
+      Ok(place) => {
+         SHOWN.get_or_init(|| place);
       },
-      Err(err) => {
-         log::warn!(
-            "quick reactions: {err}, the hover bar keeps {}",
-            reactions::SHIPPED
-         );
-      },
+      Err(err) => log::warn!("quick reactions: {err}, there are always {SHIPPED}"),
    }
 }
 
 pub fn ready() -> bool {
-   TAKE.get().is_some()
+   SHOWN.get().is_some()
 }
 
 pub fn set(count: Option<u8>) -> bool {
-   let (Some(&at), Some(state)) = (TAKE.get(), phoenix_runtime::state()) else {
-      return false;
-   };
-   let count = count.unwrap_or(reactions::SHIPPED).clamp(1, MOST);
-   let code = state
-      .image
-      .read(at, 4)
-      .and_then(|code| <[u8; 4]>::try_from(code).ok());
-   let held = code.and_then(|code| reactions::count(Isa::HOST, code));
-   let (Some(code), Some(held)) = (code, held.filter(|held| (1..=MOST).contains(held))) else {
-      log::error!("quick reactions: {at:#x} no longer holds a take count");
-      return false;
-   };
-   if held == count {
-      return true;
-   }
-   match unsafe {
-      state
-         .image
-         .write_code(at, &reactions::with_count(Isa::HOST, code, count))
-   } {
+   let wanted = count.map_or(SHIPPED, |count| count.clamp(1, MOST));
+   match write(wanted) {
       Ok(()) => true,
       Err(err) => {
          log::error!("quick reactions: {err}");
          false
       },
+   }
+}
+
+fn write(wanted: u8) -> Result<(), String> {
+   let place = *SHOWN.get().ok_or("Discord's count was not found")?;
+   let image = &phoenix_runtime::state()
+      .ok_or("Velacord has not started yet")?
+      .image;
+   let code = image
+      .read(place, 4)
+      .and_then(|code| <[u8; 4]>::try_from(code).ok());
+   let current = code.and_then(|code| Some((code, reactions::count(Isa::HOST, code)?)));
+   match current {
+      Some((_, count)) if count == wanted => Ok(()),
+      Some((code, 1..=MOST)) => {
+         let code = reactions::with_count(Isa::HOST, code, wanted);
+         unsafe { image.write_code(place, &code) }.map_err(|err| err.to_string())
+      },
+      _ => Err(format!("{place:#x} holds something else than a count")),
    }
 }

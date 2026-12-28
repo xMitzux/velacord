@@ -1,271 +1,178 @@
+use std::collections::HashMap;
+
 use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
       Isa,
+      Line,
       Native,
       Op,
+      Place,
       Reg,
       Step,
-      Value,
       flow::Val,
    },
-   locate::{
-      ARG,
-      CodePatch,
-      arg_offset,
-      arm64_b,
-      regs_of,
-      seeded_steps,
-   },
+   locate::CodePatch,
+   pick::Pick,
 };
 
-const TOAST: &[u8] = b"Message forwarded!";
-const STUB: usize = 6;
-const MOST: usize = 0x80;
-const INLINED: usize = 32;
-
 pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
-   let dialog = ix.isa.arg(0).ok_or("no first argument register")?;
-   let loaders = ix.literal(TOAST);
-   let mut dialogs = loaders.iter().copied().collect::<Vec<_>>();
-   dialogs.extend(loaders.callers().iter().copied());
-   let mut switches = dialogs
+   const X86_RET: [u8; 1] = [0xC3];
+   const ARM64_RET: u32 = 0xD65F_03C0;
+   let dialog = ix.isa.takes(0)?;
+   let toasts = ix.literal(b"Message forwarded!");
+   let around = toasts.callers();
+   let dialogs = toasts
       .iter()
-      .flat_map(Func::calls)
-      .map(|target| {
-         ix.outlined(target, STUB)
-            .and_then(|stub| {
-               match stub.last()?.op {
-                  Op::Jump(to) => Some(to),
-                  _ => None,
-               }
-            })
-            .unwrap_or(target)
-      })
-      .filter(|&target| opens_channel(ix, target, dialog))
+      .chain(around.iter())
+      .copied()
       .collect::<Vec<_>>();
-   switches.sort_unstable();
-   switches.dedup();
+   let switches = dialogs
+      .iter()
+      .flat_map(|func| {
+         let calls = func.calls().into_iter();
+         calls.map(|callee| func.through_outlined(callee).unwrap_or(callee))
+      })
+      .filter(|&callee| is_switch(ix, callee, dialog))
+      .settled();
    if switches.is_empty() {
       return inlined_switch(ix, &dialogs, dialog);
    }
-   let switch = crate::one("forward channel switch", &switches)?;
+   let switch = switches.into_iter().single("forward channel switch")?;
    match ix.isa {
       #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => CodePatch::at(ix, switch, &[0xC3]),
-      Isa::Aarch64 => CodePatch::at(ix, switch, &0xD65F_03C0_u32.to_le_bytes()),
-      Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
+      Isa::X86_64 { .. } => CodePatch::at(ix, switch, &X86_RET),
+      Isa::Aarch64 => CodePatch::at(ix, switch, &ARM64_RET.to_le_bytes()),
+      Isa::Thumb2 => Err("no desktop build runs Thumb-2".to_owned()),
    }
+}
+
+fn one_target_test(steps: &[Step], at: usize) -> Option<(Place, usize)> {
+   if let Some((len, 1)) = steps[at].op.compares() {
+      return (len.size == 8).then_some((len, at + 1));
+   }
+   let (reg, len) = steps[at].op.load()?;
+   let compared = steps.get(at + 1)?.op == Op::Cmp { reg, value: 1 };
+   (len.size == 8 && compared).then_some((len, at + 2))
+}
+
+fn is_switch(ix: &Index<'_>, start: usize, dialog: Reg) -> bool {
+   const LARGEST: usize = 0x80;
+   let Some(func) = ix.func(start).ok().filter(|func| func.size() <= LARGEST) else {
+      return false;
+   };
+   let steps = func.steps();
+   let len = (0..steps.len())
+      .filter_map(|at| one_target_test(&steps, at))
+      .find(|(len, _)| len.base == dialog);
+   len.is_some_and(|(len, _)| {
+      let targets = Place::word(dialog, len.offset - 8);
+      let reads_targets = |op: Op| op.load().is_some_and(|(_, place)| place == targets);
+      let moves_on = |op: Op| {
+         matches!(op, Op::Offset { reg, base, offset: 1.. } if reg == dialog && base == dialog)
+      };
+      func.has(reads_targets) && func.has(moves_on)
+   })
+}
+
+struct Skip {
+   test:   Step,
+   branch: Step,
 }
 
 fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<CodePatch> {
-   let mut skips = Vec::new();
-   for func in dialogs {
-      let steps = seeded_steps(ix, func.flat_steps(), &[(dialog, 0)]);
-      let steps = reloaded(ix, steps);
-      let regs = regs_of(ix, &steps);
-      let field = |at: usize, base: Reg| arg_offset(regs[at][usize::from(base)]);
-      for at in 0..steps.len() {
-         let tested = match steps[at].op {
-            Op::CmpMem {
-               base,
-               offset,
-               size: 8,
-               value: 1,
-            } => field(at, base).map(|origin| (origin, offset, at + 1)),
-            Op::Load {
-               reg,
-               base,
-               offset,
-               size: 8,
-            } if matches!(
-               steps.get(at + 1).map(|step| step.op),
-               Some(Op::Cmp { reg: cmp, value: 1 }) if cmp == reg
-            ) =>
-            {
-               field(at, base).map(|origin| (origin, offset, at + 2))
-            },
-            _ => None,
-         };
-         let Some((origin, len, branch)) = tested else {
-            continue;
-         };
-         let Some(&Step {
-            op: Op::Branch(target),
-            ..
-         }) = steps.get(branch)
-         else {
-            continue;
-         };
-         let mut after = branch + 1..steps.len().min(branch + 1 + INLINED);
-         let reads_ptr = after.clone().any(|at| {
-            matches!(
-               steps[at].op,
-               Op::Load { base, offset, size: 8, .. }
-                  if offset == len - 8 && field(at, base) == Some(origin)
-            )
-         });
-         let offsets_dialog = after.any(|at| {
-            matches!(
-               steps[at].op,
-               Op::Offset { base, offset, .. } if offset > 0 && field(at, base) == Some(origin)
-            )
-         });
-         if reads_ptr && offsets_dialog {
-            skips.push((steps[branch].at, target, steps[branch].native, steps[at]));
-         }
-      }
-   }
-   skips.sort_unstable_by_key(|&(site, ..)| site);
-   skips.dedup_by_key(|&mut (site, ..)| site);
-   let [(site, target, native, test)] = skips[..] else {
-      return Err(format!(
-         "forward channel switch matched 0 times, {} inlined",
-         skips.len()
-      ));
+   let mut skips = dialogs
+      .iter()
+      .flat_map(|func| {
+         let body = Body::given(ix, func.flat_steps(), &[(dialog, 0)]);
+         let body = Body::given(ix, reloaded(ix, &body), &[(dialog, 0)]);
+         (0..body.steps.len())
+            .filter_map(|at| skip_at(&body, at))
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   skips.sort_unstable_by_key(|skip| skip.branch.at);
+   skips.dedup_by_key(|skip| skip.branch.at);
+   let Skip { test, branch } = skips.into_iter().single("inlined forward channel switch")?;
+
+   let unequal = match branch.native {
+      Native::Arm64(insn) => matches!(insn, Insn::BCond { cond: 1, .. }),
+      #[cfg(desktop_locators)]
+      Native::X86(mnemonic) => mnemonic == iced_x86::Mnemonic::Jne,
+      Native::Thumb(_) => false,
    };
-   if let Native::Arm64(insn) = native {
-      return match insn {
-         Insn::BCond { cond: 1, .. } => {
-            CodePatch::at(ix, site, &arm64_b(site, target)?.to_le_bytes())
-         },
-         _ => {
-            Err(format!(
-               "the inlined forward switch branch at {site:#x} is no b.ne"
-            ))
-         },
-      };
+   let patch = CodePatch::always(ix, &branch)?;
+   if unequal && !(patch.len == 2 && patch.straddles()) {
+      return Ok(patch);
    }
-   match ix.image.read(site, 2) {
-      Some([0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
-      Some([0x0F, 0x85]) if site % 8 != 7 => CodePatch::at(ix, site, &[0x90, 0xE9]),
-      Some([0x0F, 0x85])
-         if matches!(test.op, Op::CmpMem { .. })
-            && test.at + usize::from(test.len) == site
-            && ix
-               .image
-               .read(test.at, usize::from(test.len))
-               .is_some_and(|cmp| {
-                  cmp.get(..2).is_some_and(|head| head.contains(&0x83)) && cmp.last() == Some(&1)
-               }) =>
-      {
-         CodePatch::at(ix, site - 1, &[0x80])
-      },
-      _ => {
-         Err(format!(
-            "the inlined forward switch branch at {site:#x} is no patchable jne"
-         ))
-      },
+   let compares_with_1 =
+      |code: &[u8]| code.iter().take(2).any(|&byte| byte == 0x83) && code.last() == Some(&1);
+   let compare = ix.image.read(test.at, usize::from(test.len));
+   if unequal
+      && test.op.compares().is_some()
+      && test.end() == branch.at
+      && compare.is_some_and(compares_with_1)
+   {
+      const NEVER: [u8; 1] = [0x80];
+      return CodePatch::at(ix, branch.at - 1, &NEVER);
    }
+   Err(format!(
+      "the inlined forward switch at {:#x} can't be patched",
+      branch.at
+   ))
 }
 
-fn reloaded(ix: &Index<'_>, mut steps: Vec<Step>) -> Vec<Step> {
-   let sp = ix.isa.sp();
-   let regs = regs_of(ix, &steps);
-   let slot = |at: usize, base: Reg, offset: isize| {
-      match regs[at][usize::from(base)] {
-         Val::Stack(frame) if arg_offset(Val::Stack(frame)).is_none() => Some(frame + offset),
-         _ => None,
+fn skip_at(body: &Body, at: usize) -> Option<Skip> {
+   const REACH: usize = 32;
+   let (len, branch) = one_target_test(&body.steps, at)?;
+   let origin = body.line(at)?.reg(len.base).given()?;
+   let is_dialog = |line: &Line<'_>, reg: Reg| line.reg(reg).given() == Some(origin);
+   if !body.steps.get(branch)?.op.is_branch() {
+      return None;
+   }
+   let opened = body.after(branch).take(REACH);
+   let reads_targets = opened.clone().any(|line| {
+      let word = line.op().load().map(|(_, place)| place);
+      word.is_some_and(|place| {
+         place == Place::word(place.base, len.offset - 8) && is_dialog(&line, place.base)
+      })
+   });
+   let moves_on = opened.clone().any(
+      |line| matches!(line.op(), Op::Offset { base, offset: 1.., .. } if is_dialog(&line, base)),
+   );
+   (reads_targets && moves_on).then(|| {
+      Skip {
+         test:   body.steps[at],
+         branch: body.steps[branch],
       }
-   };
-   let mut stored = Vec::<(isize, Option<isize>)>::new();
-   for at in 0..steps.len() {
-      match steps[at].op {
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            offset,
-            size: 8,
-         } => {
-            if let Some(slot) = slot(at, base, offset) {
-               stored.push((slot, arg_offset(regs[at][usize::from(value)])));
-            }
-         },
-         Op::Store { base, offset, .. } => {
-            if let Some(slot) = slot(at, base, offset) {
-               stored.push((slot, None));
-            }
-         },
-         Op::StorePair {
-            base, offset, size, ..
-         } => {
-            if let Some(slot) = slot(at, base, offset) {
-               stored.push((slot, None));
-               stored.push((slot + isize::from(size), None));
-            }
-         },
-         Op::Load {
+   })
+}
+
+fn reloaded(ix: &Index<'_>, body: &Body) -> Vec<Step> {
+   let sp = ix.isa.sp();
+   let mut steps = body.steps.clone();
+   let mut saved = HashMap::<isize, Option<isize>>::new();
+   for line in body.lines() {
+      for (value, place) in line.op().stores() {
+         let held = line.value(value).given().filter(|_| place.size == 8);
+         saved.extend(line.on_stack(place).map(|slot| (slot, held)));
+      }
+      if let Some((reg, place)) = line.op().load()
+         && place.size == 8
+         && let Some(&Some(held)) = line.on_stack(place).and_then(|slot| saved.get(&slot))
+         && let (Val::Stack(now), Val::Stack(held)) = (line.reg(sp), Val::from_given(held))
+      {
+         steps[line.at].op = Op::Offset {
             reg,
-            base,
-            offset,
-            size: 8,
-         } => {
-            let held = slot(at, base, offset).and_then(|slot| {
-               stored
-                  .iter()
-                  .rfind(|&&(stored, _)| stored == slot)
-                  .and_then(|&(_, held)| held)
-            });
-            if let (Some(held), Val::Stack(now)) = (held, regs[at][usize::from(sp)]) {
-               steps[at].op = Op::Offset {
-                  reg,
-                  base: sp,
-                  offset: ARG + held - now,
-               };
-            }
-         },
-         _ => {},
+            base: sp,
+            offset: held - now,
+         };
       }
    }
    steps
-}
-
-fn opens_channel(ix: &Index<'_>, start: usize, dialog: Reg) -> bool {
-   let Some(func) = ix.function(start) else {
-      return false;
-   };
-   if func.start != start || func.end - start > MOST {
-      return false;
-   }
-   let steps = func.steps();
-   let len = steps.windows(2).find_map(|pair| {
-      match (pair[0].op, pair[1].op) {
-         (
-            Op::CmpMem {
-               base,
-               offset,
-               size: 8,
-               value: 1,
-            },
-            _,
-         ) if base == dialog => Some(offset),
-         (
-            Op::Load {
-               reg,
-               base,
-               offset,
-               size: 8,
-            },
-            Op::Cmp {
-               reg: tested,
-               value: 1,
-            },
-         ) if base == dialog && reg == tested => Some(offset),
-         _ => None,
-      }
-   });
-   let Some(len) = len else {
-      return false;
-   };
-   let reads_ptr = steps.iter().any(|step| {
-      matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == dialog && offset == len - 8)
-   });
-   let offsets_dialog = steps.iter().any(|step| {
-      matches!(step.op, Op::Offset { reg, base, offset } if reg == dialog && base == dialog && offset > 0)
-   });
-   reads_ptr && offsets_dialog
 }

@@ -1,0 +1,246 @@
+use std::time::Duration;
+
+use phoenix_runtime::remote::{
+   self,
+   Done,
+   Reply,
+   Request,
+};
+use serde::Deserialize;
+use serde_json::{
+   Value as Json,
+   json,
+};
+
+use crate::{
+   client_commands,
+   health,
+   mana_theme,
+   modal::{
+      self,
+      ChoiceOption,
+      ModalSection,
+   },
+};
+
+pub const LIST: &str = ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST \
+                        /commands, GET /themes/tokens, POST /themes/reload, GET \
+                        /themes/quick-css, POST /themes/quick-css";
+
+const WAIT_FOR_AN_ANSWER: Duration = Duration::from_secs(120);
+
+const BAD_REQUEST: &str = "400 Bad Request";
+const CONFLICT: &str = "409 Conflict";
+const BAD_GATEWAY: &str = "502 Bad Gateway";
+const UNAVAILABLE: &str = "503 Service Unavailable";
+
+type Answer = Result<Reply, (&'static str, String)>;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Asked {
+   title:     Option<String>,
+   message:   Option<String>,
+   text:      Option<String>,
+   monospace: Option<bool>,
+   highlight: Option<bool>,
+   options:   Option<Vec<Offered>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Offered {
+   Plain(String),
+   Styled {
+      label:  String,
+      #[serde(default)]
+      danger: bool,
+   },
+}
+
+impl From<Offered> for ChoiceOption {
+   fn from(offered: Offered) -> Self {
+      let (label, danger) = match offered {
+         Offered::Plain(label) => (label, false),
+         Offered::Styled { label, danger } => (label, danger),
+      };
+      Self { label, danger }
+   }
+}
+
+#[derive(Deserialize)]
+struct QuickCss {
+   css: String,
+}
+
+pub fn answer(request: &Request) -> Option<Reply> {
+   let answer = match (request.method.as_str(), request.path.as_str()) {
+      ("GET", "/") if !request.accept.contains("text/html") => return None,
+      ("GET", "/" | "/ui") => Ok(dashboard()),
+      ("POST", "/ui/devtools") => {
+         phoenix_ui_desktop::open_devtools();
+         Ok(remote::ok_json(&Done::Started))
+      },
+      ("POST", "/ui/choose") => read_dialog(&request.body).and_then(choose),
+      ("POST", "/ui/sheet") => read_dialog(&request.body).and_then(sheet),
+      ("GET", "/health") => {
+         Ok(remote::ok_json(&json!({
+            "patches": health::snapshot().patches,
+            "window_seen": modal::window_seen(),
+            "modal_rendered": modal::rendered(),
+         })))
+      },
+      ("POST", "/commands") => run_command(&request.body),
+      ("GET", "/themes/tokens") => {
+         let names = token_names(&request.query);
+         Ok(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
+      },
+      ("POST", "/themes/reload") => reload_theme(),
+      ("GET", "/themes/quick-css") => {
+         Ok(remote::ok_json(
+            &json!({ "quick_css": mana_theme::quick_css() }),
+         ))
+      },
+      ("POST", "/themes/quick-css") => save_quick_css(&request.body),
+      _ => return None,
+   };
+   Some(answer.unwrap_or_else(|(status, why)| remote::err(status, &why)))
+}
+
+fn refuse<T>(status: &'static str, why: &str) -> Result<T, (&'static str, String)> {
+   Err((status, why.to_owned()))
+}
+
+fn dashboard() -> Reply {
+   let page = phoenix_ui_desktop::DASHBOARD_HTML.as_bytes().to_vec();
+   ("200 OK", "text/html; charset=utf-8", page)
+}
+
+fn read_dialog(body: &[u8]) -> Result<Asked, (&'static str, String)> {
+   serde_json::from_slice(body).or_else(|_| refuse(BAD_REQUEST, "expected a JSON dialog request"))
+}
+
+fn choose(mut asked: Asked) -> Answer {
+   let text = asked.message.take();
+   let section = text.map(|text| ModalSection::Text { title: None, text });
+   ask(asked, section, "a choose dialog needs a message or options")
+}
+
+fn sheet(mut asked: Asked) -> Answer {
+   let monospace = asked.monospace.unwrap_or_default();
+   let highlight = asked.highlight.unwrap_or_default();
+   let section = asked.text.take().map(|text| {
+      ModalSection::Code {
+         title: None,
+         text,
+         monospace,
+         highlight,
+      }
+   });
+   ask(asked, section, "a sheet needs text")
+}
+
+fn ask(asked: Asked, section: Option<ModalSection>, empty: &str) -> Answer {
+   let options = asked.options.unwrap_or_default();
+   if section.is_none() && options.is_empty() {
+      return refuse(BAD_REQUEST, empty);
+   }
+   let options = options.into_iter().map(ChoiceOption::from).collect();
+   let title = asked.title.unwrap_or_else(|| "Velacord".to_owned());
+   let index = modal::ask(title, section, options, WAIT_FOR_AN_ANSWER);
+   Ok(remote::ok_json(&json!({ "index": index })))
+}
+
+fn run_command(body: &[u8]) -> Answer {
+   let reply = client_commands::run(&String::from_utf8_lossy(body))
+      .map_err(|err| (CONFLICT, format!("{err:?}")))?;
+   serde_json::from_str::<Json>(&reply).map_or_else(
+      |_| refuse(BAD_GATEWAY, "the command answered with invalid JSON"),
+      |reply| Ok(remote::ok_json(&reply)),
+   )
+}
+
+fn token_names(query: &str) -> Option<Vec<String>> {
+   let asked = remote::query_param(query, "names")?;
+   let names = asked
+      .split(',')
+      .map(str::trim)
+      .filter(|name| !name.is_empty());
+   let names: Vec<String> = names.map(str::to_owned).collect();
+   (!names.is_empty()).then_some(names)
+}
+
+fn needs_themes() -> Result<(), (&'static str, String)> {
+   if mana_theme::is_supported() {
+      return Ok(());
+   }
+   refuse(UNAVAILABLE, "themes are not supported on this build")
+}
+
+fn reload_theme() -> Answer {
+   needs_themes()?;
+   let active = mana_theme::reload_active().map_err(|err| (BAD_REQUEST, err))?;
+   Ok(remote::ok_json(&json!({
+      "reloaded": active.is_some(),
+      "active": active == Some(true),
+   })))
+}
+
+fn save_quick_css(body: &[u8]) -> Answer {
+   needs_themes()?;
+   let Ok(QuickCss { css }) = serde_json::from_slice(body) else {
+      return refuse(BAD_REQUEST, "expected JSON body {\"css\": \"...\"}");
+   };
+   mana_theme::set_quick_css(&css).map_err(|err| (CONFLICT, err))?;
+   Ok(remote::ok_json(&json!({ "saved": true })))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn options_are_labels_or_objects() {
+      let body =
+         br#"{"title":null,"options":["Yes",{"label":"No","danger":true},{"label":"Later"}]}"#;
+      let asked = read_dialog(body).unwrap();
+      assert_eq!(asked.title, None);
+      let options: Vec<ChoiceOption> = asked
+         .options
+         .unwrap()
+         .into_iter()
+         .map(ChoiceOption::from)
+         .collect();
+      let seen: Vec<_> = options
+         .iter()
+         .map(|option| (option.label.as_str(), option.danger))
+         .collect();
+      assert_eq!(seen, [("Yes", false), ("No", true), ("Later", false)]);
+   }
+
+   #[test]
+   fn empty_dialogs_are_refused_with_a_reason() {
+      let why = |answer: Answer| answer.unwrap_err();
+      assert_eq!(why(read_dialog(b"[]x").and_then(choose)).0, BAD_REQUEST);
+      assert_eq!(
+         why(choose(Asked::default())).1,
+         "a choose dialog needs a message or options"
+      );
+      assert_eq!(why(sheet(Asked::default())).1, "a sheet needs text");
+      let only_message = Asked {
+         message: Some("Hi".to_owned()),
+         ..Asked::default()
+      };
+      assert_eq!(why(sheet(only_message)).1, "a sheet needs text");
+   }
+
+   #[test]
+   fn token_names_are_split_and_trimmed() {
+      assert_eq!(
+         token_names("names=a,%20b,,c"),
+         Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()])
+      );
+      assert_eq!(token_names("names=,"), None);
+      assert_eq!(token_names("other=a"), None);
+   }
+}

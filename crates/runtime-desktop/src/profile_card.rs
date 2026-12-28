@@ -79,7 +79,7 @@ static OPEN_VTBL: RcFnVtbl = RcFnVtbl::sized(open_in as *const c_void, size_of::
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
    let found = crate::located::get("profile_card::profile_card", || profile_card::profile_card(ix))
-      .and_then(|found| Ok((found, crate::located::TEXT_FIELDS.get(ix)?.update_entity_dyn)));
+      .and_then(|found| Ok((found, crate::located::TEXT_FIELDS.get(ix)?.write.update)));
    match found {
       Ok((ProfileCard { open, window_kind }, update)) => {
          let calls = unsafe {

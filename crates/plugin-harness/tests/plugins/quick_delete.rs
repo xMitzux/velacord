@@ -1,44 +1,54 @@
-use phoenix_runtime::Tweak;
+use phoenix_runtime::{
+   MenuTarget,
+   Tweak,
+};
 use plugin_harness::{
-   Api,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-const DELETE: Api = Api::DeleteMessage {
-   channel: 500,
-   message: 900,
-};
+const DELETE: &str = "DELETE /channels/500/messages/900";
 
-scenario!(uses_the_hover_button_or_the_menu, |app| {
-   if app.tweaks().contains(&Tweak::QuickDeleteButton) {
-      assert_eq!(app.tweaks(), [Tweak::QuickDeleteButton]);
-      assert!(!app.has_action());
-      return;
-   }
-   let row = app.action();
-   assert_eq!(row.label(), "Quick Delete");
-   assert!(row.shown_on(&Message::new(900).by(app.me())));
-   assert!(!row.shown_on(&Message::new(901)));
-});
-
-scenario!(deletes_without_a_toast, |app| {
-   if !app.has_action() {
-      return;
-   }
-   app.reply(DELETE, 204);
-   app.action()
-      .press(&Message::new(900).in_channel(500).by(app.me()));
+fn delete_mine(app: &App, status: u16) -> Vec<String> {
+   app.returns(DELETE, status);
+   let mine = Message::new(900).channel(500).author(app.me());
+   app.row(MenuTarget::Message).press(&mine);
    assert_eq!(app.requests(), [DELETE]);
-   assert_eq!(app.toasts(), [""; 0]);
-});
+   app.toasts()
+}
 
-scenario!(says_when_discord_refuses, |app| {
-   if !app.has_action() {
-      return;
-   }
-   app.reply(DELETE, 403);
-   app.action()
-      .press(&Message::new(900).in_channel(500).by(app.me()));
-   assert_eq!(app.toasts(), ["Delete failed: Discord returned HTTP 403"]);
-});
+#[test]
+fn uses_the_hover_button_or_the_menu() {
+   with_plugin(|app| {
+      if app.tweaks().contains(&Tweak::QuickDeleteButton) {
+         assert_eq!(app.tweaks(), [Tweak::QuickDeleteButton]);
+         assert!(!app.has_row(MenuTarget::Message));
+         return;
+      }
+      let row = app.row(MenuTarget::Message);
+      assert_eq!(row.label(), "Quick Delete");
+      assert!(row.shows_on(&Message::new(900).author(app.me())));
+      assert!(!row.shows_on(&Message::new(901)));
+   });
+}
+
+#[test]
+fn deletes_without_a_toast() {
+   with_plugin(|app| {
+      if app.has_row(MenuTarget::Message) {
+         assert!(delete_mine(app, 204).is_empty());
+      }
+   });
+}
+
+#[test]
+fn says_when_discord_refuses() {
+   with_plugin(|app| {
+      if app.has_row(MenuTarget::Message) {
+         assert_eq!(delete_mine(app, 403), [
+            "Delete failed: Discord returned HTTP 403"
+         ]);
+      }
+   });
+}

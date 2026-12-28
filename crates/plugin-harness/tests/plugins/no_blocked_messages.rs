@@ -1,28 +1,41 @@
 use plugin_harness::{
-   Change,
-   Event,
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
+use serde_json::json;
 
-scenario!(keeps_a_blocked_user_out_until_unblocked, |app| {
-   let user = app.user().id();
-   let message = Message::new(900).by(user);
+const THEM: u64 = 77;
+const BLOCKED: (u64, bool) = (2, false);
+const IGNORED: (u64, bool) = (0, true);
 
-   app.change(Change::Blocked { user });
-   assert!(app.receive(Event::MessageCreate, &message).is_none());
+fn now_is(app: &App, event: &'static str, (kind, ignored): (u64, bool)) {
+   let bond = json!({ "id": THEM.to_string(), "type": kind, "user_ignored": ignored });
+   app.happens((event, bond));
+}
 
-   app.change(Change::Forgiven { user });
-   assert!(app.receive(Event::MessageCreate, &message).is_some());
-});
+fn reaches_me(app: &App) -> bool {
+   app.passes_on(&Message::new(900).author(THEM)).is_some()
+}
 
-scenario!(keeps_an_ignored_user_out_unless_switched_off, |app| {
-   let user = app.user().id();
-   let message = Message::new(900).by(user);
+#[test]
+fn keeps_a_blocked_user_out_until_unblocked() {
+   with_plugin(|app| {
+      now_is(app, "RELATIONSHIP_ADD", BLOCKED);
+      assert!(!reaches_me(app));
 
-   app.change(Change::Ignored { user });
-   assert!(app.receive(Event::MessageCreate, &message).is_none());
+      now_is(app, "RELATIONSHIP_REMOVE", (0, false));
+      assert!(reaches_me(app));
+   });
+}
 
-   app.setting("applyToIgnored").switch(false);
-   assert!(app.receive(Event::MessageCreate, &message).is_some());
-});
+#[test]
+fn keeps_an_ignored_user_out_unless_switched_off() {
+   with_plugin(|app| {
+      now_is(app, "RELATIONSHIP_ADD", IGNORED);
+      assert!(!reaches_me(app));
+
+      app.set("applyToIgnored", false);
+      assert!(reaches_me(app));
+   });
+}

@@ -1,6 +1,7 @@
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
       Op,
@@ -12,12 +13,7 @@ use crate::{
          Val,
       },
    },
-   locate::{
-      arg_offset,
-      gif_menu::GifMenu,
-      regs_of,
-      seeded_steps,
-   },
+   locate::gif_menu::GifMenu,
    only,
 };
 
@@ -64,7 +60,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
 }
 
 fn field(regs: &Regs, base: Reg, offset: isize, seed: isize) -> Option<isize> {
-   let at = arg_offset(regs[usize::from(base)])? - seed + offset;
+   let at = regs[usize::from(base)].given()? - seed + offset;
    (0..MOST_FIELD).contains(&at).then_some(at)
 }
 
@@ -107,8 +103,7 @@ pub fn emoji_shape(ix: &Index<'_>) -> Found<EmojiShape> {
 }
 
 fn shape_of(ix: &Index<'_>, func: &Func<'_>, second: Reg) -> Option<EmojiShape> {
-   let steps = seeded_steps(ix, func.flat_steps(), &[(second, CONTEXT)]);
-   let regs = regs_of(ix, &steps);
+   let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &[(second, CONTEXT)]);
    let &[tag, id, unicode, ..] = &reads(&steps, &regs, CONTEXT, 8)[..] else {
       return None;
    };
@@ -148,7 +143,7 @@ pub fn emoji_menu(ix: &Index<'_>, gif: &GifMenu) -> Found<EmojiMenu> {
       .iter()
       .filter(|func| {
          let callees = func.calls();
-         callees.contains(&gif.item_new) && callees.contains(&gif.push)
+         callees.contains(&gif.new_item) && callees.contains(&gif.push)
       })
       .map(|func| func.start)
       .collect::<Vec<usize>>();
@@ -168,8 +163,7 @@ pub fn picker_menu(ix: &Index<'_>, item_new: usize, item_size: usize) -> Found<P
       .map(|func| func.start)
       .collect::<Vec<usize>>();
    let rows = ix.func(only(builders, "emoji picker menu rows")?)?;
-   let steps = seeded_steps(ix, rows.flat_steps(), &[(second, CONTEXT)]);
-   let regs = regs_of(ix, &steps);
+   let Body { steps, regs, .. } = Body::given(ix, rows.flat_steps(), &[(second, CONTEXT)]);
    let icon = icon_field(&steps, &regs, out, item_new, item_size)?;
    let &[sticker, ..] = &reads(&steps, &regs, CONTEXT, 1)[..] else {
       return Err("emoji picker menu rows read no flag".to_owned());
@@ -253,8 +247,8 @@ fn sticker_id(ix: &Index<'_>, flag: usize) -> Found<usize> {
 
 fn stores_id(ix: &Index<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
    let (out, third) = (arg(ix, 0).ok()?, arg(ix, 2).ok()?);
-   let steps = seeded_steps(ix, func.flat_steps(), &[(out, CONTEXT), (third, THIRD)]);
-   let regs = regs_of(ix, &steps);
+   let given = [(out, CONTEXT), (third, THIRD)];
+   let Body { steps, regs, .. } = Body::given(ix, func.flat_steps(), &given);
    let flag = isize::try_from(flag).ok()?;
    let mut marked = false;
    let mut ids = Vec::new();
@@ -273,7 +267,7 @@ fn stores_id(ix: &Index<'_>, func: &Func<'_>, flag: usize) -> Option<usize> {
       };
       match value {
          Value::Imm(1) if size == 1 && at == flag => marked = true,
-         Value::Reg(held) if size == 8 && arg_offset(regs[usize::from(held)]) == Some(THIRD) => {
+         Value::Reg(held) if size == 8 && regs[usize::from(held)].given() == Some(THIRD) => {
             ids.push(at);
          },
          _ => {},

@@ -1,90 +1,71 @@
 use std::{
    ffi::c_void,
    sync::{
-      LazyLock,
-      Mutex,
       OnceLock,
-      PoisonError,
-      RwLock,
       atomic::{
-         AtomicBool,
-         AtomicIsize,
          AtomicU64,
          Ordering,
       },
-      mpsc,
    },
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::{
+   Decoration,
+   wasm_decorate,
+   wasm_decorates,
+};
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::redraw::{
+   self,
+   Target,
+};
 use crate::{
    accessories::RenderedAccessory,
-   cache::{
-      BoundedCache,
-      batch,
-   },
+   answers::Answers,
+   detour::Original,
    gpui::{
       self,
       Piece,
       RawAnyElement,
    },
+   located::{
+      self,
+      LazyIndex,
+   },
    members::MIN_SNOWFLAKE,
 };
 
-type RenderFn = unsafe extern "C" fn(
+type Rows = Vec<Vec<Piece>>;
+
+type Render = unsafe extern "C" fn(
    *mut RawAnyElement,
    *const u8,
    *mut c_void,
    *mut c_void,
 ) -> *mut RawAnyElement;
 
-const FONT_PX: f32 = 16.0;
-const FONT_WEIGHT: f32 = 600.0;
-const MAX_CACHE_ENTRIES: usize = 4096;
-const LINE_CHARS: usize = 24;
-const BETWEEN: &str = " · ";
-
-type Rows = Vec<Vec<Piece>>;
-
-enum Entry {
-   Pending,
-   Ready(Rows),
-}
-
-static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
-static GUILD_FIELD: AtomicIsize = AtomicIsize::new(0);
+static RENDER: Original<Render> = Original::new();
+static SERVER: OnceLock<isize> = OnceLock::new();
 static SHOWN: AtomicU64 = AtomicU64::new(0);
-static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
-   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
-static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
-static STARTING: Mutex<()> = Mutex::new(());
-static WARNED: AtomicBool = AtomicBool::new(false);
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+static ROWS: Answers<Rows, 4096> = Answers::new("velacord-server-tooltips", find_rows);
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    if !gpui::supports_accessories() {
       log::warn!("server tooltip: GPUI text/push primitives unavailable, skipping");
       return;
    }
    gpui::locate_svg(ix);
-   let found = match crate::located::SERVER_TOOLTIP.get(ix) {
+   let found = match located::SERVER_TOOLTIP.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("server tooltip: {err}");
          return;
       },
    };
-   GUILD_FIELD.store(found.guild, Ordering::Release);
-   if let Some(original) = unsafe {
-      crate::hook_sret::<RenderFn>(
-         image,
-         found.render,
-         render as *const () as usize,
-         "server tooltip",
-      )
-   } {
-      let _ = ORIGINAL.set(original);
+   SERVER.get_or_init(|| found.guild);
+   if unsafe { RENDER.at_builder(image, found.render, render, "server tooltip") } {
       log::info!(
          "server tooltip: hooked @ {:#x}, server id at self+{:#x}",
          found.render,
@@ -93,275 +74,151 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-fn active() -> bool {
-   phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::ServerTooltip)
+fn is_drawn_on() -> bool {
+   wasm_decorates(Decoration::ServerTooltip)
 }
 
-pub fn redecorate(guild: Option<u64>) {
-   if active() {
-      let _ = worker();
-   }
-   match guild {
-      Some(guild) => {
-         if let Ok(mut cache) = CACHE.write() {
-            cache.remove(guild);
-         }
-         if shown() == Some(guild) {
-            invalidate(guild);
-         }
-      },
-      None => clear_cache(),
+pub fn redecorate(server: Option<u64>) {
+   ROWS.forget(server);
+   let shown = SHOWN.load(Ordering::Acquire);
+   if shown != 0 && server.is_none_or(|server| server == shown) {
+      redraw_for(shown);
    }
 }
 
-fn generation() -> u64 {
-   GENERATION.load(Ordering::Acquire)
-}
-
-fn clear_cache() {
-   if let Ok(mut cache) = CACHE.write() {
-      GENERATION.fetch_add(1, Ordering::AcqRel);
-      cache.clear();
-   }
-   if let Some(guild) = shown() {
-      invalidate(guild);
-   }
-}
-
-fn shown() -> Option<u64> {
-   let guild = SHOWN.load(Ordering::Acquire);
-   (guild != 0).then_some(guild)
-}
-
-fn invalidate(guild: u64) {
+fn redraw_for(server: u64) {
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerTooltip(guild)]);
+   redraw::invalidate_or_fallback(&[Target::ServerTooltip(server)]);
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    {
-      let _ = guild;
+      let _ = server;
       crate::accessories::invalidate_discord_windows();
    }
 }
 
-fn fits(line: &str, more: &str, between: &str) -> bool {
-   line.chars().count() + between.chars().count() + more.chars().count() <= LINE_CHARS
+fn find_rows(servers: Vec<u64>) {
+   for server in servers {
+      if !is_drawn_on() {
+         return;
+      }
+      let Some(turn) = ROWS.turn(server) else {
+         continue;
+      };
+      let rendered = wasm_decorate(Decoration::ServerTooltip, server);
+      let rows = rendered.iter().map(|rendered| {
+         let pieces = rendered.pieces.iter();
+         pieces.map(RenderedAccessory::piece_of).collect::<Vec<_>>()
+      });
+      let rows = rows.flat_map(short_rows).collect();
+      if ROWS.settle(server, turn, rows) && SHOWN.load(Ordering::Acquire) == server {
+         redraw_for(server);
+      }
+   }
+}
+
+const LONGEST: usize = 24;
+const DOT: &str = " \u{b7} ";
+
+fn length(text: &str) -> usize {
+   text.chars().count()
+}
+
+fn extended(line: Option<&mut String>, between: &str, more: &str) -> bool {
+   let line = line.filter(|line| length(line) + length(between) + length(more) <= LONGEST);
+   line.map(|line| line.extend([between, more])).is_some()
 }
 
 fn words(part: &str) -> Vec<String> {
-   let mut words: Vec<String> = Vec::new();
-   let mut open = false;
+   let mut words = Vec::new();
+   let mut in_brackets = false;
    for word in part.split(' ') {
-      match words
-         .last_mut()
-         .filter(|held| open && fits(held, word, " "))
-      {
-         Some(held) => {
-            held.push(' ');
-            held.push_str(word);
-         },
-         None => {
-            words.push(word.to_owned());
-            open = word.starts_with('(');
-         },
+      if !in_brackets || !extended(words.last_mut(), " ", word) {
+         words.push(word.to_owned());
+         in_brackets = word.starts_with('(');
       }
-      open &= !word.ends_with(')');
+      in_brackets &= !word.ends_with(')');
    }
    words
 }
 
 fn lines(text: &str) -> Vec<String> {
-   let mut lines: Vec<String> = Vec::new();
-   for part in text.split(BETWEEN) {
-      if let Some(line) = lines.last_mut().filter(|line| fits(line, part, BETWEEN)) {
-         line.push_str(BETWEEN);
-         line.push_str(part);
+   let mut lines = Vec::new();
+   for part in text.split(DOT) {
+      if extended(lines.last_mut(), DOT, part) {
          continue;
       }
-      let mut line = String::new();
-      for word in words(part) {
-         if line.is_empty() {
-            line = word;
-         } else if fits(&line, &word, " ") {
-            line.push(' ');
-            line.push_str(&word);
-         } else {
-            lines.push(std::mem::replace(&mut line, word));
+      let mut words = words(part).into_iter();
+      lines.extend(words.next());
+      for word in words {
+         if !extended(lines.last_mut(), " ", &word) {
+            lines.push(word);
          }
       }
-      lines.push(line);
    }
    lines
 }
 
-fn broken(rows: Rows) -> Rows {
-   rows
-      .into_iter()
-      .flat_map(|row| {
-         match row.as_slice() {
-            [only] if only.icons.is_empty() && only.text.chars().count() > LINE_CHARS => {
-               lines(&only.text)
-                  .into_iter()
-                  .map(|text| {
-                     vec![Piece {
-                        text,
-                        ..only.clone()
-                     }]
-                  })
-                  .collect()
-            },
-            _ => vec![row],
-         }
-      })
-      .collect()
-}
-
-fn store(guild: u64, rows: Rows, generation: u64, seen: u64) {
-   let rows = broken(rows);
-   let changed = CACHE.write().is_ok_and(|mut cache| {
-      if GENERATION.load(Ordering::Acquire) != generation || cache.revision(guild) != Some(seen) {
-         return false;
-      }
-      let same = matches!(cache.get(guild), Some(Entry::Ready(old)) if same_rows(old, &rows));
-      cache.insert(guild, Entry::Ready(rows));
-      !same
-   });
-   if changed && shown() == Some(guild) {
-      invalidate(guild);
-   }
-}
-
-fn same_rows(a: &Rows, b: &Rows) -> bool {
-   a.len() == b.len()
-      && a.iter().zip(b).all(|(a, b)| {
-         a.len() == b.len()
-            && a
-               .iter()
-               .zip(b)
-               .all(|(a, b)| a.text == b.text && a.color == b.color && a.icons == b.icons)
-      })
-}
-
-fn worker() -> Option<&'static mpsc::Sender<u64>> {
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
-   }
-   let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(tx) = WORKER.get() {
-      return Some(tx);
-   }
-   let (tx, rx) = mpsc::channel::<u64>();
-   match std::thread::Builder::new()
-      .name("velacord-server-tooltips".to_owned())
-      .spawn(move || render_requests(&rx))
-   {
-      Ok(_) => Some(WORKER.get_or_init(|| tx)),
-      Err(err) => {
-         if !WARNED.swap(true, Ordering::Relaxed) {
-            log::warn!("server tooltip: no thread to render rows on: {err}");
-         }
-         None
-      },
-   }
-}
-
-fn render_requests(rx: &mpsc::Receiver<u64>) {
-   while let Ok(guild) = rx.recv() {
-      for guild in batch(guild, rx) {
-         if !active() {
-            break;
-         }
-         let generation = generation();
-         let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
-            continue;
-         };
-         let rows =
-            phoenix_runtime::wasm_decorate(phoenix_runtime::Decoration::ServerTooltip, guild)
-               .into_iter()
-               .map(|rendered| {
-                  rendered
-                     .pieces
-                     .iter()
-                     .map(RenderedAccessory::piece_of)
-                     .collect()
-               })
-               .collect();
-         store(guild, rows, generation, seen);
-      }
-   }
-}
-
-fn lookup(guild: u64, opened: bool) -> Option<Rows> {
-   if let Ok(cache) = CACHE.read()
-      && let Some(entry) = cache.get(guild)
-   {
-      if opened && matches!(entry, Entry::Ready(_)) {
-         let _ = worker().map(|tx| tx.send(guild));
-      }
-      return match entry {
-         Entry::Ready(rows) if !rows.is_empty() => Some(rows.clone()),
-         _ => None,
-      };
-   }
-   let ask = CACHE.write().is_ok_and(|mut cache| {
-      if cache.contains_key(guild) {
-         return false;
-      }
-      cache.insert(guild, Entry::Pending);
-      true
-   });
-   if ask && worker().is_none_or(|tx| tx.send(guild).is_err()) {
-      if let Ok(mut cache) = CACHE.write()
-         && matches!(cache.get(guild), Some(Entry::Pending))
-      {
-         cache.remove(guild);
-      }
-   }
-   None
-}
-
-extern "C" fn render(
-   out: *mut RawAnyElement,
-   this: *const u8,
-   window: *mut c_void,
-   cx: *mut c_void,
-) -> *mut RawAnyElement {
-   let original = *ORIGINAL.wait();
-   let returned = unsafe { original(out, this, window, cx) };
-   if this.is_null() {
-      return returned;
-   }
-   let guild = unsafe {
-      this
-         .offset(GUILD_FIELD.load(Ordering::Acquire))
-         .cast::<u64>()
-         .read_unaligned()
+fn short_rows(row: Vec<Piece>) -> Rows {
+   let [only] = row.as_slice() else {
+      return vec![row];
    };
-   if guild < MIN_SNOWFLAKE {
-      return returned;
+   if !only.icons.is_empty() || length(&only.text) <= LONGEST {
+      return vec![row];
+   }
+   let lines = lines(&only.text).into_iter();
+   let rows = lines.map(|text| {
+      vec![Piece {
+         text,
+         ..only.clone()
+      }]
+   });
+   rows.collect()
+}
+
+unsafe extern "C" fn render(
+   out: *mut RawAnyElement,
+   tooltip: *const u8,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> *mut RawAnyElement {
+   const FONT_PX: f32 = 16.0;
+   const FONT_WEIGHT: f32 = 600.0;
+
+   let drawn = unsafe { RENDER.function()(out, tooltip, window, app) };
+   let Some(&server) = SERVER.get().filter(|_| !tooltip.is_null()) else {
+      return drawn;
+   };
+   let server = unsafe { tooltip.offset(server).cast::<u64>().read_unaligned() };
+   if server < MIN_SNOWFLAKE {
+      return drawn;
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
    unsafe {
-      crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window)
-   };
-   let opened = SHOWN.swap(guild, Ordering::AcqRel) != guild;
-   if !active() {
-      return returned;
+      redraw::capture(Target::ServerTooltip(server), window);
    }
-   if let Some(rows) = lookup(guild, opened) {
-      let drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
-      gpui::with_app(cx, || {
-         gpui::wrap_with_rows(out, drawn, &rows, FONT_PX, Some(FONT_WEIGHT));
+   let has_opened = SHOWN.swap(server, Ordering::AcqRel) != server;
+   if !is_drawn_on() {
+      return drawn;
+   }
+   if has_opened {
+      ROWS.ask_again(server);
+   }
+   let rows = ROWS.get(server, Vec::clone);
+   if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+      let has_text = unsafe { out.cast::<usize>().read_unaligned() } != 0;
+      gpui::with_app(app, || {
+         gpui::wrap_with_rows(out, has_text, &rows, FONT_PX, Some(FONT_WEIGHT));
       });
    }
-   returned
+   drawn
 }
 
 #[cfg(test)]
 mod tests {
-   use super::lines;
+   use super::*;
 
    #[test]
-   fn long_tooltip_lines_break_between_parts() {
+   fn a_long_line_breaks_between_its_parts() {
       assert_eq!(
          lines("Joined 14 months ago (14 October 2025) · Boost level 2 · 7 boosts"),
          [
@@ -378,5 +235,37 @@ mod tests {
          "SomebodyWithAVeryLongNickname",
          "here"
       ]);
+      assert_eq!(lines("(a bracket that is far too long)"), [
+         "(a bracket that is far",
+         "too long)"
+      ]);
+      assert_eq!(lines("twelve chars · twelve chars"), [
+         "twelve chars",
+         "twelve chars"
+      ]);
+      assert_eq!(lines("Since May (2025) with many people there"), [
+         "Since May (2025) with",
+         "many people there"
+      ]);
+   }
+
+   #[test]
+   fn only_a_single_long_text_is_broken() {
+      let piece = |text: &str| {
+         Piece {
+            text:  text.into(),
+            color: Some(5),
+            icons: Vec::new(),
+         }
+      };
+      let long = "one two three four five six seven";
+      let rows = short_rows(vec![piece(long)]);
+      assert_eq!(rows, [[piece("one two three four five")], [piece(
+         "six seven"
+      )]]);
+      let mixed = vec![piece(long), piece("more")];
+      assert_eq!(short_rows(mixed.clone()), [mixed]);
+      let short = vec![piece("one two")];
+      assert_eq!(short_rows(short.clone()), [short]);
    }
 }

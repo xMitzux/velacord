@@ -7,7 +7,6 @@
 !LICENSE
 !NOTICE
 !.rustfmt.toml
-!.tombi.toml
 !Cargo.lock
 !Cargo.toml
 !README.md
@@ -67,9 +66,6 @@
 !plugins/*/src/**/*.ts
 
 !scripts/
-!scripts/*.nu
-!scripts/*.ps1
-!scripts/*.py
 !scripts/*.sh
 !scripts/*.mjs
 !scripts/optional-locators.json
@@ -77,7 +73,6 @@
 !web/
 !web/discord.json
 !web/discord-checked.json
-!web/external.json
 !web/tools/
 !web/tools/*.ts
 !web/plugins/

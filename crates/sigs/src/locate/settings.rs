@@ -1,5 +1,7 @@
-use std::collections::HashMap;
-
+use iced_x86::{
+   Mnemonic,
+   Register,
+};
 use phoenix_hook::{
    arm64::Insn,
    image::Format,
@@ -15,80 +17,101 @@ use crate::{
       Native,
       Op,
       Reg,
+      RegSet,
       Step,
-      Value,
-      flow::{
-         self,
-         Val,
-      },
+      last_write,
    },
-   locate::{
-      stack_arity,
-      x86_frame,
-   },
-   one,
-   only,
+   locate::terms::gpr,
+   pick::Pick,
 };
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+mod delete;
+mod icons;
+mod sidebar;
+
+pub use delete::{
+   DeleteIds,
+   OptimisticDelete,
+   optimistic_delete,
+   optimistic_delete_of,
+};
+pub use sidebar::{
+   Category,
+   Push,
+   RowClick,
+   SelectedPage,
+   SidebarGroup,
+   SidebarRow,
+   SidebarRows,
+   settings_sidebar_group,
+   settings_sidebar_rows,
+};
+
+const FIRST_GATED: u8 = 9;
+
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SettingsLabel {
    pub name:   usize,
-   pub id:     usize,
-   pub suffix: usize,
-   pub func:   usize,
+   pub id:     LabelId,
+   pub loader: usize,
+}
+
+#[derive(
+   Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct LabelId {
+   pub whole: usize,
+   pub brand: usize,
 }
 
 pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
-   const DEV: &[u8] = b" Dev";
-   const ID: &[u8] = b"PHOENIX";
+   const NAME_DEV: &[u8] = b"Phoenix Dev";
    const PREFIX: &[u8] = b"DESKTOP_";
-   const ID_DEV: &[u8] = b"_DEV";
+   const ID: &[u8] = b"PHOENIX";
+   const ID_DEV: &[u8] = b"PHOENIX_DEV";
    const SIBLING: &[u8] = b"LANGUAGE_AND_TIME";
-
-   let dev_name = |name: usize| ix.image.read(name + NAME.len(), DEV.len()) == Some(DEV);
-   let names_page = |name: usize| {
-      let after = name + NAME.len() + if dev_name(name) { DEV.len() } else { 0 };
-      ix.image.read(name, NAME.len()) == Some(NAME) && !continues_prose(ix, after)
+   let says = |at: usize, text: &[u8]| ix.image.read(at, text.len()) == Some(text);
+   let ends = |at: usize| {
+      let goes_on = |byte: &[u8]| byte[0] == b' ' || byte[0].is_ascii_lowercase();
+      !ix.image.read(at, 1).is_some_and(goes_on)
    };
-   let dev_id = |suffix: usize| ix.image.read(suffix + ID.len(), ID_DEV.len()) == Some(ID_DEV);
-   let mut found = Vec::new();
-   for suffix in ix.text(ID) {
-      let prefixed = suffix
+   let is_dev = |label: &SettingsLabel| says(label.name, NAME_DEV);
+   let names_page = |label: &SettingsLabel| {
+      let name = if is_dev(label) { NAME_DEV } else { NAME };
+      says(label.name, name)
+         && ends(label.name + name.len())
+         && is_dev(label) == says(label.id.brand, ID_DEV)
+   };
+   let mut labels = Vec::new();
+   for brand in ix.text(ID) {
+      let whole = brand
          .checked_sub(PREFIX.len())
-         .filter(|&start| ix.image.read(start, PREFIX.len()) == Some(PREFIX));
-      for id in prefixed.into_iter().chain([suffix]) {
-         for func in ix.loaders(id..id + 1) {
-            let loads = func.loads();
-            if !loads
-               .iter()
-               .any(|&at| ix.image.read(at, SIBLING.len()) == Some(SIBLING))
-            {
+         .filter(|&id| says(id, PREFIX));
+      for whole in whole.into_iter().chain([brand]) {
+         let id = LabelId { whole, brand };
+         for func in ix.loaders(whole..whole + 1) {
+            let texts = func.loads();
+            if !texts.iter().any(|&text| says(text, SIBLING)) {
                continue;
             }
-            let names = loads
-               .into_iter()
-               .filter(|&name| names_page(name) && dev_name(name) == dev_id(suffix));
-            found.extend(names.map(|name| (name, id, suffix, func.start)));
+            let named = texts.into_iter().map(|name| {
+               SettingsLabel {
+                  name,
+                  id,
+                  loader: func.start,
+               }
+            });
+            labels.extend(named.filter(names_page));
          }
       }
    }
-   if found.iter().any(|&(name, ..)| dev_name(name)) {
-      found.retain(|&(name, ..)| dev_name(name));
+   if labels.iter().any(is_dev) {
+      labels.retain(is_dev);
    }
-   let (name, id, suffix, func) = only(found, "settings label loader")?;
-   Ok(SettingsLabel {
-      name,
-      id,
-      suffix,
-      func,
-   })
-}
-
-fn continues_prose(ix: &Index<'_>, at: usize) -> bool {
-   ix.image
-      .read(at, 1)
-      .is_some_and(|byte| byte[0] == b' ' || byte[0].is_ascii_lowercase())
+   labels.into_iter().agreed("settings label loader")
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -122,75 +145,73 @@ impl VisibilityGuard {
    }
 }
 
-const FIRST_GATED: u8 = 9;
-
 pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
-   const HEAD: usize = 32;
-   const OPENS: usize = 24;
-   const TABLE: usize = 8;
    const FRAME: usize = 2;
-   const SPANS: std::ops::RangeInclusive<u64> = 12..=24;
+   const HEAD: usize = 32;
    const PAGES: std::ops::RangeInclusive<u64> = 21..=33;
-
-   let guard = |head: &[Step]| {
-      (1..OPENS.min(head.len().saturating_sub(1))).find_map(|at| {
-         let Op::Cmp { reg, value } = head[at].op else {
-            return None;
-         };
-         let span = u8::try_from(value).ok().filter(|_| SPANS.contains(&value))?;
-         let table = head[at + 2..head.len().min(at + 2 + TABLE)]
-            .iter()
-            .any(|step| matches!(step.op, Op::Addr { .. }));
-         let subtracted = (at.saturating_sub(2)..at).rev().any(|from| {
-            subtracts(ix, &head[from]) == Some((reg, u64::from(FIRST_GATED)))
-               && head[from + 1..at]
-                  .iter()
-                  .all(|step| step.writes & 1 << reg == 0)
-         });
-         (matches!(head[at + 1].op, Op::Branch(_)) && table && subtracted).then_some(
-            VisibilityGuard {
-               cmp: head[at].at,
-               len: head[at].len,
-               span,
-               first: FIRST_GATED,
-            },
-         )
-      })
-   };
-   let mut found = ix
-      .heads(FRAME + OPENS, |head| {
-         head[x86_frame(ix, head)..]
-            .iter()
-            .take(OPENS)
-            .skip(1)
-            .any(|step| matches!(step.op, Op::Cmp { value, .. } if SPANS.contains(&value)))
-      })
-      .into_iter()
-      .filter_map(|func| {
-         let head = func.head(FRAME + HEAD);
-         guard(&head[x86_frame(ix, &head)..])
-      })
-      .collect::<Vec<_>>();
+   const MOST: usize = 4;
+   let gated = ix.heads(FRAME + GATE_REACH, |head| {
+      let mut opening = ix.behind_frame(head).iter().take(GATE_REACH).skip(1);
+      opening.any(|step| page_span(step).is_some())
+   });
+   let gated = gated.into_iter().filter_map(|func| {
+      let head = func.head(FRAME + HEAD);
+      gated_guard(ix, ix.behind_frame(&head))
+   });
+   let mut found = gated.collect::<Vec<_>>();
    if found.is_empty() && ix.isa == Isa::Aarch64 {
-      found = ix
-         .heads(HEAD, |head| {
-            compared_page(head).is_some()
-               && head
-                  .iter()
-                  .any(|step| matches!(step.op, Op::Cmp { value, .. } if PAGES.contains(&value)))
-         })
+      let compares_page =
+         |step: &Step| matches!(step.op, Op::Cmp { value, .. } if PAGES.contains(&value));
+      let compared = ix.heads(HEAD, |head| {
+         compared_page(head).is_some() && head.iter().any(compares_page)
+      });
+      let compared = compared
          .into_iter()
-         .filter_map(|func| compared_guard(&func.steps()))
-         .filter(|guard| PAGES.contains(&u64::from(guard.page())))
-         .collect();
+         .filter_map(|func| compared_guard(&func.steps()));
+      found.extend(compared.filter(|guard| PAGES.contains(&u64::from(guard.page()))));
    }
-   if found.iter().any(|guard| guard.span != found[0].span) {
-      return Err(format!("settings visibility guards disagree on the span: {found:x?}"));
+   let spans = found.iter().map(|guard| guard.span).settled();
+   if spans.len() == 1 && found.len() <= MOST {
+      return Ok(found);
    }
-   match found.len() {
-      1..=4 => Ok(found),
-      count => Err(format!("settings visibility guard matched {count} times")),
-   }
+   Err(format!(
+      "no single span guards the settings pages: {found:x?}"
+   ))
+}
+
+const GATE_REACH: usize = 24;
+
+fn page_span(step: &Step) -> Option<(Reg, u8)> {
+   const SPANS: std::ops::RangeInclusive<u8> = 12..=24;
+   let Op::Cmp { reg, value } = step.op else {
+      return None;
+   };
+   let span = u8::try_from(value).ok();
+   Some((reg, span.filter(|span| SPANS.contains(span))?))
+}
+
+fn gated_guard(ix: &Index<'_>, head: &[Step]) -> Option<VisibilityGuard> {
+   const TABLE: usize = 8;
+   const BEFORE: usize = 2;
+   let mut compares = head.iter().enumerate().take(GATE_REACH).skip(1);
+   compares.find_map(|(at, compare)| {
+      let (page, span) = page_span(compare)?;
+      let (branch, next) = head[at + 1..].split_first()?;
+      let mut next = next.iter().take(TABLE);
+      let before = &head[at.saturating_sub(BEFORE)..at];
+      let from_first = (0..before.len()).any(|from| {
+         subtracted(ix, &before[from]) == Some((page, u64::from(FIRST_GATED)))
+            && last_write(&before[from + 1..], page).is_none()
+      });
+      let is_guard =
+         branch.op.is_branch() && from_first && next.any(|step| step.op.address().is_some());
+      is_guard.then_some(VisibilityGuard {
+         cmp: compare.at,
+         len: compare.len,
+         span,
+         first: FIRST_GATED,
+      })
+   })
 }
 
 fn compared_page(steps: &[Step]) -> Option<Reg> {
@@ -262,24 +283,18 @@ fn compared_guard(steps: &[Step]) -> Option<VisibilityGuard> {
    })
 }
 
-fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
+fn subtracted(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
    match step.native {
-      #[cfg(desktop_locators)]
-      Native::X86(iced_x86::Mnemonic::Lea) => {
-         let code = ix.image.read(step.at, usize::from(step.len))?;
-         let insn = iced_x86::Decoder::with_ip(64, code, step.at as u64, 0).decode();
-         let dst = insn.op0_register();
-         let disp = insn.memory_displacement64().cast_signed();
-         if !dst.is_gpr32() || insn.memory_index() != iced_x86::Register::None || disp >= 0 {
-            return None;
-         }
-         Some((
-            Reg::try_from(dst.full_register().number()).ok()?,
-            disp.unsigned_abs(),
-         ))
+      Native::X86(Mnemonic::Lea) => {
+         let insn = ix.x86(step)?;
+         let into = insn.op0_register();
+         let by = insn.memory_displacement64().cast_signed();
+         let is_plain = into.is_gpr32() && insn.memory_index() == Register::None;
+         (is_plain && by < 0).then_some((gpr(into)?, by.unsigned_abs()))
       },
       Native::Arm64(Insn::Other(word)) if word & 0xFFC0_0000 == 0x5100_0000 => {
-         Some(((word & 0x1F) as Reg, u64::from((word >> 10) & 0xFFF)))
+         let into = Reg::try_from(word & 0x1F).ok()?;
+         Some((into, u64::from(word >> 10 & 0xFFF)))
       },
       _ => None,
    }
@@ -287,9 +302,9 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Section {
-   pub func:        usize,
-   pub page_offset: usize,
-   pub args:        SectionArgs,
+   pub draw:    usize,
+   pub page_at: usize,
+   pub args:    SectionArgs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -299,46 +314,27 @@ pub enum SectionArgs {
 }
 
 fn active_page(ix: &Index<'_>, steps: &[Step], this: Reg) -> Option<usize> {
-   let mut page_offset = None;
-   flow::follow(ix.isa, steps, this, |step, holds| {
-      match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 1,
-            ..
-         }
-         | Op::CmpMem {
-            base,
-            offset,
-            size: 1,
-            ..
-         } if page_offset.is_none() && holds(base) && (0x100..0x2000).contains(&offset) => {
-            page_offset = usize::try_from(offset).ok();
-         },
-         _ => {},
-      }
-   });
-   page_offset
+   const PAGES: std::ops::Range<isize> = 0x100..0x2000;
+   let held = RegSet::along(ix.isa, steps, this);
+   steps.iter().zip(held).find_map(|(step, held)| {
+      let loaded = step.op.load().map(|(_, from)| from);
+      let page = loaded.or_else(|| Some(step.op.compares()?.0))?;
+      let is_page = page.size == 1 && held.has(page.base) && PAGES.contains(&page.offset);
+      page.field().filter(|_| is_page)
+   })
 }
 
 fn word_loads(ix: &Index<'_>, steps: &[Step], from: Reg) -> Vec<(isize, usize, Reg)> {
-   let mut loads = Vec::new();
-   let mut at = 0;
-   flow::follow(ix.isa, steps, from, |step, holds| {
-      at += 1;
-      if let Op::Load {
-         reg,
-         base,
-         offset,
-         size: 8,
-      } = step.op
-         && holds(base)
-      {
-         loads.push((offset, at, reg));
-      }
-   });
-   loads
+   let held = RegSet::along(ix.isa, steps, from);
+   let loads = steps
+      .iter()
+      .zip(held)
+      .enumerate()
+      .filter_map(|(at, (step, held))| {
+         let (reg, from) = step.op.loads_word()?;
+         held.has(from.base).then_some((from.offset, at + 1, reg))
+      });
+   loads.collect()
 }
 
 fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
@@ -358,15 +354,10 @@ fn captured_page(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
       .find(|&(offset, ..)| offset == 0)?;
    let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
    let passed = |from: usize, reg: Reg, arg: Reg| {
-      let mut calls = Vec::new();
-      let mut at = from;
-      flow::follow(ix.isa, &steps[from..], reg, |step, holds| {
-         if matches!(step.op, Op::Call(_)) && holds(arg) {
-            calls.push(at);
-         }
-         at += 1;
-      });
-      calls
+      let held = RegSet::along(ix.isa, &steps[from..], reg);
+      let calls = (from..).zip(&steps[from..]).zip(held);
+      let calls = calls.filter(|((_, step), held)| step.op.callee().is_some() && held.has(arg));
+      calls.map(|((at, _), _)| at).collect::<Vec<_>>()
    };
    let apps = passed(context + at, app, second);
    passed(shown, window, first)
@@ -389,731 +380,218 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    ];
    const ENOUGH: usize = 4;
 
-   let mut loaders = HashMap::new();
-   for id in IDS {
-      let mut funcs = ix.literal(id).into_iter().collect::<Vec<_>>();
-      funcs.sort_unstable_by_key(|func| func.start);
-      funcs.dedup_by_key(|func| func.start);
-      for func in funcs {
-         loaders.entry(func.start).or_insert((func, 0_usize)).1 += 1;
-      }
-   }
+   let loaders = IDS
+      .into_iter()
+      .flat_map(|id| ix.literal(id).starts().into_iter().settled());
    let pages = loaders
-      .into_values()
-      .filter(|&(_, ids)| ids >= ENOUGH)
-      .map(|(func, _)| func)
-      .collect::<Vec<_>>();
-   let func = one("settings page loading ids load", &pages)?;
-   let this = ix.isa.slot_arg(0).ok_or("no self register")?;
+      .tally()
+      .into_iter()
+      .filter(|&(ids, _)| ids >= ENOUGH);
+   let page = pages
+      .map(|(_, page)| page)
+      .single("settings page loading ids load")?;
+   let func = ix.func(page)?;
+   let this = ix.isa.takes_after_slot(0)?;
    let steps = func.flat_steps();
    let head = &steps[..steps.len().min(HEAD)];
-   let (page_offset, args) = active_page(ix, head, this)
-      .map(|page| (page, SectionArgs::Direct))
-      .or_else(|| captured_page(ix, head).map(|page| (page, SectionArgs::Captured)))
+   let direct = active_page(ix, head, this).map(|page| (page, SectionArgs::Direct));
+   let captured = || Some((captured_page(ix, head)?, SectionArgs::Captured));
+   let (page_at, args) = direct
+      .or_else(captured)
       .ok_or("settings section active page load not found")?;
    Ok(Section {
-      func: func.start,
-      page_offset,
+      draw: func.start,
+      page_at,
       args,
-   })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Push {
-   Call(usize),
-   Inline { grow: usize },
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarRows {
-   pub sidebar:       usize,
-   pub sidebar_args:  Option<usize>,
-   pub selected:      usize,
-   pub selected_via:  Option<usize>,
-   pub selected_call: usize,
-   pub push:          Push,
-   pub entry_size:    usize,
-   pub row:           usize,
-   pub click_vtable:  usize,
-   pub click_offset:  usize,
-   pub gear:          u16,
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct SidebarGroup {
-   pub heading:   usize,
-   pub after:     usize,
-   pub kind:      usize,
-   pub separator: u32,
-   pub icons:     [u16; 5],
-   pub list_at:   Option<isize>,
-}
-
-pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
-   let sidebar = ix.func(rows.sidebar)?;
-   let steps = sidebar.flat_steps();
-   let (at, last) = category_descriptor(&steps, ix, b"USER_SETTINGS_UTILITY_SECTION")?;
-   let (_, first) = category_descriptor(&steps, ix, b"USER_SETTINGS_USER_SECTION")?;
-   if last.checked_sub(first).is_none_or(|span| span > 4096) {
-      return Err("sidebar category table bounds not found".into());
-   }
-   let (after, kind) = (first..last)
-      .step_by(8)
-      .find_map(|addr| {
-         category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
-      })
-      .ok_or("sidebar Experience category not found")?;
-   let heading = steps[at + 1..]
-      .iter()
-      .take(8)
-      .find_map(|step| {
-         match step.op {
-            Op::Call(target) => sidebar.through_outlined(target),
-            _ => None,
-         }
-      })
-      .ok_or("sidebar category constructor not found")?;
-
-   let inline = match rows.push {
-      Push::Call(_) => Vec::new(),
-      Push::Inline { grow } => inline_pushes(ix, &sidebar, &steps, grow, rows.entry_size),
-   };
-   let list_at = match rows.push {
-      Push::Call(_) => None,
-      Push::Inline { .. } => Some(list_from_heading(ix, &sidebar, &steps, heading, &inline)?),
-   };
-   let entry_arg = ix.isa.arg(1).ok_or("sidebar push has no entry argument")?;
-   let mut stores = HashMap::new();
-   let mut separator = None;
-   flow::walk(ix.isa, &steps[..at], |index, step, regs| {
-      match step.op {
-         Op::Store {
-            value,
-            base,
-            offset,
-            size: 4,
-         } => {
-            if let Val::Stack(base) = regs[usize::from(base)] {
-               stores.insert(base + offset, flow::imm_of(value, regs));
-            }
-         },
-         Op::Call(target)
-            if matches!(rows.push, Push::Call(push) if sidebar.through_outlined(target) == Some(push)) =>
-         {
-            separator = match regs[usize::from(entry_arg)] {
-               Val::Stack(slot) => stores.get(&slot).copied().flatten(),
-               _ => None,
-            };
-         },
-         Op::Call(_) => {
-            if let Some(push) = inline.iter().find(|push| push.at == index) {
-               separator = push
-                  .entries
-                  .iter()
-                  .find_map(|entry| stores.get(entry).copied().flatten());
-            }
-         },
-         _ => {},
-      }
-   });
-   let separator = separator
-      .filter(|value| *value < 32)
-      .and_then(|value| u32::try_from(value).ok())
-      .ok_or("sidebar category separator not found")?;
-   Ok(SidebarGroup {
-      heading,
-      after,
-      kind,
-      separator,
-      icons: [
-         "Settings",
-         "PuzzlePiece",
-         "PaintPalette",
-         "Globe",
-         "Download",
-      ]
-      .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
-      list_at,
-   })
-}
-
-fn list_from_heading(
-   ix: &Index<'_>,
-   sidebar: &Func<'_>,
-   steps: &[Step],
-   heading: usize,
-   inline: &[InlinePush],
-) -> Found<isize> {
-   const NEAR: usize = 16;
-   let slot = ix.isa.slot().ok_or("no return slot register")?;
-   let regs = crate::locate::regs_of(ix, steps);
-   let mut found = Vec::new();
-   for (at, step) in steps.iter().enumerate() {
-      if !matches!(step.op, Op::Call(target) if sidebar.through_outlined(target) == Some(heading)) {
-         continue;
-      }
-      let Val::Stack(out) = regs[at][usize::from(slot)] else {
-         return Err(format!("the category at {:#x} is built off the stack", step.at));
-      };
-      let push = inline
-         .iter()
-         .find(|push| push.at > at && push.at - at <= NEAR && push.entries.contains(&out))
-         .ok_or_else(|| format!("the category at {:#x} is not pushed next", step.at))?;
-      let reloads = (at + 1..push.at).any(|at| {
-         matches!(steps[at].op, Op::Load { base, offset, size: 8, .. }
-            if regs[at][usize::from(base)] == Val::Stack(push.list + LIST_LEN - offset))
-      });
-      if !reloads {
-         return Err(format!("the sidebar keeps its length across {:#x}", step.at));
-      }
-      found.push(push.list - out);
-   }
-   found.sort_unstable();
-   found.dedup();
-   one("sidebar list from its categories", &found)
-}
-
-fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize)> {
-   steps
-      .iter()
-      .enumerate()
-      .find_map(|(at, step)| {
-         let Op::Addr { target, .. } = step.op else {
-            return None;
-         };
-         category_kind(ix, target, key).map(|_| (at, target))
-      })
-      .ok_or_else(|| {
-         format!(
-            "sidebar category {} not found",
-            String::from_utf8_lossy(key)
-         )
-      })
-}
-
-fn category_kind(ix: &Index<'_>, addr: usize, key: &[u8]) -> Option<usize> {
-   let kind = ix.image.read_usize(addr)?;
-   let text = ix.image.read_usize(addr + 8)?;
-   let len = ix.image.read_usize(addr + 16)?;
-   (kind <= 1 && len == key.len() && ix.image.read(text, len) == Some(key)).then_some(kind)
-}
-
-fn sidebar_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, Vec<Step>, usize, usize)> {
-   const ID: &[u8] = b"us-logout";
-   const PUSHES: usize = 3;
-
-   let decode = |sidebar: &Func<'ix>| -> Found<(Vec<Step>, usize, usize)> {
-      let steps = sidebar.steps();
-      let load = steps
-         .iter()
-         .position(|step| {
-            matches!(step.op, Op::Addr { target, .. }
-               if ix.image.read(target, ID.len()) == Some(ID))
-         })
-         .ok_or("the sidebar never takes us-logout's address")?;
-      let mut calls = steps[load..].iter().filter_map(|step| {
-         match step.op {
-            Op::Call(target) => sidebar.through_outlined(target),
-            _ => None,
-         }
-      });
-      let (Some(row), Some(push)) = (calls.next(), calls.next()) else {
-         return Err("Log Out's row is never built and pushed".into());
-      };
-      let pushes = sidebar
-         .calls()
-         .iter()
-         .filter(|&&callee| callee == push)
-         .count();
-      if pushes < PUSHES {
-         return Err(format!("sidebar entry push {push:#x} runs {pushes} times"));
-      }
-      Ok((steps, row, push))
-   };
-   let mut found = Vec::new();
-   let mut last = None;
-   for sidebar in ix.literal(ID).iter() {
-      match decode(sidebar) {
-         Ok((steps, row, push)) => found.push((*sidebar, steps, row, push)),
-         Err(err) => last = Some(err),
-      }
-   }
-   if found.len() > 1 {
-      return Err(format!("sidebar render matched {} times", found.len()));
-   }
-   found
-      .pop()
-      .ok_or_else(|| last.unwrap_or_else(|| "us-logout load matched 0 times".into()))
-}
-
-const LARGEST_ENTRY: usize = 0x200;
-const LIST_LEN: isize = 16;
-
-struct InlinePush {
-   at:      usize,
-   list:    isize,
-   entries: Vec<isize>,
-}
-
-fn inline_pushes(
-   ix: &Index<'_>,
-   sidebar: &Func<'_>,
-   steps: &[Step],
-   grow: usize,
-   entry_size: usize,
-) -> Vec<InlinePush> {
-   const NEAR: usize = 48;
-   let Some(first) = ix.isa.arg(0) else {
-      return Vec::new();
-   };
-   let regs = crate::locate::regs_of(ix, steps);
-   let copies = crate::locate::copies(ix, steps, &regs);
-   let slot = |at: usize, reg: Reg| {
-      match regs[at][usize::from(reg)] {
-         Val::Stack(slot) => Some(slot),
-         _ => None,
-      }
-   };
-   steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| {
-         matches!(step.op, Op::Call(target) if sidebar.through_outlined(target) == Some(grow))
-      })
-      .filter_map(|(at, _)| {
-         let list = slot(at, first)?;
-         let near = at + 1..steps.len().min(at + NEAR);
-         near.clone().find(|&at| {
-            matches!(steps[at].op, Op::Store { base, offset, size: 8, .. }
-               if slot(at, base) == Some(list + LIST_LEN - offset))
-         })?;
-         let entries = copies
-            .iter()
-            .filter(|copy| near.contains(&copy.step) && copy.len == entry_size)
-            .filter_map(|copy| {
-               match copy.src {
-                  Val::Stack(entry) => Some(entry),
-                  _ => None,
-               }
-            })
-            .chain(near.clone().filter_map(|at| {
-               match steps[at].op {
-                  Op::VecLoad { base, offset, .. } => Some(slot(at, base)? + offset),
-                  _ => None,
-               }
-            }))
-            .collect();
-         Some(InlinePush { at, list, entries })
-      })
-      .collect()
-}
-
-pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<SidebarRows> {
-   let (sidebar, steps, row, push) = sidebar_render(ix)?;
-   let entry_size = ix
-      .func(push)?
-      .steps()
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Imm { value, .. }
-            | Op::Store {
-               value: Value::Imm(value),
-               ..
-            } => usize::try_from(value).ok().filter(|&size| size <= LARGEST_ENTRY),
-            _ => None,
-         }
-      })
-      .max()
-      .ok_or("sidebar entry push copies no fixed size")?;
-   let counts = ix
-      .func(push)?
-      .flat_steps()
-      .iter()
-      .any(|step| matches!(step.op, Op::Store { offset: LIST_LEN, size: 8, .. }));
-   let push = if counts {
-      Push::Call(push)
-   } else if inline_pushes(ix, &sidebar, &steps, push, entry_size).is_empty() {
-      return Err(format!("sidebar entry push {push:#x} adds nothing to its list"));
-   } else {
-      Push::Inline { grow: push }
-   };
-   let row_steps = ix.func(row)?.flat_steps();
-   let reach = if ix.isa == crate::index::Isa::Aarch64 && !ix.image.has_function_starts() {
-      6
-   } else {
-      1
-   };
-   let (click_vtable, click_offset) = row_steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         let Op::Addr { reg, target } = step.op else {
-            return None;
-         };
-         let offset = row_steps[at + 1..].iter().take(reach).find_map(|next| {
-            match next.op.stored_reg() {
-               Some((stored, offset, 8)) if stored == reg => Some(Some(offset)),
-               _ if next.writes & (1 << reg) != 0 => Some(None),
-               _ => None,
-            }
-         })??;
-         Some((target, usize::try_from(offset).ok()?))
-      })
-      .next_back()
-      .ok_or("Log Out's row stores no click vtable")?;
-   if click_offset < 8 || click_offset + 8 > entry_size {
-      return Err(format!(
-         "Log Out's click at {click_offset:#x} is outside its {entry_size:#x} byte row"
-      ));
-   }
-   let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
-   let first = ix.isa.arg(0);
-   let gap = if ix.isa == crate::index::Isa::Aarch64 && ix.image.format == Format::Pe {
-      5
-   } else {
-      3
-   };
-   let selected = steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| {
-         matches!(
-            step.op,
-            Op::Load { offset, size: 1, .. } if offset == page
-         ) || matches!(
-            step.op,
-            Op::Load { reg, offset, size: 4, .. } if offset == page && Some(reg) == first
-         )
-      })
-      .filter_map(|(at, _)| {
-         steps.get(at + 1..at + gap)?.iter().find_map(|step| {
-            match step.op {
-               Op::Call(target) => Some((target, call_slot(ix, step), step.at)),
-               _ => None,
-            }
-         })
-      })
-      .collect::<Vec<_>>();
-   let selected = if selected.len() > 1 {
-      selected
-         .into_iter()
-         .filter(|&(target, ..)| {
-            ix.func(target).is_ok_and(|func| {
-               func
-                  .flat_steps()
-                  .iter()
-                  .all(|step| !matches!(step.op, Op::Addr { .. } | Op::Global { .. } | Op::Call(_)))
-            })
-         })
-         .collect()
-   } else {
-      selected
-   };
-   let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
-   Ok(SidebarRows {
-      sidebar: sidebar.start,
-      sidebar_args: stack_arity(ix, &sidebar),
-      selected,
-      selected_via,
-      selected_call,
-      push,
-      entry_size,
-      row,
-      click_vtable,
-      click_offset,
-      gear: mana_icon(ix, "Settings")?,
    })
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SettingsTitle {
-   pub name:      usize,
-   pub translate: usize,
-   pub header:    usize,
+   pub name:   PageName,
+   pub header: TitleHeader,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PageName {
+   pub func:      usize,
    pub call:      usize,
-   pub state_arg: usize,
-   pub takes_page: bool,
+   pub translate: usize,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TitleHeader {
+   pub draw: usize,
+   pub page: PageArg,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PageArg {
+   pub argument: usize,
+   pub is_page:  bool,
+}
+
+fn page_base(step: &Step, page_offset: usize) -> Option<Reg> {
+   let (_, from) = step.op.load()?;
+   (from.size == 1 && from.field() == Some(page_offset)).then_some(from.base)
 }
 
 pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle> {
-   const SETUP: usize = 8;
-   const STATE_HEAD: usize = 64;
-
-   let name = ix.func(settings_label(ix)?.func)?;
-   let hash = ix.isa.slot_arg(2).ok_or("no hash register")?;
-   let steps = name.flat_steps();
-   let translate = steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         let Op::Call(target) = step.op else {
-            return None;
-         };
-         steps[at.saturating_sub(SETUP)..at]
-            .iter()
-            .any(|step| matches!(step.op, Op::Imm { reg, .. } if reg == hash))
-            .then_some(target)
-      })
-      .next_back()
-      .ok_or("the page-name function translates nothing")?;
-   if ix.outlined(translate, 12).is_some() {
-      return Err(format!("the page-name function's translate {translate:#x} is a stub"));
-   }
-
-   let sidebar = sidebar_render(ix)?.0.start;
-   let page = isize::try_from(page_offset).map_err(|err| err.to_string())?;
-   let head = if ix.isa == crate::index::Isa::Aarch64 && ix.image.format == Format::Pe {
-      64
+   const HEAD: usize = 40;
+   const WINDOWS_ARM_HEAD: usize = 64;
+   let name = ix.func(settings_label(ix)?.loader)?;
+   let translate = translate_call(ix, &name)?;
+   let sidebar = sidebar::Sidebar::find(ix)?.func.start;
+   let pointers = ix.image.pointers_to(name.start).into_iter();
+   let sites = pointers.flat_map(|slot| ix.uses(slot));
+   let callers = ix.funcs(sites.chain(ix.call_sites(name.start)));
+   let callers = callers.filter(|func| func.start != sidebar);
+   let is_windows_arm = ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe;
+   let head = if is_windows_arm {
+      WINDOWS_ARM_HEAD
    } else {
-      40
+      HEAD
    };
-   let through = ix
-      .image
-      .pointers_to(name.start)
-      .into_iter()
-      .flat_map(|slot| ix.loads_of(slot..slot + 1))
-      .map(|(site, _)| site);
-   let callers = ix
-      .call_sites(name.start)
-      .into_iter()
-      .chain(through)
-      .filter_map(|site| ix.function(site))
-      .filter(|func| func.start != sidebar)
-      .collect::<Vec<_>>();
-   let headers = callers
-      .iter()
-      .filter(|func| {
-         func
-            .head(head)
-            .iter()
-            .any(|step| matches!(step.op, Op::Load { offset, size: 1, .. } if offset == page))
-      })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   let (header, state_arg, takes_page) = if headers.is_empty() {
-      let (helper, page_arg) = title_helper(ix, name.start, &callers)?;
-      (helper, page_arg, true)
+   let reads_page = |func: &Func<'_>| {
+      let head = func.head(head);
+      head
+         .iter()
+         .any(|step| page_base(step, page_offset).is_some())
+   };
+   let is_page = !callers.iter().any(reads_page);
+   let (header, argument) = if is_page {
+      title_helper(ix, name.start, callers)?
    } else {
-      let header = ix.func(only(headers, "settings header")?)?;
-      let reads_page = |arg: usize| {
-         let Some(entry) = ix.isa.arg(arg) else {
-            return false;
-         };
-         let mut reads = false;
-         let steps = header.flat_steps();
-         flow::follow(ix.isa, &steps[..steps.len().min(STATE_HEAD)], entry, |step, holds| {
-            reads |= matches!(step.op, Op::Load { base, offset, size: 1, .. }
-               if offset == page && holds(base));
-         });
-         reads
-      };
-      let state_arg = (0..4)
-         .find(|&arg| reads_page(arg))
-         .ok_or("the settings header reads the page from no argument")?;
-      (header, state_arg, false)
+      let header = callers.filter(reads_page).one("settings header")?;
+      (header, state_arg(ix, &header, page_offset)?)
    };
-   let call = header
-      .steps()
-      .iter()
-      .filter(|step| step.op == Op::Call(name.start))
-      .map(|step| step.at)
-      .next_back()
+   let steps = header.steps();
+   let mut calls = steps.iter().rev();
+   let call = calls
+      .find(|step| step.op == Op::Call(name.start))
       .ok_or("the settings header never names its page")?;
    Ok(SettingsTitle {
-      name: name.start,
-      translate,
-      header: header.start,
-      call,
-      state_arg,
-      takes_page,
+      name:   PageName {
+         func: name.start,
+         call: call.at,
+         translate,
+      },
+      header: TitleHeader {
+         draw: header.start,
+         page: PageArg { argument, is_page },
+      },
    })
 }
 
-fn title_helper<'ix>(
-   ix: &'ix Index<'ix>,
-   name: usize,
-   callers: &[Func<'ix>],
-) -> Found<(Func<'ix>, usize)> {
-   let page = ix.isa.slot_arg(0).ok_or("no page register")?;
-   let arg = (0..4)
-      .find(|&arg| ix.isa.arg(arg) == Some(page))
-      .ok_or("the page register is no argument")?;
-   let helpers = callers
-      .iter()
-      .filter(|func| {
-         let steps = func.steps();
-         let mut names = Vec::new();
-         flow::follow(ix.isa, &steps, page, |step, holds| {
-            if step.op == Op::Call(name) {
-               names.push(holds(page));
-            }
-         });
-         names == [false, true]
+fn translate_call(ix: &Index<'_>, name: &Func<'_>) -> Found<usize> {
+   const SETUP: usize = 8;
+   const STUB: usize = 12;
+   let hash = ix.isa.takes_after_slot(2)?;
+   let steps = name.flat_steps();
+   let sets_hash = |step: &Step| step.op.constant().is_some_and(|(reg, _)| reg == hash);
+   let mut calls = (0..steps.len()).rev().filter_map(|at| {
+      let callee = steps[at].op.callee()?;
+      let mut setup = steps[at.saturating_sub(SETUP)..at].iter();
+      setup.any(sets_hash).then_some(callee)
+   });
+   let translate = calls
+      .next()
+      .ok_or("the page-name function translates nothing")?;
+   if ix.outlined(translate, STUB).is_none() {
+      return Ok(translate);
+   }
+   Err(format!(
+      "the page-name function's translate {translate:#x} is a stub"
+   ))
+}
+
+fn state_arg(ix: &Index<'_>, header: &Func<'_>, page_offset: usize) -> Found<usize> {
+   const HEAD: usize = 64;
+   const ARGS: usize = 4;
+   let mut steps = header.flat_steps();
+   steps.truncate(HEAD);
+   let reads_page = |&index: &usize| {
+      ix.isa.arg(index).is_some_and(|state| {
+         let mut held = steps.iter().zip(RegSet::along(ix.isa, &steps, state));
+         held.any(|(step, held)| page_base(step, page_offset).is_some_and(|base| held.has(base)))
       })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   Ok((ix.func(only(helpers, "settings title helper")?)?, arg))
-}
-
-fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
-   const ANCHOR: &[u8] = b"DoorExit";
-   const LONGEST: usize = 64;
-   const RECORD: usize = 0x100;
-
-   let image = ix.image;
-   let width = size_of::<usize>();
-   let points = |slot: usize| {
-      image
-         .read_usize(slot)
-         .is_some_and(|at| image.read(at, 1).is_some())
    };
-   let text = |at: Option<usize>, len: Option<usize>| image.read(at?, len?);
-   let run = |slot: usize, step: usize, holds: &dyn Fn(usize) -> bool| {
-      let mut start = slot;
-      while start.checked_sub(step).is_some_and(holds) {
-         start -= step;
-      }
-      let mut end = slot;
-      while holds(end) {
-         end += step;
-      }
-      (start, end)
+   let state = (0..ARGS).find(reads_page);
+   state.ok_or_else(|| "the settings header reads the page from no argument".to_owned())
+}
+
+fn title_helper<'ix>(
+   ix: &Index<'ix>,
+   name: usize,
+   callers: Funcs<'ix>,
+) -> Found<(Func<'ix>, usize)> {
+   let page = ix.isa.takes_after_slot(0)?;
+   let position = ix.isa.position(page);
+   let names_own_and_given = |func: &Func<'_>| {
+      let steps = func.steps();
+      let held = RegSet::along(ix.isa, &steps, page);
+      let named = steps
+         .iter()
+         .zip(held)
+         .filter(|(step, _)| step.op == Op::Call(name));
+      named.map(|(_, held)| held.has(page)).eq([false, true])
    };
-   let records = ix
-      .strs()
-      .iter()
-      .filter(|slot| slot.len == ANCHOR.len() && image.read(slot.ptr, slot.len) == Some(ANCHOR))
-      .map(|slot| slot.slot);
-   let anywhere = std::iter::once(ANCHOR)
-      .flat_map(|anchor| ix.text(anchor))
-      .flat_map(|at| image.pointers_to(at));
-   for slot in records.chain(anywhere) {
-      let (start, end) = run(slot, width, &points);
-      let count = (end - start) / width;
-      if let Some(lengths) = start.checked_sub(count * width) {
-         let name_of = |index: usize| {
-            text(
-               image.read_usize(start + index * width),
-               image.read_usize(lengths + index * width),
-            )
-         };
-         if let Some(index) = named(count, (slot - start) / width, name, name_of) {
-            return u16::try_from(index).map_err(|err| err.to_string());
-         }
-      }
-      let record = |at: usize| {
-         points(at)
-            && image
-               .read_usize(at + width)
-               .is_some_and(|len| (1..=LONGEST).contains(&len))
-      };
-      for stride in (2 * width..=RECORD).step_by(width) {
-         if !record(slot + stride) || !slot.checked_sub(stride).is_some_and(record) {
-            continue;
-         }
-         let (start, end) = run(slot, stride, &record);
-         let name_of = |index: usize| {
-            let at = start + index * stride;
-            text(image.read_usize(at), image.read_usize(at + width))
-         };
-         if let Some(index) = named(
-            (end - start) / stride,
-            (slot - start) / stride,
-            name,
-            name_of,
-         ) {
-            return u16::try_from(index).map_err(|err| err.to_string());
-         }
-      }
-   }
-   Err(format!("no Mana icon named {name}"))
-}
-
-fn call_slot(ix: &Index<'_>, step: &Step) -> Option<usize> {
-   match step.native {
-      #[cfg(desktop_locators)]
-      Native::X86(iced_x86::Mnemonic::Call) => {
-         let code = ix.image.read(step.at, usize::from(step.len))?;
-         let insn = iced_x86::Decoder::with_ip(64, code, step.at as u64, 0).decode();
-         insn
-            .is_ip_rel_memory_operand()
-            .then(|| usize::try_from(insn.ip_rel_memory_address()).ok())
-            .flatten()
-      },
-      _ => None,
-   }
-}
-
-fn named<'a>(
-   count: usize,
-   found: usize,
-   name: &str,
-   name_of: impl Fn(usize) -> Option<&'a [u8]>,
-) -> Option<usize> {
-   const ICONS: usize = 100;
-   if count < ICONS {
-      return None;
-   }
-   if name_of(found)? != b"DoorExit" {
-      return None;
-   }
-   (0..count).find(|&index| name_of(index) == Some(name.as_bytes()))
+   let helper = callers
+      .filter(names_own_and_given)
+      .one("settings title helper")?;
+   Ok((helper, position.ok_or("the page register is no argument")?))
 }
 
 pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize> {
    const HEAD: usize = 64;
    const REACH: usize = 16;
    const SETTERS: usize = 3;
-
-   let offset = isize::try_from(page_offset).map_err(|err| err.to_string())?;
-   let reads = |steps: &[Step]| {
-      steps
+   let sets_page = |step: &Step| {
+      let callee = step.op.callee();
+      stores_page(step, page_offset)
+         || callee.is_some_and(|callee| is_page_setter(ix, callee, page_offset))
+   };
+   let is_told_page = |handler: &Func<'_>| {
+      let head = handler.head(HEAD);
+      let callers = handler.callers().filter(|caller| {
+         let steps = caller.steps();
+         let sites = caller.calls_at().into_iter();
+         let mut told = sites.filter(|&(_, callee)| callee == handler.start);
+         told.any(|(site, _)| {
+            let call = steps.partition_point(|step| step.at < site);
+            let before = &steps[call.saturating_sub(REACH)..call];
+            before.iter().any(sets_page)
+         })
+      });
+      head
          .iter()
-         .any(|step| matches!(step.op, Op::Load { offset: at, size: 1, .. } if at == offset))
+         .any(|step| page_base(step, page_offset).is_some())
+         && callers.len() >= SETTERS
    };
-   let stores = |step: &Step| {
-      matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset)
-         || matches!(step.op, Op::Call(target) if stores_page(ix, target, offset))
-   };
-   let found = ix
+   let handler = ix
       .source("settings/user/host/load.rs")
-      .into_iter()
-      .filter(|handler| reads(&handler.head(HEAD)))
-      .filter(|handler| {
-         let setters = handler.callers().into_iter().filter(|setter| {
-            let steps = setter.steps();
-            setter
-               .calls_at()
-               .into_iter()
-               .filter(|&(_, callee)| callee == handler.start)
-               .any(|(site, _)| {
-                  let call = steps.partition_point(|step| step.at < site);
-                  steps[call.saturating_sub(REACH)..call].iter().any(stores)
-               })
-         });
-         setters.count() >= SETTERS
-      })
-      .map(|handler| handler.start)
-      .collect::<Vec<_>>();
-   one("settings page-changed handler", &found)
+      .filter(is_told_page)
+      .one("settings page-changed handler")?;
+   Ok(handler.start)
 }
 
-fn stores_page(ix: &Index<'_>, target: usize, offset: isize) -> bool {
+fn stores_page(step: &Step, page_offset: usize) -> bool {
+   let stored = step.op.store();
+   stored.is_some_and(|(_, into)| into.size == 1 && into.field() == Some(page_offset))
+}
+
+fn is_page_setter(ix: &Index<'_>, callee: usize, page_offset: usize) -> bool {
    const LARGEST: usize = 0x400;
-   ix.func(target).is_ok_and(|func| {
-      func.size() <= LARGEST
-         && func
-            .steps()
-            .iter()
-            .any(|step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset))
+   ix.func(callee).is_ok_and(|func| {
+      let mut steps = func.steps().into_iter();
+      func.size() <= LARGEST && steps.any(|step| stores_page(&step, page_offset))
    })
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageSelect {
-   pub setter: usize,
-   pub select: usize,
+   pub set_page:  usize,
+   pub click_row: usize,
 }
 
 pub fn settings_page_select(
@@ -1122,414 +600,67 @@ pub fn settings_page_select(
    changed: usize,
 ) -> Found<PageSelect> {
    const HEAD: usize = 16;
-   const REACH: usize = 12;
-
-   let offset = isize::try_from(page_offset).map_err(|err| err.to_string())?;
-   let (state, page) = (
-      ix.isa.arg(0).ok_or("no state register")?,
-      ix.isa.arg(1).ok_or("no page register")?,
-   );
-   let kept = 1_u32 << state | 1 << page;
-   let mut setters = ix
-      .func(changed)?
-      .callers()
-      .iter()
-      .filter(|func| {
-         let steps = func.flat_steps();
-         let head = &steps[..steps.len().min(HEAD)];
-         head.iter().any(|step| {
-            matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
-               if value == page && base == state && at == offset)
-         }) || head
-            .iter()
-            .position(|step| matches!(step.op, Op::Call(_)))
-            .is_some_and(|call| {
-               head[..call].iter().all(|step| step.writes & kept == 0)
-                  && matches!(head[call].op, Op::Call(target)
-                     if stores_page(ix, target, offset))
-            })
-      })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   setters.sort_unstable();
-   setters.dedup();
-   let mut gated = Vec::new();
-   for setter in setters {
-      let selects = page_selects(ix, setter, REACH)?;
-      if !selects.is_empty() {
-         gated.push((setter, selects));
-      }
-   }
-   let [(setter, selects)] = <[_; 1]>::try_from(gated)
-      .map_err(|gated| format!("settings page setter matched {} times", gated.len()))?;
-   Ok(PageSelect {
-      setter,
-      select: only(selects, "settings page select")?,
-   })
-}
-
-fn page_selects(ix: &Index<'_>, setter: usize, reach: usize) -> Found<Vec<usize>> {
-   let mut selects = Vec::new();
-   for caller in ix.func(setter)?.callers().iter() {
-      let steps = caller.flat_steps();
-      for (at, _) in steps
+   let (state, page) = (ix.isa.takes(0)?, ix.isa.takes(1)?);
+   let sets_given_page = |func: &Func<'_>| {
+      let mut head = func.flat_steps();
+      head.truncate(HEAD);
+      let sets_page = |step: &Step| {
+         let stored = step.op.store();
+         stores_page(step, page_offset)
+            && stored
+               .is_some_and(|(value, into)| RegSet::of(page).holds(value) && into.base == state)
+      };
+      let first = head
          .iter()
          .enumerate()
-         .filter(|(_, step)| step.op == Op::Call(setter))
-      {
-         let from = at.saturating_sub(reach);
-         let Some(call) = steps[from..at]
-            .iter()
-            .rposition(|step| matches!(step.op, Op::Call(_)))
-            .map(|call| from + call)
-         else {
-            continue;
-         };
-         let compared = steps[call + 1..at]
-            .iter()
-            .any(|step| matches!(step.op, Op::Cmp { .. }));
-         let branched = steps[call + 1..at]
-            .iter()
-            .any(|step| matches!(step.op, Op::Branch(_)));
-         if let (true, true, Op::Call(target)) = (compared, branched, steps[call].op) {
-            selects.extend(caller.through_outlined(target));
-         }
-      }
-   }
-   Ok(selects)
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct OptimisticDelete {
-   pub sibling:           usize,
-   pub sibling_ids:       DeleteIds,
-   pub sibling_ephemeral: bool,
-   pub deletes:           Vec<usize>,
-   pub deletes_ids:       DeleteIds,
-   pub deletes_ephemeral: bool,
-}
-
-impl OptimisticDelete {
-   #[must_use]
-   pub fn hooked(&self, sibling_first: bool) -> Option<(Vec<usize>, DeleteIds)> {
-      let sibling = (
-         vec![self.sibling],
-         self.sibling_ids,
-         self.sibling_ephemeral,
-      );
-      let deletes = (self.deletes.clone(), self.deletes_ids, self.deletes_ephemeral);
-      let roles = if sibling_first {
-         [sibling, deletes]
-      } else {
-         [deletes, sibling]
-      };
-      roles
-         .into_iter()
-         .find(|&(_, ids, ephemeral)| ids.takes_message() && !ephemeral)
-         .map(|(funcs, ids, _)| (funcs, ids))
-   }
-}
-
-fn dismisses_ephemeral(ix: &Index<'_>, func: usize) -> bool {
-   const REFUSAL: &[u8] = b"not an ephemeral message";
-   let refuses = |caller: &Func<'_>| {
-      caller
-         .loads()
-         .into_iter()
-         .any(|target| ix.image.read(target, REFUSAL.len()) == Some(REFUSAL))
+         .find_map(|(at, step)| Some((at, step.op.callee()?)));
+      let passes_on = first.is_some_and(|(call, callee)| {
+         let setup = &head[..call];
+         [state, page].map(|reg| last_write(setup, reg)) == [None; 2]
+            && is_page_setter(ix, callee, page_offset)
+      });
+      head.iter().any(sets_page) || passes_on
    };
-   ix.func(func).is_ok_and(|func| {
-      let callers = func.callers();
-      !callers.is_empty() && callers.iter().all(refuses)
+   let setters = ix.func(changed)?.callers().filter(sets_given_page);
+   let gated = setters.iter().filter_map(|setter| {
+      let selects = page_selects(setter);
+      (!selects.is_empty()).then_some((setter.start, selects))
+   });
+   let (set_page, selects) = gated.single("settings page setter")?;
+   let click_row = selects.into_iter().agreed("settings page select")?;
+   Ok(PageSelect {
+      set_page,
+      click_row,
    })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DeleteIds {
-   Array,
-   Args {
-      channel: u8,
-      message: u8,
-      sret:    bool,
-   },
-   NoMessage,
-}
-
-impl DeleteIds {
-   #[must_use]
-   pub const fn takes_message(self) -> bool {
-      !matches!(self, Self::NoMessage)
-   }
-}
-
-fn reads(step: &Step, holds: &dyn Fn(Reg) -> bool) -> bool {
-   match step.op {
-      Op::Load { base, .. }
-      | Op::LoadIndexed { base, .. }
-      | Op::LoadPair { base, .. }
-      | Op::Offset { base, .. }
-      | Op::CmpMem { base, .. }
-      | Op::TestMem { base, .. }
-      | Op::Atomic { base, .. } => holds(base),
-      Op::Move { src, .. } => holds(src),
-      Op::Cmp { reg, .. } => holds(reg),
-      Op::Store { value, base, .. } => {
-         holds(base) || matches!(value, Value::Reg(reg) if holds(reg))
-      },
-      Op::StorePair {
-         values: [first, second],
-         base,
-         ..
-      } => holds(base) || holds(first) || holds(second),
-      _ => false,
-   }
-}
-
-fn delete_ids(ix: &Index<'_>, func: &Func<'_>) -> DeleteIds {
-   const MOST: usize = 16;
-   let steps = super::framed_steps(func);
-   let mut read = [false; MOST];
-   let mut derefs = [false; MOST];
-   let deref = |step: &Step, holds: &dyn Fn(Reg) -> bool| {
-      matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base))
-   };
-   for (arg, (read, derefs)) in read.iter_mut().zip(&mut derefs).enumerate() {
-      let Some(reg) = ix.isa.arg(arg) else {
-         break;
-      };
-      flow::follow(ix.isa, &steps, reg, |step, holds| {
-         *read |= reads(step, holds);
-         *derefs |= deref(step, holds);
-      });
-   }
-   flow::walk(ix.isa, &steps, |_, step, vals| {
-      let Op::Load {
-         base, offset, size, ..
-      } = step.op
-      else {
-         return;
-      };
-      let arg = match vals[usize::from(base)] {
-         Val::Stack(at) => super::stack_arg(ix, at + offset),
-         Val::Spilled { slot, bias: 0 } if offset == 0 && size == 8 => {
-            super::stack_arg(ix, slot).inspect(|&arg| {
-               if let Some(derefs) = derefs.get_mut(arg) {
-                  *derefs = true;
-               }
-            })
-         },
-         _ => None,
-      };
-      if let Some(read) = arg.and_then(|arg| read.get_mut(arg)) {
-         *read = true;
-      }
-   });
-   let Some(slot) = ix.isa.slot() else {
-      return DeleteIds::NoMessage;
-   };
-   let mut sret = false;
-   flow::follow(ix.isa, &steps, slot, |step, holds| {
-      sret |= if ix.isa == crate::index::Isa::Aarch64 {
-         reads(step, holds)
-      } else {
-         step.op == Op::Ret && holds(ix.isa.ret())
-      };
-   });
-   let Some(meta) = read.iter().rposition(|&read| read) else {
-      return DeleteIds::NoMessage;
-   };
-   if meta < 3 && !sret {
-      return DeleteIds::Array;
-   }
-   let (Some(channel), Some(message)) = (meta.checked_sub(2), meta.checked_sub(1)) else {
-      return DeleteIds::NoMessage;
-   };
-   let shift = usize::from(sret && ix.isa == crate::index::Isa::Aarch64);
-   match (u8::try_from(channel + shift), u8::try_from(message + shift)) {
-      (Ok(channel_at), Ok(message_at)) if derefs[channel] && derefs[message] => {
-         DeleteIds::Args {
-            channel: channel_at,
-            message: message_at,
-            sret,
-         }
-      },
-      _ => DeleteIds::NoMessage,
-   }
-}
-
-pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<OptimisticDelete> {
-   const SHARED: usize = 3;
-   const MANY: usize = 64;
-
-   let mut shared = handler.calls();
-   shared.sort_unstable();
-   shared.dedup();
-   let parents = shared
-      .iter()
-      .filter(|&&callee| ix.call_sites(callee).len() <= MANY)
-      .filter_map(|&callee| Some((callee, ix.func(callee).ok()?.callers())))
-      .collect::<HashMap<_, _>>();
-   let mut siblings = parents
-      .values()
-      .filter(|callers| {
-         callers.len() == 2 && callers.iter().any(|func| func.start == handler.start)
-      })
-      .flat_map(|callers| {
-         callers
-            .iter()
-            .map(|func| func.start)
-            .filter(|&start| start != handler.start)
-      })
-      .collect::<Vec<_>>();
-   siblings.sort_unstable();
-   siblings.dedup();
-
-   let delete_beside = |sibling: Func<'ix>| -> Option<Vec<usize>> {
-      let calls = sibling.calls();
-      let overlap = shared
-         .iter()
-         .filter(|callee| calls.contains(callee))
-         .count();
-      if overlap < SHARED {
-         return None;
-      }
-      let lock = *calls.first()?;
-      let (remove, callers) = calls
-         .iter()
-         .filter_map(|callee| Some((*callee, parents.get(callee)?)))
-         .filter(|(_, callers)| callers.len() > 2)
-         .min_by_key(|(_, callers)| callers.len())?;
-      let until = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
-      let last = *calls[..until(&calls)?].last()?;
-      let deletes = callers
-         .iter()
-         .filter(|func| func.start != handler.start && func.start != sibling.start)
-         .filter(|func| {
-            let calls = func.calls();
-            calls.first() == Some(&lock)
-               && until(&calls).is_some_and(|until| calls[..until].contains(&last))
-         })
-         .map(|func| func.start)
-         .collect::<Vec<_>>();
-      (!deletes.is_empty()).then_some(deletes)
-   };
-   let found_in = |siblings: &[usize]| {
-      let beside = |start| Some((start, delete_beside(ix.func(start).ok()?)?));
-      siblings.iter().filter_map(|&start| beside(start)).collect::<Vec<_>>()
-   };
-   let mut found = found_in(&siblings);
-   if found.is_empty() {
-      found = found_in(&wider_siblings(handler.start, &parents, &siblings));
-   }
-   if found.is_empty() {
-      found = found_in(&paired_siblings(handler.start, &parents));
-      found.retain(|&(sibling, _)| {
-         ix.func(sibling)
-            .is_ok_and(|func| delete_ids(ix, &func).takes_message())
-      });
-   }
-   let (sibling, deletes) = match found.as_slice() {
-      [(sibling, deletes)] => (*sibling, deletes),
-      _ => {
-         return Err(format!(
-            "optimistic delete sibling matched {} times",
-            found.len()
-         ));
-      },
-   };
-   let delete = ix.func(one("optimistic delete", deletes)?)?;
-   let deletes = copies(ix, &delete)?;
-   Ok(OptimisticDelete {
-      sibling,
-      sibling_ids: delete_ids(ix, &ix.func(sibling)?),
-      sibling_ephemeral: dismisses_ephemeral(ix, sibling),
-      deletes_ids: delete_ids(ix, &delete),
-      deletes_ephemeral: deletes.iter().all(|&func| dismisses_ephemeral(ix, func)),
-      deletes,
-   })
-}
-
-fn copies(ix: &Index<'_>, delete: &Func<'_>) -> Found<Vec<usize>> {
-   let calls = delete.calls();
-   let anchor = calls
-      .iter()
-      .min_by_key(|&&callee| ix.call_sites(callee).len())
-      .ok_or("optimistic delete calls nothing")?;
-   let mut deletes = ix
-      .func(*anchor)?
-      .callers()
-      .iter()
-      .filter(|func| {
-         let copy = func.calls();
-         copy.len() == calls.len()
-            && copy
-               .iter()
-               .zip(&calls)
-               .filter(|(copied, called)| copied != called)
-               .count()
-               <= 1
-      })
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   deletes.sort_unstable();
-   deletes.dedup();
-   Ok(deletes)
-}
-
-fn wider_siblings(
-   handler: usize,
-   parents: &HashMap<usize, Funcs<'_>>,
-   siblings: &[usize],
-) -> Vec<usize> {
-   let mut counts = HashMap::<usize, usize>::new();
-   for func in parents.values().flat_map(Funcs::iter) {
-      if func.start != handler {
-         *counts.entry(func.start).or_default() += 1;
+fn page_selects(setter: &Func<'_>) -> Vec<usize> {
+   const REACH: usize = 12;
+   let mut selects = Vec::new();
+   for caller in setter.callers().iter() {
+      let steps = caller.flat_steps();
+      let calls = (0..steps.len()).filter(|&at| steps[at].op == Op::Call(setter.start));
+      for at in calls {
+         let mut before = steps[at.saturating_sub(REACH)..at].iter().rev();
+         let (mut compares, mut branches) = (false, false);
+         let asked = before.find_map(|step| {
+            compares |= matches!(step.op, Op::Cmp { .. });
+            branches |= step.op.is_branch();
+            step.op.callee()
+         });
+         let select = asked.filter(|_| compares && branches);
+         selects.extend(select.and_then(|callee| caller.through_outlined(callee)));
       }
    }
-   let mut wider = counts
-      .into_iter()
-      .filter(|&(start, count)| count >= 3 && !siblings.contains(&start))
-      .map(|(start, _)| start)
-      .collect::<Vec<_>>();
-   wider.sort_unstable();
-   wider
-}
-
-fn paired_siblings(handler: usize, parents: &HashMap<usize, Funcs<'_>>) -> Vec<usize> {
-   let mut paired = parents
-      .values()
-      .filter(|callers| {
-         callers.len() == 3 && callers.iter().any(|func| func.start == handler)
-      })
-      .flat_map(|callers| {
-         callers
-            .iter()
-            .map(|func| func.start)
-            .filter(|&start| start != handler)
-      })
-      .collect::<Vec<_>>();
-   paired.sort_unstable();
-   paired.dedup();
-   paired
-}
-
-pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete> {
-   let registry = ix.registry()?;
-   let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
-   optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
+   selects
 }
 
 pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
    const LAYER: &[u8] = b"settings-layer";
    let names_layer = |func: &Func<'_>| {
-      func
-         .loads()
-         .into_iter()
-         .any(|target| ix.image.read(target, LAYER.len()) == Some(LAYER))
+      let mut texts = func.loads().into_iter();
+      texts.any(|text| ix.image.read(text, LAYER.len()) == Some(LAYER))
    };
-   ix.literal(b"layer-trap-")
-      .filter(names_layer)
-      .one("settings layer render")
-      .map(|func| func.start)
+   let layers = ix.literal(b"layer-trap-").filter(names_layer);
+   Ok(layers.one("settings layer render")?.start)
 }

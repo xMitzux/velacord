@@ -1,47 +1,55 @@
 use iced_x86::{
-   Decoder,
-   DecoderOptions,
    Instruction,
    Mnemonic,
-   OpKind,
    Register,
 };
-use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
+      Body,
       Func,
+      Funcs,
       Index,
       Isa,
+      Line,
       Native,
       Op,
+      Place,
       Reg,
+      RegSet,
       Step,
-      Value,
       flow::{
          self,
-         Regs,
          Val,
       },
+      last_write,
    },
    locate::{
       Frame,
-      regs_of,
+      entry_hookable,
+      gpui,
+      stack_arity,
    },
+   pick::Pick,
+};
+
+mod dms;
+
+pub(super) use dms::dm_app_accessor;
+pub use dms::{
+   DmRow,
+   Recipient,
+   dm_row,
 };
 
 const MEMBER_ID: &[u8] = b"member-{}-{}";
 const MEMBER_LIST: &[u8] = b"member-list-scroller";
 const MEMBER_ROW_HOST: &[u8] = b"member-row-host-";
-const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
-const DM_STATUS: &[u8] = b"dm-status";
-const NAME_STYLE: u64 = 19;
 const NEAR: usize = 12;
-const ARM_FRAME: Reg = 29;
 const CALL_REACH: usize = 40;
 const CHILD_REACH: usize = 400;
-const ENV_REACH: isize = 0x80;
+const ARM_FRAME: Reg = 29;
 const SAVED: [(Reg, Register); 5] = [
    (3, Register::RBX),
    (12, Register::R12),
@@ -71,28 +79,15 @@ pub enum MemberName {
       closure_slot: Option<usize>,
       env:          usize,
    },
-   Closure { closure: usize, env: usize },
+   Closure {
+      closure: usize,
+      env:     usize,
+   },
    Builder {
       sites:      Vec<usize>,
       stack_args: usize,
       adds:       Vec<usize>,
    },
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct DmRow {
-   pub func:      usize,
-   pub site:      usize,
-   pub some:      usize,
-   pub user:      usize,
-   pub recipient: Recipient,
-   pub window: Option<usize>,
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Recipient {
-   Frame(Frame),
-   Props { child: usize },
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -103,1070 +98,606 @@ pub struct NodeRow {
 }
 
 struct Code {
-   steps: Vec<Step>,
-   regs:  Vec<Regs>,
+   body:  Body,
    frame: Option<isize>,
 }
 
 impl Code {
    fn new(ix: &Index<'_>, steps: Vec<Step>) -> Self {
-      let regs = regs_of(ix, &steps);
-      let frame = (ix.isa == Isa::Aarch64)
-         .then(|| {
-            regs.iter().find_map(|regs| {
-               match regs[usize::from(ARM_FRAME)] {
-                  Val::Stack(frame) => Some(frame),
-                  _ => None,
-               }
-            })
-         })
-         .flatten();
-      Self { steps, regs, frame }
+      let body = Body::new(ix, steps);
+      let frame = body.lines().find_map(|line| {
+         match line.reg(ARM_FRAME) {
+            Val::Stack(frame) if ix.isa == Isa::Aarch64 => Some(frame),
+            _ => None,
+         }
+      });
+      Self { body, frame }
    }
 
-   fn stack(&self, at: usize, base: Reg, offset: isize) -> Option<isize> {
-      match self.regs[at][usize::from(base)] {
-         Val::Stack(addr) => Some(addr + offset),
-         Val::Spilled { .. } if base == ARM_FRAME => Some(self.frame? + offset),
-         _ => None,
-      }
+   fn slot(&self, line: Line<'_>, place: Place) -> Option<isize> {
+      let base = match line.reg(place.base) {
+         Val::Stack(base) => base,
+         Val::Spilled { .. } if place.base == ARM_FRAME => self.frame?,
+         _ => return None,
+      };
+      Some(base + place.offset)
    }
+
+   fn passed(&self, line: Line<'_>, arg: Reg) -> Option<isize> {
+      self.slot(line, Place::word(arg, 0))
+   }
+
+   fn loads(&self, line: Line<'_>) -> Option<(Reg, isize)> {
+      let (reg, from) = line.op().loads_word()?;
+      Some((reg, self.slot(line, from)?))
+   }
+
+   fn stores(&self, line: Line<'_>) -> Option<(Reg, isize)> {
+      let (reg, into) = line.op().stores_word()?;
+      Some((reg, self.slot(line, into)?))
+   }
+
+   fn names(&self, texts: &[usize]) -> Option<Line<'_>> {
+      self.body.lines().find(|line| names(line.op(), texts))
+   }
+
+   fn stored_behind(&self, at: usize, reach: usize, reg: Reg) -> Option<(usize, isize)> {
+      let next = &self.body.steps[at + 1..];
+      let held = next.iter().position(|step| step.sets(reg));
+      let reach = held.map_or(reach - 1, |last| (last + 1).min(reach - 1));
+      let mut next = self.body.after(at).take(reach);
+      next.find_map(|line| {
+         let (value, slot) = self.stores(line)?;
+         (value == reg).then_some((line.at, slot))
+      })
+   }
+}
+
+fn names(op: Op, texts: &[usize]) -> bool {
+   match op {
+      Op::Addr { target, .. } | Op::Global { target, .. } => texts.contains(&target),
+      _ => false,
+   }
+}
+
+fn users<'ix>(ix: &'ix Index<'ix>, texts: &[usize]) -> Funcs<'ix> {
+   let users = texts
+      .iter()
+      .flat_map(|&text| ix.flat_loaders(text..text + 1).starts());
+   ix.funcs(users)
 }
 
 pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
-   let isa = ix.isa;
-   let (Some(env_arg), Some(id_arg)) = (isa.slot_arg(1), isa.slot_arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let anchors = ix.text(MEMBER_ID);
-   crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
-      member_row_in(ix, func, &anchors, env_arg, id_arg)
-   })
-   .or_else(|err| {
-      name_builder(ix, &anchors, false)
-         .or_else(|_| name_builder(ix, &anchors, true))
-         .map_err(|other| format!("{err}; {other}"))
+   let texts = ix.text(MEMBER_ID);
+   let formatters = users(ix, &texts);
+   let row = formatters
+      .iter()
+      .decoded("member row", |func| closure_row(ix, func, &texts));
+   row.or_else(|closure| {
+      builder_row(ix, &texts, &formatters, false)
+         .or_else(|_| builder_row(ix, &texts, &formatters, true))
+         .map_err(|builder| format!("{closure}; {builder}"))
    })
 }
 
-fn name_builder(ix: &Index<'_>, anchors: &[usize], keyed: bool) -> Found<MemberRow> {
-   let first = ix.isa.arg(0).ok_or("no argument registers")?;
-   let formatters = loaders(ix, anchors);
-   let starts = formatters.iter().map(|func| func.start).collect::<Vec<_>>();
-   let mut rows = formatters
-      .iter()
-      .flat_map(|func| func.flat_callers().iter().copied().collect::<Vec<_>>())
-      .chain(formatters.iter().copied())
-      .collect::<Vec<_>>();
-   rows.sort_unstable_by_key(|func| func.start);
-   rows.dedup_by_key(|func| func.start);
-   let mut builders = rows
-      .iter()
-      .flat_map(|row| handed_id(ix, row, anchors, &starts, first, keyed))
-      .collect::<Vec<_>>();
-   builders.sort_unstable();
-   let counts = builders
-      .chunk_by(|a, b| a == b)
-      .map(|run| (run.len(), run[0]))
-      .collect::<Vec<_>>();
-   let only_rows = counts
-      .iter()
-      .copied()
-      .filter(|&(rows, builder)| {
-         rows >= 2 && ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
-      })
-      .collect::<Vec<_>>();
-   let pool = if only_rows.is_empty() { counts } else { only_rows };
-   let most = pool.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
-   let mut leaders = pool
-      .into_iter()
-      .filter(|&(rows, _)| rows == most && rows >= 2)
-      .collect::<Vec<_>>();
-   if leaders.len() > 1 {
-      leaders.retain(|&(rows, builder)| {
-         ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
-      });
-   }
-   let &[(_, builder)] = &leaders[..] else {
-      return Err(format!(
-         "member name builder matched {} times",
-         leaders.len()
-      ));
-   };
-   let func = ix.func(builder)?;
-   let sites = func.flat_call_sites();
+fn builder_row(
+   ix: &Index<'_>,
+   texts: &[usize],
+   formatters: &Funcs<'_>,
+   keyed: bool,
+) -> Found<MemberRow> {
+   let func = ix.func(name_builder(ix, texts, formatters, keyed)?)?;
    let mut adds = Vec::new();
    for row in func.flat_callers().iter() {
       let code = Code::new(ix, row.flat_steps());
-      for built in (0..code.steps.len()).filter(|&at| callee(&code.steps[at]) == Some(builder)) {
-         let add = adds_name(ix.isa, &code, built)
-            .or_else(|| adds_kept_name(ix.isa, &code, built))
-            .ok_or_else(|| {
-               format!(
-                  "no row adds the member name built at {:#x}",
-                  code.steps[built].at
-               )
-            })?;
-         if let Some(target) = callee(&code.steps[add]) {
-            super::entry_hookable(ix, target)?;
-         }
-         adds.push(code.steps[add].at);
+      let built = code
+         .body
+         .calls()
+         .filter(|&(_, callee)| callee == func.start);
+      for (line, _) in built {
+         let (add, callee) = adds_name(ix.isa, &code, line.at)
+            .ok_or_else(|| format!("no row adds the name built at {:#x}", line.step.at))?;
+         entry_hookable(ix, callee)?;
+         adds.push(add.step.at);
       }
    }
+   let sites = func.flat_call_sites();
+   let is_hookable = |site: usize| matches!(ix.bytes(site), Some([0xE8, _] | [0xFF, 0x15]));
+   let mut hooked = sites.iter().chain(&adds);
    if matches!(ix.isa, Isa::X86_64 { .. })
-      && let Some(site) = sites
-         .iter()
-         .chain(&adds)
-         .find(|&&site| !matches!(ix.image.read(site, 2), Some([0xE8, _] | [0xFF, 0x15])))
+      && let Some(site) = hooked.find(|&&site| !is_hookable(site))
    {
       return Err(format!("member name call at {site:#x} cannot be hooked"));
    }
-   super::entry_hookable(ix, builder)?;
-   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
-   let stack_args = super::stack_arity(ix, &func).map_or(0, |args| args - registers);
+   entry_hookable(ix, func.start)?;
+   let stack_args = stack_arity(ix, &func).map_or(0, |args| args - ix.isa.arg_regs());
+   let views = [member_list_view(ix), member_row_host(ix)];
    Ok(MemberRow {
-      func:  builder,
+      func:  func.start,
       name:  MemberName::Builder {
          sites,
          stack_args,
          adds,
       },
-      views: [member_list_view(ix), member_row_host(ix)]
-         .into_iter()
-         .filter_map(Result::ok)
-         .collect(),
+      views: views.into_iter().filter_map(Result::ok).collect(),
    })
 }
 
-fn member_row_host(ix: &Index<'_>) -> Found<MemberView> {
-   let rows = loaders(ix, &ix.text(MEMBER_ROW_HOST));
-   let [row] = &rows[..] else {
-      return Err(format!("member row host matched {} times", rows.len()));
+fn name_builder(
+   ix: &Index<'_>,
+   texts: &[usize],
+   formatters: &Funcs<'_>,
+   keyed: bool,
+) -> Found<usize> {
+   const LEAST: usize = 2;
+   let formatters = formatters.starts();
+   let callers = formatters
+      .iter()
+      .filter_map(|&formatter| ix.func(formatter).ok())
+      .flat_map(|func| func.flat_callers().starts());
+   let rows = ix.funcs(callers.chain(formatters.iter().copied()));
+   let handed = rows
+      .iter()
+      .flat_map(|row| handed_id(ix, row, texts, &formatters, keyed));
+   let mut counted = handed.tally();
+   let only_rows = |&(rows, builder): &(usize, usize)| {
+      let func = ix.func(builder);
+      func.is_ok_and(|func| func.flat_call_sites().len() == rows)
    };
-   let hosts = std::iter::once(*row)
-      .chain(row.flat_callers().iter().copied())
-      .filter(|host| super::entry_hookable(ix, host.start).is_ok())
-      .filter_map(|host| {
-         let window = super::gpui::shared_window_arg(ix, host.start).ok()?;
-         Some(MemberView {
-            func: host.start,
-            window,
-         })
-      })
-      .collect::<Vec<_>>();
-   match &hosts[..] {
-      &[host] => Ok(host),
-      _ => Err(format!("member row host window matched {} times", hosts.len())),
+   counted.retain(|&(rows, _)| rows >= LEAST);
+   if counted.iter().any(only_rows) {
+      counted.retain(only_rows);
    }
+   let most = counted.first().map_or(0, |&(rows, _)| rows);
+   let leaders = counted.into_iter().filter(|&(rows, _)| rows == most);
+   leaders
+      .map(|(_, builder)| builder)
+      .single("member name builder")
+}
+
+fn member_row_host(ix: &Index<'_>) -> Found<MemberView> {
+   let row = users(ix, &ix.text(MEMBER_ROW_HOST)).one("member row host")?;
+   let callers = row.flat_callers().into_iter();
+   let hosts = std::iter::once(row).chain(callers).filter_map(|host| {
+      entry_hookable(ix, host.start).ok()?;
+      Some(MemberView {
+         func:   host.start,
+         window: gpui::shared_window_arg(ix, host.start).ok()?,
+      })
+   });
+   hosts.single("member row host window")
 }
 
 fn member_list_view(ix: &Index<'_>) -> Found<MemberView> {
-   let lists = loaders(ix, &ix.text(MEMBER_LIST));
-   let [list] = &lists[..] else {
-      return Err(format!("member list render matched {} times", lists.len()));
-   };
-   super::entry_hookable(ix, list.start)?;
+   let list = users(ix, &ix.text(MEMBER_LIST)).one("member list render")?;
+   entry_hookable(ix, list.start)?;
    Ok(MemberView {
       func:   list.start,
-      window: super::gpui::window_arg(ix, list.start)?,
+      window: gpui::window_arg(ix, list.start)?,
    })
 }
 
 fn handed_id(
    ix: &Index<'_>,
    row: &Func<'_>,
-   anchors: &[usize],
+   texts: &[usize],
    formatters: &[usize],
-   first: Reg,
    keyed: bool,
 ) -> Vec<usize> {
    const KEY_REACH: usize = 96;
-   let Some(second) = ix.isa.arg(1) else {
-      return Vec::new();
-   };
    let code = Code::new(ix, row.flat_steps());
-   let uses = code
-      .steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| {
-         loaded(step).is_some_and(|target| anchors.contains(&target))
-            || callee(step).is_some_and(|target| formatters.contains(&target))
-      })
-      .map(|(at, _)| at)
-      .collect::<Vec<_>>();
-   let formats = |at: usize| {
-      uses
-         .iter()
-         .any(|&used| at + NEAR >= used && at <= used + NEAR)
+   let calls_formatter = |op: Op| {
+      op.callee()
+         .is_some_and(|callee| formatters.contains(&callee))
    };
-   let ids = (0..code.steps.len())
-      .filter(|&at| formats(at))
-      .filter_map(|at| {
-         let (_, base, offset) = load(&code.steps[at])?;
-         code.stack(at, base, offset)
-      })
+   let uses = code
+      .body
+      .lines()
+      .filter(|line| names(line.op(), texts) || calls_formatter(line.op()))
+      .map(|line| line.at)
       .collect::<Vec<_>>();
-   let keys = uses
+   let formats = |at: usize| uses.iter().any(|used| at.abs_diff(*used) <= NEAR);
+   let read = code.body.lines().filter(|line| formats(line.at));
+   let read = read.filter_map(|line| Some(code.loads(line)?.1));
+   let hashed = uses
       .iter()
       .filter(|_| keyed)
       .flat_map(|&used| used.saturating_sub(KEY_REACH)..used)
-      .filter_map(|at| hashed_slot(&code, at, first, second));
-   let ids = ids.into_iter().chain(keys).collect::<Vec<_>>();
-   let mut called = code
-      .steps
-      .iter()
-      .enumerate()
-      .filter(|&(at, _)| !formats(at))
-      .filter_map(|(at, step)| {
-         let target = callee(step).filter(|target| !formatters.contains(target))?;
-         match code.regs[at][usize::from(first)] {
-            Val::Spilled { slot, bias: 0 } if ids.contains(&slot) => Some(target),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   called.sort_unstable();
-   called.dedup();
-   called
+      .filter_map(|at| hashed_slot(ix.isa, &code, at));
+   let ids = read.chain(hashed).collect::<Vec<_>>();
+   let handed = code.body.calls().filter(|&(line, callee)| {
+      let is_id = matches!(line.arg(0), Val::Spilled { slot, bias: 0 } if ids.contains(&slot));
+      is_id && !formats(line.at) && !formatters.contains(&callee)
+   });
+   handed.map(|(_, callee)| callee).settled()
 }
 
-fn hashed_slot(code: &Code, at: usize, first: Reg, second: Reg) -> Option<isize> {
-   let (reg, base, offset) = load(&code.steps[at])?;
-   let slot = code.stack(at, base, offset)?;
-   let end = code.steps.len().min(at + CALL_REACH);
-   let call = (at + 1..end).find(|&next| callee(&code.steps[next]).is_some())?;
-   if code.regs[call][usize::from(second)] == (Val::Spilled { slot, bias: 0 }) {
+fn hashed_slot(isa: Isa, code: &Code, at: usize) -> Option<isize> {
+   let (first, second) = (isa.arg(0)?, isa.arg(1)?);
+   let (reg, slot) = code.loads(code.body.line(at)?)?;
+   let mut next = code.body.after(at).take(CALL_REACH - 1);
+   let call = next.find(|line| line.op().callee().is_some())?;
+   if call.arg(1) == (Val::Spilled { slot, bias: 0 }) {
       return Some(slot);
    }
-   let key = (at + 1..call)
-      .take_while(|&next| next == at + 1 || code.steps[next - 1].writes & 1 << reg == 0)
-      .find_map(|next| {
-         let (value, base, offset) = store(&code.steps[next])?;
-         (value == reg)
-            .then(|| code.stack(next, base, offset))
-            .flatten()
-      })?;
+   let (_, key) = code.stored_behind(at, call.at - at, reg)?;
    let by_value = || {
-      (at + 1..call).any(|next| {
-         load(&code.steps[next]).is_some_and(|(into, base, offset)| {
-            into == second && code.stack(next, base, offset) == Some(key)
-         })
-      })
+      let mut between = code.body.after(at).take(call.at - at - 1);
+      between.any(|line| code.loads(line) == Some((second, key)))
    };
-   (key != slot && (code.stack(call, first, 0) == Some(key) || by_value())).then_some(slot)
+   let hashes = key != slot && (code.passed(call, first) == Some(key) || by_value());
+   hashes.then_some(slot)
 }
 
-fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
-   let second = isa.arg(1)?;
-   let end = code.steps.len();
-   let stored_within = |from: usize, reach: usize, reg: Reg| {
-      (from + 1..end.min(from + reach))
-         .take_while(|&at| at == from + 1 || code.steps[at - 1].writes & 1 << reg == 0)
-         .find_map(|at| {
-            let (value, base, offset) = store(&code.steps[at])?;
-            (value == reg)
-               .then(|| code.stack(at, base, offset))
-               .flatten()
-               .map(|slot| (at, slot))
-         })
+fn adds_name(isa: Isa, code: &Code, built: usize) -> Option<(Line<'_>, usize)> {
+   const ELEMENT: isize = 0x40;
+   let survives = |reg: Reg| {
+      match isa {
+         Isa::X86_64 { .. } => SAVED.iter().any(|&(saved, _)| saved == reg),
+         _ => (19..=28).contains(&reg),
+      }
    };
-   let stored = |from: usize, reg: Reg| stored_within(from, NEAR, reg);
-   let reloaded = || {
-      let (spilled, slot) = stored(built, isa.ret())?;
-      (spilled + 1..end.min(spilled + CHILD_REACH)).find_map(|at| {
-         let (reg, base, offset) = load(&code.steps[at])?;
-         (code.stack(at, base, offset) == Some(slot)).then_some((at, reg))
-      })
+   let spilled = || {
+      let (spilled, slot) = code.stored_behind(built, NEAR, isa.ret())?;
+      let mut next = code.body.after(spilled).take(CHILD_REACH - 1);
+      let (loaded, reg) = next.find_map(|line| {
+         let (reg, from) = code.loads(line)?;
+         (from == slot).then_some((line.at, reg))
+      })?;
+      code.stored_behind(loaded, NEAR, reg)
    };
-   let held = || {
-      (built + 1..end.min(built + NEAR)).find_map(|at| {
-         match code.steps[at].op {
-            Op::Move { dst, src }
-               if src == isa.ret() && SAVED.iter().any(|&(reg, _)| reg == dst) =>
-            {
-               Some((at, dst))
-            },
+   let kept = || {
+      let mut next = code.body.after(built).take(NEAR - 1);
+      let (moved, reg) = next.find_map(|line| {
+         match line.op() {
+            Op::Move { dst, src } if src == isa.ret() && survives(dst) => Some((line.at, dst)),
             _ => None,
          }
-      })
-   };
-   let (copied, field) = reloaded()
-      .and_then(|(loaded, reg)| stored(loaded, reg))
-      .or_else(|| {
-         let (moved, reg) = held()?;
-         stored_within(moved, CHILD_REACH, reg)
       })?;
-   (copied + 1..end.min(copied + CALL_REACH))
-      .find(|&at| callee(&code.steps[at]).is_some())
-      .filter(|&at| {
-         matches!(code.regs[at][usize::from(second)], Val::Stack(start) if (0..0x40).contains(&(field - start)))
-      })
-}
-
-fn adds_kept_name(isa: Isa, code: &Code, built: usize) -> Option<usize> {
-   if isa != Isa::Aarch64 {
-      return None;
-   }
-   let second = isa.arg(1)?;
-   let end = code.steps.len();
-   let (moved, kept) = (built + 1..end.min(built + NEAR)).find_map(|at| {
-      match code.steps[at].op {
-         Op::Move { dst, src } if src == isa.ret() && (19..=28).contains(&dst) => Some((at, dst)),
+      code.stored_behind(moved, CHILD_REACH, reg)
+   };
+   let adds = |(copied, field): (usize, isize)| {
+      let mut next = code.body.after(copied).take(CALL_REACH - 1);
+      let (line, callee) = next.find_map(|line| Some((line, line.op().callee()?)))?;
+      match line.arg(1) {
+         Val::Stack(element) if (0..ELEMENT).contains(&(field - element)) => Some((line, callee)),
          _ => None,
       }
-   })?;
-   let mut field = None;
-   for at in moved + 1..end.min(moved + CHILD_REACH) {
-      if let Some((value, base, offset)) = store(&code.steps[at])
-         && value == kept
-         && let Some(slot) = code.stack(at, base, offset)
-      {
-         field = Some((at, slot));
-         break;
-      }
-      if code.steps[at].writes & 1 << kept != 0 {
-         return None;
-      }
-   }
-   let (copied, field) = field?;
-   (copied + 1..end.min(copied + CALL_REACH))
-      .find(|&at| callee(&code.steps[at]).is_some())
-      .filter(|&at| {
-         matches!(code.regs[at][usize::from(second)], Val::Stack(start) if (0..0x40).contains(&(field - start)))
-      })
+   };
+   spilled().and_then(adds).or_else(|| kept().and_then(adds))
 }
 
-fn member_row_in(
-   ix: &Index<'_>,
-   func: Func<'_>,
-   anchors: &[usize],
-   env_arg: Reg,
-   id_arg: Reg,
-) -> Found<MemberRow> {
-   let isa = ix.isa;
+fn closure_row(ix: &Index<'_>, func: &Func<'_>, texts: &[usize]) -> Found<MemberRow> {
+   const ENV: std::ops::RangeInclusive<isize> = 1..=0x80;
+   let env_arg = ix.isa.takes_after_slot(1)?;
+   let id_arg = ix.isa.takes_after_slot(2)?;
    let code = Code::new(ix, func.flat_steps());
    let template = code
-      .steps
-      .iter()
-      .position(|step| loaded(step).is_some_and(|target| anchors.contains(&target)))
-      .ok_or("member row template load not found")?;
-   let id = (template.saturating_sub(NEAR)..template)
-      .rev()
-      .find(|&at| code.steps[at].writes & 1 << id_arg != 0)
-      .and_then(|at| {
-         let (reg, base, offset) = load(&code.steps[at])?;
-         code.stack(at, base, offset).filter(|_| reg == id_arg)
-      })
-      .ok_or("member row id slot not found")?;
-   let mut found = Vec::new();
-   for (at, step) in code.steps.iter().enumerate() {
-      let Some((value, base, offset)) = store(step) else {
-         continue;
-      };
-      let Some(field) = code.stack(at, base, offset) else {
-         continue;
-      };
-      if code.regs[at][usize::from(value)] != Val::Stack(id) {
-         continue;
+      .names(texts)
+      .ok_or("the id of a member row is never formatted")?;
+   let near = template.at.saturating_sub(NEAR);
+   let id = last_write(&code.body.steps[near..template.at], id_arg)
+      .and_then(|set| code.loads(code.body.line(near + set)?))
+      .filter(|&(reg, _)| reg == id_arg);
+   let (_, id) = id.ok_or("the id of a member row has no slot")?;
+   let captured = code.body.lines().filter_map(|line| {
+      let (value, field) = code.stores(line)?;
+      if line.reg(value) != Val::Stack(id) {
+         return None;
       }
-      found.extend(
-         (at + 1..code.steps.len().min(at + CALL_REACH)).find_map(|call| {
-            let closure = callee(&code.steps[call])?;
-            let env = field - code.stack(call, env_arg, 0)?;
-            (1..=ENV_REACH)
-               .contains(&env)
-               .then_some((closure, env.cast_unsigned()))
-         }),
-      );
-   }
-   found.sort_unstable();
-   found.dedup();
-   let mut rows = found
-      .into_iter()
-      .filter_map(|(closure, env)| {
-         let name = match isa {
-            Isa::X86_64 { win64 } => name_calls(ix, closure, win64, env).ok()?,
-            _ => reads_user(ix, closure, env).then_some(MemberName::Closure { closure, env })?,
-         };
-         Some(MemberRow {
-            func: func.start,
-            name,
-            views: Vec::new(),
-         })
+      let mut next = code.body.after(line.at).take(CALL_REACH - 1);
+      next.find_map(|call| {
+         let closure = call.op().callee()?;
+         let env = field - code.passed(call, env_arg)?;
+         ENV.contains(&env).then_some((closure, env.cast_unsigned()))
       })
-      .collect::<Vec<_>>();
-   match rows.len() {
-      1 => {
-         let mut row = rows.remove(0);
-         row.views = super::entry_hookable(ix, func.start)
-            .and_then(|()| super::gpui::current_view(ix))
-            .ok()
-            .and_then(|view| super::gpui::direct_arg(ix, &code.steps, view))
-            .map(|window| {
-               MemberView {
-                  func: func.start,
-                  window,
-               }
-            })
-            .into_iter()
-            .collect();
-         Ok(row)
-      },
-      count => Err(format!("member name closure matched {count} times")),
-   }
+   });
+   let names = captured.settled().into_iter().filter_map(|(closure, env)| {
+      if let Isa::X86_64 { win64 } = ix.isa {
+         return name_calls(ix, closure, win64, env).ok();
+      }
+      reads_user(ix, closure, env).then_some(MemberName::Closure { closure, env })
+   });
+   let name = names.single("closure that names a member")?;
+   let window = || {
+      entry_hookable(ix, func.start).ok()?;
+      gpui::direct_arg(ix, &code.body.steps, gpui::current_view(ix).ok()?)
+   };
+   let view = window().map(|window| {
+      MemberView {
+         func: func.start,
+         window,
+      }
+   });
+   Ok(MemberRow {
+      func: func.start,
+      name,
+      views: view.into_iter().collect(),
+   })
+}
+
+struct Kept {
+   at:    usize,
+   reg:   Option<Reg>,
+   frame: Frame,
+   slot:  Option<usize>,
 }
 
 fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<MemberName> {
-   let isa = ix.isa;
-   let env_arg = isa.slot_arg(1).ok_or("no argument registers")?;
+   const HEAD: usize = 16;
+   const ELEMENT_HALF: isize = 16;
+   let env_arg = ix.isa.takes_after_slot(1)?;
    let (frame_reg, frame) = x86_frame(win64);
    let code = Code::new(ix, ix.func(closure)?.steps());
-   let (saved, held, frame, closure_slot) = code
-      .steps
-      .iter()
-      .enumerate()
-      .take(NEAR + 4)
-      .find_map(|(at, step)| {
-         if let Op::Move { dst, src } = step.op
-            && src == env_arg
-         {
-            let &(_, register) = SAVED.iter().find(|&&(reg, _)| reg == dst)?;
-            return Some((at, Some(dst), Frame::Reg(register), None));
-         }
-         let (value, base, offset) = store(step)?;
-         let slot = usize::try_from(offset).ok()?;
-         (value == env_arg && base == frame_reg).then_some((at, None, frame, Some(slot)))
+   let kept = code.body.lines().take(HEAD).find_map(|line| {
+      if let Op::Move { dst, src } = line.op()
+         && src == env_arg
+      {
+         let mut saved = SAVED.iter();
+         let &(reg, register) = saved.find(|&&(reg, _)| reg == dst)?;
+         return Some(Kept {
+            at:    line.at,
+            reg:   Some(reg),
+            frame: Frame::Reg(register),
+            slot:  None,
+         });
+      }
+      let (value, into) = line.op().stores_word()?;
+      let slot = into.field()?;
+      (value == env_arg && into.base == frame_reg).then_some(Kept {
+         at: line.at,
+         reg: None,
+         frame,
+         slot: Some(slot),
       })
-      .ok_or("member name closure keeps no environment")?;
-   let calls = (0..code.steps.len())
-      .filter_map(|at| Some((at, callee(&code.steps[at])?, code.stack(at, env_arg, 0)?)))
-      .filter(|&(at, _, slot)| {
-         let copied = |half: isize| {
-            (at.saturating_sub(NEAR)..at).any(|copy| {
-               let stored = match (vector(ix, &code.steps[copy]), store(&code.steps[copy])) {
-                  (Some((false, _, base, offset)), _) | (_, Some((_, base, offset))) => {
-                     code.stack(copy, base, offset)
-                  },
-                  _ => None,
-               };
-               stored == Some(slot + half)
-            })
-         };
-         copied(0) && copied(16)
+   });
+   let kept = kept.ok_or("the closure keeps no environment")?;
+   let written_near = |at: usize, slot: isize| {
+      let mut before = code.body.lines().take(at).skip(at.saturating_sub(NEAR));
+      before.any(|line| {
+         let copied = Copied::by(ix, line.step);
+         copied.is_some_and(|copied| copied.stores && code.slot(line, copied.place) == Some(slot))
       })
-      .collect::<Vec<_>>();
-   let &(_, child, _) = calls.first().ok_or("member name adds no element")?;
-   let sites = calls
-      .iter()
-      .filter(|&&(at, target, slot)| {
-         (target == child || same_code(ix, target, child))
-            && hookable(ix, &code.steps[at])
-            && returned_into(ix, &code, 0, at, slot, false).is_some()
-      })
-      .map(|&(at, ..)| at)
-      .collect::<Vec<_>>();
-   let &last = sites.last().ok_or("member name calls not found")?;
-   if let Some(reg) = held {
-      let between = code
-         .steps
-         .get(saved + 1..last)
-         .ok_or("member name calls precede the environment save")?;
-      if between.iter().any(|step| step.writes & 1 << reg != 0) {
-         return Err("member name closure overwrites its environment".to_owned());
+   };
+   let adds = code.body.calls().filter_map(|(line, callee)| {
+      let element = code.passed(line, env_arg)?;
+      let is_written =
+         written_near(line.at, element) && written_near(line.at, element + ELEMENT_HALF);
+      is_written.then_some((line, callee, element))
+   });
+   let adds = adds.collect::<Vec<_>>();
+   let &(_, child, _) = adds.first().ok_or("the closure adds no element")?;
+   let named = adds.into_iter().filter(|&(line, callee, element)| {
+      (callee == child || same_code(ix, callee, child))
+         && hookable(ix, line.step)
+         && returned_into(ix, &code, 0..line.at, element).is_some()
+   });
+   let named = named.map(|(line, ..)| line).collect::<Vec<_>>();
+   let last = named.last().ok_or("the closure adds no name")?;
+   if let Some(reg) = kept.reg {
+      let between = code.body.steps.get(kept.at + 1..last.at);
+      let between = between.ok_or("the closure adds a name before it keeps its environment")?;
+      if last_write(between, reg).is_some() {
+         return Err("the closure overwrites its environment".to_owned());
       }
    }
    Ok(MemberName::Calls {
-      sites: sites.into_iter().map(|at| code.steps[at].at).collect(),
-      frame,
-      closure_slot,
+      sites: named.iter().map(|line| line.step.at).collect(),
+      frame: kept.frame,
+      closure_slot: kept.slot,
       env,
    })
 }
 
 fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
-   let Ok(func) = ix.func(closure) else {
+   const ENV: Reg = 1;
+   const LEAST: usize = 400;
+   const REACH: usize = 4;
+   let Some(func) = ix.func(closure).ok().filter(|func| func.size() >= LEAST) else {
       return false;
    };
    let steps = func.flat_steps();
-   let mut reads = false;
-   let mut index = 0;
-   flow::follow(ix.isa, &steps, 1, |step, holds| {
-      index += 1;
-      let Some((ptr, base, offset)) = load(step) else {
-         return;
+   let held = RegSet::along(ix.isa, &steps, ENV);
+   let mut lines = steps.iter().zip(held).enumerate();
+   lines.any(|(at, (step, held))| {
+      let Some((user, from)) = step.op.loads_word() else {
+         return false;
       };
-      if !holds(base) || offset.cast_unsigned() != env {
-         return;
-      }
-      for next in steps[index..].iter().take(4) {
-         if matches!(load(next), Some((_, base, 0)) if base == ptr) {
-            reads = true;
-         }
-         if next.writes & 1 << ptr != 0 || flow::calls(next) {
-            break;
-         }
-      }
-   });
-   func.size() / 4 >= 100 && reads
+      let next = &steps[at + 1..steps.len().min(at + 1 + REACH)];
+      let lost = |step: &Step| step.sets(user) || flow::calls(step);
+      let live = next
+         .iter()
+         .position(lost)
+         .map_or(next, |last| &next[..=last]);
+      let reads = |step: &Step| {
+         step
+            .op
+            .loads_word()
+            .is_some_and(|(_, from)| from == Place::word(user, 0))
+      };
+      held.has(from.base) && from.field() == Some(env) && live.iter().any(reads)
+   })
 }
 
 pub fn node_row(ix: &Index<'_>, view_row: usize) -> Found<NodeRow> {
    let Isa::X86_64 { win64 } = ix.isa else {
       return Err("node rows are located on x86 only".to_owned());
    };
-   let anchors = ix.text(MEMBER_ID);
-   let rows = loaders(ix, &anchors)
-      .into_iter()
-      .filter(|func| func.start != view_row)
-      .collect::<Vec<_>>();
-   let [func] = rows[..] else {
-      return Err(format!("member node row matched {} times", rows.len()));
-   };
-   let code = Code::new(ix, func.flat_steps());
-   let id = node_row_id(ix.isa, &code, &anchors)?;
+   let texts = ix.text(MEMBER_ID);
+   let rows = users(ix, &texts).filter(|func| func.start != view_row);
+   let code = Code::new(ix, rows.one("member node row")?.flat_steps());
+   let id = node_row_id(ix.isa, &code, &texts)?;
    let add = node_row_add(ix.isa, &code)?;
-   if !hookable(ix, &code.steps[add]) {
-      return Err(format!("member node name add at {:#x} cannot be hooked", code.steps[add].at));
+   if !hookable(ix, add.step) {
+      return Err(format!(
+         "node name add at {:#x} cannot be hooked",
+         add.step.at
+      ));
    }
    let (frame_reg, frame) = x86_frame(win64);
-   let Val::Stack(base) = code.regs[add][usize::from(frame_reg)] else {
-      return Err("member node row frame unknown at its name add".to_owned());
+   let Val::Stack(base) = add.reg(frame_reg) else {
+      return Err(format!(
+         "no frame is known at the node name add {:#x}",
+         add.step.at
+      ));
    };
-   let id = usize::try_from(id - base).map_err(|_| "member node row id below its frame")?;
    Ok(NodeRow {
-      add: code.steps[add].at,
+      add: add.step.at,
       frame,
-      id,
+      id: usize::try_from(id - base).map_err(|_| "the id of a node row lies below its frame")?,
    })
 }
 
-fn node_row_id(isa: Isa, code: &Code, anchors: &[usize]) -> Found<isize> {
+fn node_row_id(isa: Isa, code: &Code, texts: &[usize]) -> Found<isize> {
+   const ARGS: usize = 6;
    let template = code
-      .steps
-      .iter()
-      .position(|step| loaded(step).is_some_and(|target| anchors.contains(&target)))
-      .ok_or("member node row template load not found")?;
-   let calls = |at: &usize| callee(&code.steps[*at]).is_some();
-   let call = (template..code.steps.len())
-      .find(calls)
-      .ok_or("member node row formats nothing")?;
+      .names(texts)
+      .ok_or("the id of a node row is never formatted")?
+      .at;
+   let is_call = |step: &Step| step.op.callee().is_some();
+   let steps = &code.body.steps;
+   let call = steps[template..].iter().position(is_call);
+   let call = template + call.ok_or("a node row formats nothing")?;
    let near = template.saturating_sub(NEAR);
-   let start = (near..template).rfind(calls).map_or(near, |at| at + 1);
-   let handed = (0..6).filter_map(|n| isa.arg(n)).filter_map(|reg| {
-      let set = (start..call)
-         .rev()
-         .find(|&at| code.steps[at].writes & 1 << reg != 0)?;
-      let (loaded, base, offset) = load(&code.steps[set])?;
-      (loaded == reg).then(|| code.stack(set, base, offset)).flatten()
+   let before = steps[near..template].iter().rposition(is_call);
+   let start = before.map_or(near, |last| near + last + 1);
+   let setup = &steps[start..call];
+   let handed = (0..ARGS).filter_map(|index| {
+      let reg = isa.arg(index)?;
+      let set = code.body.line(start + last_write(setup, reg)?)?;
+      let (into, slot) = code.loads(set)?;
+      (into == reg).then_some(slot)
    });
    let stored = (start..call).filter_map(|at| {
-      let (value, ..) = store(&code.steps[at])?;
-      match code.regs[at][usize::from(value)] {
+      let line = code.body.line(at)?;
+      let (value, _) = line.op().stores_word()?;
+      match line.reg(value) {
          Val::Spilled { slot, bias: 0 } => Some(slot),
          _ => None,
       }
    });
-   let mut slots = handed.chain(stored).collect::<Vec<_>>();
-   slots.sort_unstable();
-   slots.dedup();
-   match slots[..] {
-      [slot] => Ok(slot),
-      _ => Err(format!("member node row id matched {} slots", slots.len())),
-   }
+   handed.chain(stored).agreed("slot of a node row's id")
 }
 
-fn node_row_add(isa: Isa, code: &Code) -> Found<usize> {
-   let (Some(first), Some(second)) = (isa.arg(0), isa.arg(1)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let styled = (0..code.steps.len())
-      .filter(|&at| {
-         callee(&code.steps[at]).is_some()
-            && code.regs[at][usize::from(second)] == Val::Imm(NAME_STYLE)
-      })
-      .collect::<Vec<_>>();
-   let [styled] = styled[..] else {
-      return Err(format!("member node name style matched {} times", styled.len()));
-   };
-   let ret = isa.ret();
-   let mut holds = 1_u32 << ret;
-   let mut spills = Vec::<isize>::new();
-   for at in styled + 1..code.steps.len().min(styled + CHILD_REACH) {
-      let step = &code.steps[at];
-      let held = |reg: Reg| holds & 1 << reg != 0;
-      if callee(step).is_some() {
-         let returns = held(first);
-         if !returns && held(second) {
-            return Ok(at);
+fn node_row_add(isa: Isa, code: &Code) -> Found<Line<'_>> {
+   const NAME_STYLE: Val = Val::Imm(19);
+   let (first, second) = (isa.takes(0)?, isa.takes(1)?);
+   let styled = code
+      .body
+      .calls()
+      .filter(|(line, _)| line.arg(1) == NAME_STYLE);
+   let (styled, _) = styled.single("style of a node's name")?;
+   let mut held = RegSet::of(isa.ret());
+   let mut spills = Vec::new();
+   for line in code.body.after(styled.at).take(CHILD_REACH - 1) {
+      if line.op().callee().is_some() {
+         let returns = held.has(first);
+         if !returns && held.has(second) {
+            return Ok(line);
          }
-         holds &= !isa.caller_saved();
+         held.lose(isa, line.step);
          if returns {
-            holds |= 1 << ret;
+            held.add(isa.ret());
          }
          continue;
       }
-      let alias = match step.op {
-         Op::Move { dst, src } if held(src) => Some(dst),
-         _ => {
-            if let Some((value, base, offset)) = store(step)
-               && held(value)
-            {
-               spills.extend(code.stack(at, base, offset));
+      let spilled = code.stores(line).filter(|&(value, _)| held.has(value));
+      spills.extend(spilled.map(|(_, slot)| slot));
+      held.pass(isa, line.step);
+      if let Some((reg, slot)) = code.loads(line)
+         && spills.contains(&slot)
+      {
+         held.add(reg);
+      }
+   }
+   Err("no call adds the name of a node".to_owned())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+   Word(Reg),
+   Vector(usize),
+}
+
+struct Copied {
+   stores: bool,
+   held:   Held,
+   place:  Place,
+}
+
+impl Copied {
+   fn by(ix: &Index<'_>, step: &Step) -> Option<Self> {
+      const VECTOR: u8 = 16;
+      let (stores, held, place) = match step.op {
+         Op::VecLoad { reg, .. } | Op::VecLoadPair { regs: [reg, _], .. } => {
+            (false, Held::Vector(usize::from(reg)), step.op.vectors()?.2)
+         },
+         Op::VecStore { value, .. }
+         | Op::VecStorePair {
+            values: [value, _], ..
+         } => (true, Held::Vector(usize::from(value)), step.op.vectors()?.2),
+         op => {
+            if let Some((reg, from)) = op.loads_word() {
+               (false, Held::Word(reg), from)
+            } else if let Some((value, into)) = op.stores_word() {
+               (true, Held::Word(value), into)
+            } else if matches!(
+               step.native,
+               Native::X86(Mnemonic::Movaps | Mnemonic::Movups)
+            ) {
+               let insn = ix.x86(step)?;
+               let touch = ix.touches(step).into_iter().lone()?;
+               let vector = if touch.writes {
+                  insn.op1_register()
+               } else {
+                  insn.op0_register()
+               };
+               (touch.writes, Held::Vector(vector.number()), touch.place)
+            } else {
+               return None;
             }
-            load(step)
-               .filter(|&(_, base, offset)| {
-                  code.stack(at, base, offset).is_some_and(|slot| spills.contains(&slot))
-               })
-               .map(|(reg, ..)| reg)
          },
       };
-      holds &= !step.writes;
-      if let Some(dst) = alias {
-         holds |= 1 << dst;
-      }
+      let is_whole = matches!(held, Held::Word(_)) || place.size == VECTOR;
+      is_whole.then_some(Self {
+         stores,
+         held,
+         place,
+      })
    }
-   Err("member node name add not found".to_owned())
-}
-
-struct DmRender<'ix> {
-   row:      Func<'ix>,
-   name_box: Func<'ix>,
-   boxes:    Vec<usize>,
-   status:   Vec<usize>,
-   inlined:  bool,
-}
-
-fn dm_render<'ix>(ix: &'ix Index<'_>) -> Found<DmRender<'ix>> {
-   let boxes = ix.text(DM_NAME_BOX);
-   let name_box = one_loader(ix, &boxes, "DM name box")?;
-   let status = ix
-      .text(DM_STATUS)
-      .into_iter()
-      .flat_map(|anchor| ix.loads_of(anchor..anchor + 1))
-      .map(|(site, _)| site)
-      .collect::<Vec<_>>();
-   let loads_status = |func: &Func<'_>| {
-      status
-         .iter()
-         .any(|site| (func.start..func.end).contains(site))
-   };
-   let inlined = loads_status(&name_box);
-   let row = if inlined {
-      name_box
-   } else {
-      name_box.flat_callers().one("DM row")?
-   };
-   if !loads_status(&row) {
-      return Err("DM row does not load dm-status".to_owned());
-   }
-   Ok(DmRender {
-      row,
-      name_box,
-      boxes,
-      status,
-      inlined,
-   })
-}
-
-pub(super) fn dm_app_accessor(ix: &Index<'_>) -> Option<usize> {
-   super::gpui::context_app_accessor(ix, &dm_render(ix).ok()?.row)
-}
-
-pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
-   let isa = ix.isa;
-   let element = isa.slot_arg(1).ok_or("no argument registers")?;
-   let DmRender {
-      row,
-      name_box,
-      boxes,
-      status,
-      inlined,
-   } = dm_render(ix)?;
-   let code = Code::new(ix, row.flat_steps());
-   let box_steps = name_box.flat_steps();
-   let anchor = code
-      .steps
-      .iter()
-      .position(|step| {
-         if inlined {
-            loaded(step).is_some_and(|target| boxes.contains(&target))
-         } else {
-            callee(step) == Some(name_box.start)
-         }
-      })
-      .ok_or("DM name box not found in its row")?;
-   let (call, child) = (anchor + 1..code.steps.len().min(anchor + 1 + CHILD_REACH))
-      .find_map(|at| {
-         let target = callee(&code.steps[at])?;
-         returned_into(ix, &code, anchor, at, code.stack(at, element, 0)?, false)?;
-         let inner = if inlined {
-            &code.steps[anchor..at]
-         } else {
-            &box_steps[..]
-         };
-         let in_box = inner
-            .iter()
-            .filter_map(callee)
-            .any(|other| other == target || same_code(ix, other, target));
-         (in_box && is_child(ix, target)).then_some((at, target))
-      })
-      .ok_or("DM name child call not found")?;
-   let in_row = |step: &&Step| (row.start..row.end).contains(&step.at);
-   let site = match Some(&code.steps[call]).filter(in_row) {
-      Some(step) => step.at,
-      None => {
-         code.steps[..call]
-            .iter()
-            .rfind(in_row)
-            .ok_or("DM name child call is outlined")?
-            .at
-            + 4
-      },
-   };
-   let (some, user, recipient, window) = if let Isa::X86_64 { win64 } = isa {
-      if !hookable(ix, &code.steps[call]) {
-         return Err("DM name child call cannot be hooked".to_owned());
-      }
-      let (base, frame) = x86_frame(win64);
-      let at = code.steps.iter().position(|step| status.contains(&step.at));
-      let (some, user) = at
-         .and_then(|at| option_user(&code.steps, at, base))
-         .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
-      let window = isa.slot_arg(2)
-         .filter(|_| super::gpui::context_app_accessor(ix, &row).is_some())
-         .and_then(|incoming| super::gpui::argument_spill(ix, &code.steps, call, base, incoming));
-      (some, user, Recipient::Frame(frame), window)
-   } else {
-      let (some, user) = dm_props(isa, &code.steps)
-         .ok_or_else(|| format!("DM recipient props not decoded in {:#x}", row.start))?;
-      (some, user, Recipient::Props { child }, None)
-   };
-   Ok(DmRow {
-      func: row.start,
-      site,
-      some,
-      user,
-      recipient,
-      window,
-   })
-}
-
-fn is_child(ix: &Index<'_>, target: usize) -> bool {
-   ix.isa != Isa::Aarch64
-      || ix.func(target).is_ok_and(|child| {
-         let head = child.head(10);
-         let keeps = |reg| {
-            head.iter().any(|step| {
-               match step.op {
-                  Op::Move { src, .. } => src == reg,
-                  Op::Store {
-                     value: Value::Reg(value),
-                     base: 29,
-                     size: 8,
-                     ..
-                  } => value == reg,
-                  _ => false,
-               }
-            })
-         };
-         child.size() / 4 <= 64 && keeps(0) && keeps(8)
-      })
-}
-
-fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize)> {
-   let frame_slot = |found: Option<(Reg, Reg, isize)>| {
-      match found? {
-         (reg, from, offset) if from == base => Some((reg, offset)),
-         _ => None,
-      }
-   };
-   let held = |reg: Reg| {
-      steps[..anchor]
-         .iter()
-         .rfind(|step| step.writes & 1 << reg != 0 && !matches!(step.op, Op::Load { size: 1, .. }))
-         .and_then(|step| frame_slot(load(step)))
-   };
-   let after = steps.get(anchor..)?.iter().take(8);
-   let loaded = after.clone().find_map(|step| frame_slot(load(step)));
-   let stored = after.clone().filter_map(|step| {
-      let (value, from, _) = store(step)?;
-      (from != base).then(|| held(value)).flatten()
-   });
-   loaded.into_iter().chain(stored).find_map(|(_, user)| {
-      let at = steps
-         .iter()
-         .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
-      let (user_reg, _) = frame_slot(store(&steps[at]))?;
-      let (id, from, 8) = load(steps.get(at.checked_sub(1)?)?)? else {
-         return None;
-      };
-      if id != user_reg {
-         return None;
-      }
-      let tag_at = (at.saturating_sub(NEAR)..at - 1)
-         .rev()
-         .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
-      let (tag, props, _) = load(&steps[tag_at])?;
-      let (spill, some) = steps[tag_at + 1..]
-         .iter()
-         .take_while(|step| step.writes & 1 << tag == 0)
-         .enumerate()
-         .find_map(|(gap, step)| {
-            frame_slot(store(step))
-               .filter(|&(reg, _)| reg == tag)
-               .map(|(_, some)| (gap, some))
-         })?;
-      let kept = spill > NEAR;
-      let tested = kept
-         || steps.iter().any(|step| {
-            step.op
-               == Op::CmpMem {
-                  base,
-                  offset: some,
-                  size: 8,
-                  value: 0,
-               }
-         });
-      (props == from && tested)
-         .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
-   })
-}
-
-fn dm_props(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
-   let mut found = None;
-   let mut index = 0;
-   flow::follow(isa, steps, 1, |step, holds| {
-      index += 1;
-      let Op::LoadPair {
-         regs: [some, _],
-         base,
-         offset,
-         size: 8,
-      } = step.op
-      else {
-         return;
-      };
-      if found.is_some() || !holds(base) {
-         return;
-      }
-      found = tested(steps, index, some)
-         .then(|| usize::try_from(offset).ok())
-         .flatten();
-   });
-   found.map(|offset| (offset, offset + 8))
-}
-
-fn tested(steps: &[Step], from: usize, reg: Reg) -> bool {
-   const KEPT: usize = 0x200;
-   let within = |from: usize, reg: Reg| {
-      for step in steps.iter().skip(from).take(4) {
-         if matches!(step.native, Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) if rt == reg)
-         {
-            return true;
-         }
-         if step.writes & 1 << reg != 0 || flow::calls(step) {
-            return false;
-         }
-      }
-      false
-   };
-   let live = |step: &&Step| {
-      step.writes & 1 << reg == 0
-         && !(flow::calls(step) && Isa::Aarch64.caller_saved() & 1 << reg != 0)
-   };
-   let sp_copies = steps
-      .iter()
-      .take(NEAR * 2)
-      .filter_map(|step| {
-         match step.op {
-            Op::Offset { reg, base: 31, .. } | Op::Move { dst: reg, src: 31 } => Some(reg),
-            _ => None,
-         }
-      })
-      .collect::<Vec<_>>();
-   let frame = |base: Reg| base == 31 || base == 29 || sp_copies.contains(&base);
-   let spill = steps.iter().skip(from).take_while(live).find_map(|step| {
-      match (store(step), step.op) {
-         (Some((value, base, offset)), _) if value == reg && frame(base) => {
-            Some((base, offset))
-         },
-         (
-            _,
-            Op::StorePair {
-               values: [first, second],
-               base: 31,
-               offset,
-               size: 8,
-            },
-         ) => {
-            (first == reg)
-               .then_some((31, offset))
-               .or_else(|| (second == reg).then_some((31, offset + 8)))
-         },
-         _ => None,
-      }
-   });
-   let copied = || {
-      let mut held = 1u32 << reg;
-      for step in steps.iter().skip(from).take(KEPT) {
-         if let Native::Arm64(Insn::Tbz { rt, bit: 0, .. } | Insn::Cbz { rt, .. }) = step.native
-            && held & 1 << rt != 0
-         {
-            return true;
-         }
-         let moved = match step.op {
-            Op::Move { dst, src } if held & 1 << src != 0 => Some(dst),
-            _ => None,
-         };
-         held &= !step.writes;
-         if flow::calls(step) {
-            held &= !Isa::Aarch64.caller_saved();
-         }
-         if let Some(dst) = moved {
-            held |= 1 << dst;
-         }
-         if held == 0 {
-            return false;
-         }
-      }
-      false
-   };
-   within(from, reg)
-      || spill.is_some_and(|spill| {
-         steps.iter().enumerate().skip(from).any(|(at, step)| {
-            matches!(load(step), Some((loaded, base, offset))
-               if (base, offset) == spill && within(at + 1, loaded))
-         })
-      })
-      || copied()
 }
 
 fn returned_into(
    ix: &Index<'_>,
    code: &Code,
-   from: usize,
-   at: usize,
-   slot: isize,
-   copied: bool,
+   mut within: std::ops::Range<usize>,
+   mut slot: isize,
 ) -> Option<usize> {
-   let sret = ix.isa.slot()?;
-   for index in (from..at).rev() {
-      let step = &code.steps[index];
-      if flow::calls(step) && code.stack(index, sret, 0) == Some(slot) {
-         return Some(index);
+   let out = ix.isa.slot()?;
+   for was_copied in [false, true] {
+      let before = |within: &std::ops::Range<usize>| {
+         code.body.lines().take(within.end).skip(within.start).rev()
+      };
+      let written = before(&within).find(|&line| {
+         let into = line.op().store().map(|(_, into)| into);
+         let vector = || Copied::by(ix, line.step).filter(|copied| copied.stores);
+         let into = into.or_else(|| Some(vector()?.place));
+         flow::calls(line.step) && code.passed(line, out) == Some(slot)
+            || into.is_some_and(|into| code.slot(line, into) == Some(slot))
+      })?;
+      if flow::calls(written.step) {
+         return Some(written.at);
       }
-      if let Some((false, vreg, base, offset)) = vector(ix, step)
-         && code.stack(index, base, offset) == Some(slot)
-      {
-         if copied {
-            return None;
-         }
-         let (load, source) = (from..index).rev().find_map(|earlier| {
-            match vector(ix, &code.steps[earlier])? {
-               (true, loaded, base, offset) if loaded == vreg => {
-                  Some((earlier, code.stack(earlier, base, offset)?))
-               },
-               _ => None,
-            }
-         })?;
-         return returned_into(ix, code, from, load, source, true);
-      }
-      if let Op::Store {
-         value,
-         base,
-         offset,
-         ..
-      } = step.op
-         && code.stack(index, base, offset) == Some(slot)
-      {
-         let Value::Reg(held) = value else {
-            return None;
-         };
-         if copied || store(step).is_none() {
-            return None;
-         }
-         let (copy, source) = (from..index).rev().find_map(|earlier| {
-            match load(&code.steps[earlier])? {
-               (loaded, base, offset) if loaded == held => {
-                  Some((earlier, code.stack(earlier, base, offset)?))
-               },
-               _ => None,
-            }
-         })?;
-         return returned_into(ix, code, from, copy, source, true);
-      }
+      let stored = Copied::by(ix, written.step).filter(|_| !was_copied)?;
+      within.end = written.at;
+      let (loaded, source) = before(&within).find_map(|line| {
+         let copied = Copied::by(ix, line.step)?;
+         let loads = !copied.stores && copied.held == stored.held;
+         Some((line.at, code.slot(line, copied.place).filter(|_| loads)?))
+      })?;
+      (within.end, slot) = (loaded, source);
    }
    None
-}
-
-fn vector(ix: &Index<'_>, step: &Step) -> Option<(bool, usize, Reg, isize)> {
-   match step.native {
-      Native::Arm64(Insn::Other(word)) => {
-         let (load, offset) = match word & 0xFFC0_0000 {
-            0x3D80_0000 => (false, ((word >> 10) & 0xFFF).cast_signed() as isize * 16),
-            0x3DC0_0000 => (true, ((word >> 10) & 0xFFF).cast_signed() as isize * 16),
-            0xAD00_0000 | 0xAD40_0000 => {
-               let imm = (((word >> 15) & 0x7F) << 25).cast_signed() >> 25;
-               (word & 0x40_0000 != 0, imm as isize * 16)
-            },
-            _ => return None,
-         };
-         Some((
-            load,
-            (word & 31) as usize,
-            ((word >> 5) & 31) as Reg,
-            offset,
-         ))
-      },
-      Native::X86(Mnemonic::Movaps | Mnemonic::Movups) => {
-         let insn = decode(ix, step)?;
-         let load = insn.op0_kind() == OpKind::Register;
-         let (xmm, mem) = if load {
-            (insn.op0_register(), 1)
-         } else {
-            (insn.op1_register(), 0)
-         };
-         let base = insn.memory_base();
-         if insn.op_kind(mem) != OpKind::Memory
-            || insn.memory_index() != Register::None
-            || !base.is_gpr64()
-         {
-            return None;
-         }
-         let offset = isize::try_from(insn.memory_displacement64().cast_signed()).ok()?;
-         Some((
-            load,
-            xmm.number(),
-            Reg::try_from(base.number()).ok()?,
-            offset,
-         ))
-      },
-      _ => None,
-   }
-}
-
-fn one_loader<'ix>(ix: &'ix Index<'_>, anchors: &[usize], what: &str) -> Found<Func<'ix>> {
-   let funcs = loaders(ix, anchors);
-   match funcs[..] {
-      [func] => Ok(func),
-      _ => Err(format!("{what} matched {} times", funcs.len())),
-   }
-}
-
-fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
-   let mut funcs = anchors
-      .iter()
-      .flat_map(|&anchor| {
-         ix.flat_loaders(anchor..anchor + 1)
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-      })
-      .collect::<Vec<_>>();
-   funcs.sort_unstable_by_key(|func| func.start);
-   funcs.dedup_by_key(|func| func.start);
-   funcs
 }
 
 pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
@@ -1174,115 +705,61 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
 }
 
 pub(crate) fn same_body(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   const LONGEST: usize = 0x100;
    #[derive(PartialEq, Eq)]
-   enum Raw<'code> {
-      Insn(Instruction),
-      Word(&'code [u8]),
+   enum Shape<'code> {
+      Within(usize),
+      Known(Op),
+      Insn(Option<Instruction>),
+      Word(Option<&'code [u8]>),
    }
-   let body = |start: usize| {
+   let shapes = |start: usize| {
       let func = ix.func(start).ok()?;
-      let steps = func.head(0x100);
+      let steps = func.head(LONGEST);
       let end = steps.iter().position(|step| step.op == Op::Ret)?;
-      let local = func.start..func.end;
-      let shape = |step: &Step| {
+      let shapes = steps[..end].iter().map(|step| {
          match step.op {
-            Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
-               (Op::Branch(target - func.start), None)
+            Op::Branch(target) | Op::Jump(target) if func.holds(target) => {
+               Shape::Within(target - func.start)
             },
-            Op::Other if matches!(ix.isa, Isa::X86_64 { .. }) => {
-               (Op::Other, decode(ix, step).map(Raw::Insn))
-            },
-            Op::Other => {
-               let word = ix.image.read(step.at, usize::from(step.len));
-               (Op::Other, word.map(Raw::Word))
-            },
-            op => (op, None),
+            Op::Other if matches!(ix.isa, Isa::X86_64 { .. }) => Shape::Insn(decode(ix, step)),
+            Op::Other => Shape::Word(ix.image.read(step.at, usize::from(step.len))),
+            op => Shape::Known(op),
          }
-      };
-      Some(steps[..end].iter().map(shape).collect::<Vec<_>>())
+      });
+      Some(shapes.collect::<Vec<_>>())
    };
-   body(first).is_some_and(|steps| Some(steps) == body(second))
+   shapes(first).is_some_and(|shape| Some(shape) == shapes(second))
 }
 
 pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
-   let code = ix.image.read(step.at, usize::from(step.len))?;
-   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
-   (!insn.is_invalid()).then_some(insn)
+   ix.x86(step).filter(|insn| !insn.is_invalid())
 }
 
 pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
-   match ix.image.read(step.at, 2) {
-      Some([0xE8, _]) => step.len == 5,
-      Some([0xFF, 0x15]) => step.len == 6,
-      _ => false,
-   }
+   matches!(
+      (ix.bytes(step.at), step.len),
+      (Some([0xE8, _]), 5) | (Some([0xFF, 0x15]), 6)
+   )
 }
 
 const fn x86_frame(win64: bool) -> (Reg, Frame) {
+   const RSP: Reg = 4;
+   const RBP: Reg = 5;
    if win64 {
-      (5, Frame::Reg(Register::RBP))
+      (RBP, Frame::Reg(Register::RBP))
    } else {
-      (4, Frame::Stack)
+      (RSP, Frame::Stack)
    }
 }
-
-const fn loaded(step: &Step) -> Option<usize> {
-   match step.op {
-      Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
-      _ => None,
-   }
-}
-
-const fn callee(step: &Step) -> Option<usize> {
-   match step.op {
-      Op::Call(target) => Some(target),
-      _ => None,
-   }
-}
-
-const fn load(step: &Step) -> Option<(Reg, Reg, isize)> {
-   match step.op {
-      Op::Load {
-         reg,
-         base,
-         offset,
-         size: 8,
-      } => Some((reg, base, offset)),
-      _ => None,
-   }
-}
-
-const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
-   match step.op {
-      Op::Store {
-         value: Value::Reg(value),
-         base,
-         offset,
-         size: 8,
-      } => Some((value, base, offset)),
-      _ => None,
-   }
-}
-
-const LIST_ROW: [&[u8]; 2] = [b"leyline::gpui_fields::ListRow", b"mana_html::gpui_fields::ListRow"];
-const LIST_ROW_LOADS: usize = 4;
 
 pub fn list_row(ix: &Index<'_>) -> Found<usize> {
-   let mut counts = std::collections::HashMap::<usize, usize>::new();
-   for name in LIST_ROW {
-      for hit in ix.text(name) {
-         for (site, _) in ix.loads_of(hit..hit + 1) {
-            if let Some(func) = ix.function(site) {
-               *counts.entry(func.start).or_default() += 1;
-            }
-         }
-      }
-   }
-   let most = counts.values().copied().max().unwrap_or(0);
-   let found = if most >= LIST_ROW_LOADS {
-      counts.into_iter().filter(|&(_, count)| count == most).map(|(start, _)| start).collect()
-   } else {
-      Vec::new()
-   };
-   crate::only(found, "leyline ListRow build")
+   const NAMES: [&[u8]; 2] = [
+      b"leyline::gpui_fields::ListRow",
+      b"mana_html::gpui_fields::ListRow",
+   ];
+   const LEAST: usize = 4;
+   let uses = NAMES.into_iter().flat_map(|name| ix.text_uses(name));
+   let builders = uses.filter_map(|site| Some(ix.function(site)?.start));
+   builders.leading("build of a list row", LEAST)
 }

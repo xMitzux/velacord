@@ -3,29 +3,35 @@ use std::time::{
    UNIX_EPOCH,
 };
 
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(stamps_the_next_time_of_day, |app| {
-   let sent = app.send("meet at `13:37`").expect("the message is sent");
+const DAY: u64 = 86_400;
 
-   let at = sent
-      .strip_prefix("meet at <t:")
-      .and_then(|rest| rest.strip_suffix(":t>"))
-      .and_then(|seconds| seconds.parse::<u64>().ok())
-      .unwrap_or_else(|| panic!("no timestamp in {sent:?}"));
-   let now = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .expect("the clock is past 1970")
-      .as_secs();
-   assert!(
-      (now..=now + 86_400).contains(&at),
-      "{at} is not within a day of {now}"
-   );
-});
+#[test]
+fn stamps_the_next_time_of_day() {
+   with_plugin(|app| {
+      let sent = app.send("meet at `13:37`").expect("the message is sent");
+      let stamp = sent
+         .strip_prefix("meet at <t:")
+         .and_then(|rest| rest.strip_suffix(":t>"));
+      let stamp = stamp.and_then(|seconds| seconds.parse::<u64>().ok());
+      let stamp = stamp.unwrap_or_else(|| panic!("no timestamp in {sent:?}"));
 
-scenario!(leaves_other_code_alone, |app| {
-   assert_eq!(
-      app.send("run `cargo build`").as_deref(),
-      Some("run `cargo build`")
-   );
-});
+      let now = SystemTime::now()
+         .duration_since(UNIX_EPOCH)
+         .expect("the clock is right")
+         .as_secs();
+      assert!(
+         stamp >= now && stamp <= now + DAY,
+         "{stamp} is not within a day of {now}"
+      );
+   });
+}
+
+#[test]
+fn leaves_other_code_alone() {
+   with_plugin(|app| {
+      let text = "run `cargo build`";
+      assert_eq!(app.send(text).as_deref(), Some(text));
+   });
+}

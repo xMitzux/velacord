@@ -203,6 +203,7 @@ pub trait Platform: Sync {
       fn let_go(holding: Holding);
       fn drop_look(id: u64);
       fn set_blurred(message: u64, blurred: bool);
+      fn messages_changed();
       fn set_picker(active: bool) -> bool;
       fn show_picked_areas(shown: bool);
       fn clear_picked_areas();

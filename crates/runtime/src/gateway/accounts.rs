@@ -13,6 +13,7 @@ use crate::shared::held;
 const KNOWN_FOR: Duration = Duration::from_mins(1);
 const UNKNOWN_FOR: Duration = Duration::from_secs(5);
 const MOST: usize = 16;
+const OWN_DEVICES: &str = "SESSIONS_REPLACE";
 
 struct Owner {
    account: Option<u64>,
@@ -55,8 +56,13 @@ pub(super) fn meant_for(wanted: Option<u64>, account: Option<u64>) -> bool {
    both.is_none_or(|(wanted, account)| wanted == account)
 }
 
-pub(super) fn on_screen(store: *mut c_void) -> bool {
-   let front = crate::platform().and_then(|platform| platform.session_account());
+fn wanted(event: &str, seen: Option<u64>, me: impl FnOnce() -> Option<u64>) -> Option<u64> {
+   seen.or_else(|| (event == OWN_DEVICES).then(me).flatten())
+}
+
+pub(super) fn on_screen(store: *mut c_void, event: &str) -> bool {
+   let seen = crate::platform().and_then(|platform| platform.session_account());
+   let front = wanted(event, seen, crate::account::current_user);
    front.is_none() || meant_for(front, of(store))
 }
 
@@ -75,6 +81,16 @@ mod tests {
       ] {
          assert_eq!(meant_for(wanted, account), meant, "{wanted:?} {account:?}");
       }
+   }
+
+   #[test]
+   fn own_devices_go_to_the_account_plugins_know_until_one_is_seen() {
+      let me = || Some(11);
+      assert_eq!(wanted(OWN_DEVICES, None, me), Some(11));
+      assert_eq!(wanted(OWN_DEVICES, Some(22), me), Some(22));
+      assert_eq!(wanted(OWN_DEVICES, None, || None), None);
+      assert_eq!(wanted("READY_SUPPLEMENTAL", None, me), None);
+      assert_eq!(wanted("READY_SUPPLEMENTAL", Some(22), me), Some(22));
    }
 
    #[test]

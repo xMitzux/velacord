@@ -1,57 +1,29 @@
 use std::{
-   ffi::c_void,
    sync::{
       Arc,
       Condvar,
       Mutex,
-      MutexGuard,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         AtomicU64,
-         Ordering,
-      },
    },
+   thread,
    time::{
       Duration,
       Instant,
    },
 };
 
-use crate::gpui::{
-   self,
-   BtnSize,
-   BtnVariant,
-   RawDiv,
-   RcFnVtbl,
-   argb_to_hsla,
-   gpui_px,
+use crate::{
+   modal,
+   switches::{
+      Flag,
+      locked,
+   },
 };
 
+mod banner;
+
+pub use banner::build;
+
 pub const DURATION: Duration = Duration::from_secs(5);
-
-const MAX_SHOWN: usize = 3;
-const MAX_KEPT: usize = 50;
-const WIDTH: f32 = 400.0;
-const WIDE: f32 = 460.0;
-const MARGIN: f32 = 16.0;
-const FALLBACK_TICK: Duration = Duration::from_millis(250);
-
-const PICTURE: f32 = 40.0;
-const LOGO: f32 = 18.0;
-const BRAND: u32 = 0xFF7C_5CF6;
-const TILE: u32 = 0xFF1C_1936;
-const MARK: u32 = 0xFFB7_9CFF;
-const PICTURE_RADIUS: f32 = 10.0;
-
-const POSITION_ABSOLUTE: u8 = 1;
-const CURSOR_POINTING_HAND: u8 = 5;
-
-#[derive(Clone)]
-pub struct Picture {
-   pub url:   String,
-   pub round: bool,
-}
 
 #[derive(Clone)]
 pub struct Notice {
@@ -65,30 +37,24 @@ pub struct Notice {
 }
 
 #[derive(Clone)]
+pub struct Picture {
+   pub url:   String,
+   pub round: bool,
+}
+
+#[derive(Clone)]
 pub struct NoticeAction {
    pub label:   String,
    pub primary: bool,
    pub run:     Arc<dyn Fn() + Send + Sync>,
 }
 
-impl NoticeAction {
-   pub fn new(label: &str, primary: bool, run: impl Fn() + Send + Sync + 'static) -> Self {
-      Self {
-         label: label.to_owned(),
-         primary,
-         run: Arc::new(run),
-      }
-   }
-}
-
-const ACTION_BITS: u32 = 8;
-
 impl Notice {
    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
       Self {
-         source:   source.to_owned(),
-         title:    title.to_owned(),
-         body:     body.map(str::to_owned),
+         source:   source.into(),
+         title:    title.into(),
+         body:     body.map(Into::into),
          accent:   None,
          duration: Some(DURATION),
          picture:  None,
@@ -97,410 +63,254 @@ impl Notice {
    }
 }
 
-struct Shown {
+impl NoticeAction {
+   pub fn new(label: &str, primary: bool, run: impl Fn() + Send + Sync + 'static) -> Self {
+      let run = Arc::new(run);
+      Self {
+         label: label.into(),
+         primary,
+         run,
+      }
+   }
+}
+
+#[derive(Clone)]
+struct Held {
    id:     u64,
    notice: Arc<Notice>,
    until:  Option<Instant>,
 }
 
-static READY: AtomicBool = AtomicBool::new(false);
-static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
-static WAKE: Condvar = Condvar::new();
-
-fn shown() -> MutexGuard<'static, Vec<Shown>> {
-   SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
+impl Held {
+   fn time_left(&self, now: Instant) -> Option<f32> {
+      let left = self.until?.saturating_duration_since(now);
+      let whole = self.notice.duration?.as_secs_f32().max(f32::EPSILON);
+      Some((left.as_secs_f32() / whole).min(1.0))
+   }
 }
 
-pub fn enable(native_animation: bool) {
-   if READY.swap(true, Ordering::AcqRel) {
+struct Board {
+   held: Vec<Held>,
+   last: u64,
+}
+
+impl Board {
+   const MOST: usize = 50;
+   const AT_ONCE: usize = 3;
+
+   const fn empty() -> Self {
+      Self {
+         held: Vec::new(),
+         last: 0,
+      }
+   }
+
+   const fn waiting(&self) -> usize {
+      self.held.len().saturating_sub(Self::AT_ONCE)
+   }
+
+   fn add(&mut self, notice: Notice) -> u64 {
+      self.last += 1;
+      if self.held.len() == Self::MOST {
+         self.held.remove(0);
+      }
+      self.held.push(Held {
+         id:     self.last,
+         notice: Arc::new(notice),
+         until:  None,
+      });
+      self.last
+   }
+
+   fn remove(&mut self, id: u64) -> Option<Held> {
+      let at = self.held.iter().position(|held| held.id == id)?;
+      Some(self.held.remove(at))
+   }
+
+   fn show(&mut self, now: Instant) -> (Vec<Held>, bool) {
+      let waiting = self.waiting();
+      let shown = &mut self.held[waiting..];
+      let mut has_started = false;
+      for held in shown.iter_mut().filter(|held| held.until.is_none()) {
+         held.until = held.notice.duration.and_then(|time| now.checked_add(time));
+         has_started |= held.until.is_some();
+      }
+      (shown.to_vec(), has_started)
+   }
+
+   fn end(&mut self, now: Instant) -> bool {
+      let before = self.held.len();
+      self
+         .held
+         .retain(|held| held.until.is_none_or(|until| now < until));
+      self.held.len() < before
+   }
+
+   fn next_end(&self) -> Option<Instant> {
+      self.held.iter().filter_map(|held| held.until).min()
+   }
+
+   fn runs_down(&self) -> bool {
+      let mut shown = self.held[self.waiting()..].iter();
+      shown.any(|held| held.until.is_some())
+   }
+}
+
+static BOARD: Mutex<Board> = Mutex::new(Board::empty());
+static STARTED: Condvar = Condvar::new();
+static READY: Flag = Flag::off();
+
+pub fn enable(has_frames: bool) {
+   if !READY.turn(true) {
       return;
    }
-   std::thread::spawn(move || expire(native_animation));
+   thread::spawn(move || keep_time(has_frames));
    phoenix_ui_desktop::show_in_app(|title, body| {
-      show(Notice::plain("Velacord", title, body)).is_some()
+      let notice = Notice::plain("Velacord", title, body);
+      show(notice).is_some()
    });
 }
 
+pub fn show(notice: Notice) -> Option<u64> {
+   if !READY.is_on() {
+      return None;
+   }
+   let id = locked(&BOARD).add(notice);
+   modal::refresh_overlays();
+   Some(id)
+}
+
 pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
-   let until = Instant::now() + wait;
-   while !READY.load(Ordering::Acquire) && Instant::now() < until {
-      std::thread::sleep(Duration::from_millis(250));
+   const PAUSE: Duration = Duration::from_millis(250);
+
+   let start = Instant::now();
+   while !READY.is_on() && start.elapsed() < wait {
+      thread::sleep(PAUSE);
    }
    show(notice)
 }
 
-pub fn show(notice: Notice) -> Option<u64> {
-   static NEXT: AtomicU64 = AtomicU64::new(1);
-
-   if !READY.load(Ordering::Acquire) {
-      return None;
-   }
-   let id = NEXT.fetch_add(1, Ordering::Relaxed);
-   {
-      let mut shown = shown();
-      shown.push(Shown {
-         id,
-         notice: Arc::new(notice),
-         until: None,
-      });
-      let extra = shown.len().saturating_sub(MAX_KEPT);
-      shown.drain(..extra);
-   }
-   crate::modal::refresh_overlays();
-   Some(id)
+fn dismiss(id: u64) -> Option<Held> {
+   let held = locked(&BOARD).remove(id);
+   modal::refresh_overlays();
+   held
 }
 
-#[expect(
-   clippy::significant_drop_tightening,
-   reason = "the condvar waits take the guard"
-)]
-fn expire(native_animation: bool) {
-   let mut animate_at = None;
+fn press(id: u64, action: usize) {
+   let run = dismiss(id).and_then(|held| {
+      let action = held.notice.actions.get(action)?;
+      Some(Arc::clone(&action.run))
+   });
+   if let Some(run) = run {
+      thread::spawn(move || run());
+   }
+}
+
+fn keep_time(has_frames: bool) {
+   const STEP: Duration = Duration::from_millis(250);
+   const LONGEST: Duration = Duration::from_hours(1);
+
+   let mut step = None;
    loop {
-      let mut shown = shown();
+      let mut board = locked(&BOARD);
       let now = Instant::now();
-      let before = shown.len();
-      shown.retain(|shown| shown.until.is_none_or(|until| until > now));
-      let waiting = shown.len().saturating_sub(MAX_SHOWN);
-      if !native_animation && shown[waiting..].iter().any(|shown| shown.until.is_some()) {
-         animate_at.get_or_insert(now + FALLBACK_TICK);
-      } else {
-         animate_at = None;
-      }
-      if shown.len() != before || animate_at.is_some_and(|at| at <= now) {
-         animate_at = None;
-         drop(shown);
-         crate::modal::refresh_overlays();
+      let has_ended = board.end(now);
+      let runs = !has_frames && board.runs_down();
+      step = runs.then(|| step.unwrap_or(now + STEP));
+      if has_ended || step.is_some_and(|step| step <= now) {
+         step = None;
+         drop(board);
+         modal::refresh_overlays();
          continue;
       }
-      let next = shown
-         .iter()
-         .filter_map(|shown| shown.until)
-         .chain(animate_at)
-         .min();
-      drop(match next {
-         Some(until) => {
-            WAKE
-               .wait_timeout(shown, until - now)
-               .unwrap_or_else(PoisonError::into_inner)
-               .0
-         },
-         None => WAKE.wait(shown).unwrap_or_else(PoisonError::into_inner),
-      });
+      let next = board.next_end().into_iter().chain(step).min();
+      let pause = next.map_or(LONGEST, |next| next - now);
+      drop(STARTED.wait_timeout(board, pause));
    }
 }
 
-pub fn dismiss(id: u64) {
-   shown().retain(|shown| shown.id != id);
-   crate::modal::refresh_overlays();
-}
+#[cfg(test)]
+mod tests {
+   use super::*;
 
-static ACTION_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: std::ptr::null(),
-   size:          size_of::<u64>(),
-   align:         align_of::<u64>(),
-   call_once:     action_callback as *const c_void,
-   call_mut:      action_callback as *const c_void,
-   call:          action_callback as *const c_void,
-   extra:         std::ptr::null(),
-};
-
-unsafe extern "C" fn action_callback(
-   self_ptr: *const u64,
-   _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
-) {
-   if self_ptr.is_null() {
-      return;
+   fn timed(seconds: u64) -> Notice {
+      Notice {
+         duration: Some(Duration::from_secs(seconds)),
+         ..Notice::plain("test", "title", None)
+      }
    }
-   let _ = std::panic::catch_unwind(|| {
-      let packed = unsafe { *self_ptr };
-      let (id, index) = (packed >> ACTION_BITS, packed & ((1 << ACTION_BITS) - 1));
-      let run = shown()
-         .iter()
-         .find(|shown| shown.id == id)
-         .and_then(|shown| shown.notice.actions.get(usize::try_from(index).ok()?))
-         .map(|action| Arc::clone(&action.run));
-      dismiss(id);
-      if let Some(run) = run {
-         std::thread::spawn(move || run());
-      }
-   });
-}
 
-static CLOSE_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: noop_drop as *const c_void,
-   size:          0,
-   align:         1,
-   call_once:     close_press as *const c_void,
-   call_mut:      close_press as *const c_void,
-   call:          close_press as *const c_void,
-   extra:         std::ptr::null(),
-};
-
-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
-
-unsafe fn close_press(
-   data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   _app: *mut u8,
-) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         dismiss(data as u64);
-      }
-   });
-}
-
-fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
-   let muted = crate::mana_theme::color_to_argb(crate::mana_theme::velacord_palette().text_muted);
-   let mut cross = text("\u{d7}", muted, 20.0)?;
-   gpui::style_div(&mut cross, |s| {
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
-      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-   });
-   crate::modal::listen_mouse_down(&mut cross, id as *mut u8, &CLOSE_VTBL)
-      .then(|| gpui::push_div(header, cross))
-}
-
-fn waiting_pill(waiting: usize) -> Option<RawDiv> {
-   let pal = crate::mana_theme::velacord_palette();
-   let mut pill = text(
-      &format!("+{waiting} more"),
-      crate::mana_theme::color_to_argb(pal.text_muted),
-      12.0,
-   )?;
-   gpui::style_div(&mut pill, |s| {
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(2.0));
-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(8.0));
-      s.lengths(&s.at.corner_radii, gpui_px(10.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.border, None),
+   #[test]
+   fn the_newest_three_are_shown_and_only_their_time_runs() {
+      let mut board = Board::empty();
+      let now = Instant::now();
+      let ids = [4, 3, 2, 1].map(|seconds| board.add(timed(seconds)));
+      assert_eq!(board.waiting(), 1);
+      assert!(!board.runs_down());
+      let (shown, has_started) = board.show(now);
+      assert_eq!(
+         shown.iter().map(|held| held.id).collect::<Vec<_>>(),
+         ids[1..]
       );
-      s.solid_background(surface());
-   });
-   let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-   Some(gpui::push_div(row, pill))
-}
-
-fn surface() -> [f32; 4] {
-   crate::mana_theme::color_to_hsla(crate::mana_theme::velacord_palette().bg_code, Some(0.98))
-}
-
-fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
-   weighted(text, argb, font_px, None)
-}
-
-fn weighted(text: &str, argb: u32, font_px: f32, weight: Option<f32>) -> Option<RawDiv> {
-   let mut div = gpui::raw_div()?;
-   gpui::style_div(&mut div, |s| {
-      s.length(s.at.font_size, gpui_px(font_px));
-      s.length(s.at.line_height, gpui_px(font_px + 5.0));
-      s.hsla(s.at.text_color, argb_to_hsla(argb));
-      if let (Some(field), Some(weight)) = (s.at.font_weight, weight) {
-         s.float(field, weight);
-      }
-   });
-   let mut any = gpui::str_to_any(text)?;
-   gpui::push_any(&mut div, &mut any).then_some(div)
-}
-
-fn logo_badge() -> Option<RawDiv> {
-   crate::brand::mark(LOGO).or_else(drawn_badge)
-}
-
-fn drawn_badge() -> Option<RawDiv> {
-   const ALIGN_CENTER: u8 = 4;
-   const JUSTIFY_CENTER: u8 = 3;
-   let mut mark = weighted("V", MARK, 11.0, Some(800.0))?;
-   gpui::style_div(&mut mark, |s| {
-      s.length(s.at.line_height, gpui_px(LOGO));
-   });
-   let mut badge = gpui::h_row(0.0, false)?;
-   gpui::style_div(&mut badge, |s| {
-      s.length(s.at.size[0], gpui_px(LOGO));
-      s.length(s.at.size[1], gpui_px(LOGO));
-      s.lengths(&s.at.corner_radii, gpui_px(5.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, argb_to_hsla(BRAND));
-      s.set(s.at.align_items, ALIGN_CENTER);
-      s.set(s.at.justify_content, JUSTIFY_CENTER);
-      s.solid_background(argb_to_hsla(TILE));
-   });
-   Some(gpui::push_div(badge, mark))
-}
-
-fn source_name(source: &str) -> String {
-   if source.eq_ignore_ascii_case("velacord") {
-      "Velacord".to_owned()
-   } else {
-      phoenix_runtime::display::display_name(source)
+      assert!(has_started && board.runs_down());
+      assert!(!board.show(now).1);
+      assert_eq!(board.next_end(), Some(now + Duration::from_secs(1)));
+      assert!(!board.end(now + Duration::from_millis(999)));
+      assert!(board.end(now + Duration::from_secs(1)));
+      let (shown, has_started) = board.show(now + Duration::from_secs(1));
+      assert_eq!(
+         shown.iter().map(|held| held.id).collect::<Vec<_>>(),
+         ids[..3]
+      );
+      assert!(has_started);
    }
-}
 
-fn header(notice: &Notice, id: u64) -> Option<RawDiv> {
-   let pal = crate::mana_theme::velacord_palette();
-   let muted = crate::mana_theme::color_to_argb(pal.text_muted);
-   let mut brand = gpui::h_row(8.0, false)?;
-   brand = gpui::push_div(brand, logo_badge()?);
-   brand = gpui::push_div(
-      brand,
-      weighted(&source_name(&notice.source), muted, 12.0, Some(600.0))?,
-   );
-   let row = gpui::push_div(gpui::h_row(8.0, true)?, brand);
-   push_close(row, id)
-}
-
-fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<RawDiv> {
-   const ALIGN_START: u8 = 2;
-   let accent_hsla = notice
-      .accent
-      .map_or_else(|| argb_to_hsla(BRAND), argb_to_hsla);
-
-   let mut words = gpui::raw_div()?;
-   gpui::style_div(&mut words, |s| {
-      s.length(s.at.min_size[0], gpui_px(0.0));
-      s.float(s.at.flex_shrink, 1.0);
-   });
-   let body = notice.body.as_deref().unwrap_or_default();
-   words = gpui::push_div(words, gpui::text_block(&notice.title, body)?);
-   let mut heading = gpui::h_row(8.0, true)?;
-   gpui::style_div(&mut heading, |s| s.set(s.at.align_items, ALIGN_START));
-   let picture = notice.picture.as_ref().and_then(|picture| {
-      let radius = if picture.round {
-         PICTURE / 2.0
-      } else {
-         PICTURE_RADIUS
-      };
-      gpui::image_any(&picture.url, PICTURE, PICTURE, radius)
-   });
-   if let Some(mut picture) = picture {
-      let mut lead = gpui::h_row(12.0, false)?;
-      gpui::style_div(&mut lead, |s| {
-         s.set(s.at.align_items, ALIGN_START);
-         s.length(s.at.min_size[0], gpui_px(0.0));
-         s.float(s.at.flex_shrink, 1.0);
+   #[test]
+   fn a_notice_without_an_end_stays() {
+      let mut board = Board::empty();
+      let id = board.add(Notice {
+         duration: None,
+         ..timed(1)
       });
-      gpui::push_any(&mut lead, &mut picture);
-      heading = gpui::push_div(heading, gpui::push_div(lead, words));
-   } else {
-      heading = gpui::push_div(heading, words);
+      let now = Instant::now();
+      let (shown, has_started) = board.show(now);
+      assert!(!has_started && !board.runs_down());
+      assert_eq!(shown[0].time_left(now), None);
+      assert!(!board.end(now + Duration::from_hours(24)));
+      assert!(board.remove(id).is_some());
+      assert!(board.remove(id).is_none());
    }
 
-   let mut card = gpui::v_stack(10.0)?;
-   let edge = [accent_hsla[0], accent_hsla[1], accent_hsla[2], 0.45];
-   gpui::style_div(&mut card, |s| {
-      s.lengths(&s.at.padding, gpui_px(14.0));
-      s.lengths(&s.at.corner_radii, gpui_px(12.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, edge);
-      s.solid_background(surface());
-   });
-   card = gpui::push_div(card, header(notice, id)?);
-   card = gpui::push_div(card, heading);
-   if !notice.actions.is_empty() {
-      let mut buttons = gpui::h_row(8.0, false)?;
-      for (index, action) in notice.actions.iter().enumerate().take(1 << ACTION_BITS) {
-         let variant = if action.primary {
-            BtnVariant::Primary
-         } else {
-            BtnVariant::Secondary
-         };
-         if let Some(button) = gpui::build_raw_button(
-            &format!("velacord-notice-{slot}-action-{index}"),
-            &action.label,
-            variant,
-            BtnSize::Small,
-            &raw const ACTION_VTBL,
-            (id << ACTION_BITS) | index as u64,
-         ) {
-            buttons = gpui::push_raw_button(buttons, button);
-         }
+   #[test]
+   fn the_oldest_goes_when_the_board_is_full() {
+      let mut board = Board::empty();
+      let first = board.add(timed(1));
+      for _ in 0..Board::MOST {
+         board.add(timed(1));
       }
-      let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
-      card = gpui::push_div(card, gpui::push_div(row, buttons));
+      assert_eq!(board.held.len(), Board::MOST);
+      assert!(board.remove(first).is_none());
+      assert!(board.remove(first + 1).is_some());
    }
-   if let Some(left) = left {
-      let mut bar = gpui::raw_div()?;
-      gpui::style_div(&mut bar, |s| {
-         s.length(s.at.size[0], gpui::fraction(left));
-         s.length(s.at.size[1], gpui_px(3.0));
-         s.lengths(&s.at.corner_radii, gpui_px(2.0));
-         s.solid_background(accent_hsla);
-      });
-      card = gpui::push_div(card, bar);
-   }
-   Some(card)
-}
 
-pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
-   let now = Instant::now();
-   let (up, waiting): (Vec<_>, usize) = {
-      let mut shown = shown();
-      let waiting = shown.len().saturating_sub(MAX_SHOWN);
-      let mut started = false;
-      for entry in &mut shown[waiting..] {
-         if entry.until.is_none()
-            && let Some(duration) = entry.notice.duration
-         {
-            entry.until = now.checked_add(duration);
-            started |= entry.until.is_some();
-         }
-      }
-      let up = shown[waiting..]
-         .iter()
-         .map(|shown| {
-            let left = shown
-               .until
-               .zip(shown.notice.duration)
-               .map(|(until, duration)| {
-                  (until.saturating_duration_since(now).as_secs_f32()
-                     / duration.as_secs_f32().max(f32::EPSILON))
-                  .clamp(0.0, 1.0)
-               });
-            (shown.id, Arc::clone(&shown.notice), left)
-         })
-         .collect();
-      drop(shown);
-      if started {
-         WAKE.notify_one();
-      }
-      (up, waiting)
-   };
-   if up.is_empty() {
-      return None;
+   #[test]
+   fn the_bar_shrinks_from_full_to_nothing() {
+      let mut board = Board::empty();
+      board.add(timed(4));
+      let now = Instant::now();
+      let (shown, _) = board.show(now);
+      let left = |seconds| shown[0].time_left(now + Duration::from_secs(seconds));
+      assert_eq!([0, 1, 4, 9].map(left), [
+         Some(1.0),
+         Some(0.75),
+         Some(0.0),
+         Some(0.0)
+      ]);
+      let later = now + Duration::from_secs(10);
+      let (_, has_started) = board.show(later);
+      assert!(!has_started);
+      board.add(timed(4));
+      let (shown, _) = board.show(later);
+      assert_eq!(shown[1].time_left(now), Some(1.0));
    }
-   let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
-      WIDE
-   } else {
-      WIDTH
-   };
-   let mut stack = gpui::v_stack(8.0)?;
-   gpui::style_div(&mut stack, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[1], gpui_px(MARGIN));
-      s.length(s.at.inset[2], gpui_px(MARGIN));
-      s.length(s.at.size[0], gpui_px(width));
-   });
-   crate::modal::swallow_presses(&mut stack);
-   if waiting > 0 {
-      stack = gpui::push_div(stack, waiting_pill(waiting)?);
-   }
-   let mut animating = false;
-   for (slot, (id, notice, left)) in up.iter().enumerate() {
-      if let Some(banner) = banner(slot, *id, notice, *left) {
-         stack = gpui::push_div(stack, banner);
-         animating |= left.is_some_and(|left| left > 0.0);
-      }
-   }
-   if animating {
-      unsafe { crate::modal::request_animation_frame(window, app) };
-   }
-   Some(stack)
 }

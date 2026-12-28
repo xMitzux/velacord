@@ -12,10 +12,7 @@ use crate::{
          walk,
       },
    },
-   locate::{
-      framed_steps,
-      stack_arg,
-   },
+   locate::stack_arg,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -47,7 +44,7 @@ pub fn front_session(ix: &Index<'_>, render: usize, args: usize) -> Found<FrontS
       return Err("no argument registers".to_owned());
    };
    let func = ix.func(render)?;
-   let steps = framed_steps(&func);
+   let steps = func.flat_steps();
    let held = passed_args(ix, &steps, [arg0, arg1]);
    let sites = steps
       .iter()

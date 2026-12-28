@@ -1,13 +1,8 @@
 use std::{
-   panic::{
-      self,
-      AssertUnwindSafe,
-   },
    sync::{
       Mutex,
       Once,
       OnceLock,
-      PoisonError,
       atomic::{
          AtomicU64,
          AtomicUsize,
@@ -20,164 +15,188 @@ use std::{
    },
 };
 
-use phoenix_sigs::locate::front_account::FrontSession;
+use phoenix_runtime::{
+   account,
+   store,
+};
+use phoenix_sigs::locate::front_account::{
+   FrontSession,
+   front_session,
+};
 
-type AccessorFn = unsafe extern "C" fn(usize, usize) -> usize;
+use crate::{
+   client_commands::holds_user,
+   detour::{
+      function_at,
+      guarded,
+   },
+   host::{
+      WORD,
+      peek,
+   },
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::locked,
+};
 
-struct Located {
-   accessor: AccessorFn,
-   window:   usize,
-   app:      usize,
-   reads:    Vec<isize>,
-}
+type SessionOf = unsafe extern "C" fn(usize, usize) -> usize;
+type Arguments = [usize; 8];
 
-static LOCATED: OnceLock<Located> = OnceLock::new();
-static MISSING: OnceLock<String> = OnceLock::new();
-static FRONT: AtomicU64 = AtomicU64::new(0);
+const MOST_CLIENTS: usize = 64;
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+
+static SESSION: OnceLock<Result<Session, String>> = OnceLock::new();
+static USER: AtomicU64 = AtomicU64::new(0);
 static CLIENT: AtomicUsize = AtomicUsize::new(0);
-static OWNERS: Mutex<Vec<(usize, u64, Instant)>> = Mutex::new(Vec::new());
-const MOST_OWNERS: usize = 64;
-const RETRY: Duration = Duration::from_secs(5);
+static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
 
-pub fn install(ix: &crate::located::LazyIndex<'_>, render: usize, args: usize) {
-   let found = crate::located::get("front_account::session", || {
-      phoenix_sigs::locate::front_account::front_session(ix, render, args)
-   });
-   match found {
-      Ok(found) => use_found(found),
-      Err(err) => missing(format!("the on-screen account was not located ({err})")),
+struct Session {
+   of:      SessionOf,
+   window:  usize,
+   app:     usize,
+   clients: Vec<isize>,
+}
+
+struct Client {
+   place: usize,
+   user:  Option<u64>,
+   seen:  Instant,
+}
+
+pub fn install(ix: &LazyIndex<'_>, render: usize, args: usize) {
+   match located::get("front_account::session", || front_session(ix, render, args)) {
+      Ok(found) => settle(Session::new(found)),
+      Err(err) => {
+         settle(Err(format!(
+            "the on-screen account was not located ({err})"
+         )));
+      },
    }
 }
 
-fn use_found(found: FrontSession) {
-   if found.reads.is_empty() || found.window >= 8 || found.app >= 8 {
-      missing("the located session accessor reads nothing usable".to_owned());
-      return;
+fn settle(session: Result<Session, String>) {
+   if SESSION.set(session).is_err() {
+      log::debug!("front account: looked for twice");
    }
-   log::info!(
-      "front account: session accessor @ {:#x} (window field {:#x}), checks {:?}",
-      found.accessor,
-      found.field,
-      found.reads
+}
+
+impl Session {
+   fn new(found: FrontSession) -> Result<Self, String> {
+      let arguments = 0..size_of::<Arguments>() / WORD;
+      let usable = arguments.contains(&found.window) && arguments.contains(&found.app);
+      if !usable || found.reads.is_empty() {
+         return Err("the located session accessor reads nothing usable".to_owned());
+      }
+      log::info!(
+         "front account: session accessor @ {:#x} (window field {:#x}), checks {:?}",
+         found.accessor,
+         found.field,
+         found.reads
+      );
+      Ok(Self {
+         of:      function_at(found.accessor),
+         window:  found.window,
+         app:     found.app,
+         clients: found.reads,
+      })
+   }
+
+   fn look(&self, args: &Arguments) {
+      let (window, app) = (args[self.window], args[self.app]);
+      if window == 0 || app == 0 {
+         return;
+      }
+      let session = unsafe { (self.of)(window, app) };
+      if session == 0 {
+         return;
+      }
+      let clients = self.clients.iter().filter_map(|&at| {
+         let [client] = peek(session.wrapping_add_signed(at))?;
+         Some((client, user_of(client)?))
+      });
+      let Some((client, user)) = agreed(clients) else {
+         return;
+      };
+      CLIENT.store(client, Ordering::Release);
+      if USER.swap(user, Ordering::AcqRel) != user {
+         log::info!("front account: account {user} is on screen");
+         account::nudge_now();
+      }
+   }
+}
+
+fn agreed(mut clients: impl Iterator<Item = (usize, u64)>) -> Option<(usize, u64)> {
+   let first = clients.next()?;
+   clients.all(|(_, user)| user == first.1).then_some(first)
+}
+
+fn user_of(client: usize) -> Option<u64> {
+   if client == 0 || !client.is_multiple_of(WORD) {
+      return None;
+   }
+   let known = |known: &&Client| known.place == client;
+   let since = |known: &Client| (known.user, known.seen.elapsed());
+   let known = locked(&CLIENTS).iter().find(known).map(since);
+   match known {
+      Some((None, ago)) if ago < LOOK_AGAIN => return None,
+      Some((Some(user), _)) if holds_user(client, user) => return Some(user),
+      _ => {},
+   }
+   let accounts = store::accounts(&phoenix_runtime::state()?.files_dir());
+   let user = only(
+      accounts
+         .into_iter()
+         .filter(|&user| holds_user(client, user)),
    );
-   let _ = LOCATED.set(Located {
-      accessor: unsafe { std::mem::transmute::<usize, AccessorFn>(found.accessor) },
-      window:   found.window,
-      app:      found.app,
-      reads:    found.reads,
+   remember(&mut locked(&CLIENTS), client, user);
+   user
+}
+
+fn only(mut users: impl Iterator<Item = u64>) -> Option<u64> {
+   users.next().filter(|_| users.next().is_none())
+}
+
+fn remember(clients: &mut Vec<Client>, place: usize, user: Option<u64>) {
+   clients.retain(|known| known.place != place);
+   if clients.len() == MOST_CLIENTS {
+      clients.remove(0);
+   }
+   clients.push(Client {
+      place,
+      user,
+      seen: Instant::now(),
    });
 }
 
-pub fn missing(why: String) {
-   let _ = MISSING.set(why);
+pub fn observe(args: &Arguments) {
+   if let Some(Ok(session)) = SESSION.get()
+      && guarded(|| session.look(args)).is_none()
+   {
+      log::debug!("front account: looking at the account on screen panicked");
+   }
 }
 
 pub fn note_fallback() {
    static TOLD: Once = Once::new();
-   if LOCATED.get().is_some() {
-      return;
-   }
+
+   let why = match SESSION.get() {
+      Some(Ok(_)) => return,
+      Some(Err(why)) => why,
+      None => "the user panel is not hooked",
+   };
    TOLD.call_once(|| {
-      let why = MISSING
-         .get()
-         .map_or("the user panel is not hooked", String::as_str);
       log::warn!("front account: {why}, so Velacord falls back to desktop.main_account");
    });
 }
 
-#[must_use]
 pub fn user() -> Option<u64> {
-   match FRONT.load(Ordering::Acquire) {
-      0 => None,
-      user => Some(user),
-   }
+   Some(USER.load(Ordering::Acquire)).filter(|&user| user != 0)
 }
 
-#[must_use]
 pub fn client() -> Option<usize> {
-   match CLIENT.load(Ordering::Acquire) {
-      0 => None,
-      arc => Some(arc),
-   }
-}
-
-pub fn observe(args: &[usize; 8]) {
-   let Some(located) = LOCATED.get() else {
-      return;
-   };
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| observe_with(located, args)));
-}
-
-fn observe_with(located: &Located, args: &[usize; 8]) {
-   let (window, app) = (args[located.window], args[located.app]);
-   if window == 0 || app == 0 {
-      return;
-   }
-   let session = unsafe { (located.accessor)(window, app) };
-   if session == 0 {
-      return;
-   }
-   let owners = located
-      .reads
-      .iter()
-      .filter_map(|&at| read_word(session.wrapping_add_signed(at)))
-      .filter_map(|arc| owner_of(arc).map(|user| (arc, user)))
-      .collect::<Vec<_>>();
-   let Some((arc, user)) = single(&owners) else {
-      return;
-   };
-   CLIENT.store(arc, Ordering::Release);
-   if FRONT.swap(user, Ordering::AcqRel) != user {
-      log::info!("front account: account {user} is on screen");
-      phoenix_runtime::account::nudge_now();
-   }
-}
-
-fn single(owners: &[(usize, u64)]) -> Option<(usize, u64)> {
-   let (first, rest) = owners.split_first()?;
-   rest
-      .iter()
-      .all(|other| other.1 == first.1)
-      .then_some(*first)
-}
-
-fn read_word(at: usize) -> Option<usize> {
-   let bytes = phoenix_hook::x86::read_memory(at, 8)?;
-   Some(usize::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
-}
-
-fn owner_of(arc: usize) -> Option<u64> {
-   if arc == 0 || !arc.is_multiple_of(8) {
-      return None;
-   }
-   let now = Instant::now();
-   let known = OWNERS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .find(|&&(seen, user, at)| seen == arc && (user != 0 || now.duration_since(at) < RETRY))
-      .map(|&(_, user, _)| user);
-   match known {
-      Some(0) => return None,
-      Some(user) if crate::client_commands::holds_user(arc, user) => return Some(user),
-      _ => {},
-   }
-   let files = phoenix_runtime::state()?.files_dir();
-   let holders = phoenix_runtime::store::accounts(&files)
-      .into_iter()
-      .filter(|&user| crate::client_commands::holds_user(arc, user))
-      .collect::<Vec<_>>();
-   let user = match holders[..] {
-      [only] => only,
-      _ => 0,
-   };
-   let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
-   owners.retain(|&(seen, ..)| seen != arc);
-   if owners.len() >= MOST_OWNERS {
-      owners.remove(0);
-   }
-   owners.push((arc, user, now));
-   (user != 0).then_some(user)
+   Some(CLIENT.load(Ordering::Acquire)).filter(|&client| client != 0)
 }
 
 #[cfg(test)]
@@ -185,10 +204,47 @@ mod tests {
    use super::*;
 
    #[test]
-   fn one_account_behind_every_read_wins() {
-      assert_eq!(single(&[(0x40, 7)]), Some((0x40, 7)));
-      assert_eq!(single(&[(0x40, 7), (0x40, 7)]), Some((0x40, 7)));
-      assert_eq!(single(&[]), None);
-      assert_eq!(single(&[(0x40, 7), (0x80, 8)]), None);
+   fn every_client_has_to_belong_to_the_same_user() {
+      let agreed = |clients: &[(usize, u64)]| agreed(clients.iter().copied());
+      assert_eq!(agreed(&[(0x40, 7)]), Some((0x40, 7)));
+      assert_eq!(agreed(&[(0x40, 7), (0x80, 7)]), Some((0x40, 7)));
+      assert_eq!(agreed(&[(0x40, 7), (0x80, 8)]), None);
+      assert_eq!(agreed(&[]), None);
+   }
+
+   #[test]
+   fn a_client_of_two_users_belongs_to_nobody() {
+      assert_eq!(only([7].into_iter()), Some(7));
+      assert_eq!(only([7, 8].into_iter()), None);
+      assert_eq!(only([].into_iter()), None);
+   }
+
+   #[test]
+   fn the_oldest_client_is_forgotten_first() {
+      let mut clients = Vec::new();
+      for place in 1..=MOST_CLIENTS {
+         remember(&mut clients, place, None);
+      }
+      remember(&mut clients, 1, Some(7));
+      assert_eq!(clients.len(), MOST_CLIENTS);
+      remember(&mut clients, 100, None);
+      assert_eq!(clients.len(), MOST_CLIENTS);
+      assert_eq!((clients[0].place, clients[62].user), (3, Some(7)));
+   }
+
+   #[test]
+   fn a_session_needs_arguments_that_exist() {
+      let found = |window, reads: &[isize]| {
+         FrontSession {
+            accessor: 1,
+            field: 0,
+            window,
+            app: 7,
+            reads: reads.to_vec(),
+         }
+      };
+      assert!(Session::new(found(0, &[8])).is_ok());
+      assert!(Session::new(found(8, &[8])).is_err());
+      assert!(Session::new(found(0, &[])).is_err());
    }
 }

@@ -1,184 +1,153 @@
-use std::collections::BTreeMap;
-
 use plugin_harness::{
    App,
-   Read,
-   User,
-   scenario,
+   with_plugin,
 };
-use serde::{
-   Deserialize,
-   Serialize,
+use serde_json::{
+   Value,
+   json,
 };
 
-#[derive(Serialize)]
-struct Equibadges {
-   users: BTreeMap<String, [Entry; 1]>,
+const COMMUNITY: &str = "https://badges.equicord.org/users";
+const TEAM: &str = "https://velacord.dev/badges.json";
+
+fn contributor(picture: &str) -> Value {
+   json!({ "mod": "vencord", "badge": picture, "tooltip": "Contributor" })
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct Entry {
-   r#mod:   &'static str,
-   badge:   &'static str,
-   tooltip: &'static str,
+fn known_contributor() -> Value {
+   contributor("https://badges.vencord.dev/contributor.png")
 }
 
-const CONTRIBUTOR: Entry = Entry {
-   r#mod:   "vencord",
-   badge:   "https://badges.vencord.dev/contributor.png",
-   tooltip: "Contributor",
-};
-
-#[derive(Serialize)]
-struct TeamFile {
-   version: u32,
-   badges:  BTreeMap<&'static str, TeamBadge>,
-   users:   BTreeMap<String, Vec<&'static str>>,
+fn community_badge(app: &App, person: u64, badge: &Value) {
+   app.answers(
+      COMMUNITY,
+      json!({ "users": { person.to_string(): [badge] } }),
+   );
 }
 
-#[derive(Serialize)]
-struct TeamBadge {
-   label:       &'static str,
-   description: &'static str,
-   icon:        &'static str,
-}
-
-const OWNER: TeamBadge = TeamBadge {
-   label:       "Velacord Owner",
-   description: "Created and runs Velacord.",
-   icon:        "https://velacord.dev/badges/owner.png",
-};
-
-#[derive(Deserialize, Serialize)]
-struct Profile {
-   badges: Vec<ProfileBadge>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct ProfileBadge {
-   description: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Directory {
-   badges: Vec<Listed>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Listed {
-   name:        String,
-   description: String,
-}
-
-fn wearing(app: &App, entry: Entry) -> User {
-   let user = app.user();
-   app.web("https://badges.equicord.org/users", 200, &Equibadges {
-      users: BTreeMap::from([(user.id().to_string(), [entry])]),
+fn owner_badge(app: &App, person: u64, version: u32) {
+   let owner = json!({
+      "label": "Velacord Owner",
+      "description": "Created and runs Velacord.",
+      "icon": "https://velacord.dev/badges/owner.png",
    });
+   app.answers(
+      TEAM,
+      json!({
+         "version": version,
+         "badges": { "owner": owner },
+         "users": { person.to_string(): ["owner"] },
+      }),
+   );
+}
+
+fn someone_wearing(app: &App, badge: &Value) -> u64 {
+   let person = app.world().add_person();
+   community_badge(app, person, badge);
    app.restart();
-   user
+   person
 }
 
-fn on_the_team(app: &App, user: User, version: u32) {
-   app.web("https://velacord.dev/badges.json", 200, &TeamFile {
-      version,
-      badges: BTreeMap::from([("owner", OWNER)]),
-      users: BTreeMap::from([(user.id().to_string(), vec!["owner"])]),
-   });
-}
-
-fn profile(app: &App, user: User) -> Vec<String> {
-   let nitro = Profile {
-      badges: vec![ProfileBadge {
-         description: "Nitro".to_owned(),
-      }],
-   };
-   app.reads::<Profile>(Read::Profile { user: user.id() }, &nitro)
-      .badges
-      .into_iter()
-      .map(|badge| badge.description)
+fn on_profile(app: &App, person: u64) -> Vec<String> {
+   let nitro = json!({ "badges": [{ "description": "Nitro" }] });
+   let shown = app.loads(&format!("/users/{person}/profile"), nitro);
+   let badges = shown.each("/badges", "description").into_iter();
+   badges
+      .filter_map(Value::as_str)
+      .map(str::to_owned)
       .collect()
 }
 
-scenario!(puts_a_mods_badge_ahead_of_discords_on_a_profile, |app| {
-   let user = wearing(app, CONTRIBUTOR);
+fn in_directory(app: &App, person: u64) -> Vec<[String; 2]> {
+   let shown = app.loads(&format!("/users/{person}/badges"), json!({ "badges": [] }));
+   let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+   let names = shown.each("/badges", "name").into_iter().map(text);
+   let descriptions = shown.each("/badges", "description").into_iter().map(text);
+   names.zip(descriptions).map(<[String; 2]>::from).collect()
+}
 
-   assert_eq!(profile(app, user), ["Contributor", "Nitro"]);
-   assert_eq!(profile(app, app.user()), ["Nitro"]);
-});
-
-scenario!(leaves_out_art_from_a_host_it_does_not_know, |app| {
-   let user = wearing(app, Entry {
-      badge: "https://example.com/contributor.png",
-      ..CONTRIBUTOR
+#[test]
+fn puts_a_mods_badge_ahead_of_discords_on_a_profile() {
+   with_plugin(|app| {
+      let person = someone_wearing(app, &known_contributor());
+      let other = app.world().add_person();
+      assert_eq!(on_profile(app, person), ["Contributor", "Nitro"]);
+      assert_eq!(on_profile(app, other), ["Nitro"]);
    });
+}
 
-   assert_eq!(profile(app, user), ["Nitro"]);
-});
-
-scenario!(shows_badgevault_badges_once_switched_on, |app| {
-   let user = wearing(app, Entry {
-      r#mod:   "badgevault",
-      badge:   "https://cdn.discordapp.com/emojis/1.webp",
-      tooltip: "Mine",
+#[test]
+fn leaves_out_art_from_a_host_it_does_not_know() {
+   with_plugin(|app| {
+      let strange = contributor("https://example.com/contributor.png");
+      let person = someone_wearing(app, &strange);
+      assert_eq!(on_profile(app, person), ["Nitro"]);
    });
-   assert_eq!(profile(app, user), ["Nitro"]);
+}
 
-   app.setting("badgeVault").switch(true);
+#[test]
+fn shows_badgevault_badges_once_switched_on() {
+   with_plugin(|app| {
+      let picture = "https://cdn.discordapp.com/emojis/1.webp";
+      let mine = json!({ "mod": "badgevault", "badge": picture, "tooltip": "Mine" });
+      let person = someone_wearing(app, &mine);
+      assert_eq!(on_profile(app, person), ["Nitro"]);
 
-   assert_eq!(profile(app, user), ["Mine", "Nitro"]);
-});
-
-scenario!(names_the_mod_in_the_badge_directory, |app| {
-   let user = wearing(app, CONTRIBUTOR);
-   let listed = |app: &App| {
-      let empty = Directory { badges: Vec::new() };
-      app.reads::<Directory>(Read::Badges { user: user.id() }, &empty)
-         .badges
-         .into_iter()
-         .map(|badge| (badge.name, badge.description))
-         .collect::<Vec<(String, String)>>()
-   };
-   let badge = |description: &str| vec![("Contributor".to_owned(), description.to_owned())];
-
-   assert_eq!(listed(app), badge("Community badge."));
-
-   app.setting("showCustom").switch(false);
-
-   assert_eq!(listed(app), badge(""));
-});
-
-scenario!(puts_velacord_team_badges_before_every_other_badge, |app| {
-   let user = app.user();
-   app.web("https://badges.equicord.org/users", 200, &Equibadges {
-      users: BTreeMap::from([(user.id().to_string(), [CONTRIBUTOR])]),
+      app.set("badgeVault", true);
+      assert_eq!(on_profile(app, person), ["Mine", "Nitro"]);
    });
-   on_the_team(app, user, 1);
-   app.restart();
+}
 
-   assert_eq!(profile(app, user), ["Velacord Owner", "Contributor", "Nitro"]);
-   assert_eq!(profile(app, app.user()), ["Nitro"]);
-});
+#[test]
+fn names_the_mod_in_the_badge_directory() {
+   with_plugin(|app| {
+      let person = someone_wearing(app, &known_contributor());
+      assert_eq!(in_directory(app, person), [[
+         "Contributor",
+         "Community badge."
+      ]]);
 
-scenario!(describes_a_velacord_badge_in_the_badge_directory, |app| {
-   let user = app.user();
-   on_the_team(app, user, 1);
-   app.restart();
-   let empty = Directory { badges: Vec::new() };
-   let listed = app
-      .reads::<Directory>(Read::Badges { user: user.id() }, &empty)
-      .badges
-      .into_iter()
-      .map(|badge| (badge.name, badge.description))
-      .collect::<Vec<(String, String)>>();
+      app.set("showCustom", false);
+      assert_eq!(in_directory(app, person), [["Contributor", ""]]);
+   });
+}
 
-   assert_eq!(listed, [("Velacord Owner".to_owned(), "Created and runs Velacord.".to_owned())]);
-});
+#[test]
+fn puts_velacord_team_badges_before_every_other_badge() {
+   with_plugin(|app| {
+      let person = app.world().add_person();
+      let other = app.world().add_person();
+      community_badge(app, person, &known_contributor());
+      owner_badge(app, person, 1);
+      app.restart();
+      assert_eq!(on_profile(app, person), [
+         "Velacord Owner",
+         "Contributor",
+         "Nitro"
+      ]);
+      assert_eq!(on_profile(app, other), ["Nitro"]);
+   });
+}
 
-scenario!(skips_a_badge_list_from_a_newer_format, |app| {
-   let user = app.user();
-   on_the_team(app, user, 2);
-   app.restart();
+#[test]
+fn describes_a_velacord_badge_in_the_badge_directory() {
+   with_plugin(|app| {
+      let person = app.world().add_person();
+      owner_badge(app, person, 1);
+      app.restart();
+      assert_eq!(in_directory(app, person), [[
+         "Velacord Owner",
+         "Created and runs Velacord."
+      ]]);
+   });
+}
 
-   assert_eq!(profile(app, user), ["Nitro"]);
-});
+#[test]
+fn skips_a_badge_list_from_a_newer_format() {
+   with_plugin(|app| {
+      let person = app.world().add_person();
+      owner_badge(app, person, 2);
+      app.restart();
+      assert_eq!(on_profile(app, person), ["Nitro"]);
+   });
+}

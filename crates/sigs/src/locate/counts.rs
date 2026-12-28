@@ -8,288 +8,341 @@ use crate::{
       Isa,
       Op,
       Reg,
+      RegSet,
       Step,
       Value,
-      flow::{
-         self,
-         Val,
-      },
    },
    locate::{
       entry_hookable,
-      regs_of,
       stack_arity,
    },
-   one,
+   pick::Pick,
 };
 
 pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
 pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
-const PENDING_TAB: &[u8] = b"FRIENDS_SECTION_PENDING";
-const FRIENDS_LINK: &[u8] = b"dm-friends-link";
-const MESSAGE_REQUESTS_LINK: &[u8] = b"dm-message-requests-link";
-const FRIENDS_LABEL: &[u8] = b"Friends";
-const MESSAGE_REQUESTS_LABEL: &[u8] = b"Message Requests";
-const BADGE_REACH: usize = 0x40;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PendingCounts {
-   pub badges:           Badges,
-   pub friend_requests:  usize,
-   pub message_requests: usize,
+   pub badges:   Badges,
+   pub counters: ByRow,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ByRow {
+   pub friends:  usize,
+   pub requests: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Badges {
    ById(Vec<usize>),
-   PerRow {
-      friends:          usize,
-      message_requests: usize,
-   },
+   PerRow(ByRow),
 }
 
 impl Badges {
    #[must_use]
    pub fn funcs(&self) -> Vec<usize> {
       match self {
-         Self::ById(funcs) => funcs.clone(),
-         Self::PerRow {
-            friends,
-            message_requests,
-         } => vec![*friends, *message_requests],
+         Self::ById(all) => all.clone(),
+         Self::PerRow(rows) => vec![rows.friends, rows.requests],
       }
+   }
+
+   fn named(ix: &Index<'_>, rows: ByRow) -> Found<Self> {
+      let ByRow { friends, requests } = rows;
+      if friends == requests {
+         return Ok(Self::ById(vec![friends]));
+      }
+      if !is_copy(ix, friends, requests) {
+         return Err(format!(
+            "the DM badges are drawn by {friends:#x} and {requests:#x}"
+         ));
+      }
+      Ok(Self::ById(vec![friends, requests]))
+   }
+}
+
+struct Row<'ix> {
+   list:  Func<'ix>,
+   call:  usize,
+   badge: usize,
+}
+
+impl<'ix> Row<'ix> {
+   fn list(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize)> {
+      let name = String::from_utf8_lossy(id);
+      let load = ix.text_uses(id).single(&format!("{name} load"))?;
+      let list = ix.function(load);
+      let list = list.ok_or_else(|| format!("the {name} load at {load:#x} is in no function"))?;
+      Ok((list, load))
+   }
+
+   fn with_badge_id(ix: &'ix Index<'ix>, id: &[u8]) -> Found<Self> {
+      const REACH: usize = 0x40;
+      let (list, load) = Self::list(ix, id)?;
+      let mut calls = list.calls_at().into_iter();
+      let next = calls.find(|&(site, _)| site > load);
+      let (call, badge) = next
+         .filter(|&(site, _)| site - load <= REACH)
+         .ok_or_else(|| format!("no call follows the badge id's load at {load:#x}"))?;
+      Ok(Self { list, call, badge })
+   }
+
+   fn with_label(ix: &'ix Index<'ix>, link: &[u8], label: &[u8]) -> Found<Self> {
+      let (list, _) = Self::list(ix, link)?;
+      let labelled = ix.text_users(label);
+      let calls = list.calls_at().into_iter();
+      let what = format!("{} row's labelled builder", String::from_utf8_lossy(link));
+      let (call, badge) = calls
+         .filter(|&(_, callee)| labelled.starts_with(callee))
+         .single(&what)?;
+      Ok(Self { list, call, badge })
+   }
+
+   fn counter(&self, ix: &Index<'_>, position: usize) -> Found<usize> {
+      let count = ix.isa.takes_after_slot(position)?;
+      let body = self.list.body();
+      let drawn = body.find(self.call);
+      let source = drawn.and_then(|at| body.call_behind(at, count)?.op().callee());
+      let source = source.and_then(|callee| self.list.through_outlined(callee));
+      source.ok_or_else(|| format!("no call returns the count given at {:#x}", self.call))
    }
 }
 
 pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
-   let (badges, friend_requests, message_requests) = if ix.text(FRIENDS_BADGE).is_empty() {
-      let (friends, friend_requests) = row_badge(ix, FRIENDS_LINK, FRIENDS_LABEL)?;
-      let (requests, message_requests) =
-         row_badge(ix, MESSAGE_REQUESTS_LINK, MESSAGE_REQUESTS_LABEL)?;
-      let badges = Badges::PerRow {
-         friends,
-         message_requests: requests,
-      };
-      (badges, friend_requests, message_requests)
+   let has_ids = !ix.text(FRIENDS_BADGE).is_empty();
+   let (friends, requests) = if has_ids {
+      let friends = Row::with_badge_id(ix, FRIENDS_BADGE)?;
+      (friends, Row::with_badge_id(ix, MESSAGE_REQUESTS_BADGE)?)
    } else {
-      let (list, friends_call, badge) = badge_call(ix, FRIENDS_BADGE)?;
-      let (requests_list, requests_call, requests_badge) =
-         badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
-      let badges = if badge == requests_badge {
-         vec![badge]
-      } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
-         vec![badge, requests_badge]
-      } else {
-         return Err(format!(
-            "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
-         ));
-      };
-      (
-         Badges::ById(badges),
-         count_source(ix, &list, friends_call, 2)?,
-         count_source(ix, &requests_list, requests_call, 2)?,
-      )
+      let friends = Row::with_label(ix, b"dm-friends-link", b"Friends")?;
+      let requests = Row::with_label(ix, b"dm-message-requests-link", b"Message Requests")?;
+      (friends, requests)
    };
-   let counter = ix.func(friend_requests)?;
+   let drawn = ByRow {
+      friends:  friends.badge,
+      requests: requests.badge,
+   };
+   let (badges, count) = if has_ids {
+      (Badges::named(ix, drawn)?, 2)
+   } else {
+      (Badges::PerRow(drawn), 0)
+   };
+   let counters = ByRow {
+      friends:  friends.counter(ix, count)?,
+      requests: requests.counter(ix, count)?,
+   };
+   let counter = ix.func(counters.friends)?;
    if !counts_incoming(&counter) && called_tallies(ix, &counter).is_empty() {
       return Err(format!(
-         "friend requests count at {friend_requests:#x} compares no type with 3"
+         "friend requests count at {:#x} compares no type with {INCOMING}",
+         counters.friends
       ));
    }
-   Ok(PendingCounts {
-      badges,
-      friend_requests,
-      message_requests,
-   })
+   Ok(PendingCounts { badges, counters })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum FriendRequests {
-   Inlined,
-   Called,
-   Tallied,
+fn is_copy(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   let (Ok(first), Ok(second)) = (ix.func(first), ix.func(second)) else {
+      return false;
+   };
+   let takes = stack_arity(ix, &first);
+   if takes.is_some() && takes == stack_arity(ix, &second) {
+      return true;
+   }
+   let shape = |func: Func<'_>| {
+      let steps = func.flat_steps().into_iter();
+      steps
+         .map(|step| (step.len, unplaced(step.op)))
+         .collect::<Vec<_>>()
+   };
+   let (first, second) = (shape(first), shape(second));
+   let common = common_len(&first, &second);
+   first.len().max(second.len()) <= common + common / 32
+}
+
+const fn unplaced(op: Op) -> Op {
+   match op {
+      Op::Call(_) => Op::Call(0),
+      Op::Jump(_) => Op::Jump(0),
+      Op::Branch(_) => Op::Branch(0),
+      Op::Addr { reg, .. } => Op::Addr { reg, target: 0 },
+      Op::Global { store, .. } => Op::Global { target: 0, store },
+      _ => op,
+   }
+}
+
+fn common_len<T: PartialEq>(first: &[T], second: &[T]) -> usize {
+   let mut longest = vec![0; second.len() + 1];
+   for left in first {
+      let mut without_both = 0;
+      for (at, right) in second.iter().enumerate() {
+         let without_left = longest[at + 1];
+         longest[at + 1] = if left == right {
+            without_both + 1
+         } else {
+            without_left.max(longest[at])
+         };
+         without_both = without_left;
+      }
+   }
+   longest[second.len()]
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Home {
-   pub func:            usize,
-   pub friend_requests: FriendRequests,
+   pub func:          usize,
+   pub calls_counter: bool,
 }
 
 pub fn home_count(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
    let plain = |func: &Func<'_>| {
-      !returns_badge(ix, func) && !reads_arg(ix, func, 1) && !reads_arg(ix, func, 2)
+      let takes_more = [1, 2]
+         .into_iter()
+         .any(|position| reads_arg(ix, func, position));
+      !returns_badge(ix, func) && !takes_more
    };
-   home(
-      ix,
-      found.friend_requests,
-      "Home count",
-      |func| counts_incoming(func) && plain(func),
-      plain,
-      |func| plain(func) && func.calls().contains(&found.message_requests),
-   )
+   let home = HomeShape {
+      what:    "Home count",
+      inlined: &|func| counts_incoming(func) && plain(func),
+      called:  &plain,
+      tallied: &|func| plain(func) && func.calls().contains(&found.counters.requests),
+   };
+   home.find(ix, found.counters.friends)
 }
 
-fn home(
-   ix: &Index<'_>,
-   friend_requests: usize,
-   what: &str,
-   inlined: impl Fn(&Func<'_>) -> bool,
-   called: impl Fn(&Func<'_>) -> bool,
-   tallied: impl Fn(&Func<'_>) -> bool,
-) -> Found<Home> {
-   let home = |func: Func<'_>, how| {
-      Home {
-         func:            func.start,
-         friend_requests: how,
-      }
+pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
+   let badge = |func: &Func<'_>| returns_badge(ix, func);
+   let home = HomeShape {
+      what:    "Home badge",
+      inlined: &badge,
+      called:  &|func| badge(func) && !reads_arg(ix, func, 2),
+      tallied: &badge,
    };
-   let counter = ix.func(friend_requests)?;
-   if let Some(first) = called_tallies(ix, &counter).first() {
-      let sources = counter.calls();
-      return first
-         .callers()
-         .filter(|func| {
-            let mut calls = func.calls();
-            calls.extend(
-               func
-                  .loads()
-                  .into_iter()
-                  .filter_map(|at| ix.image.read_usize(at)),
-            );
+   home.find(ix, found.counters.friends)
+}
+
+struct HomeShape<'f> {
+   what:    &'f str,
+   inlined: &'f dyn Fn(&Func<'_>) -> bool,
+   called:  &'f dyn Fn(&Func<'_>) -> bool,
+   tallied: &'f dyn Fn(&Func<'_>) -> bool,
+}
+
+impl HomeShape<'_> {
+   fn find(&self, ix: &Index<'_>, friend_requests: usize) -> Found<Home> {
+      let counter = ix.func(friend_requests)?;
+      if let Some(tally) = called_tallies(ix, &counter).first() {
+         let sources = counter.calls();
+         let homes = tally.callers().filter(|func| {
+            let pointed = func
+               .loads()
+               .into_iter()
+               .filter_map(|at| ix.image.read_usize(at));
+            let reached = func.calls().into_iter().chain(pointed).collect::<Vec<_>>();
             func.start != friend_requests
-               && sources.iter().all(|source| calls.contains(source))
-               && tallied(func)
-         })
-         .one(what)
-         .map(|func| home(func, FriendRequests::Tallied));
-   }
-   game_requests(ix, friend_requests)
-      .and_then(|game| {
-         game
-            .callers()
-            .filter(|func| func.start != friend_requests && inlined(func))
-            .one(what)
-      })
-      .map(|func| home(func, FriendRequests::Inlined))
-      .or_else(|err| {
-         ix.func(friend_requests)?
-            .callers()
-            .filter(|func| {
-               store_calls(ix, func).is_ok_and(|calls| calls.contains(&friend_requests))
-                  && called(func)
-            })
-            .one(what)
-            .map(|func| home(func, FriendRequests::Called))
-            .map_err(|_| err)
-      })
-}
-
-fn store_calls(ix: &Index<'_>, func: &Func<'_>) -> Found<Vec<usize>> {
-   let store = ix.isa.arg(0).ok_or("no first argument register")?;
-   let mut calls = Vec::new();
-   flow::follow(ix.isa, &func.steps(), store, |step, holds| {
-      if let Op::Call(target) = step.op
-         && holds(store)
-      {
-         calls.push(target);
+               && sources.iter().all(|source| reached.contains(source))
+               && (self.tallied)(func)
+         });
+         return Ok(Home {
+            func:          homes.one(self.what)?.start,
+            calls_counter: false,
+         });
       }
-   });
-   Ok(calls)
+      let inlined = store_calls(ix, &counter)
+         .into_iter()
+         .agreed("call that gets the friend requests' store")
+         .and_then(|game| {
+            let homes = ix.func(game)?.callers();
+            let homes = homes.filter(|func| func.start != friend_requests && (self.inlined)(func));
+            Ok(Home {
+               func:          homes.one(self.what)?.start,
+               calls_counter: false,
+            })
+         });
+      inlined.or_else(|err| {
+         let homes = counter
+            .callers()
+            .filter(|func| store_calls(ix, func).contains(&friend_requests) && (self.called)(func));
+         let home = homes.into_iter().lone().ok_or(err)?;
+         Ok(Home {
+            func:          home.start,
+            calls_counter: true,
+         })
+      })
+   }
 }
 
-fn reads_arg(ix: &Index<'_>, func: &Func<'_>, index: usize) -> bool {
-   let Some(arg) = ix.isa.arg(index) else {
+fn store_calls(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+   let Some(store) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let steps = func.steps();
+   let held = RegSet::along(ix.isa, &steps, store);
+   let passed = steps.iter().zip(held).filter(|(_, held)| held.has(store));
+   passed.filter_map(|(step, _)| step.op.callee()).collect()
+}
+
+fn reads_arg(ix: &Index<'_>, func: &Func<'_>, position: usize) -> bool {
+   let Some(arg) = ix.isa.arg(position) else {
       return false;
    };
-   for step in func.steps() {
-      let reads = match step.op {
+   let reads = |op: Op| {
+      match op {
          Op::Move { src, .. } => src == arg,
          Op::Load { base, .. } | Op::Offset { base, .. } => base == arg,
          Op::Store { value, base, .. } => base == arg || value == Value::Reg(arg),
          _ => false,
-      };
-      if reads {
-         return true;
       }
-      if step.writes & 1 << arg != 0 || matches!(step.op, Op::Call(_)) {
-         return false;
-      }
-   }
-   false
+   };
+   let steps = func.steps();
+   let mut uses = steps
+      .iter()
+      .filter(|step| reads(step.op) || step.sets(arg) || step.op.callee().is_some());
+   uses.next().is_some_and(|step| reads(step.op))
 }
 
-pub fn home_badge(ix: &Index<'_>, found: &PendingCounts) -> Found<Home> {
-   home(
-      ix,
-      found.friend_requests,
-      "Home badge",
-      |func| returns_badge(ix, func),
-      |func| returns_badge(ix, func) && !reads_arg(ix, func, 2),
-      |func| returns_badge(ix, func),
-   )
-}
-
+const INCOMING: u64 = 3;
+const OUTGOING: u64 = 4;
 const TAB_WORDS: u8 = 0b1_1111;
 
 pub const TALLIES: usize = 2;
 
 pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
    const DEPTH: usize = 4;
-   let tallies_by = |level: &[Func<'_>], sorts: fn(&Func<'_>) -> bool| {
-      let sorting = level
-         .iter()
-         .filter(|func| sorts(func))
-         .map(|func| (func.start, filled_words(ix, func)))
-         .collect::<Vec<_>>();
-      let widest = if sorting.iter().any(|&(_, words)| words == u8::MAX) {
-         u8::MAX
-      } else {
-         TAB_WORDS
-      };
-      sorting
-         .into_iter()
-         .filter(|&(_, words)| words & widest == widest)
-         .map(|(callee, _)| callee)
-         .collect::<Vec<_>>()
-   };
-   let mut level = ix
-      .literal(PENDING_TAB)
-      .iter()
-      .chain(ix.literal(b"friends-button-mounted").iter())
-      .chain(ix.module("title_bar_ui.rs").iter())
-      .chain(ix.module("nav/friends.rs").iter())
-      .copied()
-      .collect::<Vec<_>>();
+   let pages = [
+      ix.literal(b"FRIENDS_SECTION_PENDING"),
+      ix.literal(b"friends-button-mounted"),
+      ix.module("title_bar_ui.rs"),
+      ix.module("nav/friends.rs"),
+   ];
+   let mut level = pages.into_iter().flatten().collect::<Vec<_>>();
    let mut seen = level.iter().map(|func| func.start).collect::<HashSet<_>>();
    let mut tallies = Vec::new();
    for _ in 0..DEPTH {
-      level = level
-         .iter()
-         .flat_map(Func::calls)
+      let callees = level.iter().flat_map(Func::calls);
+      let fresh = callees
          .filter(|&callee| seen.insert(callee))
-         .collect::<Vec<_>>()
+         .collect::<Vec<_>>();
+      level = fresh
          .into_iter()
          .filter_map(|callee| ix.func(callee).ok())
          .collect();
-      tallies = tallies_by(&level, sorts_relationships);
+      tallies = tallies_among(ix, &level, sorts_types);
       if tallies.is_empty() {
-         tallies = tallies_by(&level, switches_relationships);
+         tallies = tallies_among(ix, &level, switches_types);
       }
       if !tallies.is_empty() {
          break;
       }
    }
-   tallies.sort_unstable();
-   if tallies.len() > TALLIES {
-      return Err(format!(
-         "relationship counts matched {} times",
-         tallies.len()
-      ));
+   let found = tallies.len();
+   if found > TALLIES {
+      return Err(format!("relationship counts matched {found} times"));
    }
-   let (hookable, refused) = tallies
-      .into_iter()
-      .partition::<Vec<_>, _>(|&tally| entry_hookable(ix, tally).is_ok());
+   let can_hook = |tally: &usize| entry_hookable(ix, *tally).is_ok();
+   let (hookable, refused) = tallies.into_iter().partition::<Vec<_>, _>(can_hook);
    if hookable.is_empty() {
       return Err(format!(
          "no tally can be hooked, {refused:x?} set x16 and x17 as they open"
@@ -298,45 +351,56 @@ pub fn relationship_counts(ix: &Index<'_>) -> Found<Vec<usize>> {
    Ok(hookable)
 }
 
-fn called_tallies<'ix>(ix: &'ix Index<'ix>, counter: &Func<'_>) -> Vec<Func<'ix>> {
-   let mut calls = counter.calls();
-   calls.sort_unstable();
-   calls.dedup();
-   calls
+fn tallies_among(ix: &Index<'_>, level: &[Func<'_>], tells: fn(&Func<'_>) -> bool) -> Vec<usize> {
+   let tellers = level.iter().filter(|func| tells(func));
+   let filled = tellers.map(|func| (func.start, filled_words(ix, func)));
+   let filled = filled.collect::<Vec<_>>();
+   let has_full = filled.iter().any(|&(_, words)| words == u8::MAX);
+   let wanted = if has_full { u8::MAX } else { TAB_WORDS };
+   let tallies = filled
       .into_iter()
+      .filter(|&(_, words)| words & wanted == wanted);
+   tallies.map(|(func, _)| func).settled()
+}
+
+fn called_tallies<'ix>(ix: &'ix Index<'ix>, counter: &Func<'_>) -> Vec<Func<'ix>> {
+   let callees = counter.calls().into_iter().settled().into_iter();
+   let tallies = callees
       .filter_map(|callee| ix.func(callee).ok())
-      .filter(|tally| {
-         (sorts_relationships(tally) || switches_relationships(tally))
-            && filled_words(ix, tally) & TAB_WORDS == TAB_WORDS
-      })
-      .collect()
+      .filter(|func| {
+         let tells = sorts_types(func) || switches_types(func);
+         tells && filled_words(ix, func) & TAB_WORDS == TAB_WORDS
+      });
+   tallies.collect()
 }
 
-fn sorts_relationships(func: &Func<'_>) -> bool {
+fn sorts_types(func: &Func<'_>) -> bool {
    let steps = func.steps();
-   let compared = |value| {
-      steps.iter().fold(0_u32, |regs, step| {
+   let compared = |wanted: u64| {
+      let compares = steps.iter().filter_map(move |step| {
          match step.op {
-            Op::Cmp { reg, value: with } if with == value => regs | 1 << reg,
-            _ => regs,
+            Op::Cmp { reg, value } if value == wanted => Some(reg),
+            _ => None,
          }
-      })
+      });
+      compares.collect::<HashSet<Reg>>()
    };
-   compared(3) & compared(4) != 0
+   !compared(INCOMING).is_disjoint(&compared(OUTGOING))
 }
 
-fn switches_relationships(func: &Func<'_>) -> bool {
+fn switches_types(func: &Func<'_>) -> bool {
    let steps = func.steps();
-   steps.iter().enumerate().any(|(at, step)| {
-      let Op::Cmp { reg, value: 3 } = step.op else {
+   steps.windows(4).any(|window| {
+      let Op::Cmp {
+         reg,
+         value: INCOMING,
+      } = window[0].op
+      else {
          return false;
       };
-      matches!(steps.get(at + 1).map(|step| step.op), Some(Op::Branch(_)))
-         && steps
-            .iter()
-            .skip(at + 2)
-            .take(2)
-            .any(|step| matches!(step.op, Op::LoadIndexed { index, scale: 4, .. } if index == reg))
+      let picks_entry =
+         |step: &Step| matches!(step.op, Op::LoadIndexed { index, scale: 4, .. } if index == reg);
+      window[1].op.is_branch() && window[2..].iter().any(picks_entry)
    })
 }
 
@@ -344,248 +408,63 @@ fn filled_words(ix: &Index<'_>, func: &Func<'_>) -> u8 {
    let Some(slot) = ix.isa.slot() else {
       return 0;
    };
-   let mut words = 0_u8;
-   let mut fill = |offset: isize| {
-      if offset % 8 == 0
-         && let Ok(word @ 0..8) = usize::try_from(offset / 8)
-      {
-         words |= 1 << word;
-      }
-   };
-   flow::follow(ix.isa, &func.steps(), slot, |step, holds| {
-      match step.op {
-         Op::Store {
-            base,
-            offset,
-            size: 8,
-            ..
-         } if holds(base) => fill(offset),
-         Op::StorePair {
-            base,
-            offset,
-            size: 8,
-            ..
-         } if holds(base) => {
-            fill(offset);
-            fill(offset + 8);
-         },
-         _ => {},
-      }
+   let steps = func.steps();
+   let held = RegSet::along(ix.isa, &steps, slot);
+   let stores = steps.iter().zip(held).flat_map(|(step, held)| {
+      let stores = step.op.stores().map(|(_, place)| place);
+      stores.filter(move |place| held.has(place.base) && place.size == 8)
    });
-   words
-}
-
-fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize, usize)> {
-   let name = String::from_utf8_lossy(id);
-   let loads = ix
-      .text(id)
-      .into_iter()
-      .flat_map(|at| ix.loads_of(at..at + 1))
-      .map(|(site, _)| site)
-      .collect::<Vec<_>>();
-   let load = one(&format!("{name} load"), &loads)?;
-   let list = ix
-      .function(load)
-      .ok_or_else(|| format!("the {name} load at {load:#x} is in no function"))?;
-   let (site, badge) = list
-      .calls_at()
-      .into_iter()
-      .find(|&(site, _)| site > load)
-      .filter(|&(site, _)| site - load <= BADGE_REACH)
-      .ok_or_else(|| format!("no call follows the {name} load at {load:#x}"))?;
-   Ok((list, site, badge))
-}
-
-fn row_badge(ix: &Index<'_>, link: &[u8], label: &[u8]) -> Found<(usize, usize)> {
-   let name = String::from_utf8_lossy(link);
-   let loads_of = |text: &[u8]| {
-      ix.text(text)
-         .into_iter()
-         .flat_map(|at| ix.loads_of(at..at + 1))
-         .map(|(site, _)| site)
-         .collect::<Vec<_>>()
-   };
-   let load = one(&format!("{name} load"), &loads_of(link))?;
-   let list = ix
-      .function(load)
-      .ok_or_else(|| format!("the {name} load at {load:#x} is in no function"))?;
-   let labelled = loads_of(label)
-      .into_iter()
-      .filter_map(|site| ix.function(site).map(|func| func.start))
-      .collect::<Vec<_>>();
-   let calls = list
-      .calls_at()
-      .into_iter()
-      .filter(|&(_, target)| labelled.contains(&target))
-      .collect::<Vec<_>>();
-   let [(site, badge)] = calls[..] else {
-      return Err(format!(
-         "{name}'s row calls {} builders that load its label",
-         calls.len()
-      ));
-   };
-   Ok((badge, count_source(ix, &list, site, 0)?))
-}
-
-fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize, count: usize) -> Found<usize> {
-   let mut reg = ix.isa.slot_arg(count).ok_or("no count argument register")?;
-   let steps = list.steps();
-   let regs = regs_of(ix, &steps);
-   let frame = |index: usize, base: Reg, offset: isize| {
-      match regs[index][usize::from(base)] {
-         Val::Stack(at) => Some(at + offset),
-         _ => None,
-      }
-   };
-   let mut spilled = None;
-   let before = steps.partition_point(|step| step.at < site);
-   for (index, step) in steps[..before].iter().enumerate().rev() {
-      if let Some(slot) = spilled {
-         if let Op::Store {
-            value,
-            base,
-            offset,
-            ..
-         } = step.op
-            && frame(index, base, offset) == Some(slot)
-         {
-            let Value::Reg(value) = value else {
-               return Err(format!("the count at {:#x} is a constant", step.at));
-            };
-            reg = value;
-            spilled = None;
-         }
-         continue;
-      }
-      match step.op {
-         Op::Move { dst, src } if dst == reg => reg = src,
-         Op::Load {
-            reg: dst,
-            base,
-            offset,
-            ..
-         } if dst == reg && frame(index, base, offset).is_some() => {
-            spilled = frame(index, base, offset);
-         },
-         Op::Call(target) if reg == ix.isa.ret() => {
-            if let Some(callee) = list.through_outlined(target) {
-               return Ok(callee);
-            }
-         },
-         Op::Call(_) if ix.isa.caller_saved() & 1 << reg != 0 => {
-            return Err(format!("a call at {:#x} clobbers the count", step.at));
-         },
-         _ if step.writes & 1 << reg != 0 => {
-            return Err(format!("the count at {:#x} is no call's result", step.at));
-         },
-         _ => {},
-      }
-   }
-   Err(format!("the badge call at {site:#x} has no count source"))
-}
-
-fn game_requests<'ix>(ix: &'ix Index<'ix>, friend_requests: usize) -> Found<Func<'ix>> {
-   let mut calls = store_calls(ix, &ix.func(friend_requests)?)?;
-   calls.dedup();
-   let [game_requests] = calls[..] else {
-      return Err(format!(
-         "friend requests count at {friend_requests:#x} passes its store to {} calls, not 1",
-         calls.len()
-      ));
-   };
-   ix.func(game_requests)
+   (0..8).zip(0_u8..).fold(0, |words, (word, bit)| {
+      let filled = stores.clone().any(|place| place.offset == word * 8);
+      words | u8::from(filled) << bit
+   })
 }
 
 fn counts_incoming(func: &Func<'_>) -> bool {
-   func.steps().iter().any(|step| {
+   func.has(|op| {
       matches!(
-         step.op,
-         Op::Cmp { value: 3, .. }
-            | Op::CmpMem {
-               value: 3,
-               size: 1,
-               ..
-            }
+         op,
+         Op::Cmp {
+            value: INCOMING,
+            ..
+         } | Op::CmpMem {
+            value: INCOMING,
+            size: 1,
+            ..
+         }
       )
    })
 }
 
 fn returns_badge(ix: &Index<'_>, func: &Func<'_>) -> bool {
-   let second: Reg = match ix.isa {
+   const SHOWN: u64 = 2;
+   let ret = ix.isa.ret();
+   let count = match ix.isa {
       Isa::X86_64 { .. } => 2,
       Isa::Aarch64 => 1,
       Isa::Thumb2 => return false,
    };
-   let ret = ix.isa.ret();
    let steps = func.steps();
-   let tail = steps
-      .iter()
-      .rposition(|step| matches!(step.op, Op::Call(_)))
-      .map_or(&steps[..], |last| &steps[last + 1..]);
-   let returned = steps.iter().fold(1_u32 << ret, |regs, step| {
-      match step.op {
-         Op::Move { dst, src } if dst == ret => regs | 1 << src,
-         _ => regs,
-      }
-   });
-   let state = steps
-      .iter()
-      .any(|step| matches!(step.op, Op::Imm { reg, value: 2 } if returned & 1 << reg != 0));
-   let sets_second = |run: &[Step]| run.iter().any(|step| step.writes & 1 << second != 0);
-   let before_ret = steps.iter().enumerate().any(|(at, step)| {
-      step.op == Op::Ret && {
-         let start = steps[..at]
-            .iter()
-            .rposition(|step| matches!(step.op, Op::Call(_) | Op::Branch(_) | Op::Jump(_)))
-            .map_or(0, |last| last + 1);
-         sets_second(&steps[start..at])
-      }
-   });
-   state && (sets_second(tail) || before_ret)
-}
-
-fn same_arity(ix: &Index<'_>, first: usize, second: usize) -> bool {
-   let arity = |func: usize| ix.func(func).ok().and_then(|func| stack_arity(ix, &func));
-   let first = arity(first);
-   first.is_some() && first == arity(second)
-}
-
-fn same_shape(ix: &Index<'_>, first: usize, second: usize) -> bool {
-   let shape = |func: usize| {
-      ix.func(func).map(|func| {
-         func
-            .flat_steps()
-            .iter()
-            .map(|step| {
-               let op = match step.op {
-                  Op::Call(_) => Op::Call(0),
-                  Op::Jump(_) => Op::Jump(0),
-                  Op::Branch(_) => Op::Branch(0),
-                  Op::Addr { reg, .. } => Op::Addr { reg, target: 0 },
-                  Op::Global { store, .. } => Op::Global { target: 0, store },
-                  op => op,
-               };
-               (step.len, op)
-            })
-            .collect::<Vec<_>>()
-      })
-   };
-   let (Ok(first), Ok(second)) = (shape(first), shape(second)) else {
-      return false;
-   };
-   let mut row = vec![0_usize; second.len() + 1];
-   for step in &first {
-      let mut diagonal = 0;
-      for (at, other) in second.iter().enumerate() {
-         let above = row[at + 1];
-         row[at + 1] = if step == other {
-            diagonal + 1
-         } else {
-            above.max(row[at])
-         };
-         diagonal = above;
+   let mut returned = RegSet::of(ret);
+   for step in &steps {
+      if let Op::Move { dst, src } = step.op
+         && dst == ret
+      {
+         returned.add(src);
       }
    }
-   let common = row[second.len()];
-   first.len().max(second.len()) <= common + common / 32
+   let sets_kind = steps
+      .iter()
+      .filter_map(|step| step.op.constant())
+      .any(|(reg, value)| value == SHOWN && returned.has(reg));
+   let ends_run = |step: &Step| step.op.goes_to().is_some() || step.op.is_branch();
+   let since = |end: usize, starts: &dyn Fn(&Step) -> bool| {
+      let start = steps[..end].iter().rposition(starts);
+      steps[start.map_or(0, |last| last + 1)..end]
+         .iter()
+         .any(|step| step.sets(count))
+   };
+   let after_last_call = since(steps.len(), &|step| step.op.callee().is_some());
+   let mut returns = (0..steps.len()).filter(|&at| steps[at].op == Op::Ret);
+   sets_kind && (after_last_call || returns.any(|at| since(at, &ends_run)))
 }

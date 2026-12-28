@@ -1,81 +1,79 @@
+use phoenix_runtime::MenuTarget;
 use plugin_harness::{
-   Api,
    App,
-   Change,
-   User,
-   scenario,
+   Voice,
+   with_plugin,
 };
+use serde_json::json;
 
-const SERVER: u64 = 40;
 const STAGE: u64 = 41;
+const FRAME: &str = "https://media.discordapp.net/stream-previews/7.jpg";
 
-fn streams(app: &App, user: User) {
-   app.change(Change::Streaming {
-      user:    user.id(),
-      server:  Some(SERVER),
-      channel: STAGE,
-   });
-}
-
-fn preview(user: User) -> Api {
-   Api::StreamPreview {
-      user:    user.id(),
-      server:  Some(SERVER),
-      channel: STAGE,
-   }
-}
-
-scenario!(shows_its_row_only_on_someone_streaming, |app| {
-   let user = app.user();
-   let row = app.user_action();
-   assert_eq!(row.label(), "View Stream Preview");
-   assert!(!row.shown_on(user));
-
-   streams(app, user);
-   assert!(row.shown_on(user));
-
-   app.change(Change::Voice {
-      user:    user.id(),
+fn someone_streaming(app: &App, server: Option<u64>) -> u64 {
+   let person = app.world().add_person();
+   app.happens(Voice {
+      person,
+      server,
       channel: Some(STAGE),
+      streams: true,
+      ..Voice::default()
    });
-   assert!(!row.shown_on(user));
-});
+   person
+}
 
-scenario!(opens_the_frame_discord_keeps_of_the_stream, |app| {
-   let user = app.user();
-   streams(app, user);
-   app.reply(preview(user), 200);
+#[test]
+fn shows_its_row_only_on_someone_streaming() {
+   with_plugin(|app| {
+      let row = app.row(MenuTarget::User);
+      assert_eq!(row.label(), "View Stream Preview");
+      assert!(!row.shows_on(app.world().add_person()));
 
-   app.user_action().press(user);
+      let person = someone_streaming(app, Some(40));
+      assert!(row.shows_on(person));
 
-   let page = app.page();
-   assert_eq!(page.title(), "Stream Preview");
-   assert_eq!(page.images(), [user.stream_frame()]);
-});
-
-scenario!(reads_a_call_without_a_server, |app| {
-   let user = app.user();
-   app.change(Change::Streaming {
-      user:    user.id(),
-      server:  None,
-      channel: STAGE,
+      app.happens(Voice {
+         person,
+         channel: Some(STAGE),
+         ..Voice::default()
+      });
+      assert!(!row.shows_on(person));
    });
+}
 
-   app.user_action().press(user);
+#[test]
+fn opens_the_frame_discord_keeps_of_the_stream() {
+   with_plugin(|app| {
+      let person = someone_streaming(app, Some(40));
+      let preview = format!("GET /streams/guild:40:{STAGE}:{person}/preview");
+      app.answers(&preview, json!({ "url": FRAME }));
+      app.row(MenuTarget::User).press(person);
 
-   assert_eq!(app.requests(), [Api::StreamPreview {
-      user:    user.id(),
-      server:  None,
-      channel: STAGE,
-   }]);
-});
+      let page = app.page();
+      assert_eq!(
+         (page.title(), page.images()),
+         ("Stream Preview", vec![FRAME])
+      );
+      assert_eq!(app.requests(), [preview]);
+   });
+}
 
-scenario!(says_when_a_stream_has_no_preview_yet, |app| {
-   let user = app.user();
-   streams(app, user);
-   app.reply(preview(user), 404);
+#[test]
+fn reads_a_call_without_a_server() {
+   with_plugin(|app| {
+      let person = someone_streaming(app, None);
+      app.row(MenuTarget::User).press(person);
+      assert_eq!(app.requests(), [format!(
+         "GET /streams/call:{STAGE}:{person}/preview"
+      )]);
+   });
+}
 
-   app.user_action().press(user);
-
-   assert_eq!(app.toasts(), ["This stream has no preview yet"]);
-});
+#[test]
+fn says_when_a_stream_has_no_preview_yet() {
+   with_plugin(|app| {
+      let person = someone_streaming(app, Some(40));
+      app.returns("GET /streams/*/preview", 404);
+      app.row(MenuTarget::User).press(person);
+      assert_eq!(app.toasts(), ["This stream has no preview yet"]);
+   });
+}

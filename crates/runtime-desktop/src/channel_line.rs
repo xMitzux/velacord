@@ -196,7 +196,7 @@ unsafe fn place(holder: *mut *mut u8, at: usize, body: &BodyLayout, marks: &Mark
             .filter(|&(at, _)| at >= before)
          {
             arrange::own_style(child.read(), body, |style| {
-               style.length(style.at.font_size, gpui::zoomed(gpui::NAME_PIECE_PX));
+               style.length(style.at.text.size, gpui::zoomed(gpui::NAME_PIECE_PX));
             });
          }
          if let Some(at) = at {

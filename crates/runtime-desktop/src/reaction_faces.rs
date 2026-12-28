@@ -16,10 +16,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::reaction_pill::reaction_pill;
 
-use crate::os::{
-   DesktopOs,
-   Os,
-};
+use crate::os;
 
 type RenderFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type ListFn = unsafe extern "C" fn(usize, usize) -> usize;
@@ -180,7 +177,7 @@ unsafe extern "C" fn inner_detour(node: usize, list: usize) -> usize {
 unsafe fn key_of(reaction: usize) -> Option<Key> {
    let count = reaction + COUNT_AT.get()?;
    let field = |before: usize| {
-      let raw = Os::read_memory(count - before, size_of::<u64>())?;
+      let raw = os::read_memory(count - before, size_of::<u64>())?;
       Some(u64::from_le_bytes(raw.try_into().ok()?))
    };
    match field(VARIANT_BEFORE_COUNT)? {
@@ -197,7 +194,7 @@ unsafe fn key_of(reaction: usize) -> Option<Key> {
 }
 
 unsafe fn smol_str(at: usize) -> Option<String> {
-   let raw = Os::read_memory(at, 24)?;
+   let raw = os::read_memory(at, 24)?;
    let tag = raw[0];
    let bytes = if tag < SMOL_INLINE {
       raw.get(1..1 + usize::from(tag))?.to_vec()
@@ -212,7 +209,7 @@ unsafe fn smol_str(at: usize) -> Option<String> {
       if ptr == 0 || len == 0 || len > MAX_NAME {
          return None;
       }
-      Os::read_memory(ptr, len)?
+      os::read_memory(ptr, len)?
    };
    String::from_utf8(bytes)
       .ok()

@@ -2,28 +2,45 @@ use std::ffi::c_void;
 
 #[cfg(feature = "file")] pub mod file;
 pub mod index;
-#[cfg(desktop_locators)]
-pub mod layout;
+#[cfg(desktop_locators)] pub mod layout;
 pub mod locate;
+pub mod pick;
 pub mod registry;
+
+use pick::Pick as _;
 
 pub type Found<T> = Result<T, String>;
 
 pub const SOURCE: &str = env!("PHOENIX_SIGS_SOURCE");
 
-fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
-   match found {
-      [only] => Ok(*only),
-      _ => Err(format!("{what} matched {} times", found.len())),
-   }
-}
+const PROGRAMS: [&str; 2] = if cfg!(windows) {
+   ["Discord.exe", "DiscordDevelopment.exe"]
+} else if cfg!(target_os = "macos") {
+   ["Discord", "Discord Development"]
+} else {
+   ["discord-phoenix", "DiscordDevelopment"]
+};
 
-#[cfg(desktop_locators)]
-fn only<T: Copy + Ord>(mut found: Vec<T>, what: &str) -> Found<T> {
-   found.sort_unstable();
-   found.dedup();
-   one(what, &found)
-}
+const STAND_IN: &str = if cfg!(windows) {
+   "stand_in.dll"
+} else if cfg!(target_os = "macos") {
+   "libstand_in.dylib"
+} else {
+   "libstand_in.so"
+};
+
+pub const CLIENTS: &[&str] = &PROGRAMS;
+pub const LIBRARIES: &[&str] = &[PROGRAMS[0], PROGRAMS[1], STAND_IN];
+pub const MACOS_MALLOC: &str = "MallocNanoZone";
+pub const MACOS_REEXEC: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
+pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+pub const WASM_SUFFIX: &str = ".wasm";
+
+const IS_DESKTOP: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
+
+pub const GATEWAY_HANDLER_FIELD: usize = size_of::<RawStr>();
+pub const RESULT_WORDS: usize = if IS_DESKTOP { 12 } else { 4 };
+pub const REST_WORDS: usize = if cfg!(target_arch = "arm") { 0 } else { 4 };
 
 #[derive(
    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -33,104 +50,72 @@ pub struct StaffField {
    pub value: usize,
 }
 
-#[cfg(target_os = "linux")]
-pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libstand_in.so"];
-#[cfg(target_os = "macos")]
-pub const LIBRARIES: &[&str] = &["Discord", "Discord Development", "libstand_in.dylib"];
-#[cfg(target_os = "windows")]
-pub const LIBRARIES: &[&str] = &["Discord.exe", "DiscordDevelopment.exe", "stand_in.dll"];
-
-#[cfg(target_os = "linux")]
-pub const CLIENTS: &[&str] = &["discord-phoenix", "DiscordDevelopment"];
-#[cfg(target_os = "macos")]
-pub const CLIENTS: &[&str] = &["Discord", "Discord Development"];
-
-pub const MACOS_REEXEC: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
-
-pub const MACOS_MALLOC: &str = "MallocNanoZone";
-
-pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
-
-pub const WASM_SUFFIX: &str = ".wasm";
-
-pub const GATEWAY_HANDLER_FIELD: usize = 2 * size_of::<usize>();
-
-#[repr(C)]
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct RawStr {
    pub ptr: *const u8,
    pub len: usize,
 }
 
-#[cfg(not(target_arch = "arm"))]
-pub const REST_WORDS: usize = 4;
-#[cfg(target_arch = "arm")]
-pub const REST_WORDS: usize = 0;
-
-#[repr(C)]
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct GatewayEvent {
    pub name: RawStr,
    pub data: RawStr,
    pub rest: [u64; REST_WORDS],
 }
 
-#[cfg(any(
-   target_os = "windows",
-   target_os = "macos",
-   target_os = "linux"
-))]
-pub const RESULT_WORDS: usize = 12;
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "macos",
-   target_os = "linux"
-)))]
-pub const RESULT_WORDS: usize = 4;
-
-#[repr(C)]
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct HandlerResult(pub [usize; RESULT_WORDS]);
-
-impl HandlerResult {
-   #[must_use]
-   pub const fn ok(ok: usize) -> Self {
-      let mut words = [0; RESULT_WORDS];
-      words[0] = ok;
-      Self(words)
-   }
-
-   #[must_use]
-   pub const fn is(&self, ok: usize) -> bool {
-      self.0[0] == ok
-   }
-}
 
 pub type GatewayHandler =
    unsafe extern "C" fn(*mut c_void, *const GatewayEvent, *mut c_void) -> HandlerResult;
+
+impl HandlerResult {
+   #[must_use]
+   pub const fn ok(word: usize) -> Self {
+      let mut result = Self([0; RESULT_WORDS]);
+      result.0[0] = word;
+      result
+   }
+
+   #[must_use]
+   pub const fn is(&self, word: usize) -> bool {
+      let Self([first, ..]) = self;
+      *first == word
+   }
+}
+
+fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
+   found.iter().copied().single(what)
+}
+
+#[cfg(desktop_locators)]
+fn only<T: Copy + Ord>(found: Vec<T>, what: &str) -> Found<T> {
+   found.into_iter().agreed(what)
+}
 
 #[cfg(test)]
 mod tests {
    use super::*;
 
    #[test]
-   fn handler_result_abi_matches_target() {
-      #[cfg(any(
-         target_os = "windows",
-         target_os = "macos",
-         target_os = "linux"
-      ))]
-      assert_eq!(size_of::<HandlerResult>(), 96);
-      #[cfg(all(
-         target_pointer_width = "64",
-         not(any(
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "linux"
-         ))
-      ))]
-      assert_eq!(size_of::<HandlerResult>(), 32);
-      #[cfg(target_arch = "arm")]
-      assert_eq!(size_of::<HandlerResult>(), 16);
+   fn a_result_is_as_large_as_discords() {
+      let size = if IS_DESKTOP {
+         96
+      } else if cfg!(target_pointer_width = "64") {
+         32
+      } else {
+         16
+      };
+      assert_eq!(size_of::<HandlerResult>(), size);
+   }
+
+   #[test]
+   fn a_result_starts_with_its_word() {
+      let result = HandlerResult::ok(7);
+      assert!(result.is(7) && !result.is(0));
+      assert_eq!(result.0[1..], [0; RESULT_WORDS - 1]);
    }
 }

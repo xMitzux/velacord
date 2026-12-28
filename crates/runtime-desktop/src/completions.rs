@@ -1,10 +1,9 @@
-use std::sync::{
-   OnceLock,
-   PoisonError,
-   RwLock,
-   atomic::{
-      AtomicBool,
-      Ordering,
+use std::{
+   mem::MaybeUninit,
+   sync::{
+      OnceLock,
+      PoisonError,
+      RwLock,
    },
 };
 
@@ -13,14 +12,30 @@ use phoenix_runtime::{
    UiRefusal,
    WasmCompletions,
 };
-use phoenix_sigs::locate::autocomplete::Autocomplete;
-
-use crate::discord::{
-   HostAllocFn,
-   HostDeallocFn,
+use phoenix_sigs::locate::autocomplete::{
+   Autocomplete,
+   BUILD_ARGS,
 };
 
-type Word = std::mem::MaybeUninit<usize>;
+use crate::{
+   detour::{
+      Original,
+      X86_CODE,
+      guarded,
+   },
+   host::{
+      Heap,
+      Parts,
+      text_at,
+   },
+   located::{
+      AUTOCOMPLETE,
+      LazyIndex,
+   },
+   switches::Flag,
+};
+
+type Word = MaybeUninit<usize>;
 type BuildFn = unsafe extern "C" fn(
    *mut u8,
    Word,
@@ -37,13 +52,16 @@ type BuildFn = unsafe extern "C" fn(
    Word,
    Word,
 ) -> *mut u8;
+const _: () = assert!(BUILD_ARGS == 14);
 
-const _: () = assert!(phoenix_sigs::locate::autocomplete::BUILD_ARGS == 14);
+const SHOWN: usize = 20;
+const LONGEST_QUERY: usize = 256;
+const LONGEST_LIST: usize = 4096;
+const ALIGN: usize = 8;
 
-const MAX_ROWS: usize = 20;
-const MAX_QUERY: usize = 256;
-const MAX_ITEMS: usize = 4096;
-const ITEM_ALIGN: usize = 8;
+const ROWS_PER_PLUGIN: usize = 1024;
+const ROWS_IN_ALL: usize = 4096;
+const BYTES_IN_ALL: usize = 1 << 20;
 
 #[derive(Clone)]
 struct Row {
@@ -52,277 +70,292 @@ struct Row {
    insert: String,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Raw {
-   cap: usize,
-   ptr: *mut u8,
-   len: usize,
-}
-
-struct Registration {
+struct Offer {
    id:     u64,
    plugin: String,
    rows:   Vec<Row>,
-   bytes:  usize,
 }
 
-static FOUND: OnceLock<Autocomplete> = OnceLock::new();
-static BUILD: OnceLock<BuildFn> = OnceLock::new();
-static ROWS: RwLock<Vec<Registration>> = RwLock::new(Vec::new());
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   if !crate::X86_CODE {
-      return;
-   }
-   let found = match crate::located::AUTOCOMPLETE.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("autocomplete: {err}");
-         return;
-      },
-   };
-   let target = found.build;
-   let _ = FOUND.set(found);
-   let Some(orig) = (unsafe {
-      crate::hook::<BuildFn>(
-         image,
-         target,
-         build as *const () as usize,
-         "autocomplete: hook failed",
-      )
-   }) else {
-      return;
-   };
-   let _ = BUILD.set(orig);
-   log::info!("autocomplete: hooked {target:#x}");
-}
-
-pub fn added(completions: WasmCompletions) -> Result<(), UiRefusal> {
-   let (alloc, dealloc) = crate::discord::host_allocator();
-   if BUILD.get().is_none() || alloc.is_none() || dealloc.is_none() {
-      return Err(UiRefusal::NotFoundInThisBuild);
-   }
-   let rows: Vec<_> = completions
-      .rows
-      .into_iter()
-      .map(|row| {
+impl Offer {
+   fn new(added: WasmCompletions) -> Self {
+      let rows = added.rows.into_iter().map(|row| {
          Row {
             key:    row.name.to_lowercase(),
             name:   row.name,
             insert: row.insert,
          }
-      })
-      .collect();
-   let bytes = rows
-      .iter()
-      .map(|row| row.key.len() + row.name.len() + row.insert.len())
-      .sum::<usize>();
-   let mut all = ROWS.write().unwrap_or_else(PoisonError::into_inner);
-   let own = all
-      .iter()
-      .filter(|set| set.plugin == completions.plugin)
-      .map(|set| set.rows.len())
-      .sum::<usize>();
-   if own + rows.len() > 1024
-      || all.iter().map(|set| set.rows.len()).sum::<usize>() + rows.len() > 4096
-      || all.iter().map(|set| set.bytes).sum::<usize>() + bytes > 1024 * 1024
-   {
+      });
+      Self {
+         id:     added.id,
+         plugin: added.plugin,
+         rows:   rows.collect(),
+      }
+   }
+
+   fn bytes(&self) -> usize {
+      let row_bytes = |row: &Row| row.key.len() + row.name.len() + row.insert.len();
+      self.rows.iter().map(row_bytes).sum()
+   }
+}
+
+static LAYOUT: OnceLock<Autocomplete> = OnceLock::new();
+static BUILD: Original<BuildFn> = Original::new();
+static OFFERS: RwLock<Vec<Offer>> = RwLock::new(Vec::new());
+static OFFERED: Flag = Flag::off();
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   if !X86_CODE {
+      return;
+   }
+   let layout = match AUTOCOMPLETE.get(ix) {
+      Ok(layout) => layout,
+      Err(err) => return log::warn!("autocomplete: {err}"),
+   };
+   let list = layout.build;
+   LAYOUT.get_or_init(|| layout);
+   if unsafe { BUILD.at_entry(image, list, build, "autocomplete: hook failed") } {
+      log::info!("autocomplete: hooked {list:#x}");
+   }
+}
+
+pub fn added(completions: WasmCompletions) -> Result<(), UiRefusal> {
+   if !BUILD.is_hooked() || Heap::discord().is_none() {
+      return Err(UiRefusal::NotFoundInThisBuild);
+   }
+   let mut offers = OFFERS.write().unwrap_or_else(PoisonError::into_inner);
+   offers.push(Offer::new(completions));
+   if !within_limits(&offers) {
+      offers.pop();
       return Err(UiRefusal::Failed);
    }
-   ACTIVE.store(true, Ordering::Release);
-   all.push(Registration {
-      id: completions.id,
-      plugin: completions.plugin,
-      rows,
-      bytes,
-   });
-   drop(all);
+   OFFERED.turn(true);
+   drop(offers);
    Ok(())
 }
 
 pub fn removed(id: u64) {
-   let mut all = ROWS.write().unwrap_or_else(PoisonError::into_inner);
-   all.retain(|set| set.id != id);
-   ACTIVE.store(!all.is_empty(), Ordering::Release);
+   let mut offers = OFFERS.write().unwrap_or_else(PoisonError::into_inner);
+   offers.retain(|offer| offer.id != id);
+   OFFERED.turn(!offers.is_empty());
 }
 
-unsafe extern "C" fn build(
-   out: *mut u8,
-   a1: Word,
-   a2: Word,
-   a3: Word,
-   a4: Word,
-   a5: Word,
-   a6: Word,
-   a7: Word,
-   a8: Word,
-   a9: Word,
-   a10: Word,
-   a11: Word,
-   a12: Word,
-   a13: Word,
-) -> *mut u8 {
-   let original = *BUILD.wait();
-   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
-   if ACTIVE.load(Ordering::Acquire)
-      && !out.is_null()
-      && let Some(found) = FOUND.get()
-   {
-      let _ = std::panic::catch_unwind(|| unsafe { append(found, out) });
-   }
-   ret
-}
-
-unsafe fn append(found: &Autocomplete, state: *mut u8) {
-   if unsafe { state.cast::<u32>().read_unaligned() } == found.none {
-      return;
-   }
-   if unsafe { state.add(found.trigger).cast::<u32>().read_unaligned() } != u32::from(':') {
-      return;
-   }
-   let Some(query) = (unsafe { query_at(state.add(found.query)) }) else {
-      return;
+fn within_limits(offers: &[Offer]) -> bool {
+   let Some(newest) = offers.last() else {
+      return true;
    };
-   let rows = matching(&query);
-   if rows.is_empty() {
-      return;
-   }
-   let (Some(alloc), Some(dealloc)) = crate::discord::host_allocator() else {
-      return;
+   let rows = |of: &dyn Fn(&Offer) -> bool| {
+      let counted = offers.iter().filter(|offer| of(offer));
+      counted.map(|offer| offer.rows.len()).sum::<usize>()
    };
-   unsafe { push(found, state.add(found.items), &rows, alloc, dealloc) };
+   rows(&|offer| offer.plugin == newest.plugin) <= ROWS_PER_PLUGIN
+      && rows(&|_| true) <= ROWS_IN_ALL
+      && offers.iter().map(Offer::bytes).sum::<usize>() <= BYTES_IN_ALL
 }
 
-unsafe fn query_at(field: *const u8) -> Option<String> {
-   let raw = unsafe { read_raw(field) };
-   if raw.ptr.is_null() || raw.len > raw.cap || raw.len > MAX_QUERY {
-      return None;
-   }
-   let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-   let text = std::str::from_utf8(bytes).ok()?;
-   let text = text.strip_prefix(':').unwrap_or(text);
-   (!text.is_empty()).then(|| text.to_lowercase())
-}
-
-fn matching(query: &str) -> Vec<Row> {
-   ROWS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .flat_map(|set| &set.rows)
+fn matching(offers: &[Offer], query: &str) -> Vec<Row> {
+   let rows = offers.iter().flat_map(|offer| &offer.rows);
+   rows
       .filter(|row| row.key.starts_with(query))
-      .take(MAX_ROWS)
+      .take(SHOWN)
       .cloned()
       .collect()
 }
 
-unsafe fn push(
-   found: &Autocomplete,
-   vec: *mut u8,
-   rows: &[Row],
-   alloc: HostAllocFn,
-   dealloc: HostDeallocFn,
-) {
-   let size = found.item_size;
-   let raw = unsafe { read_raw(vec) };
-   let (cap, data, len) = (raw.cap, raw.ptr, raw.len);
-   if len > cap
-      || cap > MAX_ITEMS
-      || (cap > 0 && (data.is_null() || !data.addr().is_multiple_of(ITEM_ALIGN)))
+unsafe extern "C" fn build(
+   out: *mut u8,
+   a: Word,
+   b: Word,
+   c: Word,
+   d: Word,
+   e: Word,
+   f: Word,
+   g: Word,
+   h: Word,
+   i: Word,
+   j: Word,
+   k: Word,
+   l: Word,
+   m: Word,
+) -> *mut u8 {
+   let built = unsafe { (BUILD.function())(out, a, b, c, d, e, f, g, h, i, j, k, l, m) };
+   if OFFERED.is_on()
+      && !out.is_null()
+      && let (Some(layout), Some(heap)) = (LAYOUT.get(), Heap::discord())
+      && guarded(|| unsafe { extend(layout, heap, out) }).is_none()
    {
+      log::error!("autocomplete: the plugins' rows are not listed");
+   }
+   built
+}
+
+unsafe fn extend(layout: &Autocomplete, heap: Heap, state: *mut u8) {
+   let Some(query) = (unsafe { emoji_query(layout, state) }) else {
+      return;
+   };
+   let rows = matching(
+      &OFFERS.read().unwrap_or_else(PoisonError::into_inner),
+      &query,
+   );
+   if !rows.is_empty() {
+      unsafe { list(layout, heap, state.add(layout.state.items), &rows) };
+   }
+}
+
+unsafe fn emoji_query(layout: &Autocomplete, state: *const u8) -> Option<String> {
+   let number = |at: usize| unsafe { state.add(at).cast::<u32>().read_unaligned() };
+   if number(0) == layout.state.none || number(layout.state.trigger) != u32::from(':') {
+      return None;
+   }
+   let held = unsafe { Parts::at(state.add(layout.state.query)) };
+   if held.len > held.cap || held.len > LONGEST_QUERY {
+      return None;
+   }
+   let typed = unsafe { text_at(held.start(), held.len) }?;
+   let query = typed.strip_prefix(':').unwrap_or(typed);
+   (!query.is_empty()).then(|| query.to_lowercase())
+}
+
+unsafe fn list(layout: &Autocomplete, heap: Heap, items: *mut u8, rows: &[Row]) {
+   let held = unsafe { Parts::at(items) };
+   let sound = held.len <= held.cap
+      && held.cap <= LONGEST_LIST
+      && (held.cap == 0 || held.ptr != 0 && held.ptr.is_multiple_of(ALIGN));
+   if !sound || held.len + rows.len() > LONGEST_LIST {
       return;
    }
-   let total = len + rows.len();
-   if total > MAX_ITEMS {
+   let size = layout.item.bytes;
+   let Some(mut list) = (unsafe { heap.room(items, rows.len(), size, ALIGN) }) else {
       return;
-   }
-   let data = if cap >= total {
-      data
-   } else {
-      let Some(grown) = (unsafe { grow(data, cap, len, total, size, alloc, dealloc) }) else {
+   };
+   for row in rows {
+      let Some(name) = heap.text(&row.name) else {
          return;
       };
-      unsafe {
-         vec.cast::<Raw>().write_unaligned(Raw {
-            cap: total,
-            ptr: grown,
-            len,
-         });
-      }
-      grown
-   };
-   for (index, row) in rows.iter().enumerate() {
-      let Some(label) = host_string(&row.name, alloc) else {
-         break;
-      };
-      let Some(insert) = host_string(&row.insert, alloc) else {
-         unsafe { free_string(label, dealloc) };
-         break;
+      let Some(insert) = heap.text(&row.insert) else {
+         return unsafe { heap.free_text(name) };
       };
       unsafe {
-         let next = data.add((len + index) * size);
-         next.write_bytes(0, size);
-         for &offset in &found.absent {
-            next.add(offset).cast::<u64>().write_unaligned(u64::MAX);
+         let item = list.start().add(list.len * size);
+         item.write_bytes(0, size);
+         for &absent in &layout.item.optional {
+            item.add(absent).cast::<u64>().write_unaligned(u64::MAX);
          }
-         next.add(found.label).cast::<Raw>().write_unaligned(label);
-         next.add(found.insert).cast::<Raw>().write_unaligned(insert);
-         vec.add(16).cast::<usize>().write_unaligned(len + index + 1);
+         name.write(item.add(layout.item.name));
+         insert.write(item.add(layout.item.insert));
+         list.len += 1;
+         list.write(items);
       }
    }
 }
 
-unsafe fn grow(
-   data: *mut u8,
-   cap: usize,
-   len: usize,
-   total: usize,
-   size: usize,
-   alloc: HostAllocFn,
-   dealloc: HostDeallocFn,
-) -> Option<*mut u8> {
-   let bytes = total.checked_mul(size)?;
-   let grown = unsafe { alloc(bytes, ITEM_ALIGN) };
-   if grown.is_null() {
-      return None;
+#[cfg(test)]
+mod tests {
+   use phoenix_sigs::locate::autocomplete::{
+      ItemLayout,
+      StateLayout,
+   };
+
+   use super::*;
+   use crate::host::tests::{
+      full_heap,
+      heap,
+      open_bytes,
+   };
+
+   const ITEM: usize = 0x48;
+
+   fn row(name: &str) -> Row {
+      Row {
+         key:    name.to_lowercase(),
+         name:   name.to_owned(),
+         insert: format!("<{name}>"),
+      }
    }
-   if cap > 0 {
+
+   fn offer(plugin: &str, names: &[&str]) -> Offer {
+      Offer {
+         id:     0,
+         plugin: plugin.to_owned(),
+         rows:   names.iter().map(|name| row(name)).collect(),
+      }
+   }
+
+   #[test]
+   fn rows_are_found_by_the_start_of_their_name() {
+      let offers = [offer("a", &["Wave", "Hello"]), offer("b", &["waves"])];
+      let names = |query: &str| {
+         let rows = matching(&offers, query);
+         rows.into_iter().map(|row| row.name).collect::<Vec<_>>()
+      };
+      assert_eq!(names("wav"), ["Wave", "waves"]);
+      assert_eq!(names("ave"), Vec::<String>::new());
+      let many = [offer("a", &["x"; 50])];
+      assert_eq!(matching(&many, "x").len(), SHOWN);
+   }
+
+   #[test]
+   fn one_plugin_cannot_take_all_rows() {
+      assert!(within_limits(&[offer("a", &["x"; ROWS_PER_PLUGIN])]));
+      let half = ["x"; ROWS_PER_PLUGIN / 2 + 1];
+      assert!(!within_limits(&[offer("a", &half), offer("a", &half)]));
+      assert!(within_limits(&[offer("a", &half), offer("b", &half)]));
+      let long = "x".repeat(BYTES_IN_ALL / 3 + 1);
+      assert!(!within_limits(&[offer("a", &[&long])]));
+      let full = ["x"; ROWS_PER_PLUGIN];
+      let four = ["a", "b", "c", "d"].map(|plugin| offer(plugin, &full));
+      assert!(within_limits(&four));
+      let [a, b, c, d] = four;
+      assert!(!within_limits(&[a, b, c, d, offer("e", &["x"])]));
+   }
+
+   #[test]
+   fn rows_join_the_list_whole_or_not_at_all() {
+      let layout = Autocomplete {
+         build: 0,
+         state: StateLayout {
+            none:    9,
+            trigger: 0,
+            query:   0,
+            items:   0,
+         },
+         item:  ItemLayout {
+            bytes:    ITEM,
+            name:     0x10,
+            insert:   0x28,
+            optional: vec![0, 0x40],
+         },
+      };
+      let mut items = Parts::empty(ALIGN);
+      let place = (&raw mut items).cast::<u8>();
+      let rows = [row("One"), row("Two")];
       unsafe {
-         std::ptr::copy_nonoverlapping(data, grown, len * size);
-         dealloc(data, cap * size, ITEM_ALIGN);
+         list(&layout, full_heap(), place, &rows);
+         assert_eq!(Parts::at(place), Parts::empty(ALIGN));
+         list(&layout, heap(), place, &rows);
+         let listed = Parts::at(place);
+         assert_eq!((listed.cap, listed.len), (2, 2));
+         for (at, row) in rows.iter().enumerate() {
+            let item = listed.start().add(at * ITEM);
+            assert_eq!(item.cast::<u64>().read(), u64::MAX);
+            assert_eq!(item.add(8).cast::<u64>().read(), 0);
+            let (name, insert) = (Parts::at(item.add(0x10)), Parts::at(item.add(0x28)));
+            assert_eq!(text_at(name.start(), name.len), Some(row.name.as_str()));
+            assert_eq!(
+               text_at(insert.start(), insert.len),
+               Some(row.insert.as_str())
+            );
+            heap().free_text(name);
+            heap().free_text(insert);
+         }
+         heap().free(listed.start(), 2 * ITEM, ALIGN);
       }
+      assert_eq!(open_bytes(), 0);
+      let mut broken = Parts {
+         cap: 1,
+         ptr: 8,
+         len: 2,
+      };
+      unsafe { list(&layout, heap(), (&raw mut broken).cast(), &rows) };
+      assert_eq!((broken.cap, broken.len), (1, 2));
    }
-   Some(grown)
-}
-
-fn host_string(text: &str, alloc: HostAllocFn) -> Option<Raw> {
-   if text.is_empty() {
-      return Some(Raw {
-         cap: 0,
-         ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
-         len: 0,
-      });
-   }
-   let ptr = unsafe { alloc(text.len(), 1) };
-   if ptr.is_null() {
-      return None;
-   }
-   unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
-   Some(Raw {
-      cap: text.len(),
-      ptr,
-      len: text.len(),
-   })
-}
-
-unsafe fn free_string(raw: Raw, dealloc: HostDeallocFn) {
-   if raw.cap > 0 {
-      unsafe { dealloc(raw.ptr, raw.cap, 1) };
-   }
-}
-
-const unsafe fn read_raw(field: *const u8) -> Raw {
-   unsafe { field.cast::<Raw>().read_unaligned() }
 }

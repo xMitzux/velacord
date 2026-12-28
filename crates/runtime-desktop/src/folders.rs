@@ -58,6 +58,7 @@ use crate::{
       self,
       MouseButton,
    },
+   native_div,
    server_list,
 };
 
@@ -75,6 +76,8 @@ const SINGLE: usize = usize::MAX;
 const ALIGN_CENTER: u8 = 4;
 const ALIGN_START: u8 = 2;
 const HEAD_PX: f32 = 56.0;
+const ABSOLUTE: u8 = 1;
+const AUTO: u64 = 0xFFFF_FFFF;
 const DISPLAY_FLEX: u8 = 1;
 const COLUMN: u8 = 1;
 const OVERFLOW_VISIBLE: u8 = 0;
@@ -403,6 +406,7 @@ struct Row {
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   native_div::install(image);
    match crate::located::RAIL_FOLDERS.get(ix) {
       Ok(found) => {
          let detour = shown_detour as *const () as usize;
@@ -870,8 +874,8 @@ pub fn hold_low(rail: *mut u8, index: usize, built: *mut RawAnyElement) {
    style_div(&mut low, |s| {
       s.length(s.at.size[0], W_FULL);
       s.length(s.at.max_size[1], gpui_px(tall));
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
    });
    let mut inner = unsafe { ptr::read(built) };
    if push_any(&mut low, &mut inner) {
@@ -916,7 +920,7 @@ pub unsafe fn add_bar(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
 }
 
 unsafe fn join(out: *mut u8, bar: RawDiv) -> bool {
-   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.size), raw_div()) else {
+   let (Some(size), Some(mut row)) = (gpui::layout().map(|layout| layout.div.bytes), raw_div()) else {
       return false;
    };
    style_div(&mut row, |s| {
@@ -928,7 +932,7 @@ unsafe fn join(out: *mut u8, bar: RawDiv) -> bool {
    unsafe { ptr::copy_nonoverlapping(out, servers.as_mut_ptr(), size) };
    style_div(&mut servers, |s| {
       s.lengths(&[s.at.size[0], s.at.min_size[0], s.at.max_size[0]], wide);
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
    });
    let row = push_div(push_div(row, servers), bar);
    unsafe { ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
@@ -946,11 +950,11 @@ unsafe fn second_bar(
    let mut shelf = modal::sideways("velacord-folder-servers", bar, 0.0)?;
    style_div(&mut shelf, |s| {
       s.length(s.at.size[1], W_FULL);
-      s.float(s.at.flex_shrink, 0.0);
-      s.set(s.at.overflow_y, s.read(s.at.overflow_x));
-      s.set(s.at.overflow_x, OVERFLOW_VISIBLE);
-      s.set(s.at.flex_direction, COLUMN);
-      s.set(s.at.align_items, ALIGN_START);
+      s.float(s.at.flex.shrink, 0.0);
+      s.set(s.at.overflow.y, s.read(s.at.overflow.x));
+      s.set(s.at.overflow.x, OVERFLOW_VISIBLE);
+      s.set(s.at.flex.direction, COLUMN);
+      s.set(s.at.flex.align, ALIGN_START);
    });
    modal::block_mouse(&mut shelf);
    let rows = unsafe { folder_rows(at, rail) };
@@ -970,18 +974,18 @@ unsafe fn second_bar(
    let mut foot = raw_div()?;
    style_div(&mut foot, |s| {
       s.length(s.at.size[1], gpui_px(TILE_GAP));
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
    });
    shelf = push_div(shelf, foot);
    let mut holder = raw_div()?;
    style_div(&mut holder, |s| {
       s.set(s.at.display, DISPLAY_FLEX);
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(room));
       s.length(s.at.size[1], W_FULL);
       s.length(s.at.padding[2], gpui_px(crate::arrange::under_list()));
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
    });
    Some(push_div(holder, shelf))
 }
@@ -997,7 +1001,7 @@ const fn shows_icon(icon: FolderIcon, open: usize) -> bool {
 fn cell(gap: f32, bar: f32) -> Option<RawDiv> {
    let mut cell = v_stack(gap)?;
    style_div(&mut cell, |s| {
-      s.float(s.at.flex_shrink, 0.0);
+      s.float(s.at.flex.shrink, 0.0);
       s.length(s.at.size[0], gpui_px(bar));
    });
    Some(cell)
@@ -1021,21 +1025,45 @@ unsafe fn folder_cell(
          .flatten();
       server_list::native_row(rail, row.index, window, cx)
    }?;
+   let head = shelf.head.share();
+   unsafe { start_card_at(&raw mut built, above_card(head)) };
    if !push_any(&mut whole, &mut built) {
       return None;
    }
-   let head = shelf.head.share();
    if head >= 1.0 {
       return Some(whole);
    }
    style_div(&mut whole, |s| s.length(s.at.margin[0], gpui_px(HEAD_PX * (head - 1.0))));
    let mut cell = cell(0.0, bar)?;
    style_div(&mut cell, |s| {
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.x, OVERFLOW_HIDDEN);
+      s.set(s.at.overflow.y, OVERFLOW_HIDDEN);
       s.length(s.at.margin[0], gpui_px(TILE_GAP * (1.0 - head) * shelf.faded()));
    });
    Some(push_div(cell, whole))
+}
+
+fn above_card(head: f32) -> f32 {
+   HEAD_PX.mul_add(1.0 - head, -TILE_GAP).max(0.0)
+}
+
+unsafe fn start_card_at(row: *mut RawAnyElement, top: f32) {
+   if top <= 0.0 {
+      return;
+   }
+   let first = |div| unsafe { native_div::first_child(div).and_then(|child| native_div::div_in(child)) };
+   let Some(card) = unsafe { native_div::div_in(row) }.and_then(first).and_then(first) else {
+      return;
+   };
+   unsafe {
+      gpui::style_at(card, |s| {
+         if s.read(s.at.position) == ABSOLUTE && s.read_solid_background().is_some() {
+            s.length(s.at.inset[0], gpui_px(top));
+            s.length(s.at.inset[2], gpui_px(0.0));
+            s.length(s.at.size[1], AUTO);
+         }
+      });
+   }
 }
 
 unsafe extern "C" fn shown_detour(window: *mut c_void, cx: *mut c_void, folder: *const u64) -> f32 {
@@ -1059,7 +1087,7 @@ pub fn wrap_home(built: *mut RawAnyElement) {
    let Some(mut holder) = v_stack(0.0) else {
       return;
    };
-   style_div(&mut holder, |s| s.set(s.at.align_items, ALIGN_CENTER));
+   style_div(&mut holder, |s| s.set(s.at.flex.align, ALIGN_CENTER));
    listen_home(&mut holder);
    let mut home = unsafe { ptr::read(built) };
    if push_any(&mut holder, &mut home) {
@@ -1111,6 +1139,11 @@ unsafe fn home_pressed(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn the_card_starts_where_the_servers_do() {
+      assert_eq!([1.0, 0.9, 0.5, 0.0].map(above_card), [0.0, 0.0, 20.0, 48.0]);
+   }
 
    const IN_A: u64 = 11;
    const ALSO_IN_A: u64 = 12;

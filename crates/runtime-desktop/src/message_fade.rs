@@ -1,61 +1,58 @@
-use std::sync::{
-   OnceLock,
-   atomic::{
-      AtomicBool,
-      Ordering,
-   },
-};
-
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::message_fade;
 
-type InstantFn = unsafe extern "C" fn(*mut u8) -> bool;
+use crate::{
+   detour::Original,
+   located::{
+      self,
+      LazyIndex,
+   },
+   switches::Flag,
+};
 
-static INSTANT: OnceLock<InstantFn> = OnceLock::new();
-static READY: AtomicBool = AtomicBool::new(false);
-static ON: AtomicBool = AtomicBool::new(false);
+type SkipsMotionFn = unsafe extern "C" fn(*mut u8) -> bool;
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found =
-      match crate::located::get("message_fade::message_fade", || message_fade::message_fade(ix)) {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("message fade: {err}");
-            return;
-         },
-      };
-   let detour = instant_detour as *const () as usize;
-   let Some(orig) = (unsafe {
-      crate::hook_call::<InstantFn>(image, found.arrival, detour, "message fade arrival")
-   }) else {
-      return;
+static ASKED_BY_NEW: Original<SkipsMotionFn> = Original::new();
+static ASKED_BY_DELETED: Original<SkipsMotionFn> = Original::new();
+static STILL: Flag = Flag::off();
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let calls = match located::get("message_fade::message_fade", || {
+      message_fade::message_fade(ix)
+   }) {
+      Ok(calls) => calls,
+      Err(err) => return log::warn!("message fade: {err}"),
    };
-   let _ = INSTANT.set(orig);
-   if unsafe {
-      crate::hook_call::<InstantFn>(image, found.deletion, detour, "message fade deletion")
-   }
-   .is_some()
-   {
-      READY.store(true, Ordering::Release);
+   let both = unsafe {
+      ASKED_BY_NEW.at_call(
+         image,
+         calls.arrival,
+         skips_motion,
+         "message fade, new messages",
+      ) && ASKED_BY_DELETED.at_call(
+         image,
+         calls.deletion,
+         skips_motion,
+         "message fade, deleted messages",
+      )
+   };
+   if both {
       log::info!(
-         "message fade: hooked arrival @ {:#x} and deletion @ {:#x}",
-         found.arrival,
-         found.deletion
+         "message fade: hooked both calls, {:#x} and {:#x}",
+         calls.arrival,
+         calls.deletion
       );
    }
 }
 
 pub fn ready() -> bool {
-   READY.load(Ordering::Acquire)
+   ASKED_BY_DELETED.is_hooked()
 }
 
 pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
+   STILL.turn(on);
 }
 
-extern "C" fn instant_detour(app: *mut u8) -> bool {
-   if ON.load(Ordering::Acquire) {
-      return true;
-   }
-   unsafe { INSTANT.wait()(app) }
+extern "C" fn skips_motion(app: *mut u8) -> bool {
+   STILL.is_on() || unsafe { ASKED_BY_NEW.function()(app) }
 }

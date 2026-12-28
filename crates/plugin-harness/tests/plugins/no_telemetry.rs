@@ -1,17 +1,27 @@
 use plugin_harness::{
-   Routine,
-   scenario,
+   App,
+   with_plugin,
 };
 
-scenario!(keeps_analytics_and_metrics_from_discord, |app| {
-   assert!(!app.reports(Routine::Analytics));
-   assert!(!app.reports(Routine::Metrics));
-   assert!(app.reports(Routine::Typing));
-});
+const ANALYTICS: &str = "/science";
+const METRICS: &str = "/metrics/v2";
 
-scenario!(lets_through_what_is_switched_off, |app| {
-   app.setting("metrics").switch(false);
+fn leaves(app: &App, path: &str) -> bool {
+   app.leaves(path, b"{}").is_some()
+}
 
-   assert!(!app.reports(Routine::Analytics));
-   assert!(app.reports(Routine::Metrics));
-});
+#[test]
+fn keeps_analytics_and_metrics_from_discord() {
+   with_plugin(|app| {
+      assert!(!leaves(app, ANALYTICS) && !leaves(app, METRICS));
+      assert!(leaves(app, "/channels/1/typing"));
+   });
+}
+
+#[test]
+fn lets_through_what_is_switched_off() {
+   with_plugin(|app| {
+      app.set("metrics", false);
+      assert!(!leaves(app, ANALYTICS) && leaves(app, METRICS));
+   });
+}

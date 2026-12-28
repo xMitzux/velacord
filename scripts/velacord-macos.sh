@@ -1,594 +1,731 @@
 #!/bin/sh
-# Installs Velacord for Desktop Phoenix on macOS: a Velacord app in
-# /Applications (~/Applications for accounts that can't write there) that starts a re-signed copy of Discord Phoenix with the
-# loader inserted. Discord's own app stays untouched, so its updates never undo
-# Velacord, and the copy is rebuilt whenever Discord changes.
+# Installs Velacord for Discord Phoenix on macOS.
 #
 #   curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh
-#   curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- "/path/to/Discord Development.app"
-#   curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --uninstall
-#   curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- --channel prerelease
+#   curl -fsSL https://assets.velacord.dev/plugins/velacord-macos.sh | sh -s -- [options] [Discord's app]
 #
-# The launcher runs a newer copy of this with --launcher-only, which rewrites
-# Velacord.app where it is and keeps the loader it has.
+#   --channel stable|prerelease   which updates Velacord gets
+#   --uninstall                   remove Velacord, keep Discord
+#   --launcher-only               rewrite Velacord.app, download nothing
 #
-# --channel stable|prerelease (or VELACORD_CHANNEL) picks where Velacord updates
-# from and saves it in launcher.conf, where Velacord's settings switch it too.
-# Running this again with --channel stable is how a prerelease that won't
-# start goes back.
-#
-# VELACORD_SITE points it at a local server for testing. VELACORD_APP names
-# the existing Velacord.app a --launcher-only refresh rewrites, for when
-# both install locations exist.
-#
-# Phoenix is signed with the hardened runtime, which ignores
-# DYLD_INSERT_LIBRARIES and refuses libraries Discord did not sign. The copy is
-# signed ad hoc without it. Its restricted entitlements (keychain and app
-# groups) can't come along, so the copy may ask you to log in once.
+# Discord's app only accepts libraries that Discord signed. So Velacord.app
+# starts its own copy of it and makes a new one whenever Discord changes.
+# Discord's app itself is never changed. The copy may ask you to log in once.
 set -eu
 
-site=${VELACORD_SITE:-https://assets.velacord.dev}
-home="$HOME/Library/Application Support/Velacord"
-launcher_only=
-channel=${VELACORD_CHANNEL:-}
-while :; do
-   case ${1:-} in
-      --launcher-only) launcher_only=1 ;;
-      --channel=*) channel=${1#--channel=} ;;
-      --channel)
-         channel=${2:-}
-         [ $# -ge 2 ] && shift
-         ;;
-      *) break ;;
-   esac
-   shift
-done
-case $channel in
-   '' | stable | prerelease) ;;
-   *)
-      echo "There is no Velacord channel named '$channel'. Use stable or prerelease." >&2
-      exit 1
-      ;;
-esac
-# /Applications is writable by admin accounts only. A refresh keeps Velacord.app
-# where it is, or where VELACORD_APP names when both locations exist.
-app=
-if [ -n "$launcher_only" ] && [ -n "${VELACORD_APP:-}" ]; then
-   # An explicit destination fails closed: never rewrite a different
-   # bundle than the one the caller selected and checked.
-   case $VELACORD_APP in
-      /Applications/Velacord.app | "$HOME"/Applications/Velacord.app)
-         if [ -d "$VELACORD_APP" ]; then
-            app=$VELACORD_APP
-         else
-            echo "Velacord.app is gone from $VELACORD_APP; not refreshing another bundle." >&2
-            exit 1
-         fi
-         ;;
-      *)
-         echo "VELACORD_APP must name /Applications/Velacord.app or ~/Applications/Velacord.app, not $VELACORD_APP" >&2
-         exit 1
-         ;;
-   esac
-fi
-if [ -z "$app" ]; then
-   if [ -n "$launcher_only" ] && [ -d /Applications/Velacord.app ]; then
-      app=/Applications/Velacord.app
-   elif [ -n "$launcher_only" ] && [ -d "$HOME/Applications/Velacord.app" ]; then
-      app="$HOME/Applications/Velacord.app"
-   elif [ -w /Applications ]; then
-      app=/Applications/Velacord.app
-   else
-      app="$HOME/Applications/Velacord.app"
+main() {
+   site=${VELACORD_SITE:-https://assets.velacord.dev}
+   channel=${VELACORD_CHANNEL:-}
+   home="$HOME/Library/Application Support/Velacord"
+   for_all=/Applications/Velacord.app
+   for_me=$HOME/Applications/Velacord.app
+   registry=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+   refresh=
+
+   while [ $# -gt 0 ]; do
+      case $1 in
+         --uninstall)
+            uninstall
+            return
+            ;;
+         --launcher-only) refresh=1 ;;
+         --channel=*) channel=${1#*=} ;;
+         --channel)
+            channel=${2-}
+            [ $# -lt 2 ] || shift
+            ;;
+         *) break ;;
+      esac
+      shift
+   done
+   check_choices
+   choose_app
+
+   discord=${1-}
+   if [ -z "$discord" ]; then
+      discord=$(choose "$(find_discords)")
+      [ -n "$discord" ] || no_discord
+   elif ! is_phoenix "$discord"; then
+      stop "$discord is not Discord Phoenix. Give the path of its app:" \
+         "  $(again) \"/Applications/Discord.app\""
    fi
-fi
+   discord=$(cd "$discord" && pwd -P)
+   echo "Discord Phoenix: $discord"
 
-if [ "${1:-}" = --uninstall ]; then
-   # The login item Velacord's settings add (`crates/ui-desktop/src/macos.rs`).
-   rm -rf "$home" /Applications/Velacord.app "$HOME/Applications/Velacord.app" \
-      "$HOME/Library/LaunchAgents/tools.velacord.launcher.plist"
-   echo "Velacord is uninstalled. Discord itself was not changed."
-   exit 0
-fi
+   if [ -z "$refresh" ]; then
+      for other in "$for_all" "$for_me"; do
+         [ "$other" = "$app" ] || rm -rf "$other"
+      done
+   fi
+   mkdir -p "$home" "$app/Contents/MacOS" "$app/Contents/Resources"
+   write_launcher
+   remember_installer "$0"
+   write_icon
+   write_plist
+   /usr/bin/codesign --force --sign - "$app" >/dev/null 2>&1 || :
+   "$registry" -f "$app" 2>/dev/null || :
 
-if [ "$(uname -s)" != Darwin ]; then
-   echo "This installer is for macOS." >&2
+   if [ -n "$refresh" ] && [ -f "$home/libphoenix.dylib" ]; then
+      echo "Velacord's launcher is up to date."
+      return
+   fi
+   echo "Downloading Velacord${channel:+ ($channel)}..."
+   if VELACORD_CHANNEL=$channel "$app/Contents/MacOS/velacord" --update; then
+      echo "Velacord is installed: $app. Quit Discord, then open Velacord."
+   else
+      echo "Velacord.app is there, but the download didn't work. It tries again each time you open it." >&2
+   fi
+   echo "It uses the Discord at $discord. If you move that app, run the installer again."
+}
+
+stop() {
+   printf '%s\n' "$@" >&2
    exit 1
-fi
+}
 
-# What the site serves is loaded into Discord, so only https, or plain http to
-# this machine for testing.
-case $site in
-   https://*) proto='=https' ;;
-   http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) proto='=http' ;;
-   *)
-      echo "VELACORD_SITE must be https:// or a localhost server, not $site" >&2
-      exit 1
-      ;;
-esac
+again() { echo "curl -fsSL $site/plugins/velacord-macos.sh | sh -s --"; }
 
-# DYLD_INSERT_LIBRARIES splits on colons, and the launcher quotes the rest.
-case $home in
-   *[:\"\$\`\\\']*)
-      echo "Velacord can't be installed under $home: it has a colon or quote." >&2
-      exit 1
-      ;;
-esac
+no_discord() {
+   stop "There is no Discord Phoenix in your Applications folders. Install it and run this again." \
+      "If its app is somewhere else, give the path:" \
+      "  $(again) \"/path/to/Discord.app\""
+}
 
-# Builds up to 0.1.0.2498 are com.discord.DesktopGpui. Package 2.0.2 took
-# Electron Discord's ids (com.hnc.DiscordDevelopment and its siblings), as
-# does Discord's bootstrap-only installer app.
-is_phoenix() {
-   [ -f "$1/Contents/Info.plist" ] || return 1
-   [ -d "$1/Contents/Frameworks/Electron Framework.framework" ] && return 1
-   [ -f "$1/Contents/Helpers/updater_bootstrap" ] && return 1
-   case $(/usr/bin/plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) in
-      com.discord.DesktopGpui | com.hnc.Discord*) return 0 ;;
+uninstall() {
+   rm -rf "$home" "$for_all" "$for_me" "$HOME/Library/LaunchAgents/tools.velacord.launcher.plist"
+   echo "Velacord is removed. Discord wasn't changed."
+}
+
+check_choices() {
+   case $channel in
+      '' | stable | prerelease) ;;
+      *) stop "Velacord has no channel '$channel', only stable and prerelease." ;;
    esac
+   [ "$(uname -s)" = Darwin ] || stop "This installer is for macOS."
+   case $site/ in
+      https://*) protocol=https ;;
+      http://127.0.0.1[:/]* | http://localhost[:/]*) protocol=http ;;
+      *) stop "VELACORD_SITE must start with https:// or be a server on this computer, not $site" ;;
+   esac
+   case $home in
+      *[:\"\'\$\`\\]*) stop "Velacord can't live in $home, because the path has a colon or a quote in it." ;;
+   esac
+}
+
+choose_app() {
+   if [ -n "$refresh" ]; then
+      case ${VELACORD_APP:-} in
+         '')
+            for app in "$for_all" "$for_me"; do
+               [ ! -d "$app" ] || return 0
+            done
+            ;;
+         "$for_all" | "$for_me")
+            app=$VELACORD_APP
+            [ -d "$app" ] || stop "There is no Velacord.app at $app, so nothing was changed."
+            return 0
+            ;;
+         *) stop "VELACORD_APP must be $for_all or $for_me, not $VELACORD_APP" ;;
+      esac
+   fi
+   app=$for_me
+   [ ! -w "${for_all%/*}" ] || app=$for_all
+}
+
+is_release() {
+   case $1 in
+      *[!0-9.]* | *.*.*.* | .* | *. | *..*) return 1 ;;
+      *.*.*) ;;
+      *) return 1 ;;
+   esac
+}
+
+plist_value() { /usr/bin/plutil -extract "$2" raw "$1/Contents/Info.plist" 2>/dev/null; }
+
+is_phoenix() {
+   if [ ! -f "$1/Contents/Info.plist" ] || [ -f "$1/Contents/Helpers/updater_bootstrap" ] ||
+      [ -d "$1/Contents/Frameworks/Electron Framework.framework" ]; then
+      return 1
+   fi
+   case $(plist_value "$1" CFBundleIdentifier) in
+      com.discord.DesktopGpui | com.hnc.Discord*) ;;
+      *) return 1 ;;
+   esac
+}
+
+find_discords() {
+   {
+      for folder in /Applications "$HOME/Applications" "$HOME/Applications/Discord Phoenix"; do
+         for name in "Discord Phoenix" Discord "Discord PTB" "Discord Canary" "Discord Development"; do
+            echo "$folder/$name.app"
+         done
+      done
+      for folder in ${DISCORD_USER_DATA_DIR:+"$DISCORD_USER_DATA_DIR"} "$HOME/Library/Application Support"; do
+         for name in discord discordcanary discordptb discorddevelopment; do
+            for build in "$folder/$name"/phoenix-*; do
+               ! is_release "${build##*/phoenix-}" || printf '%s\n' "$build"/*.app
+            done
+         done
+      done
+      /usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.discord.DesktopGpui' || kMDItemCFBundleIdentifier == 'com.hnc.Discord*'"
+   } 2>/dev/null | while IFS= read -r found; do
+      if [ "${found#"$home"/}" = "$found" ] && is_phoenix "$found"; then
+         (cd "$found" && pwd -P)
+      fi
+   done | /usr/bin/awk '!known[$0]++'
+}
+
+choose() {
+   at=1
+   if [ "$(printf '%s\n' "$1" | wc -l)" -gt 1 ] && { true <>/dev/tty; } 2>/dev/null; then
+      exec 3<>/dev/tty
+      pick "$(with_versions "$1")" || exit 1
+   fi
+   printf '%s\n' "$1" | sed -n "${at}p"
+}
+
+with_versions() {
+   printf '%s\n' "$1" | while IFS= read -r found; do
+      number=$(plist_value "$found" CFBundleShortVersionString) || number=
+      echo "${number:+$number  }$found"
+   done
+}
+
+pick() {
+   last=$(printf '%s\n' "$1" | wc -l | tr -d ' ')
+   echo "There is more than one Discord Phoenix. Which one? (arrow keys, then Enter)" >&3
+   before=$(stty -g <&3)
+   trap close_keys EXIT
+   trap 'exit 130' INT TERM
+   stty -icanon -echo min 1 time 0 <&3
+   printf '\033[?25l' >&3
+   while :; do
+      row=0
+      printf '%s\n' "$1" | while IFS= read -r line; do
+         row=$((row + 1))
+         if [ "$row" -eq "$at" ]; then
+            printf '\033[1;36m> %s\033[0m\033[K\n' "$line"
+         else
+            printf '  %s\033[K\n' "$line"
+         fi
+      done >&3
+      case $(read_key) in
+         up) [ "$at" -eq 1 ] || at=$((at - 1)) ;;
+         down) [ "$at" -eq "$last" ] || at=$((at + 1)) ;;
+         enter) return 0 ;;
+         leave) return 1 ;;
+      esac
+      printf '\033[%dA' "$last" >&3
+   done
+}
+
+read_byte() { dd bs=1 count=1 <&3 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
+
+read_key() {
+   case $(read_byte) in
+      0a | 0d) echo enter ;;
+      6b) echo up ;;
+      6a) echo down ;;
+      71 | '') echo leave ;;
+      1b)
+         stty min 0 time 1 <&3
+         case $(read_byte)$(read_byte) in
+            5b41 | 4f41) echo up ;;
+            5b42 | 4f42) echo down ;;
+            '') echo leave ;;
+         esac
+         stty min 1 time 0 <&3
+         ;;
+   esac
+}
+
+close_keys() {
+   stty min 0 time 0 <&3
+   dd bs=4096 count=1 <&3 >/dev/null 2>&1
+   stty "$before" <&3
+   printf '\033[?25h' >&3
+}
+
+quoted() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+
+write_launcher() {
+   draft=$app/Contents/MacOS/velacord.$$
+   {
+      echo '#!/bin/sh'
+      echo "home=$(quoted "$home")"
+      echo "site=$(quoted "$site")"
+      echo "discord=$(quoted "$discord")"
+      echo "app=$(quoted "$app")"
+      echo "protocol=$protocol"
+      echo "registry=$registry"
+      launcher
+   } >"$draft"
+   chmod 755 "$draft"
+   mv -f "$draft" "$app/Contents/MacOS/velacord"
+}
+
+launcher() {
+   cat <<'LAUNCHER'
+settings=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord}/velacord
+loader=$home/libphoenix.dylib
+copy=$home/Velacord.app
+lock=$home/rebuild.lock
+look=5
+update= problem=
+[ "${1-}" != --update ] || update=1
+
+fail() {
+   /usr/bin/osascript -e 'on run argv' -e 'display alert "Velacord" message (item 1 of argv)' -e 'end run' -- "$1" >/dev/null 2>&1
+   echo "$1" >&2
+   exit 1
+}
+
+get() { /usr/bin/curl -fsSL --proto "=$protocol" --proto-redir =https "$@" 2>/dev/null; }
+
+crc_of() { gzip -c <"$1" | tail -c 8 | od -An -N4 -tu4 | tr -d ' \n'; }
+
+facts() {
+   /usr/bin/awk '
+      function note() {
+         if (value != "") print path name "\t" value
+         value = ""
+      }
+      {
+         rest = $0
+         while (match(rest, /"([^"\\]|\\.)*"|[][{}:,]|[^][{}:," \t\r]+/)) {
+            part = substr(rest, RSTART, RLENGTH)
+            rest = substr(rest, RSTART + RLENGTH)
+            if (part == ":") { name = value; value = "" }
+            else if (part == "{") { paths[++deep] = path; names[deep] = name; path = path name "/"; name = "" }
+            else if (part == "}") { note(); path = paths[deep]; name = names[deep--] }
+            else if (part == "," || part == "]") note()
+            else if (part != "[") { gsub(/^"|"$/, "", part); value = part }
+         }
+      }'
+}
+
+fact() { printf '%s\n' "$list" | /usr/bin/awk -F '\t' -v path="$1" '$1 == path && !found++ { print $2 }'; }
+
+setting() { sed -n "s/^ *$1 *= *//p" "$settings/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r'; }
+
+installed() { cat "$home/version" 2>/dev/null; }
+
+plist_value() { /usr/bin/plutil -extract "$2" raw "$1/Contents/Info.plist" 2>/dev/null; }
+
+is_build() {
+   case $1 in
+      '' | *[!0-9.]* | .* | *.) return 1 ;;
+   esac
+}
+
+newer() {
+   /usr/bin/awk -v one="$1" -v two="$2" 'BEGIN {
+      parts = split(one, a, "."); others = split(two, b, ".")
+      if (others > parts) parts = others
+      for (i = 1; i <= parts; i++) if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 > b[i] + 0)
+      exit 1
+   }'
+}
+
+build_of() {
+   number=$(plist_value "$1" CFBundleVersion) && short=$(plist_value "$1" CFBundleShortVersionString) || return
+   case $number in
+      *.*) echo "$number" ;;
+      *) echo "$short.$number" ;;
+   esac
+}
+
+follow_discord() {
+   case $discord in
+      */phoenix-[0-9]*/*) ;;
+      *) return ;;
+   esac
+   folder=${discord%/phoenix-[0-9]*/*}
+   bundle=${discord#"$folder"/phoenix-*/}
+   newest=
+   for candidate in "$folder"/phoenix-*.*.*; do
+      number=${candidate##*/phoenix-}
+      case $number in *.*.*.*) continue ;; esac
+      is_build "$number" && [ -e "$candidate/$bundle" ] || continue
+      if [ -z "$newest" ] || newer "$number" "$newest"; then newest=$number; fi
+   done
+   [ -z "$newest" ] || discord=$folder/phoenix-$newest/$bundle
+}
+
+know_discord() {
+   program=$(plist_value "$discord" CFBundleExecutable) || program=Discord
+   arch=arm64
+   case $(/usr/bin/file -b "$discord/Contents/MacOS/$program" 2>/dev/null) in
+      *arm64*) ;;
+      *x86_64*) arch=x86_64 ;;
+   esac
+   [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || arch=x86_64
+   file=libphoenix-macos-$arch.dylib
+
+   source=$discord
+   build=$(build_of "$discord")
+   if [ -d "$copy" ]; then
+      updated=$(build_of "$copy")
+      if [ -n "$build" ] && [ -n "$updated" ] && newer "$updated" "$build"; then
+         source=$copy
+         build=$updated
+      fi
+   fi
+   is_build "$build" || build=
+}
+
+loader_fits() { /usr/bin/file -b "$loader" 2>/dev/null | grep -q "$arch"; }
+
+choose_channel() {
+   channel=$(setting channel)
+   [ "$channel" = prerelease ] || channel=stable
+   case ${VELACORD_CHANNEL:-$channel} in
+      "$channel") ;;
+      stable | prerelease)
+         channel=$VELACORD_CHANNEL
+         mkdir -p "$settings" && {
+            grep -v '^ *channel *=' "$settings/launcher.conf" 2>/dev/null
+            echo "channel=$channel"
+         } >"$settings/launcher.conf.$$" && mv -f "$settings/launcher.conf.$$" "$settings/launcher.conf"
+         ;;
+      *) echo "Velacord has no channel '$VELACORD_CHANNEL', so it stays on $channel." >&2 ;;
+   esac
+   unset VELACORD_CHANNEL
+   base=$site
+   [ "$channel" = stable ] || base=$site/$channel
+   case $(installed) in
+      *-pre.*) current=prerelease ;;
+      *) current=stable ;;
+   esac
+}
+
+ask_site() {
+   list= version=
+   [ -z "$automatic$update" ] && loader_fits && [ "$current" = "$channel" ] && return
+   list=$(get --max-time 5 "$base/version.json" | facts)
+   version=$(fact /loader)
+}
+
+renew_launcher() {
+   crc=$(fact /launcher_crcs/velacord-macos.sh)
+   if [ -z "$crc" ] || [ "$crc" = "$(cat "$home/installer.crc" 2>/dev/null)" ] ||
+      [ ! -w "$app/Contents" ] || [ ! -w "$app/Contents/MacOS" ]; then
+      return
+   fi
+   script=$(mktemp "$home/installer.XXXXXX") || return
+   if get --max-time 30 -o "$script" "$base/plugins/velacord-macos.sh" &&
+      [ "$(crc_of "$script")" = "$crc" ] && [ "$(head -c 9 "$script")" = '#!/bin/sh' ] &&
+      VELACORD_SITE=$site VELACORD_APP=$app sh "$script" --launcher-only "$discord" >/dev/null 2>&1; then
+      rm -f "$script"
+      export VELACORD_SELF_UPDATED=1
+      exec "$app/Contents/MacOS/velacord" "$@"
+   fi
+   rm -f "$script"
+}
+
+choose_loader() {
+   from=$base/plugins/$file
+   crc=$(fact "/loader_crcs/$file")
+   if [ -z "$build" ] || [ -z "$version" ]; then return; fi
+   release=$(fact "/discord_loaders/$build/release")
+   older=$(fact "/discord_loaders/$build/version")
+   older_crc=$(fact "/discord_loaders/$build/crcs/macos-$arch")
+   case $release$older in *[!A-Za-z0-9.-]*) return ;; esac
+   case $release:$older:$older_crc in
+      v[0-9]*:?*:[0-9]*)
+         from=$site/loaders/$release/$file
+         version=$older crc=$older_crc
+         ;;
+   esac
+}
+
+install_loader() {
+   draft=$(mktemp "$loader.XXXXXX") || return
+   if ! get --max-time 60 -o "$draft" "$from" || [ -z "$crc" ] || [ "$(crc_of "$draft")" != "$crc" ]; then
+      problem="The download of Velacord broke off or is damaged. Nothing was changed."
+   elif ! mv -f "$draft" "$loader" || ! echo "$version" >"$home/version"; then
+      problem="Velacord can't write to $home."
+   fi
+   rm -f "$draft"
+}
+
+is_stale() {
+   [ "$stamp" != "$(cat "$home/stamp" 2>/dev/null)" ] ||
+      ! /usr/bin/codesign -dv "$copy" 2>&1 | grep -q 'Signature=adhoc'
+}
+
+take_lock() {
+   tries=20
+   while [ $tries -gt 0 ]; do
+      if mkdir "$lock" 2>/dev/null; then
+         trap 'rm -rf "$lock"' EXIT
+         trap 'exit 130' INT TERM
+         return 0
+      fi
+      if [ -n "$(/usr/bin/find "$lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then
+         rm -rf "$lock"
+      else
+         sleep 0.5
+      fi
+      tries=$((tries - 1))
+   done
    return 1
 }
 
-script="curl -fsSL $site/plugins/velacord-macos.sh | sh -s --"
-discord=${1:-}
-if [ -n "$discord" ] && ! is_phoenix "$discord"; then
-   echo "$discord is not Discord Phoenix. Pass the path of Discord Phoenix's app:" >&2
-   echo "  $script \"/Applications/Discord Development.app\"" >&2
-   exit 1
-fi
-if [ -z "$discord" ]; then
-   # Discord's in-app installer puts its versioned bundles in Application
-   # Support, where discovery must also work without a Spotlight index.
-   found=$(
-      {
-         for dir in /Applications "$HOME/Applications" "$HOME/Applications/Discord Phoenix"; do
-            for name in "Discord Phoenix" Discord "Discord PTB" "Discord Canary" "Discord Development"; do
-               echo "$dir/$name.app"
-            done
-         done
-         for root in "${DISCORD_USER_DATA_DIR:-}" "$HOME/Library/Application Support"; do
-            [ -n "$root" ] || continue
-            for channel_dir in discord discordcanary discordptb discorddevelopment; do
-               for build in "$root/$channel_dir"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
-                  case ${build##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
-                  printf '%s\n' "$build"/*.app
-               done
-            done
-         done
-         /usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.discord.DesktopGpui' || kMDItemCFBundleIdentifier == 'com.hnc.Discord*'"
-      } 2>/dev/null | while IFS= read -r path; do
-         # Not Velacord's own copy.
-         [ "${path#"$home"/}" = "$path" ] || continue
-         if is_phoenix "$path"; then
-            (cd "$path" && pwd -P)
-         fi
-      done | awk '!seen[$0]++'
-   )
-   count=$(printf '%s' "$found" | grep -c '' || true)
-   pick=1
-   # stdin is this script under `curl | sh`, so keys come from the terminal,
-   # as in install-discord.sh's menu. Without one, the first is taken.
-   if [ "$count" -gt 1 ] && true 2>/dev/null 3<>/dev/tty; then
-      exec 3<>/dev/tty
-      echo "Found $count Discord Phoenix installs (arrows to move, Enter to use one):"
-      labels=$(printf '%s\n' "$found" | while IFS= read -r path; do
-         version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$path/Contents/Info.plist" 2>/dev/null || true)
-         echo "${version:+$version  }$path"
-      done)
-      tty_mode=$(stty -g <&3)
-      # Keys typed meanwhile are dropped instead of landing on the prompt.
-      restore() {
-         stty min 0 time 0 <&3
-         dd bs=4096 count=1 <&3 >/dev/null 2>&1
-         stty "$tty_mode" <&3
-         printf '\033[?25h' >&3
-      }
-      trap restore EXIT
-      trap 'exit 130' INT TERM
-      stty -icanon -echo min 1 <&3
-      esc=$(printf '\033')
-      printf '\033[?25l' >&3
-      while :; do
-         printf '%s\n' "$labels" | awk -v c="$pick" '{
-            printf (NR == c ? "\033[1;36m> %s\033[0m" : "  %s"), $0; printf "\033[K\n"
-         }' >&3
-         key=$(dd bs=1 count=1 <&3 2>/dev/null)
-         case $key in
-            "$esc") key=$(dd bs=1 count=2 <&3 2>/dev/null) ;;
-         esac
-         case $key in
-            '') break ;;
-            '[A' | OA | k) [ "$pick" -gt 1 ] && pick=$((pick - 1)) || : ;;
-            '[B' | OB | j) [ "$pick" -lt "$count" ] && pick=$((pick + 1)) || : ;;
-            q) exit 1 ;;
-         esac
-         printf '\033[%dA' "$count" >&3
-      done
-      restore
-      trap - EXIT INT TERM
-      exec 3<&-
+make_copy() {
+   work=$(mktemp -d "$home/Velacord.XXXXXX") || fail "Velacord can't write to $home."
+   bundle=$work/Velacord.app
+   if ! /bin/cp -cR "$source" "$bundle" 2>/dev/null; then
+      rm -rf "$bundle"
+      /usr/bin/ditto "$source" "$bundle" || give_up "Velacord couldn't copy Discord Phoenix."
    fi
-   discord=$(printf '%s\n' "$found" | sed -n "${pick}p")
-fi
-if [ -z "$discord" ]; then
-   cat >&2 <<EOF
-Couldn't find Discord Phoenix in /Applications, ~/Applications, Discord's data folders or Spotlight.
-
-Install Discord Phoenix, then run this again, with its path if it lives
-somewhere else:
-  $script "/path/to/Discord Development.app"
-EOF
-   exit 1
-fi
-discord=$(cd "$discord" && pwd -P)
-echo "Using Discord Phoenix at $discord"
-
-# Single-quotes a value for the generated launcher.
-q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
-
-# An earlier install may have used the other folder.
-for other in /Applications/Velacord.app "$HOME/Applications/Velacord.app"; do
-   [ -n "$launcher_only" ] || [ "$other" = "$app" ] || rm -rf "$other"
-done
-mkdir -p "$home" "$app/Contents/MacOS" "$app/Contents/Resources"
-
-# The launcher brings the loader up to the site's version and the copy up to
-# Discord's before each start, and keeps what it has when offline. Each run
-# downloads and copies to its own name, so two starts at once never use a
-# half-written file. It is written beside and renamed into place, since a
-# running launcher may be what rewrites it.
-cat >"$app/Contents/MacOS/velacord.new" <<EOF
-#!/bin/sh
-home=$(q "$home")
-site=$(q "$site")
-discord=$(q "$discord")
-app=$(q "$app")
-copy="\$home/Velacord.app"
-# Discord's own installer adds a phoenix-<version> folder for each build and
-# deletes old ones, so a saved build there gives way to the newest one.
-case \$discord in
-   */phoenix-[0-9]*/*)
-      builds=\${discord%/phoenix-[0-9]*/*}
-      rest=\${discord#"\$builds"/phoenix-*/}
-      newest=\$(for dir in "\$builds"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
-         case \${dir##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
-         [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
-      done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
-      [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
-      ;;
-esac
-# Package 2.0.2 renamed the executable to "Discord Development".
-exe=\$(/usr/bin/plutil -extract CFBundleExecutable raw "\$discord/Contents/Info.plist" 2>/dev/null || echo Discord)
-# Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,
-# load the x86_64 loader. Launch Services runs this script under Rosetta when
-# it is installed, where uname says x86_64, so ask the hardware.
-arch=arm64
-case \$(/usr/bin/file -b "\$discord/Contents/MacOS/\$exe" 2>/dev/null) in
-   *arm64*) ;;
-   *x86_64*) arch=x86_64 ;;
-esac
-[ "\$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || arch=x86_64
-loader_fits() { /usr/bin/file -b "\$home/libphoenix.dylib" 2>/dev/null | grep -q "\$arch"; }
-# Bumped when the copy's branding changes, so existing copies are rebuilt.
-brand=4
-fetch() { /usr/bin/curl -fsSL --proto $proto --proto-redir =https "\$@" 2>/dev/null; }
-# CRC-32 as version.json lists it: gzip's trailer holds it, little-endian.
-crc32() { gzip -c <"\$1" | tail -c8 | od -An -N4 -tu4 | tr -d ' \\n'; }
-# "<release> <version> <crc>" of the loader version.json's discord_loaders
-# keeps for Discord build \$1 on platform \$2, the last release that ran on a
-# build the newest no longer does. The map comes last in version.json and
-# pretty-printed (web/tools/bundle-plugins.ts), one key per line.
-mapped() {
-   printf '%s\n' "\$manifest" | /usr/bin/awk -v build="\"\$1\":" -v key="\"\$2\":" '
-      { line = \$0; gsub(/[ \t\r]/, "", line) }
-      !map { if (line == "\"discord_loaders\":{") { map = 1; depth = 1 }; next }
-      {
-         if (depth == 1 && index(line, build) == 1) entry = 1
-         if (entry && depth == 2 && index(line, "\"release\":\"") == 1) { release = substr(line, 12); sub(/".*/, "", release) }
-         if (entry && depth == 2 && index(line, "\"version\":\"") == 1) { version = substr(line, 12); sub(/".*/, "", version) }
-         if (entry && depth == 3 && index(line, key) == 1) { crc = substr(line, length(key) + 1); sub(/[^0-9].*/, "", crc) }
-         depth += gsub(/[{]/, "", line) - gsub(/[}]/, "", line)
-         if ((entry && depth == 1) || depth <= 0) exit
-      }
-      END { if (release != "" && version != "" && crc != "") print release, version, crc }'
-}
-# A bundle's build as Velacord's runtime reads it: the release and build
-# number, or the build alone once it carries the release (2.0.100825).
-bundle_build() {
-   short=\$(/usr/bin/plutil -extract CFBundleShortVersionString raw "\$1/Contents/Info.plist" 2>/dev/null) &&
-      number=\$(/usr/bin/plutil -extract CFBundleVersion raw "\$1/Contents/Info.plist" 2>/dev/null) || return 0
-   case \$number in
-      *.*) echo "\$number" ;;
-      *) echo "\$short.\$number" ;;
-   esac
-}
-version_gt() {
-   [ -n "\$1" ] && [ -n "\$2" ] && /usr/bin/awk -v a="\$1" -v b="\$2" 'BEGIN {
-      na = split(a, pa, "."); nb = split(b, pb, ".");
-      n = (na > nb) ? na : nb;
-      for (i = 1; i <= n; i++) {
-         va = pa[i] + 0; vb = pb[i] + 0;
-         if (va != vb) exit (va > vb) ? 0 : 1;
-      }
-      exit 1;
-   }'
-}
-fail() {
-   /usr/bin/osascript -e 'on run argv' -e 'display alert "Velacord" message (item 1 of argv)' \\
-      -e 'end run' -- "\$1" >/dev/null 2>&1
-   echo "\$1" >&2
-   exit 1
+   /usr/bin/xattr -cr "$bundle"
+   name_copy "$bundle/Contents/Info.plist" || give_up "Velacord couldn't set up its copy of Discord Phoenix."
+   /usr/bin/codesign --force --sign - "$bundle" >/dev/null 2>&1 || give_up "Velacord couldn't sign its copy of Discord Phoenix."
+   rm -rf "$copy" "$home/Discord.app"
+   mv "$bundle" "$copy"
+   rmdir "$work"
+   echo "$stamp" >"$home/stamp"
+   "$registry" -f "$copy" 2>/dev/null
 }
 
-# Velacord's settings write this into the runtime's home; a loader that is
-# already here is kept when they turn updates off. --update always checks.
-conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/velacord/launcher.conf"
-# The update channel is launcher.conf's, or VELACORD_CHANNEL's (the installer's
-# --channel), which is saved there for Velacord's settings and later starts. It
-# is unset after, so a restart follows a switch made in the settings since.
-channel=\$(sed -n 's/^ *channel *= *//p' "\$conf" 2>/dev/null | tail -n 1 | tr -d ' \\r')
-[ "\$channel" = prerelease ] || channel=stable
-case \${VELACORD_CHANNEL:-} in
-   '') ;;
-   stable | prerelease)
-      if [ "\$VELACORD_CHANNEL" != "\$channel" ]; then
-         mkdir -p "\${conf%/*}" &&
-            { grep -v '^ *channel *=' "\$conf" 2>/dev/null; echo "channel=\$VELACORD_CHANNEL"; } >"\$conf.\$\$" &&
-            mv -f "\$conf.\$\$" "\$conf"
-      fi
-      channel=\$VELACORD_CHANNEL
-      ;;
-   *) echo "Ignoring VELACORD_CHANNEL=\$VELACORD_CHANNEL, which is neither stable nor prerelease." >&2 ;;
-esac
-unset VELACORD_CHANNEL
-base=\$site
-[ "\$channel" = prerelease ] && base=\$site/prerelease
-# Prerelease loaders carry -pre. in their version, so a loader from the other
-# channel is replaced even with updates off.
-case \$(cat "\$home/version" 2>/dev/null) in
-   *-pre.*) have=prerelease ;;
-   *) have=stable ;;
-esac
-manifest= version=
-if [ "\${1:-}" = --update ] || ! loader_fits || [ "\$have" != "\$channel" ] ||
-   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
-   manifest=\$(fetch --max-time 5 "\$base/version.json")
-   version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
-fi
-# A changed installer on the site rewrites this launcher, and the new one
-# carries on with this start. Any failure keeps this one.
-crc=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"velacord-macos.sh": *\([0-9]*\).*/\1/p')
-if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${VELACORD_SELF_UPDATED:-}" ] &&
-   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null &&
-   [ -w "\$app/Contents" ] && [ -w "\$app/Contents/MacOS" ] &&
-   [ "\$crc" != "\$(cat "\$home/installer.crc" 2>/dev/null)" ]; then
-   tmp=\$(mktemp "\$home/installer.XXXXXX")
-   if fetch --max-time 30 -o "\$tmp" "\$base/plugins/velacord-macos.sh" &&
-      [ "\$(head -c 9 "\$tmp")" = '#!/bin/sh' ] && [ "\$(crc32 "\$tmp")" = "\$crc" ] &&
-      VELACORD_SITE=\$site VELACORD_APP=\$app sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
-      rm -f "\$tmp"
-      exec env VELACORD_SELF_UPDATED=1 "\$app/Contents/MacOS/velacord" "\$@"
-   fi
-   rm -f "\$tmp"
-fi
-unset VELACORD_SELF_UPDATED
-# The Discord build this start runs: the copy, when Discord's updater left a
-# newer build in it than Discord Phoenix has (the rebuild below keeps it), else
-# Discord Phoenix's. One the newest loader no longer runs on gets the last
-# loader that did, which the site keeps at its root for every channel.
-build=\$(bundle_build "\$discord")
-if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
-   build=\$(bundle_build "\$copy")
-fi
-case \$build in *[!0-9.]* | .* | *.) build= ;; esac
-from=\$base/plugins/libphoenix-macos-\$arch.dylib
-want=\$(printf '%s\\n' "\$manifest" | sed -n "s/.*\"libphoenix-macos-\$arch.dylib\": *\([0-9]*\).*/\1/p")
-old=
-[ -n "\$build" ] && [ -n "\$version" ] && old=\$(mapped "\$build" "macos-\$arch")
-case \$old in
-   v[0-9]*' '*' '[0-9]*)
-      release=\${old%% *} rest=\${old#* }
-      case \$release\${rest%% *} in
-         *[!A-Za-z0-9.-]*) ;;
-         *)
-            version=\${rest%% *} want=\${rest#* }
-            from=\$site/loaders/\$release/libphoenix-macos-\$arch.dylib
-            ;;
-      esac
-      ;;
-esac
-if [ -n "\$version" ] && { ! loader_fits || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
-   # dyld refuses to start Discord when the inserted library isn't one, so a
-   # captive portal's page must never replace it.
-   tmp=\$(mktemp "\$home/libphoenix.dylib.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$from" &&
-      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
-      mv "\$tmp" "\$home/libphoenix.dylib"
-      echo "\$version" >"\$home/version"
-   else
-      rm -f "\$tmp"
-   fi
-fi
-[ "\${1:-}" = --update ] && exit 0
-[ -d "\$discord" ] || fail "Discord Phoenix is gone from \$discord. Run the Velacord installer again."
-
-# Rebuilt when Discord's executable changed, or when the copy lost its ad hoc
-# signature, which Discord's updater would put back. An update the updater
-# installed into the copy is newer than Discord Phoenix, so it is kept.
-needs_rebuild() {
-   [ "\$stamp" != "\$(cat "\$home/stamp" 2>/dev/null)" ] ||
-      ! /usr/bin/codesign -dv "\$copy" 2>&1 | grep -q 'Signature=adhoc'
-}
-stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand"
-if needs_rebuild; then
-   lock="\$home/rebuild.lock"
-   locked=
-   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      if mkdir "\$lock" 2>/dev/null; then
-         locked=1
-         trap 'rm -rf "\$lock"' EXIT INT TERM
-         break
-      fi
-      # A launcher killed mid-rebuild never removes its lock.
-      if [ -n "\$(/usr/bin/find "\$lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then
-         rm -rf "\$lock"
-         continue
-      fi
-      sleep 0.5
-   done
-   if [ -n "\$locked" ] && needs_rebuild; then
-      source=\$discord
-      if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
-         source=\$copy
-      fi
-      tmp=\$(mktemp -d "\$home/Velacord.XXXXXX")
-      new="\$tmp/Velacord.app"
-      # A clone on APFS, so the copy takes no space until Discord updates.
-      if ! /bin/cp -cR "\$source" "\$new" 2>/dev/null; then
-         rm -rf "\$new"
-         /usr/bin/ditto "\$source" "\$new" || { rm -rf "\$tmp"; fail "Couldn't copy Discord Phoenix."; }
-      fi
-      /usr/bin/xattr -cr "\$new"
-      # Named and drawn as Velacord in the Dock, the app switcher and the menu
-      # bar. The bundle id stays Discord's, which its data and login go by. The
-      # asset catalog's icon outranks CFBundleIconFile, so its name goes.
-      plist="\$new/Contents/Info.plist"
-      /usr/bin/plutil -replace CFBundleName -string Velacord "\$plist" &&
-         /usr/bin/plutil -replace CFBundleDisplayName -string Velacord "\$plist" &&
-         { /usr/bin/plutil -extract LSEnvironment xml1 -o - "\$plist" >/dev/null 2>&1 ||
-            /usr/bin/plutil -insert LSEnvironment -xml '<dict/>' "\$plist"; } &&
-         /usr/bin/plutil -replace LSEnvironment.DYLD_INSERT_LIBRARIES -string "\$home/libphoenix.dylib" "\$plist" &&
-         /usr/bin/plutil -replace LSEnvironment.VELACORD -string $(q "$app") "\$plist" ||
-         { rm -rf "\$tmp"; fail "Couldn't configure Velacord's Info.plist."; }
-      if [ -f "\$home/Velacord.icns" ]; then
-         cp "\$home/Velacord.icns" "\$new/Contents/Resources/Velacord.icns"
-         /usr/bin/plutil -remove CFBundleIconName "\$plist" 2>/dev/null || true
-         /usr/bin/plutil -replace CFBundleIconFile -string Velacord "\$plist"
-      fi
-      # Ad hoc, without the hardened runtime or Discord's entitlements; the
-      # helpers and frameworks inside keep Discord's own signatures.
-      if ! /usr/bin/codesign --force --sign - "\$new" >/dev/null 2>&1; then
-         rm -rf "\$tmp"
-         fail "Couldn't sign the copy of Discord Phoenix."
-      fi
-      rm -rf "\$copy" "\$home/Discord.app"
-      mv "\$new" "\$copy"
-      rmdir "\$tmp"
-      echo "\$stamp" >"\$home/stamp"
-      # The Dock and Finder cache icons by path until told the bundle changed.
-      /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "\$copy" 2>/dev/null || true
-   fi
-   if [ -n "\$locked" ]; then
-      rm -rf "\$lock"
-      trap - EXIT INT TERM
-   fi
-fi
-
-[ -f "\$home/libphoenix.dylib" ] ||
-   fail "Velacord hasn't been downloaded yet. Check your connection and open Velacord again."
-
-# A second Discord hands off to the running one and exits, so one running
-# without Velacord, Discord Phoenix itself or the copy, is quit first. One that
-# has Velacord is brought forward by open.
-pids= velacord=
-for pid in \$(/bin/ps -axo pid=,comm= | /usr/bin/awk \
-   -v phoenix="\$discord/Contents/MacOS/\$exe" -v copy="\$copy/Contents/MacOS/\$exe" \
-   '{ pid = \$1; sub(/^ *[0-9]+ /, ""); if (\$0 == phoenix || \$0 == copy) print pid }'); do
-   pids="\$pids \$pid"
-   /usr/sbin/lsof -p "\$pid" 2>/dev/null | grep -q libphoenix && velacord=1
-done
-if [ -n "\$pids" ] && [ -z "\$velacord" ]; then
-   kill \$pids 2>/dev/null
-   for _ in 1 2 3 4 5 6 7 8 9 10; do
-      alive=
-      for pid in \$pids; do kill -0 "\$pid" 2>/dev/null && alive=1; done
-      [ -z "\$alive" ] && break
-      sleep 0.5
-   done
-fi
-exec /usr/bin/open -a "\$copy" --args "\$@"
-EOF
-chmod +x "$app/Contents/MacOS/velacord.new"
-mv -f "$app/Contents/MacOS/velacord.new" "$app/Contents/MacOS/velacord"
-# The launcher compares this with the site's installer to know when to
-# replace itself. A piped install has no file to hash, so its first start
-# fetches the installer once.
-if [ "${0#*/}" != "$0" ] && [ -f "$0" ]; then
-   gzip -c <"$0" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n' >"$home/installer.crc"
-else
-   rm -f "$home/installer.crc"
-fi
-
-# Velacord's mark, the dashboard's sun, drawn with AppKit so no image ships.
-make_icon() {
-   work=$(mktemp -d)
-   /usr/bin/osascript -l JavaScript - "$work/icon.png" >/dev/null 2>&1 <<'JS' || { rm -rf "$work"; return 1; }
-function run(argv) {
-   ObjC.import('AppKit');
-   const size = 1024, center = size / 2, unit = (size / 32) * 0.86;
-   const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-      null, size, size, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
-   $.NSGraphicsContext.saveGraphicsState;
-   $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
-   [[14, 0x1e1f22], [12, 0xf59e0b], [5, 0xfff3b0]].forEach(([r, rgb]) => {
-      $.NSColor.colorWithSRGBRedGreenBlueAlpha((rgb >> 16 & 255) / 255, (rgb >> 8 & 255) / 255, (rgb & 255) / 255, 1).setFill;
-      $.NSBezierPath.bezierPathWithOvalInRect($.NSMakeRect(center - r * unit, center - r * unit, 2 * r * unit, 2 * r * unit)).fill;
-   });
-   $.NSGraphicsContext.restoreGraphicsState;
-   rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()).writeToFileAtomically(argv[0], true);
-}
-JS
-   mkdir "$work/Velacord.iconset"
-   for size in 16 32 128 256 512; do
-      /usr/bin/sips -z $size $size "$work/icon.png" --out "$work/Velacord.iconset/icon_${size}x${size}.png" >/dev/null &&
-         /usr/bin/sips -z $((size * 2)) $((size * 2)) "$work/icon.png" \
-            --out "$work/Velacord.iconset/icon_${size}x${size}@2x.png" >/dev/null || { rm -rf "$work"; return 1; }
-   done
-   /usr/bin/iconutil -c icns "$work/Velacord.iconset" -o "$1"
-   status=$?
+give_up() {
    rm -rf "$work"
-   return $status
+   fail "$1"
 }
-# A refresh reuses the icon drawn at install.
-if [ -n "$launcher_only" ] && [ -f "$home/Velacord.icns" ]; then
-   cp "$home/Velacord.icns" "$app/Contents/Resources/Velacord.icns"
-elif make_icon "$home/Velacord.icns"; then
-   cp "$home/Velacord.icns" "$app/Contents/Resources/Velacord.icns"
-else
-   echo "Couldn't draw Velacord's icon; it keeps a plain one." >&2
-fi
-cat >"$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-   <key>CFBundleExecutable</key><string>velacord</string>
-   <key>CFBundleIdentifier</key><string>tools.velacord.launcher</string>
-   <key>CFBundleName</key><string>Velacord</string>
-   <key>CFBundleDisplayName</key><string>Velacord</string>
-   <key>CFBundleIconFile</key><string>Velacord</string>
-   <key>CFBundlePackageType</key><string>APPL</string>
-   <key>CFBundleShortVersionString</key><string>1.0</string>
-   <key>LSMinimumSystemVersion</key><string>13.0</string>
-   <key>LSUIElement</key><true/>
-   <key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>
-</dict>
-</plist>
-EOF
-/usr/bin/codesign --force --sign - "$app" >/dev/null 2>&1 || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
 
-if [ -n "$launcher_only" ] && [ -f "$home/libphoenix.dylib" ]; then
-   echo "Velacord's launcher is refreshed."
-   exit 0
+name_copy() {
+   for key in CFBundleName CFBundleDisplayName; do
+      /usr/bin/plutil -replace $key -string Velacord "$1" || return
+   done
+   /usr/bin/plutil -extract LSEnvironment xml1 -o - "$1" >/dev/null 2>&1 ||
+      /usr/bin/plutil -insert LSEnvironment -xml '<dict/>' "$1" || return
+   /usr/bin/plutil -replace LSEnvironment.DYLD_INSERT_LIBRARIES -string "$loader" "$1" || return
+   /usr/bin/plutil -replace LSEnvironment.VELACORD -string "$app" "$1" || return
+   if [ -f "$home/logo.icns" ]; then
+      cp "$home/logo.icns" "${1%/*}/Resources/Velacord.icns"
+      /usr/bin/plutil -remove CFBundleIconName "$1" 2>/dev/null
+      /usr/bin/plutil -replace CFBundleIconFile -string Velacord "$1"
+   fi
+}
+
+running() {
+   /bin/ps -axo pid=,comm= | while read -r one path; do
+      case $path in
+         "$discord/Contents/MacOS/$program" | "$copy/Contents/MacOS/$program") echo "$one" ;;
+      esac
+   done
+}
+
+make_room() {
+   others=$(running) with_velacord=
+   for one in $others; do
+      ! /usr/sbin/lsof -p "$one" 2>/dev/null | grep -q libphoenix || with_velacord=1
+   done
+   if [ -z "$others" ] || [ -n "$with_velacord" ]; then return; fi
+   kill $others 2>/dev/null
+   tries=10
+   while [ $tries -gt 0 ]; do
+      left=
+      for one in $others; do
+         ! kill -0 "$one" 2>/dev/null || left=1
+      done
+      [ -n "$left" ] || return
+      sleep 0.5
+      tries=$((tries - 1))
+   done
+}
+
+automatic=1
+[ "$(setting auto_update)" != false ] || automatic=
+follow_discord
+know_discord
+choose_channel
+ask_site
+[ -z "$automatic" ] || [ -n "$update${VELACORD_SELF_UPDATED:-}" ] || renew_launcher "$@"
+unset VELACORD_SELF_UPDATED
+choose_loader
+if [ -n "$version" ]; then
+   if [ -n "$update" ] || ! loader_fits || [ "$version" != "$(installed)" ]; then install_loader; fi
+   [ -z "$problem" ] || echo "$problem" >&2
 fi
-# First download now, so a missing network shows up here rather than as a
-# Discord without Velacord.
-echo "Downloading Velacord${channel:+ ($channel)}..."
-rm -f "$home/version"
-VELACORD_CHANNEL=$channel "$app/Contents/MacOS/velacord" --update
-if [ -f "$home/libphoenix.dylib" ]; then
-   echo "Velacord is installed at $app. Quit Discord, then open Velacord from there or Spotlight."
-else
-   echo "Installed, but downloading Velacord failed. It will retry each time you open it." >&2
+if [ -n "$update" ]; then
+   [ -n "$version" ] || echo "$site doesn't answer. Check your connection and try again." >&2
+   [ -n "$version" ] && [ -z "$problem" ]
+   exit
 fi
-echo "It runs a copy of Discord Phoenix from $discord: if you move that app, run this again."
+
+[ -d "$discord" ] || fail "Discord Phoenix is no longer at $discord. Run the Velacord installer again."
+stamp="$(/usr/bin/stat -f '%m %z' "$discord/Contents/MacOS/$program") brand $look"
+if is_stale && take_lock; then
+   ! is_stale || make_copy
+   rm -rf "$lock"
+   trap - EXIT INT TERM
+fi
+[ -f "$loader" ] || fail "Velacord isn't downloaded yet. Check your connection and open Velacord again."
+make_room
+exec /usr/bin/open -a "$copy" --args "$@"
+LAUNCHER
+}
+
+remember_installer() {
+   case $1 in
+      */*)
+         if [ -f "$1" ]; then
+            gzip -c <"$1" | tail -c 8 | od -An -N4 -tu4 | tr -d ' \n' >"$home/installer.crc"
+            return
+         fi
+         ;;
+   esac
+   rm -f "$home/installer.crc"
+}
+
+write_icon() {
+   if [ -z "$refresh" ] || [ ! -f "$home/logo.icns" ]; then
+      work=$(mktemp -d)
+      if draw_icon "$work"; then
+         mv -f "$work/logo.icns" "$home/logo.icns"
+         rm -f "$home/Velacord.icns"
+      else
+         echo "Velacord's icon couldn't be drawn, so the app gets a plain one." >&2
+      fi
+      rm -rf "$work"
+   fi
+   [ ! -f "$home/logo.icns" ] || cp "$home/logo.icns" "$app/Contents/Resources/Velacord.icns"
+}
+
+draw_icon() {
+   logo | /usr/bin/osascript -l JavaScript - "$1/logo.png" >/dev/null 2>&1 && [ -s "$1/logo.png" ] || return
+   mkdir "$1/logo.iconset"
+   for size in 16 32 128 256 512; do
+      for zoom in 1 2; do
+         mark=
+         [ $zoom = 1 ] || mark=@2x
+         /usr/bin/sips -z $((size * zoom)) $((size * zoom)) "$1/logo.png" \
+            --out "$1/logo.iconset/icon_${size}x$size$mark.png" >/dev/null 2>&1 || return
+      done
+   done
+   /usr/bin/iconutil -c icns "$1/logo.iconset" -o "$1/logo.icns"
+}
+
+logo() {
+   cat <<'LOGO'
+function run(argv) {
+   $(picture(1024)).dataUsingEncoding(5).writeToFileAtomically(argv[0], true);
+}
+
+function picture(size) {
+   const row = size * 4 + 1;
+   const pixels = new Uint8Array(size * row);
+   const unit = 100 / size;
+   const color = [0, 0, 0, 0];
+
+   const paint = (from, to, along, alpha) => {
+      if (alpha <= 0) return;
+      const t = Math.min(1, Math.max(0, along));
+      const rest = color[3] * (1 - alpha);
+      const sum = alpha + rest;
+      for (let i = 0; i < 3; i++) color[i] = ((from[i] + (to[i] - from[i]) * t) * alpha + color[i] * rest) / sum;
+      color[3] = sum;
+   };
+   const inside = (distance) => Math.min(1, Math.max(0, 0.5 - distance / unit));
+   const tile = (x, y, half, radius) => {
+      const right = Math.abs(x - 50) - half + radius;
+      const down = Math.abs(y - 50) - half + radius;
+      return Math.hypot(Math.max(right, 0), Math.max(down, 0)) + Math.min(Math.max(right, down), 0) - radius;
+   };
+   const line = (x, y, ax, ay, bx, by) => {
+      const dx = bx - ax, dy = by - ay;
+      const t = Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)));
+      return Math.hypot(x - ax - dx * t, y - ay - dy * t);
+   };
+   const star = (x, y) => {
+      if (Math.abs(x - 50) > 13 || Math.abs(y - 26) > 13) return 0;
+      let hits = 0;
+      for (let i = 0; i < 16; i++) {
+         const right = Math.abs(x - 50 + ((i % 4) - 1.5) * unit / 4);
+         const down = Math.abs(y - 26 + ((i >> 2) - 1.5) * unit / 4);
+         if (Math.sqrt(right) + Math.sqrt(down) <= Math.sqrt(13)) hits++;
+      }
+      return hits / 16;
+   };
+
+   const night = [[28, 25, 54], [13, 15, 31]];
+   const edge = [[139, 92, 246], [59, 130, 246]];
+   const sail = [[183, 156, 255], [109, 141, 255]];
+   const gold = [246, 196, 83];
+   for (let down = 0; down < size; down++) {
+      for (let right = 0; right < size; right++) {
+         const x = (right + 0.5) * unit, y = (down + 0.5) * unit;
+         const slope = (x + y) / 200;
+         color.fill(0);
+         paint(night[0], night[1], slope, inside(tile(x, y, 46, 22)));
+         paint(edge[0], edge[1], slope, inside(Math.abs(tile(x, y, 45, 21)) - 1) * (0.85 - 0.5 * slope));
+         paint(gold, gold, 0, 0.45 * (1 - Math.hypot(x - 50, y - 27) / 22));
+         paint(sail[0], sail[1], ((x - 29) * 42 + (y - 36) * 40) / 3364,
+            inside(Math.min(line(x, y, 29, 40, 50, 78), line(x, y, 50, 78, 71, 40)) - 6.5));
+         paint(gold, gold, 0, star(x, y));
+         const at = down * row + 1 + right * 4;
+         for (let i = 0; i < 3; i++) pixels[at + i] = Math.round(color[i]);
+         pixels[at + 3] = Math.round(color[3] * 255);
+      }
+   }
+   return png(size, pixels);
+}
+
+function png(size, pixels) {
+   const text = (bytes) => {
+      let all = '';
+      for (let at = 0; at < bytes.length; at += 4096) all += String.fromCharCode.apply(null, bytes.subarray(at, at + 4096));
+      return all;
+   };
+   const number = (value) => String.fromCharCode(value >>> 24, value >>> 16 & 255, value >>> 8 & 255, value & 255);
+   const table = [];
+   for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >>> 1 : c >>> 1;
+      table.push(c);
+   }
+   const part = (name, data) => {
+      const body = name + data;
+      let crc = -1;
+      for (let i = 0; i < body.length; i++) crc = table[(crc ^ body.charCodeAt(i)) & 255] ^ crc >>> 8;
+      return number(data.length) + body + number(~crc);
+   };
+
+   let low = 1, high = 0;
+   const blocks = ['\x78\x01'];
+   for (let at = 0; at < pixels.length; at += 65535) {
+      const block = pixels.subarray(at, at + 65535);
+      for (const byte of block) { low = (low + byte) % 65521; high = (high + low) % 65521; }
+      const length = block.length, last = at + 65535 >= pixels.length ? 1 : 0;
+      blocks.push(String.fromCharCode(last, length & 255, length >> 8, ~length & 255, ~length >> 8 & 255), text(block));
+   }
+   blocks.push(number((high << 16 | low) >>> 0));
+   return '\x89PNG\r\n\x1a\n' + part('IHDR', number(size) + number(size) + '\x08\x06\0\0\0') + part('IDAT', blocks.join('')) + part('IEND', '');
+}
+LOGO
+}
+
+write_plist() {
+   {
+      echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+      echo '<plist version="1.0"><dict>'
+      plist_text CFBundleIdentifier tools.velacord.launcher
+      for key in CFBundleName CFBundleDisplayName CFBundleIconFile; do
+         plist_text $key Velacord
+      done
+      plist_text CFBundleExecutable velacord
+      plist_text CFBundlePackageType APPL
+      plist_text CFBundleShortVersionString 1.0
+      plist_text LSMinimumSystemVersion 13.0
+      echo '<key>LSUIElement</key><true/>'
+      echo '<key>LSArchitecturePriority</key><array><string>arm64</string><string>x86_64</string></array>'
+      echo '</dict></plist>'
+   } >"$app/Contents/Info.plist"
+}
+
+plist_text() { echo "<key>$1</key><string>$2</string>"; }
+
+main "$@"

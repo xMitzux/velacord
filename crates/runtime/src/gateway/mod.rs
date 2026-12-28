@@ -1,5 +1,6 @@
 mod accounts;
 mod calls;
+mod leaving;
 mod plugins;
 mod queue;
 mod rewrites;
@@ -28,6 +29,7 @@ use phoenix_sigs::{
       GatewayRegistry,
    },
 };
+pub use leaving::is_leaving;
 pub use plugins::{
    check_optimistic_delete,
    intercept,

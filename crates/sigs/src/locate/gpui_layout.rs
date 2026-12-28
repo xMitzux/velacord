@@ -1,891 +1,670 @@
-use std::collections::{
-   HashMap,
-   HashSet,
-};
+use std::collections::HashMap;
 
 use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
+      Line,
       Native,
       Op,
-      Reg,
-      Step,
+      Place,
       Value,
       flow::{
          self,
-         Regs,
          Val,
       },
    },
-   layout,
-   locate::{
-      ARG,
-      arg_offset,
-      clears,
-      copies,
-      gpui::Gpui,
-      off_stack,
-      regs_of,
-      seeded_steps,
+   layout::{
+      DIV_CAP,
+      SCRATCH_CAP,
    },
+   locate::{
+      channel::inline_move,
+      gpui::Gpui,
+      parts::Boxed,
+   },
+   pick::Pick,
 };
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct StyleOffsets {
-   pub bytes:           usize,
-   pub font_size:       usize,
-   pub line_height:     usize,
-   pub font_family:     usize,
-   pub font_weight:     Option<usize>,
-   pub text_color:      usize,
-   pub white_space:     usize,
-   #[serde(default)]
-   pub font_style:      Option<usize>,
-   #[serde(default)]
-   pub underline:       Option<TextLine>,
-   #[serde(default)]
-   pub strikethrough:   Option<TextLine>,
-   pub flex_shrink:     usize,
-   pub opacity:         usize,
-   pub background:      usize,
-   pub border_color:    usize,
-   pub overflow_x:      usize,
-   pub restrict_scroll: Option<usize>,
-   pub overflow_y:      usize,
-   pub position:        usize,
-   pub flex_wrap:       usize,
-   pub flex_direction:  usize,
-   pub margin:          [usize; 4],
-   pub display:         usize,
-   pub align_items:     usize,
-   pub justify_content: usize,
-   pub mouse_cursor:    usize,
-   pub border_widths:   [usize; 4],
-   pub corner_radii:    [usize; 4],
-   pub padding:         [usize; 4],
-   pub inset:           [usize; 4],
-   pub gap:             [usize; 2],
-   pub size:            [usize; 2],
-   pub min_size:        [usize; 2],
-   pub max_size:        [usize; 2],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TextLine {
-   pub at:        usize,
-   pub thickness: usize,
-   pub color:     usize,
-   pub wavy:      Option<usize>,
-}
-
-impl TextLine {
-   const fn end(&self) -> usize {
-      let thickness = self.thickness + 4;
-      let color = self.color + 20;
-      let wide = if thickness > color { thickness } else { color };
-      let end = match self.wavy {
-         Some(wavy) if wavy + 1 > wide => wavy + 1,
-         _ => wide,
-      };
-      self.at + end
-   }
+pub struct GpuiLayout {
+   pub div:    DivLayout,
+   pub switch: SwitchLayout,
+   pub button: ButtonLayout,
+   pub style:  StyleOffsets,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct DivLayout {
-   pub size:               usize,
-   pub children:           usize,
-   pub interactivity:      usize,
-   pub interactivity_size: usize,
+   pub bytes:         usize,
+   pub children:      usize,
+   pub interactivity: Boxed,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SwitchLayout {
-   pub size:        usize,
-   pub label:       usize,
-   pub description: usize,
-   pub on_change:   usize,
+   pub label:   usize,
+   pub about:   usize,
+   pub changed: usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ButtonLayout {
-   pub size:     usize,
-   pub on_click: usize,
-   pub variant:  usize,
-   pub scale:    usize,
+   pub clicked: usize,
+   pub look:    usize,
+   pub scale:   usize,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct GpuiLayout {
-   pub style:  StyleOffsets,
-   pub div:    DivLayout,
-   pub switch: SwitchLayout,
-   pub button: ButtonLayout,
+pub struct StyleOffsets {
+   pub bytes:      usize,
+   pub text:       TextStyle,
+   pub flex:       FlexStyle,
+   pub overflow:   Overflow,
+   pub border:     Border,
+   pub display:    usize,
+   pub position:   usize,
+   pub inset:      [usize; 4],
+   pub margin:     [usize; 4],
+   pub padding:    [usize; 4],
+   pub size:       [usize; 2],
+   pub min_size:   [usize; 2],
+   pub max_size:   [usize; 2],
+   pub background: usize,
+   pub opacity:    usize,
+   pub cursor:     usize,
 }
 
-fn const_calls(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Vec<(usize, u64, u64)> {
-   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return Vec::new();
-   };
-   steps
-      .iter()
-      .enumerate()
-      .filter(|&(_, step)| flow::calls(step))
-      .filter_map(|(at, _)| {
-         match (regs[at][usize::from(first)], regs[at][usize::from(second)]) {
-            (Val::Imm(arg0), Val::Imm(arg1)) => Some((at, arg0, arg1)),
-            _ => None,
-         }
-      })
-      .collect()
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct TextStyle {
+   pub family:      usize,
+   pub size:        usize,
+   pub line_height: usize,
+   pub weight:      Option<usize>,
+   pub slant:       Option<usize>,
+   pub color:       usize,
+   pub wrap:        usize,
+   pub underline:   Option<TextLine>,
+   pub strike:      Option<TextLine>,
 }
 
-fn stored_result(
-   ix: &Index<'_>,
-   steps: &[Step],
-   regs: &[Regs],
-   call: usize,
-) -> Option<(usize, Reg, isize)> {
-   let mut found = None;
-   let mut index = call;
-   flow::follow(ix.isa, &steps[call + 1..], ix.isa.ret(), |step, holds| {
-      index += 1;
-      if found.is_some() {
-         return;
-      }
-      let offset = match step.op {
-         Op::Store {
-            value: Value::Reg(value),
-            base,
-            offset,
-            size: 8,
-         } if holds(value) => Some((base, offset)),
-         Op::StorePair {
-            values,
-            base,
-            offset,
-            size: 8,
-         } => {
-            let at = values.iter().position(|&value| holds(value));
-            at.map(|at| (base, offset + 8 * isize::from(at == 1)))
-         },
-         _ => None,
-      };
-      if let Some((base, offset)) = offset
-         && off_stack(ix, &regs[index], base)
-      {
-         found = Some((index, base, offset));
-      }
-   });
-   found
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextLine {
+   pub start:     usize,
+   pub color:     usize,
+   pub thickness: usize,
+   pub wave:      Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct FlexStyle {
+   pub direction: usize,
+   pub wrap:      usize,
+   pub shrink:    usize,
+   pub align:     usize,
+   pub justify:   usize,
+   pub gap:       [usize; 2],
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Overflow {
+   pub x:        usize,
+   pub y:        usize,
+   pub one_axis: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Border {
+   pub widths:  [usize; 4],
+   pub corners: [usize; 4],
+   pub color:   usize,
+}
+
+const COLOR: usize = 20;
+const LENGTH: usize = 8;
+const STRING: usize = 24;
+const RC_DYN: usize = 16;
+
+impl TextLine {
+   fn end(&self) -> usize {
+      let wave = self.wave.map_or(0, |wave| wave + 1);
+      self.start + wave.max(self.thickness + 4).max(self.color + COLOR)
+   }
 }
 
 pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
-   const COPY: usize = 12;
-   let steps = ix.func(setter).ok()?.flat_steps();
-   let regs = regs_of(ix, &steps);
-   let (field, vtable) = stored_handler(ix, &steps, &regs)?;
-   let copy = copies(ix, &steps, &regs)
-      .into_iter()
-      .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
-   Some((usize::try_from(field).ok()?, copy.len))
+   const REACH: usize = 12;
+   let body = ix.func(setter).ok()?.flat_body();
+   let (field, stored) = stored_handler(&body)?;
+   let copy = body
+      .copies(ix)
+      .find(|copy| (stored + 1..stored + REACH).contains(&copy.at))?;
+   Some((field.field()?, copy.len))
 }
 
 pub(crate) fn inline_handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
-   let steps = ix.func(setter).ok()?.flat_steps();
-   let regs = regs_of(ix, &steps);
-   let (field, _) = stored_handler(ix, &steps, &regs)?;
-   let size = super::channel::inline_move(ix, &steps, ix.isa.slot_arg(0)?)?;
-   Some((usize::try_from(field).ok()?, size))
+   let body = ix.func(setter).ok()?.flat_body();
+   let (field, _) = stored_handler(&body)?;
+   let moved = inline_move(ix, &body.steps, ix.isa.slot_arg(0)?)?;
+   Some((field.field()?, moved))
 }
 
-fn stored_handler(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> Option<(isize, usize)> {
-   const VTABLE: usize = 6;
-   let pair = || {
-      steps.iter().enumerate().find_map(|(at, step)| {
-         let Op::StorePair {
-            values: [_, vtable],
-            base,
-            offset: field,
-            size: 8,
-         } = step.op
-         else {
-            return None;
-         };
-         (off_stack(ix, &regs[at], base) && matches!(regs[at][usize::from(vtable)], Val::Addr(_)))
-            .then_some((field, at))
-      })
-   };
-   let single = steps.iter().enumerate().find_map(|(at, step)| {
-      let Op::Store {
-         value: Value::Reg(_),
-         base,
-         offset: field,
-         size: 8,
-      } = step.op
-      else {
-         return None;
-      };
-      if !off_stack(ix, &regs[at], base) {
+fn stored_handler(body: &Body) -> Option<(Place, usize)> {
+   const REACH: usize = 6;
+   body.lines().find_map(|line| {
+      let mut words = line.op().stores();
+      let (value, field) = words.next().filter(|(_, place)| place.size == 8)?;
+      if !matches!(value, Value::Reg(_)) || !line.off_stack(field.base) {
          return None;
       }
-      let vtable = (at + 1..steps.len().min(at + VTABLE)).find(|&next| {
-         matches!(steps[next].op, Op::Store {
-            value: Value::Reg(value),
-            base: vtable_base,
-            offset,
-            size: 8,
-         } if vtable_base == base
-            && offset == field + 8
-            && matches!(regs[next][usize::from(value)], Val::Addr(_)))
+      let mut near = body.lines().skip(line.at).take(REACH);
+      let table = near.find(|line| {
+         let mut words = line.op().stores();
+         words.any(|(value, place)| {
+            place == field.next() && matches!(line.value(value), Val::Addr(_))
+         })
       })?;
-      Some((field, vtable))
-   });
-   single.or_else(pair)
-}
-
-fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {
-   let tag_load = |func: &Func<'_>| {
-      let steps = func.flat_steps();
-      let regs = regs_of(ix, &steps);
-      steps.iter().enumerate().find_map(|(at, step)| {
-         let (reg, base, offset) = match (step.op, step.native) {
-            (
-               Op::Load {
-                  reg,
-                  base,
-                  offset,
-                  size: 1,
-               },
-               _,
-            ) => (reg, base, offset),
-            (
-               _,
-               Native::Arm64(Insn::Writeback {
-                  rt,
-                  rn,
-                  imm,
-                  load: true,
-               }),
-            ) => (rt, rn, imm),
-            _ => return None,
-         };
-         let none = steps[at + 1..]
-            .iter()
-            .take(5)
-            .take_while(|next| {
-               next.op == (Op::Cmp { reg, value: 0xFF }) || next.writes & (1 << reg) == 0
-            })
-            .any(|next| next.op == (Op::Cmp { reg, value: 0xFF }));
-         (none && off_stack(ix, &regs[at], base) && offset > 0)
-            .then(|| usize::try_from(offset).ok())?
-      })
-   };
-   let func = ix.func(setter).ok()?;
-   tag_load(&func).or_else(|| {
-      func
-         .calls()
-         .into_iter()
-         .find_map(|callee| tag_load(&ix.func(callee).ok()?))
+      Some((field, table.at))
    })
 }
 
-fn post_ctor_byte_stores(ix: &Index<'_>, ctor: usize, size: usize) -> Vec<(usize, usize)> {
-   const AFTER: usize = 16;
-   let Some(slot) = ix.isa.slot() else {
-      return Vec::new();
-   };
-   let Ok(ctor_fn) = ix.func(ctor) else {
-      return Vec::new();
-   };
-   let mut counts = HashMap::<usize, usize>::new();
-   for caller in ctor_fn.flat_callers() {
-      let steps = caller.flat_steps();
-      let regs = regs_of(ix, &steps);
-      for (at, step) in steps.iter().enumerate() {
-         if step.op != Op::Call(ctor) {
-            continue;
-         }
-         let Val::Stack(base) = regs[at][usize::from(slot)] else {
+pub(crate) fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {
+   let func = ix.func(setter).ok()?;
+   replaced_string(&func).or_else(|| {
+      let callees = func.calls().into_iter();
+      let mut callees = callees.filter_map(|callee| ix.func(callee).ok());
+      callees.find_map(|callee| replaced_string(&callee))
+   })
+}
+
+fn replaced_string(func: &Func<'_>) -> Option<usize> {
+   const REACH: usize = 5;
+   const NONE_TAG: u64 = 0xFF;
+   let body = func.flat_body();
+   body.lines().find_map(|line| {
+      let byte = line.op().load().filter(|(_, place)| place.size == 1);
+      let (reg, base, offset) = match (byte, line.step.native) {
+         (Some((reg, place)), _) => (reg, place.base, place.offset),
+         (
+            None,
+            Native::Arm64(Insn::Writeback {
+               rt,
+               rn,
+               imm,
+               load: true,
+            }),
+         ) => (rt, rn, imm),
+         _ => return None,
+      };
+      let unset = Op::Cmp {
+         reg,
+         value: NONE_TAG,
+      };
+      let next = body.after(line.at).take(REACH);
+      let mut held = next.take_while(|line| line.op() == unset || !line.step.sets(reg));
+      let replaces = offset > 0 && line.off_stack(base) && held.any(|line| line.op() == unset);
+      replaces.then(|| usize::try_from(offset).ok())?
+   })
+}
+
+fn bytes_set_after(ix: &Index<'_>, ctor: usize, size: usize) -> Found<Vec<(usize, usize)>> {
+   const REACH: usize = 16;
+   let mut fields = Vec::new();
+   for caller in ix.func(ctor)?.flat_callers().iter() {
+      let body = caller.flat_body();
+      for call in body.lines().filter(|line| line.op() == Op::Call(ctor)) {
+         let Val::Stack(built) = call.slot() else {
             continue;
          };
-         let mut held = regs[at];
-         held[usize::from(ix.isa.ret())] = Val::Stack(base);
-         let mut seen = HashSet::new();
-         for next in steps[at + 1..].iter().take(AFTER) {
-            if flow::calls(next) || matches!(next.op, Op::Jump(_) | Op::Branch(_) | Op::Ret) {
-               break;
-            }
-            if let Op::Store {
-               value,
-               base: store_base,
-               offset,
-               size: 1,
-            } = next.op
-               && let Val::Stack(from) = held[usize::from(store_base)]
-               && match value {
-                  Value::Imm(_) => true,
-                  Value::Reg(reg) => {
-                     Some(reg) == ix.isa.zero() || matches!(held[usize::from(reg)], Val::Imm(_))
-                  },
-               }
-               && let Ok(field) = usize::try_from(from + offset - base)
-               && field < size
-               && seen.insert(field)
-            {
-               *counts.entry(field).or_default() += 1;
-            }
-            let before = held;
-            for (reg, val) in held.iter_mut().enumerate() {
-               if next.writes & 1 << reg != 0 {
-                  *val = Val::Unknown;
-               }
-            }
-            match next.op {
-               Op::Imm { reg, value } => held[usize::from(reg)] = Val::Imm(value),
-               Op::Move { dst, src } => held[usize::from(dst)] = before[usize::from(src)],
-               Op::Offset { reg, base, offset } => {
-                  held[usize::from(reg)] = match before[usize::from(base)] {
-                     Val::Stack(from) => Val::Stack(from + offset),
-                     _ => Val::Unknown,
-                  };
-               },
-               _ => {},
-            }
-         }
+         let next = body.after(call.at).take(REACH).take_while(|line| {
+            !flow::calls(line.step) && !matches!(line.op(), Op::Jump(_) | Op::Branch(_) | Op::Ret)
+         });
+         let steps = next.clone().map(|line| *line.step).collect();
+         let returned = Body::given(ix, steps, &[(ix.isa.ret(), 0)]);
+         let set = next.zip(returned.lines()).filter_map(|(line, own)| {
+            let (value, place) = line.op().store().filter(|(_, place)| place.size == 1)?;
+            line.number(value)?;
+            let by_frame = || line.on_stack(place)?.checked_sub(built);
+            let field = own.in_given(place).or_else(by_frame)?;
+            usize::try_from(field).ok().filter(|&field| field < size)
+         });
+         fields.extend(set.settled());
       }
    }
-   let mut ranked = counts
-      .into_iter()
-      .map(|(field, count)| (count, field))
-      .collect::<Vec<_>>();
-   ranked.sort_unstable_by(|a, b| b.cmp(a));
-   ranked
+   Ok(fields.into_iter().tally())
 }
 
-fn slot_stores(ix: &Index<'_>, ctor: usize, depth: usize) -> Vec<(usize, usize)> {
-   let Some(slot) = ix.isa.slot() else {
-      return Vec::new();
-   };
-   let mut stores = Vec::new();
-   seeded_stores(ix, ctor, &[(slot, 0)], depth, &mut stores);
-   stores
-      .into_iter()
-      .filter_map(|(at, len)| Some((usize::try_from(at).ok()?, len)))
-      .collect()
-}
-
-fn seeded_stores(
-   ix: &Index<'_>,
-   func: usize,
-   seeds: &[(Reg, isize)],
-   depth: usize,
-   stores: &mut Vec<(isize, usize)>,
-) {
-   let (Some(dest), Some(len)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
-      return;
-   };
-   let Ok(func) = ix.func(func) else {
-      return;
-   };
-   let sp = ix.isa.sp();
-   let steps = seeded_steps(ix, func.flat_steps(), seeds);
-   let regs = regs_of(ix, &steps);
-   for (at, step) in steps.iter().enumerate() {
-      let into = |base: Reg| arg_offset(regs[at][usize::from(base)]);
-      if flow::calls(step) {
-         if let (Some(to), Val::Imm(bytes)) = (into(dest), regs[at][usize::from(len)]) {
-            stores.extend(usize::try_from(bytes).ok().map(|bytes| (to, bytes)));
-            continue;
-         }
-         let Op::Call(callee) = step.op else {
-            continue;
-         };
-         let inner = (0..32)
-            .filter(|&reg| reg != sp)
-            .filter_map(|reg| Some((reg, into(reg)?)))
-            .collect::<Vec<_>>();
-         if depth > 0 && !inner.is_empty() {
-            seeded_stores(ix, callee, &inner, depth - 1, stores);
-         }
+fn filled(ix: &Index<'_>, func: usize, given: &[(u8, isize)], depth: usize) -> Vec<(isize, usize)> {
+   let steps = ix.func(func).map(|func| func.flat_steps());
+   let body = Body::given(ix, steps.unwrap_or_default(), given);
+   let mut spans = Vec::new();
+   for line in body.lines() {
+      if !flow::calls(line.step) {
+         let cleared = ix.cleared(line.step);
+         let places = line.op().stores().map(|(_, place)| place).chain(cleared);
+         spans.extend(
+            places.filter_map(|place| Some((line.in_given(place)?, usize::from(place.size)))),
+         );
          continue;
       }
-      let (base, offset, size, count) = match step.op {
-         Op::Store {
-            base, offset, size, ..
-         } => (base, offset, size, 1),
-         Op::StorePair {
-            base, offset, size, ..
-         } => (base, offset, size, 2),
-         _ => {
-            let Some((base, offset, size)) = clears(ix, step) else {
-               continue;
-            };
-            (base, offset, size, 1)
-         },
-      };
-      let Some(to) = into(base) else {
+      if let (Some(to), Val::Imm(len)) = (line.arg(0).given(), line.arg(2)) {
+         spans.extend(usize::try_from(len).ok().map(|len| (to, len)));
          continue;
-      };
-      for word in 0..count {
-         stores.push((to + offset + isize::from(size) * word, usize::from(size)));
+      }
+      let known = (0..32).filter(|&reg| reg != ix.isa.sp());
+      let passed = known.filter_map(|reg| Some((reg, line.reg(reg).given()?)));
+      let passed = passed.collect::<Vec<_>>();
+      if let Some(callee) = line.op().callee()
+         && depth > 0
+         && !passed.is_empty()
+      {
+         spans.extend(filled(ix, callee, &passed, depth - 1));
       }
    }
+   spans
 }
 
-fn check(ix: &Index<'_>, name: &str, ctor: usize, size: usize, fields: &[usize]) -> Found<()> {
-   let stores = slot_stores(ix, ctor, 2);
-   let extent = stores.iter().map(|&(at, len)| at + len).max().unwrap_or(0);
-   if extent == 0 || extent > size {
-      return Err(format!("{name} fills {extent:#x} bytes of {size:#x}"));
-   }
-   if let Some(field) = fields
-      .iter()
-      .find(|&&field| !stores.iter().any(|&(at, _)| at == field))
-   {
-      return Err(format!("{name} no longer sets +{field:#x}"));
-   }
-   Ok(())
+fn built(ix: &Index<'_>, ctor: usize, depth: usize) -> Found<Vec<(usize, usize)>> {
+   let spans = filled(ix, ctor, &[(ix.isa.returns_through()?, 0)], depth);
+   let inside = spans
+      .into_iter()
+      .filter_map(|(at, len)| Some((usize::try_from(at).ok()?, len)));
+   Ok(inside.collect())
 }
 
-fn fits(name: &str, size: usize, cap: usize) -> Found<usize> {
-   if size == 0 || size > cap {
-      return Err(format!(
-         "{name} is {size:#x} bytes, the runtime reserves {cap:#x}"
-      ));
-   }
-   Ok(size)
+struct Built<'n> {
+   name: &'n str,
+   size: usize,
 }
 
-const WIN64_ARG4: isize = 0x20;
+impl<'n> Built<'n> {
+   fn within(name: &'n str, size: usize, most: usize) -> Found<Self> {
+      if (1..=most).contains(&size) {
+         return Ok(Self { name, size });
+      }
+      Err(format!(
+         "{name} takes {size:#x} bytes, only {most:#x} are set aside"
+      ))
+   }
+
+   fn holds(&self, end: usize) -> Found<()> {
+      if end <= self.size {
+         return Ok(());
+      }
+      Err(format!(
+         "{} ends at {:#x}, a field at {end:#x}",
+         self.name, self.size
+      ))
+   }
+
+   fn sets(&self, ix: &Index<'_>, ctor: usize, fields: &[usize]) -> Found<()> {
+      const DEPTH: usize = 2;
+      let spans = built(ix, ctor, DEPTH)?;
+      let end = spans.iter().map(|&(at, len)| at + len).max();
+      self.holds(end.ok_or_else(|| format!("{}'s constructor sets nothing", self.name))?)?;
+      let skipped = fields
+         .iter()
+         .find(|&&field| spans.iter().all(|&(at, _)| at != field));
+      skipped.map_or(Ok(()), |field| {
+         Err(format!(
+            "{}'s constructor leaves {field:#x} alone",
+            self.name
+         ))
+      })
+   }
+}
 
 fn debug_fields(ix: &Index<'_>, func: &Func<'_>, depth: usize) -> HashMap<String, usize> {
-   let mut out = HashMap::new();
+   const NAME: usize = 64;
+   const FMT: usize = 0x18;
    let Some(this) = ix.isa.arg(0) else {
-      return out;
+      return HashMap::new();
    };
-   let steps = seeded_steps(ix, func.steps(), &[(this, 0)]);
-   let regs = regs_of(ix, &steps);
-   let arg = |at: usize, index: usize| -> Val {
-      if let Some(reg) = ix.isa.arg(index) {
-         return regs[at][usize::from(reg)];
-      }
-      let sp = ix.isa.sp();
-      steps[..at]
-         .iter()
-         .enumerate()
-         .rev()
-         .take_while(|(_, step)| !flow::calls(step))
-         .find_map(|(store, step)| {
-            match step.op {
-               Op::Store {
-                  value: Value::Reg(reg),
-                  base,
-                  offset: WIN64_ARG4,
-                  size: 8,
-               } if base == sp => Some(regs[store][usize::from(reg)]),
-               _ => None,
-            }
-         })
-         .unwrap_or_default()
-   };
-   let calls = steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         let Op::Call(target) = step.op else {
-            return None;
-         };
-         let (Val::Addr(name), Val::Imm(len)) = (arg(at, 1), arg(at, 2)) else {
-            return None;
-         };
-         let len = usize::try_from(len)
-            .ok()
-            .filter(|len| (1..64).contains(len))?;
-         let offset = usize::try_from(arg_offset(arg(at, 3))?).ok()?;
-         let vtable = match arg(at, 4) {
-            Val::Addr(vtable) => Some(vtable),
-            _ => None,
-         };
-         Some((target, name, len, offset, vtable))
-      })
-      .collect::<Vec<_>>();
-   let mut targets = HashMap::<usize, usize>::new();
-   for &(target, ..) in &calls {
-      *targets.entry(target).or_default() += 1;
-   }
-   let Some(field_fn) = targets
-      .into_iter()
-      .max_by_key(|&(target, count)| (count, std::cmp::Reverse(target)))
-      .map(|(target, _)| target)
-   else {
-      return out;
-   };
-   for (target, name, len, offset, vtable) in calls {
-      let text = ix
+   let body = Body::given(ix, func.steps(), &[(this, 0)]);
+   let described = body.lines().filter_map(|line| {
+      let (Val::Addr(name), Val::Imm(len)) = (line.arg(1), line.arg(2)) else {
+         return None;
+      };
+      let len = usize::try_from(len)
+         .ok()
+         .filter(|len| (1..NAME).contains(len))?;
+      let field = usize::try_from(line.arg(3).given()?).ok()?;
+      let fmt = match body.passed(line.at, 4) {
+         Val::Addr(table) => ix.code_at(table + FMT),
+         _ => None,
+      };
+      Some((line.op().callee()?, (name, len), field, fmt))
+   });
+   let described = described.collect::<Vec<_>>();
+   let callees = described.iter().map(|&(callee, ..)| callee);
+   let most_called = callees.tally().first().map(|&(_, callee)| callee);
+   let mut fields = HashMap::new();
+   for (callee, (name, len), field, fmt) in described {
+      let name = ix
          .image
          .read(name, len)
-         .and_then(|text| std::str::from_utf8(text).ok());
-      let Some(text) = text.filter(|text| target == field_fn && !out.contains_key(*text)) else {
+         .and_then(|name| str::from_utf8(name).ok());
+      let Some(name) =
+         name.filter(|name| Some(callee) == most_called && !fields.contains_key(*name))
+      else {
          continue;
       };
-      out.insert(text.to_owned(), offset);
-      let fmt = vtable
-         .and_then(|vtable| ix.image.read_usize(vtable + 0x18))
-         .and_then(|fmt| ix.func(fmt).ok());
-      if depth > 0
-         && let Some(fmt) = fmt
-      {
-         for (inner, at) in debug_fields(ix, &fmt, depth - 1) {
-            out.entry(format!("{text}.{inner}")).or_insert(offset + at);
-         }
+      fields.insert(name.to_owned(), field);
+      let fmt = fmt.filter(|_| depth > 0).and_then(|fmt| ix.func(fmt).ok());
+      let nested = fmt.map(|fmt| debug_fields(ix, &fmt, depth - 1));
+      for (inner, at) in nested.into_iter().flatten() {
+         fields
+            .entry(format!("{name}.{inner}"))
+            .or_insert(field + at);
       }
    }
-   out
+   fields
 }
 
-fn style_offsets(ix: &Index<'_>, bytes: usize) -> Found<StyleOffsets> {
-   let names = ix
-      .text(b"StyleRefinement")
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-      .map(|func| func.start)
-      .collect::<HashSet<_>>();
-   let mut found = names
-      .into_iter()
-      .filter_map(|start| ix.func(start).ok())
-      .map(|func| debug_fields(ix, &func, 1))
-      .filter(|fields| {
-         ["text", "padding", "gap", "padding.top", "gap.width"]
-            .iter()
-            .all(|field| fields.contains_key(*field))
+struct StyleFields {
+   fields: HashMap<String, usize>,
+   bytes:  usize,
+}
+
+impl StyleFields {
+   fn locate(ix: &Index<'_>, bytes: usize) -> Found<Self> {
+      const KNOWN: [&str; 5] = ["text", "padding", "gap", "padding.top", "gap.width"];
+      let users = ix.text_users(b"StyleRefinement");
+      let described = users.iter().map(|func| debug_fields(ix, func, 1));
+      let fields = described
+         .filter(|fields| KNOWN.iter().all(|&name| fields.contains_key(name)))
+         .single("StyleRefinement Debug")?;
+      Ok(Self { fields, bytes })
+   }
+
+   fn within(&self, name: &str, end: usize) -> Found<()> {
+      if end <= self.bytes {
+         return Ok(());
+      }
+      Err(format!(
+         "StyleRefinement is {:#x} bytes, {name} reaches {end:#x}",
+         self.bytes
+      ))
+   }
+
+   fn maybe(&self, name: &str, size: usize) -> Found<Option<usize>> {
+      let at = self.fields.get(name).copied();
+      self.within(name, at.map_or(0, |at| at.saturating_add(size)))?;
+      Ok(at)
+   }
+
+   fn at(&self, name: &str, size: usize) -> Found<usize> {
+      self
+         .maybe(name, size)?
+         .ok_or_else(|| format!("StyleRefinement Debug has no {name}"))
+   }
+
+   fn lengths<const N: usize>(&self, name: &str, parts: [&str; N]) -> Found<[usize; N]> {
+      let mut at = [0; N];
+      for (at, part) in at.iter_mut().zip(parts) {
+         *at = self.at(&format!("{name}.{part}"), LENGTH)?;
+      }
+      Ok(at)
+   }
+
+   fn edges(&self, name: &str) -> Found<[usize; 4]> {
+      self.lengths(name, ["top", "right", "bottom", "left"])
+   }
+
+   fn axes(&self, name: &str) -> Found<[usize; 2]> {
+      self.lengths(name, ["width", "height"])
+   }
+
+   fn text_line(
+      &self,
+      ix: &Index<'_>,
+      name: &str,
+      kind: &str,
+      wavy: bool,
+   ) -> Found<Option<TextLine>> {
+      let line = self
+         .fields
+         .get(name)
+         .and_then(|&at| text_line(ix, at, kind, wavy));
+      self.within(name, line.map_or(0, |line| line.end()))?;
+      Ok(line)
+   }
+
+   fn text(&self, ix: &Index<'_>) -> Found<TextStyle> {
+      Ok(TextStyle {
+         family:      self.at("text.font_family", STRING)?,
+         size:        self.at("text.font_size", LENGTH)?,
+         line_height: self.at("text.line_height", LENGTH)?,
+         weight:      self.maybe("text.font_weight", LENGTH)?,
+         slant:       self.maybe("text.font_style", 1)?,
+         color:       self.at("text.color", COLOR)?,
+         wrap:        self.at("text.white_space", 1)?,
+         underline:   self.text_line(ix, "text.underline", "UnderlineStyle", true)?,
+         strike:      self.text_line(ix, "text.strikethrough", "StrikethroughStyle", false)?,
       })
-      .collect::<Vec<_>>();
-   if found.len() != 1 {
-      return Err(format!(
-         "StyleRefinement Debug matched {} functions",
-         found.len()
-      ));
    }
-   let fields = found.remove(0);
-   let mut style = style_from_fields(&fields, bytes)?;
-   style.underline = text_line(ix, &fields, "underline", "UnderlineStyle", true);
-   style.strikethrough = text_line(ix, &fields, "strikethrough", "StrikethroughStyle", false);
-   if let Some(end) = [style.underline, style.strikethrough]
-      .into_iter()
-      .flatten()
-      .map(|line| line.end())
-      .max()
-      && end > bytes
-   {
-      return Err(format!(
-         "StyleRefinement is {bytes:#x} bytes, its text lines reach {end:#x}"
-      ));
+
+   fn flex(&self) -> Found<FlexStyle> {
+      Ok(FlexStyle {
+         direction: self.at("flex_direction", 1)?,
+         wrap:      self.at("flex_wrap", 1)?,
+         shrink:    self.at("flex_shrink", LENGTH)?,
+         align:     self.at("align_items", 1)?,
+         justify:   self.at("justify_content", 1)?,
+         gap:       self.axes("gap")?,
+      })
    }
-   Ok(style)
+
+   fn border(&self) -> Found<Border> {
+      let corners = ["top_left", "top_right", "bottom_right", "bottom_left"];
+      Ok(Border {
+         widths:  self.edges("border_widths")?,
+         corners: self.lengths("corner_radii", corners)?,
+         color:   self.at("border_color", COLOR)?,
+      })
+   }
+
+   fn offsets(&self, ix: &Index<'_>) -> Found<StyleOffsets> {
+      const BACKGROUND: usize = 0x48;
+      Ok(StyleOffsets {
+         bytes:      self.bytes,
+         text:       self.text(ix)?,
+         flex:       self.flex()?,
+         overflow:   Overflow {
+            x:        self.at("overflow.x", 1)?,
+            y:        self.at("overflow.y", 1)?,
+            one_axis: self.maybe("restrict_scroll_to_axis", 1)?,
+         },
+         border:     self.border()?,
+         display:    self.at("display", 1)?,
+         position:   self.at("position", 1)?,
+         inset:      self.edges("inset")?,
+         margin:     self.edges("margin")?,
+         padding:    self.edges("padding")?,
+         size:       self.axes("size")?,
+         min_size:   self.axes("min_size")?,
+         max_size:   self.axes("max_size")?,
+         background: self.at("background", BACKGROUND)?,
+         opacity:    self.at("opacity", LENGTH)?,
+         cursor:     self.at("mouse_cursor", 1)?,
+      })
+   }
 }
 
-fn text_line(
-   ix: &Index<'_>,
-   fields: &HashMap<String, usize>,
-   field: &str,
-   name: &str,
-   wavy: bool,
-) -> Option<TextLine> {
-   const COLOR: usize = 20;
-   let at = *fields.get(&format!("text.{field}"))?;
-   let funcs = ix
-      .text(name.as_bytes())
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-      .map(|func| func.start)
-      .collect::<HashSet<_>>();
-   let [func] = funcs.into_iter().collect::<Vec<_>>()[..] else {
-      return None;
-   };
-   let mut offsets = pointee_offsets(ix, func)?;
-   offsets.sort_unstable();
-   let wavy = if wavy { Some(offsets.pop()?) } else { None };
-   let [first, second] = offsets[..] else {
+fn text_line(ix: &Index<'_>, at: usize, kind: &str, wavy: bool) -> Option<TextLine> {
+   let func = ix.text_users(kind.as_bytes()).one(kind).ok()?;
+   let this = ix.isa.arg(0)?;
+   let body = Body::given(ix, func.steps(), &[(this, 0)]);
+   let known = body.regs.iter().flatten();
+   let reads = known.filter_map(|value| {
+      match value.read_from_given() {
+         Some((0, field)) => usize::try_from(field).ok(),
+         _ => None,
+      }
+   });
+   let mut fields = reads.settled();
+   let wavy = if wavy { Some(fields.pop()?) } else { None };
+   let [first, second] = fields[..] else {
       return None;
    };
    let (color, thickness) = if second - first >= COLOR {
       (first, second)
-   } else if wavy.is_none_or(|wavy| wavy - second >= COLOR) {
-      (second, first)
    } else {
-      return None;
+      (second, first)
    };
-   let aligned = color % 4 == 0 && thickness % 4 == 0;
-   let apart = thickness + 4 <= color || color + COLOR <= thickness;
-   (aligned && apart).then_some(TextLine {
-      at,
-      thickness,
+   let aligned = [color, thickness]
+      .iter()
+      .all(|field| field.is_multiple_of(4));
+   let apart = thickness > color || thickness + 4 <= color;
+   let ends = thickness > color || wavy.is_none_or(|wavy| wavy - color >= COLOR);
+   (aligned && apart && ends).then_some(TextLine {
+      start: at,
       color,
-      wavy,
+      thickness,
+      wave: wavy,
    })
 }
 
-fn pointee_offsets(ix: &Index<'_>, func: usize) -> Option<Vec<usize>> {
-   let this = ix.isa.arg(0)?;
-   let steps = seeded_steps(ix, ix.func(func).ok()?.steps(), &[(this, 0)]);
-   let offsets = regs_of(ix, &steps)
-      .iter()
-      .flatten()
-      .filter_map(|value| {
-         match *value {
-            Val::Spilled {
-               slot: ARG,
-               bias,
-            } => usize::try_from(bias).ok(),
-            _ => None,
-         }
-      })
-      .collect::<HashSet<_>>();
-   (2..=3)
-      .contains(&offsets.len())
-      .then(|| offsets.into_iter().collect())
+fn sized(line: &Line<'_>) -> Option<(u64, u64)> {
+   match (line.arg(0), line.arg(1)) {
+      (Val::Imm(size), Val::Imm(align)) if flow::calls(line.step) => Some((size, align)),
+      _ => None,
+   }
 }
 
-#[expect(clippy::too_many_lines, reason = "one line per StyleRefinement field")]
-fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<StyleOffsets> {
-   let get = |name: &str| -> Found<usize> {
-      fields
-         .get(name)
-         .copied()
-         .ok_or_else(|| format!("StyleRefinement Debug has no {name}"))
-   };
-   let edges = |name: &str| -> Found<[usize; 4]> {
-      Ok([
-         get(&format!("{name}.top"))?,
-         get(&format!("{name}.right"))?,
-         get(&format!("{name}.bottom"))?,
-         get(&format!("{name}.left"))?,
-      ])
-   };
-   let axes = |name: &str| -> Found<[usize; 2]> {
-      Ok([
-         get(&format!("{name}.width"))?,
-         get(&format!("{name}.height"))?,
-      ])
-   };
-   let style = StyleOffsets {
-      bytes,
-      font_size: get("text.font_size")?,
-      line_height: get("text.line_height")?,
-      font_family: get("text.font_family")?,
-      font_weight: fields.get("text.font_weight").copied(),
-      text_color: get("text.color")?,
-      white_space: get("text.white_space")?,
-      font_style: fields.get("text.font_style").copied(),
-      underline: None,
-      strikethrough: None,
-      flex_shrink: get("flex_shrink")?,
-      opacity: get("opacity")?,
-      background: get("background")?,
-      border_color: get("border_color")?,
-      overflow_x: get("overflow.x")?,
-      restrict_scroll: fields.get("restrict_scroll_to_axis").copied(),
-      overflow_y: get("overflow.y")?,
-      position: get("position")?,
-      flex_wrap: get("flex_wrap")?,
-      flex_direction: get("flex_direction")?,
-      margin: edges("margin")?,
-      display: get("display")?,
-      align_items: get("align_items")?,
-      justify_content: get("justify_content")?,
-      mouse_cursor: get("mouse_cursor")?,
-      border_widths: edges("border_widths")?,
-      corner_radii: [
-         get("corner_radii.top_left")?,
-         get("corner_radii.top_right")?,
-         get("corner_radii.bottom_right")?,
-         get("corner_radii.bottom_left")?,
-      ],
-      padding: edges("padding")?,
-      inset: edges("inset")?,
-      gap: axes("gap")?,
-      size: axes("size")?,
-      min_size: axes("min_size")?,
-      max_size: axes("max_size")?,
-   };
-   let single = [
-      (style.font_size, 8),
-      (style.line_height, 8),
-      (style.font_family, 24),
-      (style.font_weight.unwrap_or_default(), 8),
-      (style.text_color, 20),
-      (style.white_space, 1),
-      (style.font_style.unwrap_or_default(), 1),
-      (style.flex_shrink, 8),
-      (style.opacity, 8),
-      (style.background, 0x48),
-      (style.border_color, 20),
-      (style.overflow_x, 1),
-      (style.restrict_scroll.unwrap_or_default(), 1),
-      (style.overflow_y, 1),
-      (style.position, 1),
-      (style.flex_wrap, 1),
-      (style.flex_direction, 1),
-      (style.display, 1),
-      (style.align_items, 1),
-      (style.justify_content, 1),
-      (style.mouse_cursor, 1),
-   ];
-   let lengths = [
-      &style.border_widths[..],
-      &style.corner_radii,
-      &style.padding,
-      &style.inset,
-      &style.margin,
-      &style.gap,
-      &style.size,
-      &style.min_size,
-      &style.max_size,
-   ]
-   .into_iter()
-   .flatten()
-   .map(|&at| (at, 8));
-   if let Some(end) = single
-      .into_iter()
-      .chain(lengths)
-      .map(|(at, len)| at.saturating_add(len))
-      .max()
-      && end > bytes
-   {
-      return Err(format!(
-         "StyleRefinement is {bytes:#x} bytes, its fields reach {end:#x}"
-      ));
-   }
-   Ok(style)
+fn stored_result(ix: &Index<'_>, body: &Body, call: usize) -> Option<Place> {
+   let mut lines = body.after(call);
+   let mut stored = None;
+   flow::follow(
+      ix.isa,
+      &body.steps[call + 1..],
+      ix.isa.ret(),
+      |step, holds| {
+         let Some(line) = lines.next() else {
+            return;
+         };
+         let mut words = step.op.stores().filter(|&(value, place)| {
+            place.size == 8
+               && matches!(value, Value::Reg(reg) if holds(reg))
+               && line.off_stack(place.base)
+         });
+         stored = stored.or_else(|| words.next().map(|(_, place)| place));
+      },
+   );
+   stored
 }
 
 fn div_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<DivLayout> {
-   let first = ix.isa.arg(0).ok_or("ISA has no arg0 register")?;
-   let child = ix.func(gpui.div_child_div)?.flat_steps();
-   let regs = regs_of(ix, &child);
-   let children = child
-      .iter()
-      .enumerate()
-      .find_map(|(at, step)| {
-         let Op::Offset { reg, base, offset } = step.op else {
-            return None;
-         };
-         let pushes = child[at + 1..].iter().take(3).any(flow::calls);
-         (reg == first && off_stack(ix, &regs[at], base) && offset > 0 && pushes)
-            .then(|| usize::try_from(offset).ok())?
-      })
-      .ok_or("Div children SmallVec offset not found")?;
-   let copied = slot_stores(ix, gpui.div_child_div, 0)
-      .into_iter()
-      .map(|(at, len)| at + len)
-      .max();
-   let div_size = fits("Div", copied.ok_or("Div size not found")?, layout::DIV_CAP)?;
+   const CHILDREN: usize = 0x48;
+   let first = ix.isa.takes(0)?;
+   let child = ix.func(gpui.div.with_div)?.flat_body();
+   let pushed = child.lines().find_map(|line| {
+      let Op::Offset { reg, base, offset } = line.op() else {
+         return None;
+      };
+      let mut next = child.after(line.at).take(3);
+      let pushes = reg == first
+         && offset > 0
+         && line.off_stack(base)
+         && next.any(|line| flow::calls(line.step));
+      pushes.then(|| usize::try_from(offset).ok())?
+   });
+   let children = pushed.ok_or("Div keeps its children nowhere")?;
+   let moved = built(ix, gpui.div.with_div, 0)?;
+   let size = moved.iter().map(|&(at, len)| at + len).max();
+   let div = Built::within("Div", size.ok_or("Div is never moved")?, DIV_CAP)?;
 
-   let new = ix.func(gpui.div_new)?.flat_steps();
-   let regs = regs_of(ix, &new);
-   let (alloc, interactivity_size) = const_calls(ix, &new, &regs)
-      .into_iter()
-      .find_map(|(at, size, align)| {
-         (align == 8 && (0x100..0x2000).contains(&size))
-            .then(|| Some((at, usize::try_from(size).ok()?)))
-            .flatten()
-      })
-      .ok_or("Div::new Interactivity allocation not found")?;
-   let (_, _, interactivity) =
-      stored_result(ix, &new, &regs, alloc).ok_or("Div::new Interactivity store not found")?;
-   let interactivity = usize::try_from(interactivity).map_err(|err| err.to_string())?;
-   if children + 0x48 > div_size || interactivity + 8 > div_size {
-      return Err("Div children or Interactivity sit past the Div".to_owned());
-   }
-   check(ix, "Div::new", gpui.div_new, div_size, &[interactivity])?;
+   let new = ix.func(gpui.div.make)?.flat_body();
+   let allocates = new.lines().find_map(|line| {
+      let (size, _) =
+         sized(&line).filter(|(size, align)| *align == 8 && (0x100..0x2000).contains(size))?;
+      Some((line.at, usize::try_from(size).ok()?))
+   });
+   let (call, bytes) = allocates.ok_or("Div::new boxes no Interactivity")?;
+   let boxed = stored_result(ix, &new, call).and_then(Place::field);
+   let at = boxed.ok_or("Div::new drops its Interactivity")?;
+   div.holds(children + CHILDREN)?;
+   div.holds(at + 8)?;
+   div.sets(ix, gpui.div.make, &[at])?;
    Ok(DivLayout {
-      size: div_size,
+      bytes: div.size,
       children,
-      interactivity,
-      interactivity_size,
+      interactivity: Boxed { at, bytes },
+   })
+}
+
+fn switch_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<SwitchLayout> {
+   let (changed, size) =
+      handler_store(ix, gpui.switch.changed).ok_or("Switch::on_change stores no handler")?;
+   let switch = Built::within("Switch", size, SCRATCH_CAP)?;
+   let string = |setter: usize| {
+      let field = option_string_field(ix, setter);
+      field.ok_or_else(|| format!("the Switch setter at {setter:#x} replaces no string"))
+   };
+   let (label, about) = (string(gpui.switch.label)?, string(gpui.switch.about)?);
+   switch.holds(label.max(about) + STRING)?;
+   switch.holds(changed + RC_DYN)?;
+   switch.sets(ix, gpui.switch.make, &[changed])?;
+   Ok(SwitchLayout {
+      label,
+      about,
+      changed,
+   })
+}
+
+fn button_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<ButtonLayout> {
+   const AHEAD: usize = 3;
+   let (clicked, size) =
+      handler_store(ix, gpui.button.clicked).ok_or("Button::on_click stores no handler")?;
+   let button = Built::within("Button", size, SCRATCH_CAP)?;
+   button.holds(clicked + RC_DYN)?;
+   let set = bytes_set_after(ix, gpui.button.make, size)?;
+   let (look, scale) = match set[..] {
+      [(top, look), (second, scale), ref rest @ ..]
+         if top >= AHEAD * second
+            && rest
+               .first()
+               .is_none_or(|&(third, _)| second >= AHEAD * third) =>
+      {
+         (look, scale)
+      },
+      _ => (SCRATCH_CAP, SCRATCH_CAP),
+   };
+   let mut fields = vec![clicked, look, scale];
+   fields.retain(|&field| field < size);
+   button.sets(ix, gpui.button.make, &fields)?;
+   Ok(ButtonLayout {
+      clicked,
+      look,
+      scale,
    })
 }
 
 fn style_bytes(ix: &Index<'_>, div_new: usize) -> Found<usize> {
    const HEAD: usize = 40;
-   let mut callees = ix.func(div_new)?.calls();
-   callees.dedup();
-   callees
-      .into_iter()
-      .filter_map(|callee| ix.func(callee).ok())
-      .find_map(|callee| {
-         let mut head = callee.flat_steps();
-         head.truncate(HEAD);
-         let regs = regs_of(ix, &head);
-         const_calls(ix, &head, &regs)
-            .into_iter()
-            .find_map(|(_, size, align)| {
-               (align == 8 && (0x200..=0x400).contains(&size))
-                  .then(|| usize::try_from(size).ok())
-                  .flatten()
-            })
-      })
-      .ok_or_else(|| "Interactivity::default StyleRefinement allocation not found".to_owned())
+   let callees = ix.func(div_new)?.calls().into_iter();
+   let mut callees = callees.filter_map(|callee| ix.func(callee).ok());
+   let boxed = callees.find_map(|callee| {
+      let mut head = callee.flat_steps();
+      head.truncate(HEAD);
+      let body = Body::new(ix, head);
+      let mut sizes = body.lines().filter_map(|line| sized(&line));
+      sizes.find(|(size, align)| *align == 8 && (0x200..=0x400).contains(size))
+   });
+   let size = boxed.and_then(|(size, _)| usize::try_from(size).ok());
+   size.ok_or_else(|| "Interactivity::default boxes no StyleRefinement".to_owned())
 }
 
 pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
-   let div = div_layout(ix, gpui)?;
-
-   let (on_change, switch_size) =
-      handler_store(ix, gpui.switch_on_change).ok_or("Switch::on_change Rc store not found")?;
-   let switch_size = fits("Switch", switch_size, layout::SCRATCH_CAP)?;
-   let label = option_string_field(ix, gpui.switch_label).ok_or("Switch::label not found")?;
-   let description =
-      option_string_field(ix, gpui.switch_desc).ok_or("Switch::description not found")?;
-   if label.max(description) + 24 > switch_size || on_change + 16 > switch_size {
-      return Err("Switch fields sit past the Switch".to_owned());
-   }
-   check(ix, "Switch::new", gpui.switch_new, switch_size, &[
-      on_change,
-   ])?;
-   let switch = SwitchLayout {
-      size: switch_size,
-      label,
-      description,
-      on_change,
-   };
-
-   let (on_click, button_size) =
-      handler_store(ix, gpui.button_on_click).ok_or("Button::on_click Rc store not found")?;
-   let button_size = fits("Button", button_size, layout::SCRATCH_CAP)?;
-   if on_click + 16 > button_size {
-      return Err("Button on_click sits past the Button".to_owned());
-   }
-   let (variant, scale) = match post_ctor_byte_stores(ix, gpui.button_new, button_size)[..] {
-      [(top, variant), (second, scale), ref rest @ ..]
-         if top >= 3 * second && rest.first().is_none_or(|&(third, _)| second >= 3 * third) =>
-      {
-         (variant, scale)
-      },
-      _ => (layout::SCRATCH_CAP, layout::SCRATCH_CAP),
-   };
-   let set = [on_click, variant, scale]
-      .into_iter()
-      .filter(|&field| field < button_size)
-      .collect::<Vec<_>>();
-   check(ix, "Button::new", gpui.button_new, button_size, &set)?;
-   let button = ButtonLayout {
-      size: button_size,
-      on_click,
-      variant,
-      scale,
-   };
-
-   let style = style_offsets(ix, style_bytes(ix, gpui.div_new)?)?;
+   let style = StyleFields::locate(ix, style_bytes(ix, gpui.div.make)?)?;
    Ok(GpuiLayout {
-      style,
-      div,
-      switch,
-      button,
+      div:    div_layout(ix, gpui)?,
+      switch: switch_layout(ix, gpui)?,
+      button: button_layout(ix, gpui)?,
+      style:  style.offsets(ix)?,
    })
 }

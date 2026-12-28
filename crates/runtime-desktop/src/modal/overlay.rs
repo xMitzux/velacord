@@ -1,0 +1,451 @@
+use std::{
+   ffi::c_void,
+   ptr,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
+   },
+   thread,
+   time::Duration,
+};
+
+use phoenix_hook::image::Image;
+use phoenix_sigs::{
+   Found,
+   locate::{
+      modal::{
+         Deferred,
+         Modal,
+         Scope,
+      },
+      scroll::VecPush,
+      settings,
+   },
+};
+
+use super::{
+   escape::register_escape,
+   parts::covering,
+   press::push_growing,
+   redraw::refresh_overlays,
+   stage,
+   window,
+   windows::WINDOWS,
+};
+use crate::{
+   detour::{
+      Original,
+      X86_CODE,
+      function_at,
+      guarded,
+      sret_wrap,
+   },
+   gpui::{
+      self,
+      Make2,
+      RawAnyElement,
+      RawDiv,
+      Scratch,
+   },
+   host::Parts,
+   located::{
+      self,
+      LazyIndex,
+   },
+   notices,
+   picker,
+   switches::Flag,
+};
+
+type DrawOverlays = unsafe extern "C" fn(
+   *mut Parts,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> *mut Parts;
+type DrawSettings = unsafe extern "C" fn(
+   *mut RawAnyElement,
+   *mut c_void,
+   *mut c_void,
+   *mut c_void,
+) -> *mut RawAnyElement;
+type AddLayer = unsafe extern "C" fn(*mut Parts, *mut RawAnyElement);
+type Layer = fn(*mut c_void, *mut c_void) -> Option<RawDiv>;
+
+const MOST_ARGS: usize = 12;
+
+struct Args {
+   count: usize,
+   scope: Option<Scope>,
+}
+
+static ARGS: OnceLock<Args> = OnceLock::new();
+static OVERLAYS: Original<DrawOverlays> = Original::new();
+static SETTINGS: Original<DrawSettings> = Original::new();
+static DEFERRED: OnceLock<Deferred> = OnceLock::new();
+static WINDOW_SEEN: Flag = Flag::off();
+static WAS_DRAWN: Flag = Flag::off();
+static IN_SETTINGS: Flag = Flag::off();
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn hooked() -> bool {
+   OVERLAYS.is_hooked()
+}
+
+pub fn window_seen() -> bool {
+   WINDOW_SEEN.is_on()
+}
+
+pub fn rendered() -> bool {
+   WAS_DRAWN.is_on()
+}
+
+pub fn frames() -> u64 {
+   FRAMES.load(Ordering::Acquire)
+}
+
+impl Args {
+   fn new(count: usize, scope: Option<Scope>) -> Result<Self, String> {
+      let most = if X86_CODE { MOST_ARGS } else { 8 };
+      if (2..=most).contains(&count) {
+         Ok(Self { count, scope })
+      } else {
+         Err(format!(
+            "Workspace::render_overlays takes {count} arguments"
+         ))
+      }
+   }
+
+   fn is_ours(&self, args: &[usize; MOST_ARGS]) -> bool {
+      self.scope.is_none_or(|Scope { arg, value }| {
+         args
+            .get(arg)
+            .is_none_or(|arg| arg.to_le_bytes()[0] == value)
+      })
+   }
+
+   fn window_and_context(&self, args: &[usize; MOST_ARGS]) -> [*mut c_void; 2] {
+      [2, 1].map(|back| ptr::with_exposed_provenance_mut(args[self.count - back]))
+   }
+}
+
+const unsafe fn app_of(context: *mut c_void) -> *mut c_void {
+   if context.is_null() {
+      return ptr::null_mut();
+   }
+   unsafe { context.cast::<*mut c_void>().read() }
+}
+
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn seen(window: *mut c_void, app: *mut c_void) {
+   use crate::redraw::{
+      Target,
+      capture,
+      observe_app,
+   };
+   unsafe {
+      observe_app(app);
+      capture(Target::Overlays, window);
+   }
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn seen(_window: *mut c_void, _app: *mut c_void) {}
+
+unsafe extern "C" fn draw_overlays(
+   out: *mut Parts,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+   a8: usize,
+   a9: usize,
+   a10: usize,
+   a11: usize,
+) -> *mut Parts {
+   static IS_STRANGE: Flag = Flag::off();
+   let theirs = OVERLAYS.function();
+   let theirs = || unsafe { theirs(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   let all = [
+      out.expose_provenance(),
+      a1,
+      a2,
+      a3,
+      a4,
+      a5,
+      a6,
+      a7,
+      a8,
+      a9,
+      a10,
+      a11,
+   ];
+   let Some(args) = ARGS.get().filter(|args| args.is_ours(&all)) else {
+      return theirs();
+   };
+   let [window, context] = args.window_and_context(&all);
+   let app = unsafe { app_of(context) };
+   if !context.is_null() {
+      unsafe {
+         crate::mana_theme::flush_pending(app);
+         crate::stream::renew(app);
+         crate::profile_card::remember(context);
+      }
+   }
+   seen(window, app);
+   let drawn = theirs();
+   WINDOW_SEEN.turn(true);
+   FRAMES.fetch_add(1, Ordering::AcqRel);
+   if unsafe { holds_list(out) } {
+      gpui::with_app(app, || draw_ours(out, window, app));
+   } else if IS_STRANGE.turn(true) {
+      log::warn!(
+         "desktop modal: render_overlays returned no Vec<AnyElement>, skipping modals and banners \
+          on such frames"
+      );
+   }
+   drawn
+}
+
+const unsafe fn holds_list(place: *const Parts) -> bool {
+   const LONGEST: usize = 1 << 16;
+   if place.is_null() {
+      return false;
+   }
+   let Parts { cap, ptr, len } = unsafe { place.read() };
+   len <= cap && cap <= LONGEST && (cap == 0 || ptr != 0)
+}
+
+fn draw_ours(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
+   guarded(|| draw_window(list, window, app));
+   guarded(picker::begin_frame);
+   let layers: &[Layer] = &[
+      picker::overlay,
+      #[cfg(x86_desktop)]
+      crate::image_zoom::overlay,
+      |window, app| unsafe { notices::build(window, app) },
+      crate::layout_edit::overlay,
+   ];
+   for layer in layers {
+      guarded(|| {
+         if let Some(layer) = layer(window, app) {
+            unsafe { add(list, layer) };
+         }
+      });
+   }
+}
+
+fn draw_window(list: *mut Parts, window: *mut c_void, app: *mut c_void) {
+   if !stage::is_visible() {
+      IN_SETTINGS.turn(false);
+      return;
+   }
+   if IN_SETTINGS.is_on() || app.is_null() || are_settings_open() {
+      return;
+   }
+   if let Some(layer) = window::draw(window, app) {
+      unsafe { add(list, layer) };
+      register_escape("velacord-modal", window, app);
+      WAS_DRAWN.turn(true);
+   }
+}
+
+unsafe fn add(list: *mut Parts, layer: RawDiv) {
+   let Some((windows, layer)) = WINDOWS.get().zip(layer.into_element()) else {
+      return;
+   };
+   let mut layer = raised(layer);
+   match windows.found().push {
+      VecPush::Call(push) => unsafe { function_at::<AddLayer>(push)(list, &raw mut layer) },
+      VecPush::Grow(grow) => unsafe { push_growing(list.cast(), grow, layer) },
+   }
+}
+
+fn raised(layer: RawAnyElement) -> RawAnyElement {
+   const ABOVE_THE_PAGE: usize = 0x3FF;
+   let Some((found, caller)) = DEFERRED.get().zip(gpui::caller_loc()) else {
+      return layer;
+   };
+   let mut raw = Scratch::<0x40>::zeroed();
+   raw.put(0, layer);
+   raw.put(found.priority, ABOVE_THE_PAGE);
+   let finish: Make2<RawAnyElement, *mut Scratch<0x40>, *const c_void> =
+      function_at(found.into_any);
+   RawAnyElement::built(|out| unsafe { finish(out, &raw mut raw, caller) })
+}
+
+pub fn settings_drawn_after(ms: u64) -> bool {
+   SETTINGS_AT.load(Ordering::Acquire) > ms
+}
+
+fn are_settings_open() -> bool {
+   const RECENT_MS: u64 = 500;
+   const LATER: Duration = Duration::from_millis(RECENT_MS + 100);
+   static LOOKS_AGAIN: Flag = Flag::off();
+   let at = SETTINGS_AT.load(Ordering::Acquire);
+   let is_recent = at > 0 && gpui::now_ms().saturating_sub(at) < RECENT_MS;
+   if is_recent && LOOKS_AGAIN.turn(true) {
+      thread::spawn(|| {
+         thread::sleep(LATER);
+         LOOKS_AGAIN.turn(false);
+         refresh_overlays();
+      });
+   }
+   is_recent
+}
+
+unsafe extern "C" fn draw_settings(
+   out: *mut RawAnyElement,
+   layer: *mut c_void,
+   window: *mut c_void,
+   context: *mut c_void,
+) -> *mut RawAnyElement {
+   let app = unsafe { app_of(context) };
+   seen(window, app);
+   let theirs = SETTINGS.function();
+   let drawn = unsafe { theirs(out, layer, window, context) };
+   SETTINGS_AT.store(gpui::now_ms().max(1), Ordering::Release);
+   let is_open = stage::is_visible();
+   let can_draw = !out.is_null() && !context.is_null();
+   if can_draw || !is_open {
+      IN_SETTINGS.turn(is_open);
+   }
+   if can_draw {
+      guarded(|| gpui::with_app(app, || unsafe { draw_above(out, window, app, is_open) }));
+   }
+   drawn
+}
+
+unsafe fn draw_above(
+   settings: *mut RawAnyElement,
+   window: *mut c_void,
+   app: *mut c_void,
+   is_open: bool,
+) {
+   let modal = is_open.then(|| window::draw(window, app)).flatten();
+   if modal.is_some() {
+      register_escape("velacord-modal-over-settings", window, app);
+      WAS_DRAWN.turn(true);
+   }
+   let banners = unsafe { notices::build(window, app) };
+   if modal.is_none() && banners.is_none() {
+      return;
+   }
+   let whole = gpui::raw_div().map(|div| div.styled(covering));
+   let whole = whole.and_then(|whole| whole.holding(unsafe { settings.read() }));
+   if let Some(whole) = whole {
+      gpui::write_any(whole.with_all(modal).with_all(banners), settings);
+   }
+}
+
+fn find_deferred(ix: &LazyIndex<'_>) {
+   let wrapped = |found: Deferred| -> Found<Deferred> {
+      Ok(Deferred {
+         into_any: sret_wrap(found.into_any)?,
+         ..found
+      })
+   };
+   match located::DEFERRED.get(ix).and_then(wrapped) {
+      Ok(found) => {
+         DEFERRED.get_or_init(|| found);
+      },
+      Err(err) => log::warn!("desktop modal: {err}, raised parts of a page cover Velacord windows"),
+   }
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>, found: &Modal) -> bool {
+   find_deferred(ix);
+   let args = match Args::new(found.overlay.args, found.overlay.scope) {
+      Ok(args) => args,
+      Err(err) => {
+         log::warn!("desktop modal: {err}, skipping");
+         return false;
+      },
+   };
+   ARGS.get_or_init(|| args);
+   let (target, what) = (
+      found.overlay.draw,
+      "desktop modal: overlay render hook failed",
+   );
+   if !unsafe { OVERLAYS.at_builder(image, target, draw_overlays, what) } {
+      return false;
+   }
+   log::info!("desktop modal: hooked Workspace::render_overlays @ {target:#x}");
+   install_settings(image, ix);
+   true
+}
+
+fn install_settings(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match located::get("settings::settings_layer", || settings::settings_layer(ix)) {
+      Ok(target) => {
+         let what = "desktop modal: Settings layer hook failed";
+         if unsafe { SETTINGS.at_builder(image, target, draw_settings, what) } {
+            log::info!("desktop modal: hooked Settings layer @ {target:#x}");
+         }
+      },
+      Err(err) => log::warn!("desktop modal: {err}, modals stay under Settings"),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_sigs::layout::ANY_ELEMENT;
+
+   use super::*;
+
+   #[test]
+   fn a_window_stays_as_it_is_without_the_deferred_element() {
+      let layer = RawAnyElement([7; ANY_ELEMENT]);
+      assert_eq!(raised(layer).0, [7; ANY_ELEMENT]);
+   }
+
+   #[test]
+   fn the_window_and_its_context_come_last() {
+      let all = std::array::from_fn(|at| at + 0x100);
+      let args = Args::new(5, None).expect("five arguments");
+      let last = args.window_and_context(&all).map(|place| place.addr());
+      assert_eq!(last, [0x103, 0x104]);
+      for count in [0, 1, MOST_ARGS + 1] {
+         assert!(Args::new(count, None).is_err(), "{count}");
+      }
+   }
+
+   #[test]
+   fn only_the_wanted_scope_is_ours() {
+      let mut all = [0; MOST_ARGS];
+      all[3] = 0xAB02;
+      let ours = |arg, value| {
+         let args = Args::new(5, Some(Scope { arg, value }));
+         args.expect("five arguments").is_ours(&all)
+      };
+      assert!(ours(3, 2) && !ours(3, 1) && ours(40, 1));
+   }
+
+   #[test]
+   fn only_a_whole_list_is_written_to() {
+      let holds = |cap, ptr, len| {
+         let list = Parts { cap, ptr, len };
+         unsafe { holds_list(&raw const list) }
+      };
+      assert!(holds(0, 8, 0) && holds(4, 0x1000, 4));
+      assert!(!holds(4, 0x1000, 5));
+      assert!(!holds(4, 0, 1));
+      assert!(!holds((1 << 16) + 1, 0x1000, 1));
+      assert!(!unsafe { holds_list(ptr::null()) });
+   }
+}

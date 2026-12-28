@@ -1,13 +1,18 @@
-use phoenix_runtime::Tweak;
-use plugin_harness::scenario;
+use phoenix_runtime::Tweak::{
+   SpotifyKeepActivityWhenIdle,
+   SpotifyKeepPlayingInVoice,
+};
+use plugin_harness::with_plugin;
 
-scenario!(holds_both_tweaks_until_one_is_switched_off, |app| {
-   assert_eq!(app.tweaks(), [
-      Tweak::SpotifyKeepActivityWhenIdle,
-      Tweak::SpotifyKeepPlayingInVoice
-   ]);
+#[test]
+fn holds_both_tweaks_until_one_is_switched_off() {
+   with_plugin(|app| {
+      assert_eq!(app.tweaks(), [
+         SpotifyKeepActivityWhenIdle,
+         SpotifyKeepPlayingInVoice
+      ]);
 
-   app.setting("keepPlayingInVoice").switch(false);
-
-   assert_eq!(app.tweaks(), [Tweak::SpotifyKeepActivityWhenIdle]);
-});
+      app.set("keepPlayingInVoice", false);
+      assert_eq!(app.tweaks(), [SpotifyKeepActivityWhenIdle]);
+   });
+}

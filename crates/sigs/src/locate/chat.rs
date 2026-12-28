@@ -3,15 +3,18 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Body,
       Func,
+      Funcs,
       Index,
       Isa,
       Native,
       Op,
       Step,
       flow::Val,
+      last_write,
    },
-   one,
+   pick::Pick,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -37,14 +40,17 @@ pub fn reply_start(ix: &Index<'_>) -> Found<usize> {
          func
             .callers()
             .iter()
-            .any(|caller| passes(ix, caller, func.start, REPLY))
+            .any(|caller| passes(caller, func.start, REPLY))
       })
       .filter_map(|func| Some((*func, jump_table(func, &func.steps())?)))
       .collect::<Vec<_>>();
    runners.sort_unstable_by_key(|(func, _)| func.start);
    runners.dedup_by_key(|(func, _)| func.start);
    let [(runner, table)] = runners.as_slice() else {
-      let starts = runners.iter().map(|(func, _)| func.start).collect::<Vec<_>>();
+      let starts = runners
+         .iter()
+         .map(|(func, _)| func.start)
+         .collect::<Vec<_>>();
       return Err(format!("message action runners: {starts:x?}"));
    };
    let cases = table_cases(ix, runner, *table, ACTION_CASES);
@@ -52,13 +58,9 @@ pub fn reply_start(ix: &Index<'_>) -> Found<usize> {
    let case = *cases
       .get(reply)
       .ok_or("the message action runner has no reply case")?;
-   let mut starts = reached_calls(runner, case)
-      .into_iter()
-      .filter(|&callee| ix.call_sites(callee).len() == 1)
-      .collect::<Vec<_>>();
-   starts.sort_unstable();
-   starts.dedup();
-   let start = one("the reply action's start", &starts)?;
+   let reached = reached_calls(runner, case).into_iter();
+   let started_here = reached.filter(|&callee| ix.call_sites(callee).len() == 1);
+   let start = started_here.agreed("the reply action's start")?;
    crate::locate::entry_hookable(ix, start)?;
    Ok(start)
 }
@@ -98,58 +100,50 @@ fn reached_calls(func: &Func<'_>, from: usize) -> Vec<usize> {
    calls
 }
 
-pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
-   let mut runner = ix
-      .source("message_command.rs")
-      .iter()
-      .flat_map(|func| {
-         let callers = func.callers().iter().copied().collect::<Vec<_>>();
-         std::iter::once(*func).chain(callers)
+struct Commands<'ix> {
+   ix:      &'ix Index<'ix>,
+   entries: Vec<(usize, Funcs<'ix>)>,
+}
+
+impl<'ix> Commands<'ix> {
+   fn find(ix: &'ix Index<'ix>) -> Found<Self> {
+      let handled = ix.source("message_command.rs");
+      let around = handled.callers();
+      let callers = handled.iter().chain(around.iter()).map(Func::callers);
+      let callers = callers.filter_map(|callers| callers.into_iter().lone());
+      let runners = ix.funcs(callers.map(|runner| runner.start));
+      let shared = runners.filter(|runner| runner.callers().len() >= 2);
+      let runner = shared.one("message command runner")?;
+      let entries = std::iter::once(runner).chain(runner.callers());
+      Ok(Self {
+         ix,
+         entries: entries
+            .map(|entry| (entry.start, entry.flat_callers()))
+            .collect(),
       })
-      .filter_map(|func| func.callers().one("").ok())
-      .filter(|runner| runner.callers().iter().count() >= 2)
-      .collect::<Vec<_>>();
-   runner.sort_unstable_by_key(|func| func.start);
-   runner.dedup_by_key(|func| func.start);
-   let [runner] = runner.as_slice() else {
-      return Err(format!("message command runners: {runner:?}"));
-   };
-   let entries = std::iter::once(*runner)
-      .chain(runner.callers().iter().copied())
-      .map(|entry| (entry.start, entry.flat_callers()))
-      .collect::<Vec<_>>();
-   let callback = |command, id: &[u8]| {
-      let mut found = entries
-         .iter()
-         .flat_map(|(entry, callers)| {
-            callers
-               .iter()
-               .filter(|func| passes(ix, func, *entry, command))
-               .copied()
-         })
-         .collect::<Vec<Func<'_>>>();
-      found.sort_unstable_by_key(|func| func.start);
-      found.dedup_by_key(|func| func.start);
-      let run = found
-         .iter()
-         .filter_map(|func| Some((*func, handler(ix, func).ok()?)))
-         .filter(|&(_, handler)| menu_item_runs(ix, id, handler))
-         .collect::<Vec<_>>();
-      match run.as_slice() {
-         [only] => Ok(*only),
-         _ => {
-            Err(format!(
-               "the menu's {:?} item runs {} of the message command {command} callbacks {found:?}",
-               String::from_utf8_lossy(id),
-               run.len()
-            ))
-         },
-      }
-   };
-   let (reply_callback, reply) = callback(REPLY, b"reply")?;
-   let (edit_callback, edit) = callback(EDIT, b"edit")?;
-   let pane_type = pane_type(ix, &edit_callback)?;
-   if pane_type != self::pane_type(ix, &reply_callback)? {
+   }
+
+   fn callback(&self, command: u64, item: &[u8]) -> Found<(Func<'ix>, usize)> {
+      let senders = self.entries.iter().flat_map(|(entry, callers)| {
+         let sends = callers.iter().filter(|func| passes(func, *entry, command));
+         sends.map(|func| func.start)
+      });
+      let callbacks = self.ix.funcs(senders).into_iter();
+      let handled = callbacks.filter_map(|func| Some((func, handler(self.ix, &func).ok()?)));
+      let run = handled.filter(|&(_, handler)| menu_item_runs(self.ix, item, handler));
+      run.single(&format!(
+         "message command {command} callback behind the menu's {} item",
+         String::from_utf8_lossy(item)
+      ))
+   }
+}
+
+pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
+   let commands = Commands::find(ix)?;
+   let (replies, reply) = commands.callback(REPLY, b"reply")?;
+   let (edits, edit) = commands.callback(EDIT, b"edit")?;
+   let pane_type = pane_type(ix, &edits)?;
+   if self::pane_type(ix, &replies)? != pane_type {
       return Err("reply and edit check different pane types".to_owned());
    }
    Ok(PaneCommands {
@@ -159,127 +153,101 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    })
 }
 
-fn menu_item_runs(ix: &Index<'_>, id: &[u8], handler: usize) -> bool {
-   item_sites(ix, handler)
-      .iter()
-      .any(|(builder, at)| item_id(ix, builder, *at).as_deref() == Some(id))
+fn menu_item_runs(ix: &Index<'_>, item: &[u8], handler: usize) -> bool {
+   let sites = item_sites(ix, handler);
+   let mut items = sites.iter().filter_map(|(func, at)| item_id(ix, func, *at));
+   items.any(|id| id == item)
 }
 
-fn item_sites<'ix>(ix: &'ix Index<'_>, handler: usize) -> Vec<(Func<'ix>, usize)> {
-   const SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
-   const DEPTH: usize = 3;
-   const SMALL: usize = 0x200;
+fn item_sites<'ix>(ix: &'ix Index<'ix>, handler: usize) -> Vec<(Func<'ix>, usize)> {
+   const RUN_SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
+   const LAYERS: usize = 3;
+   const WRAPPER: usize = 0x200;
+   let wraps = |func: &Func<'_>| func.size() <= WRAPPER;
    let Some(handler) = ix.function(handler) else {
       return Vec::new();
    };
-   let mut level = handler
-      .callers()
-      .iter()
-      .flat_map(|call| ix.image.pointers_to(call.start))
-      .flat_map(|slot| SLOTS.iter().filter_map(move |&at| slot.checked_sub(at)))
-      .flat_map(|vtable| {
-         ix.loaders(vtable..vtable + 1)
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-      })
-      .filter(|loader| loader.size() <= SMALL)
-      .collect::<Vec<_>>();
+   let runs = handler.callers().into_iter();
+   let slots = runs.flat_map(|run| ix.image.pointers_to(run.start));
+   let vtables = slots.flat_map(|slot| RUN_SLOTS.map(|at| slot.checked_sub(at)));
+   let users = vtables.flatten().flat_map(|vtable| ix.uses(vtable));
+   let mut layer = ix.funcs(users).filter(wraps);
    let mut sites = Vec::new();
-   for _ in 0..DEPTH {
-      let mut next = Vec::new();
-      for func in &level {
-         for caller in func.callers().iter() {
-            if caller.size() <= SMALL {
-               next.push(*caller);
-               continue;
-            }
-            let steps = caller.flat_steps();
-            sites.extend(
-               steps
-                  .iter()
-                  .enumerate()
-                  .filter(|(_, step)| step.op == Op::Call(func.start))
-                  .map(|(at, _)| (*caller, at)),
-            );
-         }
+   for _ in 0..LAYERS {
+      let mut outer = Vec::new();
+      for made in layer.iter() {
+         let (wrappers, builders): (Vec<_>, Vec<_>) = made.callers().into_iter().partition(wraps);
+         outer.extend(wrappers.iter().map(|func| func.start));
+         sites.extend(builders.into_iter().flat_map(|builder| {
+            let steps = builder.flat_steps().into_iter().enumerate();
+            let calls = steps.filter(|(_, step)| step.op == Op::Call(made.start));
+            calls.map(move |(at, _)| (builder, at))
+         }));
       }
-      next.sort_unstable_by_key(|func| func.start);
-      next.dedup_by_key(|func| func.start);
-      level = next;
+      layer = ix.funcs(outer);
    }
-   sites.sort_unstable_by_key(|(func, at)| (func.start, *at));
-   sites.dedup_by_key(|(func, at)| (func.start, *at));
    sites
+}
+
+fn spelled(ix: &Index<'_>, text: Val, len: Val) -> Option<Vec<u8>> {
+   let (Val::Addr(at), Val::Imm(len)) = (text, len) else {
+      return None;
+   };
+   let text = ix.image.read(at, usize::try_from(len).ok()?)?;
+   Some(text.to_vec())
+}
+
+fn straightened(func: &Func<'_>, steps: &[Step], from: usize, most: usize) -> Vec<Step> {
+   let mut path = Vec::with_capacity(most);
+   let mut next = from;
+   for _ in 0..2 * most {
+      let Some(step) = steps.get(next).filter(|_| path.len() < most) else {
+         break;
+      };
+      next = match step.op {
+         Op::Jump(target) if func.holds(target) => {
+            match steps.iter().position(|step| step.at == target) {
+               Some(tail) => tail,
+               None => break,
+            }
+         },
+         _ => {
+            path.push(*step);
+            next + 1
+         },
+      };
+   }
+   path
 }
 
 fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
    const BEFORE: usize = 16;
    const AFTER: usize = 24;
-   let (value, len) = (ix.isa.slot_arg(1)?, ix.isa.slot_arg(2)?);
-   let action = ix.isa.arg(0)?;
    let steps = builder.flat_steps();
-   let mut path = steps[at.saturating_sub(BEFORE)..=at].to_vec();
-   let mut next = at + 1;
-   while path.len() < BEFORE + AFTER {
-      let Some(step) = steps.get(next) else {
-         break;
-      };
-      match step.op {
-         Op::Jump(target) if (builder.start..builder.end).contains(&target) => {
-            let Some(tail) = steps.iter().position(|step| step.at == target) else {
-               break;
-            };
-            next = tail;
-         },
-         _ => {
-            path.push(*step);
-            next += 1;
-         },
-      }
-   }
-   let ctor = path.iter().position(|step| step.at == steps[at].at)?;
-   let regs = crate::locate::regs_of(ix, &path);
-   let named = path
-      .iter()
-      .enumerate()
-      .skip(ctor + 1)
-      .find_map(|(index, step)| {
-         let Op::Call(callee) = step.op else {
+   let lead = &steps[at.saturating_sub(BEFORE)..=at];
+   let ctor = lead.len() - 1;
+   let mut path = lead.to_vec();
+   path.extend(straightened(
+      builder,
+      &steps,
+      at + 1,
+      BEFORE + AFTER - lead.len(),
+   ));
+   let body = Body::new(ix, path);
+   let named = || body.calls().filter(|(line, _)| line.at > ctor);
+   let id = named().find_map(|(line, callee)| {
+      spelled(ix, line.after_slot(1), line.after_slot(2)).or_else(|| {
+         let Val::Imm(action) = line.arg(0) else {
             return None;
          };
-         if let (Val::Addr(text), Val::Imm(size)) = (
-            regs[index][usize::from(value)],
-            regs[index][usize::from(len)],
-         ) {
-            return ix
-               .image
-               .read(text, usize::try_from(size).ok()?)
-               .map(<[u8]>::to_vec);
-         }
-         match regs[index][usize::from(action)] {
-            Val::Imm(number) => action_id(ix, callee, usize::try_from(number).ok()?),
-            _ => None,
-         }
-      });
-   if named.is_some() {
-      return named;
-   }
-   let case = switch_case(ix, builder, steps[at].at)?;
-   let mut ids = path[ctor + 1..]
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Call(callee) => action_id(ix, callee, case),
-            _ => None,
-         }
+         action_id(ix, callee, usize::try_from(action).ok()?)
       })
-      .collect::<Vec<_>>();
-   ids.dedup();
-   match ids.as_slice() {
-      [id] => Some(id.clone()),
-      _ => None,
-   }
+   });
+   id.or_else(|| {
+      let case = switch_case(ix, builder, steps[at].at)?;
+      let ids = named().filter_map(|(_, callee)| action_id(ix, callee, case));
+      ids.alike("menu item id").ok()
+   })
 }
 
 #[derive(Clone, Copy)]
@@ -329,9 +297,9 @@ fn jump_table(func: &Func<'_>, steps: &[Step]) -> Option<JumpTable> {
                });
                let base = bases.next()?;
                return bases.next().is_none().then_some(JumpTable {
-                  at: target,
+                  at:    target,
                   entry: usize::from(entry),
-                  base: Some(base),
+                  base:  Some(base),
                });
             },
             _ => {},
@@ -378,7 +346,11 @@ fn switch_case(ix: &Index<'_>, builder: &Func<'_>, site: usize) -> Option<usize>
    let steps = builder.steps();
    let table = jump_table(builder, &steps)?;
    let targets = table_cases(ix, builder, table, CASES);
-   let block = targets.iter().copied().filter(|&target| target <= site).max()?;
+   let block = targets
+      .iter()
+      .copied()
+      .filter(|&target| target <= site)
+      .max()?;
    let open = steps
       .iter()
       .filter(|step| (block..site).contains(&step.at))
@@ -429,32 +401,29 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
          _ => break,
       }
    }
-   let ret = block.len() - 1;
-   let regs = crate::locate::regs_of(ix, &block);
-   let (Val::Addr(text), Val::Imm(size @ 1..=LONGEST)) =
-      (regs[ret][usize::from(ix.isa.ret())], regs[ret][len])
-   else {
+   let body = Body::new(ix, block);
+   let end = body.lines().next_back()?;
+   let len = end.regs[len];
+   if !matches!(len, Val::Imm(1..=LONGEST)) {
       return None;
-   };
-   ix.image
-      .read(text, usize::try_from(size).ok()?)
-      .map(<[u8]>::to_vec)
+   }
+   spelled(ix, end.reg(ix.isa.ret()), len)
 }
 
-fn passes(ix: &Index<'_>, func: &Func<'_>, shim: usize, command: u64) -> bool {
-   let Some(arg) = ix.isa.arg(1) else {
+fn passes(func: &Func<'_>, shim: usize, command: u64) -> bool {
+   const NEAR: usize = 6;
+   let Some(reg) = func.index().isa.arg(1) else {
       return false;
    };
    let steps = func.flat_steps();
+   let given = Op::Imm {
+      reg,
+      value: command,
+   };
    steps.iter().enumerate().any(|(at, step)| {
-      (step.op == Op::Call(shim) || step.at == shim)
-         && steps[..at].iter().rev().take(6).find_map(|step| {
-            match step.op {
-               Op::Imm { reg, value } if reg == arg => Some(value == command),
-               _ if step.writes & (1 << arg) != 0 => Some(false),
-               _ => None,
-            }
-         }) == Some(true)
+      let near = &steps[at.saturating_sub(NEAR)..at];
+      let enters = step.at == shim || step.op == Op::Call(shim);
+      enters && last_write(near, reg).is_some_and(|set| near[set].op == given)
    })
 }
 
@@ -462,106 +431,65 @@ fn pane_type(ix: &Index<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
    if ix.isa == Isa::Aarch64 {
       return built_type(ix, callback);
    }
-   let target = callback
-      .steps()
-      .iter()
-      .find_map(|step| {
-         match step.op {
-            Op::Global {
-               target,
-               store: false,
-            } => Some(target),
-            _ => None,
-         }
-      })
-      .ok_or("pane command callback reads no type")?;
-   ix.image
-      .read(target, 16)
-      .and_then(|bytes| bytes.try_into().ok())
-      .ok_or_else(|| "pane type unreadable".to_owned())
+   let read = callback.steps().into_iter().find_map(|step| {
+      match step.op {
+         Op::Global {
+            target,
+            store: false,
+         } => Some(target),
+         _ => None,
+      }
+   });
+   read
+      .and_then(|at| ix.bytes(at))
+      .ok_or_else(|| format!("{callback:?} reads no pane type"))
 }
 
 fn handler(ix: &Index<'_>, callback: &Func<'_>) -> Found<usize> {
    const CALL_MUT: usize = 0x20;
-   let vtables = ix
-      .image
-      .pointers_to(callback.start)
-      .into_iter()
-      .filter_map(|slot| slot.checked_sub(CALL_MUT))
-      .filter(|&vtable| {
-         ix.image
-            .read_usize(vtable + 0x10)
-            .is_some_and(|align| align.is_power_of_two() && align <= 16)
-      })
-      .collect::<Vec<_>>();
-   let vtable = match vtables.as_slice() {
-      [vtable] => *vtable,
-      vtables => return Err(format!("pane command vtables: {vtables:x?}")),
-   };
-   ix.loaders(vtable..vtable + 1)
-      .one("pane command handler")
-      .map(|func| func.start)
+   const MOST_ALIGN: usize = 16;
+   let slots = ix.image.pointers_to(callback.start).into_iter();
+   let tables = slots.filter_map(|slot| slot.checked_sub(CALL_MUT));
+   let aligned = tables.filter(|&table| {
+      ix.vtable(table)
+         .is_some_and(|vtable| vtable.align <= MOST_ALIGN)
+   });
+   let table = aligned.single("pane command vtable")?;
+   let makers = ix.funcs(ix.uses(table));
+   Ok(makers.one("pane command handler")?.start)
 }
 
 fn built_type(ix: &Index<'_>, callback: &Func<'_>) -> Found<[u8; 16]> {
    const STUB: usize = 0x40;
-   let stubs = callback
+   let called = callback
       .calls()
       .into_iter()
-      .filter_map(|callee| ix.function(callee))
-      .filter(|stub| stub.size() <= STUB)
-      .map(|stub| stub.steps());
-   let mut halves = Vec::new();
-   for steps in std::iter::once(callback.flat_steps()).chain(stubs) {
-      halves.extend(moved_halves(&steps));
-   }
-   let mut types = Vec::new();
-   for &low in &halves {
-      for &high in halves.iter().filter(|&&high| high != low) {
-         let mut bytes = [0; 16];
-         bytes[..8].copy_from_slice(&low.to_le_bytes());
-         bytes[8..].copy_from_slice(&high.to_le_bytes());
-         if !ix.text(&bytes).is_empty() {
-            types.push(bytes);
-         }
-      }
-   }
-   types.sort_unstable();
-   types.dedup();
-   one("pane type", &types)
+      .filter_map(|callee| ix.function(callee));
+   let stubs = called.filter(|func| func.size() <= STUB);
+   let steps = callback
+      .flat_steps()
+      .into_iter()
+      .chain(stubs.flat_map(|stub| stub.steps()));
+   let halves = steps.filter_map(|step| whole_number(&step)).settled();
+   let pairs = halves.iter().flat_map(|low| {
+      let others = halves.iter().filter(move |&high| high != low);
+      others.map(move |high| u128::from(*high) << 64 | u128::from(*low))
+   });
+   let types = pairs.map(u128::to_le_bytes);
+   types
+      .filter(|id| !ix.text(id).is_empty())
+      .agreed("pane type")
 }
 
-fn moved_halves(steps: &[Step]) -> Vec<u64> {
-   let mut regs = [(0u64, 0u8); 32];
-   let mut halves = Vec::new();
-   for step in steps {
-      match step.native {
-         Native::Arm64(Insn::MovZ {
-            rd,
-            imm,
-            wide: true,
-         }) => regs[usize::from(rd)] = (imm, 1),
-         Native::Arm64(Insn::MovK {
-            rd,
-            imm,
-            shift,
-            wide: true,
-         }) => {
-            let (value, set) = &mut regs[usize::from(rd)];
-            *value = *value & !(0xFFFF << shift) | u64::from(imm) << shift;
-            *set += 1;
-            if *set == 4 {
-               halves.push(*value);
-            }
-         },
-         _ => {
-            for (reg, slot) in regs.iter_mut().enumerate() {
-               if step.writes & 1 << reg != 0 {
-                  *slot = (0, 0);
-               }
-            }
-         },
-      }
-   }
-   halves
+fn whole_number(step: &Step) -> Option<u64> {
+   let last_part = matches!(
+      step.native,
+      Native::Arm64(Insn::MovK {
+         shift: 48,
+         wide: true,
+         ..
+      })
+   );
+   let (_, number) = step.op.constant().filter(|_| last_part)?;
+   Some(number)
 }

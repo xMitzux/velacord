@@ -1,5 +1,3 @@
-use phoenix_hook::arm64::Insn;
-
 use crate::{
    Found,
    index::{
@@ -8,78 +6,64 @@ use crate::{
       Isa,
       Native,
       Op,
+      Step,
    },
    locate::CodePatch,
+   pick::Pick,
 };
 
 const INACCESSIBLE: &[u8] = b"discord_desktop_workspace::nav::inaccessible_link::Inaccessible";
-const CALL_SLOTS: [usize; 3] = [0x18, 0x20, 0x28];
+const METHODS: [usize; 3] = [0x18, 0x20, 0x28];
+const TEST_AL: [u8; 2] = [0x84, 0xC0];
+const OR_AL_1: [u8; 2] = [0x0C, 0x01];
+const ARM_NOP: u32 = 0xD503_201F;
 
 pub fn open_unloaded_users(ix: &Index<'_>) -> Found<CodePatch> {
-   let is_user = ix.isa.arg(1).ok_or("no second argument register")?;
+   let is_user = Op::Imm {
+      reg:   ix.isa.takes(1)?,
+      value: 1,
+   };
    let opens = ix.literal(INACCESSIBLE).callers();
-   let wrappers = opens.callers().filter(|func| {
-      let steps = func.steps();
-      steps
-         .iter()
-         .any(|step| step.op == Op::Imm { reg: is_user, value: 1 })
-         && steps.iter().any(|step| {
-            matches!(step.op, Op::Jump(to) | Op::Call(to) if opens.iter().any(|open| open.start == to))
-         })
+   let for_users = opens.callers().filter(|func| {
+      func.has(|op| op == is_user)
+         && func.has(|op| op.goes_to().is_some_and(|target| opens.starts_with(target)))
    });
-   let closures = wrappers.callers();
-   let mut sites = closures
-      .iter()
+   let vtables = for_users
+      .callers()
+      .into_iter()
       .flat_map(|closure| ix.image.pointers_to(closure.start))
-      .flat_map(|slot| CALL_SLOTS.map(|at| slot.wrapping_sub(at)))
-      .flat_map(|vtable| ix.loaders(vtable..vtable + 1).iter().copied().collect::<Vec<_>>())
-      .filter_map(|func| check_branch(ix, &func))
-      .collect::<Vec<_>>();
-   sites.sort_unstable();
-   sites.dedup();
-   let site = crate::one("unloaded user check", &sites)?;
+      .flat_map(|slot| METHODS.map(|method| slot.wrapping_sub(method)));
+   let site = vtables
+      .flat_map(|vtable| ix.loaders(vtable..vtable + 1))
+      .filter_map(|func| loaded_check(ix, &func))
+      .agreed("unloaded user check")?;
    match ix.isa {
       #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => CodePatch::at(ix, site, &[0x0C, 0x01]),
-      Isa::Aarch64 => CodePatch::at(ix, site, &0xD503_201F_u32.to_le_bytes()),
-      Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
+      Isa::X86_64 { .. } => CodePatch::at(ix, site, &OR_AL_1),
+      Isa::Aarch64 => CodePatch::at(ix, site, &ARM_NOP.to_le_bytes()),
+      Isa::Thumb2 => Err("no desktop build runs Thumb-2".to_owned()),
    }
 }
 
-fn check_branch(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
-   func.steps().windows(3).find_map(|window| {
-      let [call, test, branch] = window else {
-         return None;
-      };
-      if !matches!(call.op, Op::Call(_)) {
-         return None;
-      }
-      match ix.isa {
-         #[cfg(desktop_locators)]
-         Isa::X86_64 { .. } => {
-            (ix.image.read(test.at, 2) == Some(&[0x84, 0xC0][..])
-               && matches!(branch.native, Native::X86(iced_x86::Mnemonic::Je)))
-            .then_some(test.at)
-         },
-         Isa::Aarch64 => {
-            matches!(
-               test.native,
-               Native::Arm64(
-                  Insn::Cbz {
-                     rt: 0,
-                     nonzero: false,
-                     ..
-                  } | Insn::Tbz {
-                     rt: 0,
-                     bit: 0,
-                     nonzero: false,
-                     ..
-                  }
-               )
-            )
-            .then_some(test.at)
-         },
-         Isa::Thumb2 => None,
-      }
-   })
+fn loaded_check(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   let steps = func.steps();
+   let after_calls = steps
+      .windows(3)
+      .filter(|three| three[0].op.callee().is_some());
+   after_calls
+      .map(|three| (&three[1], &three[2]))
+      .find(|(test, branch)| skips_when_false(ix, test, branch))
+      .map(|(test, _)| test.at)
+}
+
+fn skips_when_false(ix: &Index<'_>, test: &Step, branch: &Step) -> bool {
+   match ix.isa {
+      Isa::Aarch64 => test.skips_on_zero(0),
+      Isa::Thumb2 => false,
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => {
+         ix.bytes(test.at) == Some(TEST_AL)
+            && matches!(branch.native, Native::X86(iced_x86::Mnemonic::Je))
+      },
+   }
 }

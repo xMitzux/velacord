@@ -40,6 +40,10 @@ impl Target {
    pub(crate) fn reach(&self) -> Option<(Arc<Session>, u32)> {
       self.session.upgrade().map(|session| (session, self.tag))
    }
+
+   pub(crate) fn session(&self) -> Weak<Session> {
+      self.session.clone()
+   }
 }
 
 pub(crate) fn tell_ui(session: &Arc<Session>, tag: u32, event: UiEvent) {

@@ -2,12 +2,9 @@ use std::{
    ffi::c_void,
    sync::{
       Mutex,
+      MutexGuard,
       OnceLock,
       PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
    },
 };
 
@@ -17,115 +14,193 @@ use phoenix_sigs::locate::gpui::composer_input::{
    RichTextFocus,
 };
 
-type Observer = unsafe fn(*const u8, *const u8, *mut c_void, *mut c_void);
+use crate::{
+   composer::input,
+   detour::Original,
+   gpui_shortcuts,
+   located::{
+      LazyIndex,
+      RICH_TEXT_FOCUS,
+   },
+   switches::Flag,
+};
+
+type FocusChanged = unsafe fn(*const u8, *const u8, *mut c_void, *mut c_void);
 type FocusId = [u32; 2];
 
-const KEPT: usize = 32;
+struct Recent<K, V>(Mutex<Vec<(K, V)>>);
 
-static FOCUS: OnceLock<RichTextFocus> = OnceLock::new();
-static ORIGINAL: OnceLock<Observer> = OnceLock::new();
-static ON: AtomicBool = AtomicBool::new(false);
-static EDITORS: Mutex<Vec<(FocusId, u64)>> = Mutex::new(Vec::new());
-static MESSAGE_BOXES: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+impl<K: Copy + PartialEq, V: Copy> Recent<K, V> {
+   const MOST: usize = 32;
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::RICH_TEXT_FOCUS.get(ix) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("ctrl-enter-send: {err}");
-         return;
+   const fn new() -> Self {
+      Self(Mutex::new(Vec::new()))
+   }
+
+   fn entries(&self) -> MutexGuard<'_, Vec<(K, V)>> {
+      self.0.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+
+   fn put(&self, key: K, value: V) {
+      let mut entries = self.entries();
+      entries.retain(|(known, _)| *known != key);
+      let too_many = (entries.len() + 1).saturating_sub(Self::MOST);
+      entries.drain(..too_many);
+      entries.push((key, value));
+   }
+
+   fn get(&self, key: K) -> Option<V> {
+      self
+         .entries()
+         .iter()
+         .find(|(known, _)| *known == key)
+         .map(|&(_, value)| value)
+   }
+}
+
+static LAYOUT: OnceLock<RichTextFocus> = OnceLock::new();
+static FOCUS_CHANGED: Original<FocusChanged> = Original::new();
+static SWAPPED: Flag = Flag::off();
+static EDITORS: Recent<FocusId, u64> = Recent::new();
+static MESSAGE_BOXES: Recent<u64, bool> = Recent::new();
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   match RICH_TEXT_FOCUS.get(ix) {
+      Ok(layout) => {
+         LAYOUT.get_or_init(|| layout);
+         unsafe { FOCUS_CHANGED.at_entry(image, layout.changed, focus_changed, "ctrl-enter-send") };
       },
-   };
-   let _ = FOCUS.set(found);
-   if let Some(original) = unsafe {
-      crate::hook::<Observer>(
-         image,
-         found.observer,
-         observed as *const () as usize,
-         "ctrl-enter-send",
-      )
-   } {
-      let _ = ORIGINAL.set(original);
+      Err(err) => log::warn!("ctrl-enter-send: {err}"),
    }
-}
-
-pub fn ready() -> bool {
-   ORIGINAL.get().is_some() && crate::gpui_shortcuts::ready() && crate::composer::input::located()
-}
-
-pub fn enable(on: bool) {
-   ON.store(on, Ordering::Release);
-}
-
-pub fn message_box_drawn(entity: u64, suggesting: bool) {
-   remember(&MESSAGE_BOXES, (entity, suggesting), |(known, _)| *known == entity);
-}
-
-fn remember<T>(list: &Mutex<Vec<T>>, item: T, same: impl Fn(&T) -> bool) {
-   let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(at) = list.iter().position(same) {
-      list.remove(at);
-   } else if list.len() == KEPT {
-      list.remove(0);
-   }
-   list.push(item);
-}
-
-unsafe fn observed(a0: *const u8, a1: *const u8, a2: *mut c_void, a3: *mut c_void) {
-   if let Some(layout) = FOCUS.get() {
-      let (state, holder) = match layout.args {
-         ObserverArgs::Captures => (a1, a0),
-         ObserverArgs::Context => (a0, a2.cast_const().cast::<u8>()),
-      };
-      if !state.is_null() && !holder.is_null() {
-         let (id, entity) = unsafe {
-            let weak = holder.add(layout.entity);
-            let weak = match layout.args {
-               ObserverArgs::Captures => weak.cast::<*const u8>().read_unaligned(),
-               ObserverArgs::Context => weak,
-            };
-            (
-               state.add(layout.handle).cast::<FocusId>().read_unaligned(),
-               weak.cast::<u64>().read_unaligned(),
-            )
-         };
-         remember(&EDITORS, (id, entity), |(known, _)| *known == id);
-      }
-   }
-   unsafe { (ORIGINAL.wait())(a0, a1, a2, a3) }
 }
 
 pub fn focus_known() -> bool {
-   ORIGINAL.get().is_some()
+   FOCUS_CHANGED.is_hooked()
+}
+
+pub fn ready() -> bool {
+   focus_known() && input::located() && gpui_shortcuts::ready()
+}
+
+pub fn enable(on: bool) {
+   SWAPPED.turn(on);
+}
+
+pub fn message_box_drawn(entity: u64, suggesting: bool) {
+   MESSAGE_BOXES.put(entity, suggesting);
+}
+
+unsafe fn editor(
+   layout: &RichTextFocus,
+   first: *const u8,
+   second: *const u8,
+   third: *const u8,
+) -> Option<(FocusId, u64)> {
+   let captured = layout.given == ObserverArgs::Captures;
+   let (state, holder) = if captured {
+      (second, first)
+   } else {
+      (first, third)
+   };
+   if state.is_null() || holder.is_null() {
+      return None;
+   }
+   unsafe {
+      let entity = holder.byte_add(layout.editor);
+      let entity = if captured {
+         entity.cast::<*const u8>().read_unaligned()
+      } else {
+         entity
+      };
+      let handle = state.byte_add(layout.handle).cast::<FocusId>();
+      Some((
+         handle.read_unaligned(),
+         entity.cast::<u64>().read_unaligned(),
+      ))
+   }
+}
+
+unsafe fn focus_changed(
+   first: *const u8,
+   second: *const u8,
+   third: *mut c_void,
+   fourth: *mut c_void,
+) {
+   if let Some(layout) = LAYOUT.get()
+      && let Some((handle, entity)) =
+         unsafe { editor(layout, first, second, third.cast_const().cast()) }
+   {
+      EDITORS.put(handle, entity);
+   }
+   let changed = FOCUS_CHANGED.function();
+   unsafe { changed(first, second, third, fourth) }
 }
 
 pub unsafe fn swaps(window: *const c_void) -> bool {
-   ON.load(Ordering::Acquire) && unsafe { message_box_focused(window) }
+   SWAPPED.is_on() && unsafe { message_box_focused(window) }
 }
 
 pub unsafe fn message_box_focused(window: *const c_void) -> bool {
-   let Some(layout) = FOCUS.get().filter(|_| !window.is_null()) else {
-      return false;
-   };
-   let id = unsafe {
-      window
-         .cast::<u8>()
-         .add(layout.focused)
-         .cast::<FocusId>()
-         .read_unaligned()
-   };
-   if id[0] == 0 {
-      return false;
+   let focused = LAYOUT
+      .get()
+      .filter(|_| !window.is_null())
+      .map(|layout| unsafe {
+         window
+            .byte_add(layout.in_focus)
+            .cast::<FocusId>()
+            .read_unaligned()
+      })
+      .filter(|&[index, _]| index != 0);
+   let suggesting = focused
+      .and_then(|id| EDITORS.get(id))
+      .and_then(|entity| MESSAGE_BOXES.get(entity));
+   suggesting == Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn the_oldest_goes_first_and_a_repeat_counts_as_new() {
+      let recent = Recent::<u64, u64>::new();
+      for key in 0..32 {
+         recent.put(key, key);
+      }
+      recent.put(0, 100);
+      recent.put(32, 32);
+      assert_eq!(
+         [recent.get(0), recent.get(1), recent.get(2), recent.get(32)],
+         [Some(100), None, Some(2), Some(32)]
+      );
+      assert_eq!(recent.entries().len(), 32);
    }
-   let entity = EDITORS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .find_map(|&(known, entity)| (known == id).then_some(entity));
-   entity.is_some_and(|entity| {
-      MESSAGE_BOXES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .contains(&(entity, false))
-   })
+
+   #[test]
+   fn both_layouts_lead_to_the_editor() {
+      let mut layout = RichTextFocus {
+         changed:  0,
+         given:    ObserverArgs::Context,
+         editor:   8,
+         handle:   16,
+         in_focus: 0,
+      };
+      let state = [0_u64, 0, 7 | 9 << 32];
+      let entity = [0_u64, 55];
+      let held = [0_u64, entity.as_ptr() as u64 + 8];
+      let at = |words: &[u64]| words.as_ptr().cast::<u8>();
+      let nothing = std::ptr::null();
+      unsafe {
+         assert_eq!(
+            editor(&layout, at(&state), nothing, at(&entity)),
+            Some(([7, 9], 55))
+         );
+         assert_eq!(editor(&layout, at(&state), nothing, nothing), None);
+         layout.given = ObserverArgs::Captures;
+         assert_eq!(
+            editor(&layout, at(&held), at(&state), nothing),
+            Some(([7, 9], 55))
+         );
+      }
+   }
 }

@@ -1,600 +1,664 @@
 use std::{
-   collections::BTreeMap,
-   ffi::c_void,
-   ptr,
+   collections::HashMap,
    sync::{
       Arc,
+      LazyLock,
       Mutex,
-      PoisonError,
    },
+   thread,
 };
 
 use phoenix_runtime::{
+   Choice,
    Chosen,
    Control,
    IdKind,
+   PluginInfo,
+   Setting,
+   display::display_name,
+   join_ids,
+   split_ids,
+   valid_id,
+   wasm::MEMORY_CAP,
 };
+use phoenix_ui_desktop::toast;
 
 use super::{
-   Action,
-   DesktopCompat,
+   actions::Click,
+   catalog::Support,
+   commands,
    people,
-   run,
-   supports_accessories,
+   plugins::{
+      Context,
+      Facts,
+   },
+   toolkit::supports_accessories,
    words,
 };
-use crate::modal::{
-   ModalButton,
-   ModalRow,
-   ModalSection,
-   OnPress,
-   PageModalSpec,
-   SettingField,
+use crate::{
+   modal::{
+      self,
+      ModalButton,
+      ModalRow,
+      ModalSection,
+      OnPress,
+      PageModalSpec,
+      SettingField,
+   },
+   switches::locked,
 };
-
-static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
-static OPEN_SELECT: Mutex<OpenSelect> = Mutex::new(OpenSelect {
-   opened: 0,
-   select: None,
-});
-
-struct OpenSelect {
-   opened: u64,
-   select: Option<(String, String)>,
-}
-
-pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
-   if !supports_accessories() {
-      log::warn!("desktop plugin page: GPUI text elements unavailable, not opening {name}");
-      return;
-   }
-   crate::modal::refill_page_fields();
-   {
-      let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      open.opened += 1;
-      open.select = None;
-   }
-   if let Some(spec) = page(name) {
-      crate::modal::prime_page(&spec, app, window);
-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
-         Some((crate::modal::open_page(spec), name.to_owned()));
-   }
-}
-
-fn page_id(name: &str) -> Option<u64> {
-   PLUGIN_PAGE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|(_, owner)| owner == name)
-      .map(|(id, _)| *id)
-}
-
-pub(super) fn refresh(name: &str) {
-   if let (Some(id), Some(spec)) = (page_id(name), page(name)) {
-      crate::modal::replace_page(id, spec);
-   }
-   #[cfg(any(x86_desktop, target_os = "macos"))]
-   crate::redraw::invalidate_or_fallback(&[
-      crate::redraw::Target::Settings,
-      crate::redraw::Target::Overlays,
-   ]);
-   #[cfg(not(any(x86_desktop, target_os = "macos")))]
-   crate::modal::force_redraw();
-}
-
-fn page_button(
-   label: &str,
-   primary: bool,
-   on_press: impl Fn() + Send + Sync + 'static,
-) -> ModalButton {
-   ModalButton {
-      label: label.to_owned(),
-      danger: false,
-      primary,
-      on_press: Arc::new(on_press),
-   }
-}
-
-fn page(name: &str) -> Option<PageModalSpec> {
-   let all = phoenix_runtime::plugins();
-   let plugin = all.iter().find(|p| p.name == name)?.clone();
-   let facts = super::plugins::Context::gather(&all).facts(&plugin);
-   let mut sections = vec![ModalSection::Badges(badges(&plugin, &facts))];
-   if plugin.state.supported() {
-      let owned = plugin.name.clone();
-      sections.push(ModalSection::Switch {
-         id:          format!("velacord-page-toggle-{}", plugin.name),
-         label:       "Use this plugin".to_owned(),
-         description: Some(if plugin.state.is_on() {
-            "It is on. Turn it off any time.".to_owned()
-         } else {
-            "It is off. Turn it on to use it.".to_owned()
-         }),
-         checked:     plugin.state.is_on(),
-         on_toggle:   Arc::new(move |on| {
-            phoenix_runtime::set_enabled(&owned, on);
-            refresh(&owned);
-         }),
-      });
-   }
-   if let Some(desc) = plugin
-      .header
-      .description
-      .as_ref()
-      .filter(|desc| !desc.is_empty())
-   {
-      sections.push(ModalSection::Text {
-         title: None,
-         text:  desc.clone(),
-      });
-   }
-   if let Some(problem) = &facts.problem {
-      let mut text = problem.clone();
-      if !text.ends_with('.') {
-         text.push('.');
-      }
-      if let Some(details) = plugin.state.error().and_then(words::error_details) {
-         text.push_str("\nDetails: ");
-         text.push_str(&details);
-      }
-      sections.push(ModalSection::Notice {
-         title: "This plugin is not working right now".to_owned(),
-         text,
-         danger: true,
-      });
-   }
-   if facts.restart {
-      sections.push(ModalSection::Notice {
-         title:  "Restart needed".to_owned(),
-         text:   "Your changes to this plugin apply after Discord restarts.".to_owned(),
-         danger: false,
-      });
-      sections.push(ModalSection::Buttons {
-         title:   None,
-         buttons: vec![page_button("Restart now", true, || {
-            run(Action::RestartDiscord, ptr::null_mut(), ptr::null_mut());
-         })],
-      });
-   }
-   sections.push(made_by(&plugin, &facts));
-   if !plugin.settings.is_empty() {
-      if plugin.state.is_on() {
-         for setting in &plugin.settings {
-            sections.extend(setting_sections(&plugin.name, setting));
-         }
-      } else {
-         sections.push(ModalSection::Notice {
-            title:  "Settings".to_owned(),
-            text:   "Turn this plugin on to change its settings.".to_owned(),
-            danger: false,
-         });
-      }
-   }
-   sections.push(ModalSection::Text {
-      title: Some("What it can do".to_owned()),
-      text:  reach(&plugin),
-   });
-   if let Some(peak) = phoenix_runtime::memory_peak(&plugin.name) {
-      sections.push(ModalSection::Text {
-         title: Some("Memory".to_owned()),
-         text:  memory(peak),
-      });
-   }
-   sections.push(ModalSection::Footer(page_actions(&plugin, &facts)));
-   Some(PageModalSpec {
-      title: phoenix_runtime::display::display_name(&plugin.name),
-      sections,
-   })
-}
 
 const GREEN: u32 = 0x23_A5_5A;
 const BLUE: u32 = 0x58_65_F2;
 const RED: u32 = 0xDA_37_3C;
 
-fn badges(
-   plugin: &phoenix_runtime::PluginInfo,
-   facts: &super::plugins::Facts,
-) -> Vec<(String, Option<u32>)> {
-   let mut badges = Vec::new();
-   if let Some(version) = plugin
-      .header
-      .version
-      .as_deref()
-      .filter(|version| !version.is_empty())
-   {
-      badges.push((format!("Version {version}"), None));
-   }
-   if facts.problem.is_some() {
-      badges.push(("Not working".to_owned(), Some(RED)));
-   } else if plugin.state.is_on() {
-      badges.push(("On".to_owned(), Some(GREEN)));
-   } else {
-      badges.push(("Off".to_owned(), None));
-   }
-   if facts.new {
-      badges.push(("New".to_owned(), Some(GREEN)));
-   }
-   if plugin.header.default_off {
-      badges.push(("Off by default".to_owned(), None));
-   }
-   if plugin.header.restart {
-      badges.push(("Needs a restart".to_owned(), None));
-   }
-   match DesktopCompat::of(&plugin.name, &plugin.header.platform) {
-      DesktopCompat::Full | DesktopCompat::Unsupported => {},
-      DesktopCompat::Partial => badges.push(("Partly works on desktop".to_owned(), None)),
-   }
-   if facts.yours {
-      badges.push(("Your plugin".to_owned(), Some(BLUE)));
-   }
-   badges
+#[derive(Clone, PartialEq, Eq)]
+struct Entry {
+   plugin: String,
+   key:    String,
 }
 
-fn made_by(plugin: &phoenix_runtime::PluginInfo, facts: &super::plugins::Facts) -> ModalSection {
-   let author = plugin
-      .header
-      .author
-      .as_deref()
-      .map(str::trim)
-      .filter(|author| !author.is_empty());
-   if facts.yours && author.is_none() {
-      return ModalSection::Rows {
-         title:       Some("Made by".to_owned()),
-         description: None,
-         rows:        vec![ModalRow {
-            title:   "Unknown author".to_owned(),
-            detail:  Some(
-               "You added this plugin yourself. It only lives on this computer.".to_owned(),
-            ),
-            avatar:  None,
-            buttons: Vec::new(),
-         }],
-         empty:       None,
-      };
+struct Page {
+   plugin:  String,
+   id:      u64,
+   opening: u64,
+   menu:    Option<Entry>,
+}
+
+static PAGE: Mutex<Page> = Mutex::new(Page {
+   plugin:  String::new(),
+   id:      0,
+   opening: 0,
+   menu:    None,
+});
+
+static TYPED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+
+pub(super) fn open(name: &str, at: Click) {
+   if !supports_accessories() {
+      log::warn!("desktop plugin page: GPUI text elements unavailable, not opening {name}");
+      return;
    }
-   if !people::by_team(author) {
-      return ModalSection::Rows {
-         title:       Some("Made by".to_owned()),
-         description: None,
-         rows:        vec![ModalRow {
-            title:   author.unwrap_or_default().to_owned(),
-            detail:  Some("Made outside the Velacord team".to_owned()),
-            avatar:  None,
-            buttons: Vec::new(),
-         }],
-         empty:       None,
-      };
+   modal::refill_page_fields();
+   {
+      let mut page = locked(&PAGE);
+      page.opening += 1;
+      page.menu = None;
    }
-   let rows = people::TEAM
-      .iter()
-      .map(|member| {
-         let owner = plugin.name.clone();
-         let profile = people::profile(member, move || refresh(&owner));
-         let detail = match &profile.handle {
-            Some(handle) => format!("{} · @{handle}", member.role.label()),
-            None => member.role.label().to_owned(),
-         };
-         let (id, shown) = (member.id.to_string(), profile.name.clone());
-         ModalRow {
-            title:   profile.name,
-            detail:  Some(detail),
-            avatar:  Some(profile.avatar),
-            buttons: vec![page_button("Copy user ID", false, move || {
-               run(
-                  Action::CopyText(id.clone(), format!("Copied {shown}'s user ID")),
-                  ptr::null_mut(),
-                  ptr::null_mut(),
-               );
-            })],
-         }
-      })
-      .collect();
+   let Some(spec) = spec(name) else {
+      return;
+   };
+   modal::prime_page(&spec, at.app, at.window);
+   let id = modal::open_page(spec);
+   let mut page = locked(&PAGE);
+   name.clone_into(&mut page.plugin);
+   page.id = id;
+}
+
+fn shown_as(name: &str) -> Option<u64> {
+   let page = locked(&PAGE);
+   (page.plugin == name).then_some(page.id)
+}
+
+fn refresh(name: &str) {
+   if let Some(id) = shown_as(name)
+      && let Some(spec) = spec(name)
+   {
+      modal::replace_page(id, spec);
+   }
+   redraw();
+}
+
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn redraw() {
+   use crate::redraw::{
+      Target,
+      invalidate_or_fallback,
+   };
+   invalidate_or_fallback(&[Target::Settings, Target::Overlays]);
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+fn redraw() {
+   modal::force_redraw();
+}
+
+fn find(name: &str) -> Option<PluginInfo> {
+   let all = phoenix_runtime::plugins();
+   all.into_iter().find(|plugin| plugin.name == name)
+}
+
+fn button(label: &str, on_press: impl Fn() + Send + Sync + 'static) -> ModalButton {
+   ModalButton {
+      label:    label.to_owned(),
+      danger:   false,
+      primary:  false,
+      on_press: Arc::new(on_press),
+   }
+}
+
+impl ModalButton {
+   const fn main(mut self) -> Self {
+      self.primary = true;
+      self
+   }
+
+   const fn risky(mut self) -> Self {
+      self.danger = true;
+      self
+   }
+}
+
+fn copy_button(label: &str, text: String, done: String) -> ModalButton {
+   button(label, move || commands::copy(&text, &done))
+}
+
+fn notice(title: &str, text: &str) -> ModalSection {
+   ModalSection::Notice {
+      title:  title.to_owned(),
+      text:   text.to_owned(),
+      danger: false,
+   }
+}
+
+fn paragraph(title: &str, text: String) -> ModalSection {
+   ModalSection::Text {
+      title: Some(title.to_owned()),
+      text,
+   }
+}
+
+fn given(text: Option<&String>) -> Option<&str> {
+   text.map(String::as_str).filter(|text| !text.is_empty())
+}
+
+fn spec(name: &str) -> Option<PageModalSpec> {
+   let all = phoenix_runtime::plugins();
+   let plugin = all.iter().find(|plugin| plugin.name == name)?;
+   let facts = Context::gather(&all).facts(plugin);
+   let about = given(plugin.header.description.as_ref()).map(|about| {
+      ModalSection::Text {
+         title: None,
+         text:  about.to_owned(),
+      }
+   });
+   let problem = facts.problem.as_deref();
+   let mut sections = vec![ModalSection::Badges(badges(plugin, &facts))];
+   sections.extend(plugin.state.supported().then(|| main_switch(plugin)));
+   sections.extend(about);
+   sections.extend(problem.map(|problem| trouble(problem, plugin.state.error())));
+   if facts.restart {
+      let text = "Your changes to this plugin apply after Discord restarts.";
+      let restart = button("Restart now", || {
+         thread::spawn(commands::restart_discord);
+      });
+      sections.push(notice("Restart needed", text));
+      sections.push(ModalSection::Buttons {
+         title:   None,
+         buttons: vec![restart.main()],
+      });
+   }
+   sections.push(made_by(plugin, &facts));
+   sections.extend(settings(plugin));
+   sections.push(paragraph("What it can do", reach(plugin)));
+   let peak = phoenix_runtime::memory_peak(name);
+   sections.extend(peak.map(|peak| paragraph("Memory", memory(peak))));
+   sections.push(ModalSection::Footer(footer(plugin, &facts)));
+   Some(PageModalSpec {
+      title: display_name(name),
+      sections,
+   })
+}
+
+fn main_switch(plugin: &PluginInfo) -> ModalSection {
+   let name = plugin.name.clone();
+   let checked = plugin.state.is_on();
+   let about = if checked {
+      "It is on. Turn it off any time."
+   } else {
+      "It is off. Turn it on to use it."
+   };
+   ModalSection::Switch {
+      id: format!("velacord-page-toggle-{name}"),
+      label: "Use this plugin".to_owned(),
+      description: Some(about.to_owned()),
+      checked,
+      on_toggle: Arc::new(move |on| {
+         phoenix_runtime::set_enabled(&name, on);
+         refresh(&name);
+      }),
+   }
+}
+
+fn trouble(problem: &str, error: Option<&str>) -> ModalSection {
+   let stop = if problem.ends_with('.') { "" } else { "." };
+   let details = error
+      .and_then(words::error_details)
+      .map(|details| format!("\nDetails: {details}"));
+   ModalSection::Notice {
+      title:  "This plugin is not working right now".to_owned(),
+      text:   format!("{problem}{stop}{}", details.unwrap_or_default()),
+      danger: true,
+   }
+}
+
+fn badges(plugin: &PluginInfo, facts: &Facts) -> Vec<(String, Option<u32>)> {
+   let header = &plugin.header;
+   let version = given(header.version.as_ref()).map(|version| format!("Version {version}"));
+   let state = if facts.problem.is_some() {
+      ("Not working", Some(RED))
+   } else if plugin.state.is_on() {
+      ("On", Some(GREEN))
+   } else {
+      ("Off", None)
+   };
+   let is_partial = Support::of(&plugin.name, &header.platform) == Support::Partial;
+   let rest = [
+      (true, state),
+      (facts.new, ("New", Some(GREEN))),
+      (header.default_off, ("Off by default", None)),
+      (header.restart, ("Needs a restart", None)),
+      (is_partial, ("Partly works on desktop", None)),
+      (facts.yours, ("Your plugin", Some(BLUE))),
+   ];
+   let rest = rest
+      .into_iter()
+      .filter(|(is_shown, _)| *is_shown)
+      .map(|(_, (label, color))| (label.to_owned(), color));
+   version
+      .map(|version| (version, None))
+      .into_iter()
+      .chain(rest)
+      .collect()
+}
+
+fn made_by(plugin: &PluginInfo, facts: &Facts) -> ModalSection {
+   let author = plugin.header.author.as_deref().map(str::trim);
+   let author = author.filter(|author| !author.is_empty());
+   let someone = |title: &str, detail: &str| {
+      let row = ModalRow {
+         title:   title.to_owned(),
+         detail:  Some(detail.to_owned()),
+         avatar:  None,
+         buttons: Vec::new(),
+      };
+      (None, vec![row])
+   };
+   let (description, rows) = match author {
+      None if facts.yours => {
+         let detail = "You added this plugin yourself. It only lives on this computer.";
+         someone("Unknown author", detail)
+      },
+      Some(author) if !people::by_team(Some(author)) => {
+         someone(author, "Made outside the Velacord team")
+      },
+      _ => {
+         let team = people::TEAM.iter();
+         let team = team.map(|member| teammate(member, &plugin.name));
+         (Some(format!("The {}", people::TEAM_NAME)), team.collect())
+      },
+   };
    ModalSection::Rows {
       title: Some("Made by".to_owned()),
-      description: Some(format!("The {}", people::TEAM_NAME)),
+      description,
       rows,
       empty: None,
    }
 }
 
+fn teammate(member: &people::Member, plugin: &str) -> ModalRow {
+   let plugin = plugin.to_owned();
+   let people::Profile {
+      name,
+      handle,
+      avatar,
+   } = people::profile(member, move || refresh(&plugin));
+   let role = member.role.label();
+   let detail = handle.map_or_else(|| role.to_owned(), |handle| format!("{role} · @{handle}"));
+   let done = format!("Copied {name}'s user ID");
+   ModalRow {
+      title:   name,
+      detail:  Some(detail),
+      avatar:  Some(avatar),
+      buttons: vec![copy_button("Copy user ID", member.id.to_string(), done)],
+   }
+}
+
+fn megabytes(bytes: usize) -> String {
+   let kilobytes = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+   let megabytes = f64::from(kilobytes) / 1024.0;
+   let places = usize::from(megabytes < 10.0);
+   format!("{megabytes:.places$} MB")
+}
+
 fn memory(peak: usize) -> String {
-   let megabytes = |bytes: usize| {
-      let value = f64::from(u32::try_from(bytes >> 10).unwrap_or(u32::MAX)) / 1024.0;
-      if value < 10.0 {
-         format!("{value:.1} MB")
-      } else {
-         format!("{value:.0} MB")
-      }
-   };
+   let [peak, most] = [peak, MEMORY_CAP].map(megabytes);
    format!(
-      "Used up to {} since Discord started. If it ever needs more than {}, Velacord stops it so \
-       Discord stays fast.",
-      megabytes(peak),
-      megabytes(phoenix_runtime::wasm::MEMORY_CAP)
+      "Used up to {peak} since Discord started. If it ever needs more than {most}, Velacord stops \
+       it so Discord stays fast."
    )
 }
 
-fn reach(plugin: &phoenix_runtime::PluginInfo) -> String {
-   if plugin.permissions.is_empty() {
-      return "Nothing special. It needs no extra access.".to_owned();
+fn reach(plugin: &PluginInfo) -> String {
+   let lines = plugin.permissions.iter().map(|&permission| {
+      let warning = if words::permission_is_risky(permission) {
+         " (powerful, only turn on if you trust it)"
+      } else {
+         ""
+      };
+      format!("\u{2022} {}{warning}", words::permission(permission))
+   });
+   let lines: Vec<String> = lines.collect();
+   if lines.is_empty() {
+      "Nothing special. It needs no extra access.".to_owned()
+   } else {
+      lines.join("\n")
    }
-   plugin
-      .permissions
-      .iter()
-      .map(|permission| {
-         let words = words::permission(*permission);
-         if words::permission_is_risky(*permission) {
-            format!("\u{2022} {words} (powerful, only turn on if you trust it)")
-         } else {
-            format!("\u{2022} {words}")
+}
+
+fn footer(plugin: &PluginInfo, facts: &Facts) -> Vec<ModalButton> {
+   let reload = (plugin.state.is_on() && plugin.installed).then(|| {
+      let name = plugin.name.clone();
+      button("Reload", move || {
+         phoenix_runtime::reload(&name);
+         refresh(&name);
+      })
+   });
+   let uninstall = facts.yours.then(|| {
+      let name = plugin.name.clone();
+      button("Uninstall", move || {
+         commands::uninstall(&name);
+         if let Some(id) = shown_as(&name) {
+            modal::close_page(id);
          }
       })
-      .collect::<Vec<_>>()
-      .join("\n")
+      .risky()
+   });
+   reload.into_iter().chain(uninstall).collect()
 }
 
-fn page_actions(
-   plugin: &phoenix_runtime::PluginInfo,
-   facts: &super::plugins::Facts,
-) -> Vec<ModalButton> {
-   let mut actions = Vec::new();
-   if plugin.state.is_on() && plugin.installed {
-      let owned = plugin.name.clone();
-      actions.push(page_button("Reload", false, move || {
-         phoenix_runtime::reload(&owned);
-         refresh(&owned);
-      }));
+fn settings(plugin: &PluginInfo) -> Vec<ModalSection> {
+   if plugin.settings.is_empty() {
+      return Vec::new();
    }
-   if facts.yours {
-      let owned = plugin.name.clone();
-      actions.push(ModalButton {
-         label:    "Uninstall".to_owned(),
-         danger:   true,
-         primary:  false,
-         on_press: Arc::new(move || {
-            run(
-               Action::UninstallPlugin(owned.clone()),
-               ptr::null_mut(),
-               ptr::null_mut(),
-            );
-            if let Some(id) = page_id(&owned) {
-               crate::modal::close_page(id);
-            }
-         }),
-      });
+   if !plugin.state.is_on() {
+      let text = "Turn this plugin on to change its settings.";
+      return vec![notice("Settings", text)];
    }
-   actions
+   let sections = plugin.settings.iter().flat_map(|setting| {
+      let entry = Entry {
+         plugin: plugin.name.clone(),
+         key:    setting.key.clone(),
+      };
+      entry.sections(setting)
+   });
+   sections.collect()
 }
 
-fn setting_sections(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalSection> {
-   if let (Control::Text(value), Some(kind)) = (&setting.control, setting.ids) {
-      return id_list(plugin, setting, value, kind);
+impl Entry {
+   fn id(&self, kind: &str) -> String {
+      format!("velacord-{kind}-{}-{}", self.plugin, self.key)
    }
-   vec![setting_section(plugin, setting)]
-}
 
-static DRAFTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+   fn now(&self) -> Option<Control> {
+      let settings = find(&self.plugin)?.settings;
+      let setting = settings
+         .into_iter()
+         .find(|setting| setting.key == self.key)?;
+      Some(setting.control)
+   }
 
-fn id_list(
-   plugin: &str,
-   setting: &phoenix_runtime::Setting,
-   value: &str,
-   kind: IdKind,
-) -> Vec<ModalSection> {
-   let ids = phoenix_runtime::split_ids(value);
-   let field = format!("velacord-ids-{plugin}-{}", setting.key);
-   let rows = ids
-      .iter()
-      .map(|id| {
-         let owner = plugin.to_owned();
-         let name = people::id_name(kind, id, move || refresh(&owner));
-         let (title, detail) = match name {
-            Some(name) => (name, format!("ID {id}")),
-            None => (id.clone(), "Name not known on this computer yet".to_owned()),
-         };
-         let copy = id.clone();
-         let (owner, key) = (plugin.to_owned(), setting.key.clone());
-         let rest: Vec<String> = ids.iter().filter(|other| *other != id).cloned().collect();
-         ModalRow {
-            title,
-            detail: Some(detail),
-            avatar: None,
-            buttons: vec![
-               page_button("Copy ID", false, move || {
-                  run(
-                     Action::CopyText(copy.clone(), "Copied the ID".to_owned()),
-                     ptr::null_mut(),
-                     ptr::null_mut(),
-                  );
+   fn set(&self, value: Chosen) {
+      phoenix_runtime::set_setting(&self.plugin, &self.key, value);
+   }
+
+   fn refresh(&self) {
+      refresh(&self.plugin);
+   }
+
+   fn sections(self, setting: &Setting) -> Vec<ModalSection> {
+      match (&setting.control, setting.ids) {
+         (Control::Text(text), Some(kind)) => self.id_list(setting, &split_ids(text), kind),
+         _ => vec![self.section(setting)],
+      }
+   }
+
+   fn section(self, setting: &Setting) -> ModalSection {
+      let title = setting.title.clone();
+      let description = setting.description.clone();
+      match &setting.control {
+         Control::Switch(checked) => {
+            ModalSection::Switch {
+               id: self.id("set"),
+               label: title,
+               description,
+               checked: *checked,
+               on_toggle: Arc::new(move |on| {
+                  self.set(Chosen::Switch(on));
+                  self.refresh();
                }),
-               ModalButton {
-                  label:    "Remove".to_owned(),
-                  danger:   true,
-                  primary:  false,
-                  on_press: Arc::new(move || {
-                     phoenix_runtime::set_setting(
-                        &owner,
-                        &key,
-                        Chosen::Text(phoenix_runtime::join_ids(&rest)),
-                     );
-                     refresh(&owner);
-                  }),
-               },
-            ],
+            }
+         },
+         Control::Select { options, chosen } => {
+            let chosen = Picked::One(chosen);
+            self.menu(setting, options, chosen)
+         },
+         Control::Multi { options, chosen } => {
+            let chosen = Picked::Many(chosen);
+            self.menu(setting, options, chosen)
+         },
+         Control::Text(text) => {
+            let (id, multiline) = (self.id("set"), setting.multiline);
+            ModalSection::Field {
+               id,
+               label: title,
+               description,
+               initial: text.clone(),
+               multiline,
+               on_change: Arc::new(move |text| self.set(Chosen::Text(text))),
+            }
+         },
+         Control::Number(number) => {
+            ModalSection::Field {
+               id: self.id("set"),
+               label: title,
+               description,
+               initial: number.to_string(),
+               multiline: false,
+               on_change: Arc::new(move |text| {
+                  if let Some(number) = finite(&text) {
+                     self.set(Chosen::Number(number));
+                  }
+               }),
+            }
+         },
+         Control::Button => {
+            ModalSection::Buttons {
+               title:   description,
+               buttons: vec![button(&title, move || {
+                  phoenix_runtime::press(&self.plugin, &self.key);
+               })],
+            }
+         },
+         Control::Notice { danger } => {
+            ModalSection::Notice {
+               title,
+               text: description.unwrap_or_default(),
+               danger: *danger,
+            }
+         },
+         Control::Secret(secret) => self.secret(setting, secret),
+      }
+   }
+
+   fn secret(self, setting: &Setting, secret: &str) -> ModalSection {
+      let state = if secret.is_empty() { "not set" } else { "set" };
+      let about = given(setting.description.as_ref());
+      let title: Vec<&str> = [Some(setting.title.as_str()), about, Some(state)]
+         .into_iter()
+         .flatten()
+         .collect();
+      let title = title.join(" · ");
+      let edited = self.clone();
+      let field = SettingField {
+         plugin: self.plugin,
+         key:    self.key,
+         title:  setting.title.clone(),
+         then:   Some(Arc::new(move || edited.refresh())),
+      };
+      ModalSection::Buttons {
+         title:   Some(title),
+         buttons: vec![button("Edit", move || {
+            modal::open_setting_editor(field.clone());
+         })],
+      }
+   }
+
+   fn menu(self, setting: &Setting, options: &[Choice], picked: Picked<'_>) -> ModalSection {
+      let (opening, open) = {
+         let page = locked(&PAGE);
+         (page.opening, page.menu.as_ref() == Some(&self))
+      };
+      let checks = matches!(picked, Picked::Many(_));
+      let option = |option: &Choice| {
+         let (entry, value) = (self.clone(), option.value.clone());
+         let pick: OnPress = Arc::new(move || entry.pick(&value, checks));
+         (option.label.clone(), picked.has(&option.value), pick)
+      };
+      ModalSection::Select {
+         id: self.id("set"),
+         label: setting.title.clone(),
+         description: setting.description.clone(),
+         chosen: picked.summary(options),
+         open,
+         checks,
+         options: options.iter().map(option).collect(),
+         toggle: Arc::new(move || self.turn_menu(opening)),
+      }
+   }
+
+   fn pick(&self, value: &str, stays_open: bool) {
+      if !stays_open {
+         let mut page = locked(&PAGE);
+         if page.menu.as_ref() == Some(self) {
+            page.menu = None;
          }
-      })
-      .collect();
-   let (empty, placeholder) = match kind {
-      IdKind::Users => ("No users added yet.", "Paste a user ID"),
-      IdKind::Channels => ("No channels added yet.", "Paste a channel ID"),
-      IdKind::Servers => ("No servers added yet.", "Paste a server ID"),
-      IdKind::Any => ("Nothing added yet.", "Paste an ID"),
-   };
-   let typed = field.clone();
-   let (owner, key, cleared) = (plugin.to_owned(), setting.key.clone(), field.clone());
-   vec![
-      ModalSection::Rows {
+      }
+      let picked = self.now().and_then(|control| {
+         let (Control::Select { options, .. } | Control::Multi { options, .. }) = &control else {
+            return None;
+         };
+         let at = options.iter().position(|option| option.value == value)?;
+         control.pick(at)
+      });
+      if let Some(picked) = picked {
+         self.set(picked);
+      }
+      self.refresh();
+   }
+
+   fn turn_menu(&self, opening: u64) {
+      {
+         let mut page = locked(&PAGE);
+         if page.opening != opening {
+            return;
+         }
+         let is_open = page.menu.as_ref() == Some(self);
+         page.menu = (!is_open).then(|| self.clone());
+      }
+      self.refresh();
+   }
+
+   fn id_list(self, setting: &Setting, ids: &[String], kind: IdKind) -> Vec<ModalSection> {
+      let (empty, placeholder) = match kind {
+         IdKind::Users => ("No users added yet.", "Paste a user ID"),
+         IdKind::Channels => ("No channels added yet.", "Paste a channel ID"),
+         IdKind::Servers => ("No servers added yet.", "Paste a server ID"),
+         IdKind::Any => ("Nothing added yet.", "Paste an ID"),
+      };
+      let rows = ids.iter().map(|id| self.id_row(id, ids, kind)).collect();
+      let list = ModalSection::Rows {
          title: Some(setting.title.clone()),
          description: setting.description.clone(),
          rows,
          empty: Some(empty.to_owned()),
-      },
-      ModalSection::AddField {
-         id: field,
+      };
+      let id = self.id("ids");
+      let field = id.clone();
+      let add = ModalSection::AddField {
+         id: id.clone(),
          placeholder,
          on_change: Arc::new(move |text| {
-            DRAFTS
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .insert(typed.clone(), text);
+            locked(&TYPED).insert(field.clone(), text);
          }),
-         add: page_button("Add", true, move || {
-            let draft = DRAFTS
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .get(&cleared)
-               .cloned()
-               .unwrap_or_default();
-            let added = phoenix_runtime::split_ids(&draft);
-            if added.is_empty() || !added.iter().all(|id| phoenix_runtime::valid_id(id)) {
-               phoenix_ui_desktop::toast("That isn't a valid ID");
-               return;
-            }
-            let Some(current) = phoenix_runtime::plugins()
-               .into_iter()
-               .find(|info| info.name == owner)
-               .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
-               .and_then(|setting| {
-                  match setting.control {
-                     Control::Text(text) => Some(text),
-                     _ => None,
-                  }
-               })
-            else {
-               return;
-            };
-            let mut ids = phoenix_runtime::split_ids(&current);
-            let before = ids.len();
-            for id in added {
-               if !ids.contains(&id) {
-                  ids.push(id);
-               }
-            }
-            if ids.len() == before {
-               phoenix_ui_desktop::toast("That ID is already in the list");
-            } else {
-               phoenix_runtime::set_setting(
-                  &owner,
-                  &key,
-                  Chosen::Text(phoenix_runtime::join_ids(&ids)),
-               );
-            }
-            DRAFTS
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .remove(&cleared);
-            crate::modal::clear_page_field(&cleared);
-            refresh(&owner);
-         }),
-      },
-   ]
+         add: button("Add", move || self.add_typed(&id)).main(),
+      };
+      vec![list, add]
+   }
+
+   fn id_row(&self, id: &str, all: &[String], kind: IdKind) -> ModalRow {
+      let entry = self.clone();
+      let name = people::id_name(kind, id, move || entry.refresh());
+      let unknown = || {
+         let detail = "Name not known on this computer yet";
+         (id.to_owned(), detail.to_owned())
+      };
+      let (title, detail) = name.map_or_else(unknown, |name| (name, format!("ID {id}")));
+      let others: Vec<String> = all.iter().filter(|other| *other != id).cloned().collect();
+      let others = join_ids(&others);
+      let entry = self.clone();
+      let remove = button("Remove", move || {
+         entry.set(Chosen::Text(others.clone()));
+         entry.refresh();
+      });
+      let copy = copy_button("Copy ID", id.to_owned(), "Copied the ID".to_owned());
+      ModalRow {
+         title,
+         detail: Some(detail),
+         avatar: None,
+         buttons: vec![copy, remove.risky()],
+      }
+   }
+
+   fn add_typed(&self, field: &str) {
+      let typed = locked(&TYPED).get(field).cloned().unwrap_or_default();
+      let Some(new) = typed_ids(&typed) else {
+         toast("That isn't a valid ID");
+         return;
+      };
+      let Some(Control::Text(kept)) = self.now() else {
+         return;
+      };
+      match with_new_ids(&kept, new) {
+         Some(ids) => self.set(Chosen::Text(ids)),
+         None => toast("That ID is already in the list"),
+      }
+      locked(&TYPED).remove(field);
+      modal::clear_page_field(field);
+      self.refresh();
+   }
 }
 
-fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
-   let title = |shown: Option<&str>| {
-      let mut line = setting.title.clone();
-      for part in [setting.description.as_deref(), shown]
-         .into_iter()
-         .flatten()
-      {
-         if !part.is_empty() {
-            line.push_str(" · ");
-            line.push_str(part);
-         }
+fn finite(text: &str) -> Option<f64> {
+   let number: f64 = text.trim().parse().ok()?;
+   number.is_finite().then_some(number)
+}
+
+fn typed_ids(text: &str) -> Option<Vec<String>> {
+   let ids = split_ids(text);
+   let are_valid = !ids.is_empty() && ids.iter().all(|id| valid_id(id));
+   are_valid.then_some(ids)
+}
+
+fn with_new_ids(kept: &str, new: Vec<String>) -> Option<String> {
+   let mut ids = split_ids(kept);
+   let before = ids.len();
+   for id in new {
+      if !ids.contains(&id) {
+         ids.push(id);
       }
-      Some(line)
-   };
-   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
-   match &setting.control {
-      Control::Switch(checked) => {
-         ModalSection::Switch {
-            id:          format!("velacord-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            checked:     *checked,
-            on_toggle:   Arc::new(move |on| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Switch(on));
-               refresh(&plugin);
-            }),
-         }
-      },
-      Control::Select { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::One(chosen))
-      },
-      Control::Multi { options, chosen } => {
-         select_section(&plugin, &key, setting, options, Picked::Many(chosen))
-      },
-      Control::Button => {
-         ModalSection::Buttons {
-            title:   setting.description.clone(),
-            buttons: vec![page_button(&setting.title, false, move || {
-               phoenix_runtime::press(&plugin, &key);
-            })],
-         }
-      },
-      Control::Notice { danger } => {
-         ModalSection::Notice {
-            title:  setting.title.clone(),
-            text:   setting.description.clone().unwrap_or_default(),
-            danger: *danger,
-         }
-      },
-      Control::Text(value) => {
-         ModalSection::Field {
-            id:          format!("velacord-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.clone(),
-            multiline:   setting.multiline,
-            on_change:   Arc::new(move |text| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(text));
-            }),
-         }
-      },
-      Control::Number(value) => {
-         ModalSection::Field {
-            id:          format!("velacord-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.to_string(),
-            multiline:   false,
-            on_change:   Arc::new(move |text| {
-               if let Ok(number) = text.trim().parse::<f64>()
-                  && number.is_finite()
-               {
-                  phoenix_runtime::set_setting(&plugin, &key, Chosen::Number(number));
-               }
-            }),
-         }
-      },
-      Control::Secret(value) => {
-         let shown = if value.is_empty() { "not set" } else { "set" };
-         let reopen = plugin.clone();
-         let field = SettingField {
-            plugin,
-            key,
-            title: setting.title.clone(),
-            then: Some(Arc::new(move || refresh(&reopen))),
-         };
-         ModalSection::Buttons {
-            title:   title(Some(shown)),
-            buttons: vec![page_button("Edit", false, move || {
-               crate::modal::open_setting_editor(field.clone());
-            })],
-         }
-      },
    }
+   (ids.len() > before).then(|| join_ids(&ids))
 }
 
 #[derive(Clone, Copy)]
@@ -606,94 +670,96 @@ enum Picked<'a> {
 impl Picked<'_> {
    fn has(self, value: &str) -> bool {
       match self {
-         Self::One(chosen) => chosen == value,
-         Self::Many(chosen) => chosen.iter().any(|picked| picked == value),
+         Self::One(picked) => picked == value,
+         Self::Many(picked) => picked.iter().any(|picked| picked == value),
+      }
+   }
+
+   fn summary(self, options: &[Choice]) -> String {
+      let mut labels = options
+         .iter()
+         .filter(|option| self.has(&option.value))
+         .map(|option| option.label.as_str());
+      let Some(first) = labels.next() else {
+         return match self {
+            Self::One(picked) => picked.to_owned(),
+            Self::Many(_) => "None".to_owned(),
+         };
+      };
+      let rest: Vec<&str> = labels.collect();
+      match rest[..] {
+         [] => first.to_owned(),
+         [second] => format!("{first}, {second}"),
+         _ => format!("{first} and {} more", rest.len()),
       }
    }
 }
 
-fn select_section(
-   plugin: &str,
-   key: &str,
-   setting: &phoenix_runtime::Setting,
-   options: &[phoenix_runtime::Choice],
-   picked: Picked<'_>,
-) -> ModalSection {
-   let this = (plugin.to_owned(), key.to_owned());
-   let (opened, open) = {
-      let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-      (open.opened, open.select.as_ref() == Some(&this))
-   };
-   let labels: Vec<&str> = options
-      .iter()
-      .filter(|option| picked.has(&option.value))
-      .map(|option| option.label.as_str())
-      .collect();
-   let shown = match (picked, labels.as_slice()) {
-      (Picked::One(chosen), []) => chosen.to_owned(),
-      (Picked::Many(_), []) => "None".to_owned(),
-      (_, [one]) => (*one).to_owned(),
-      (_, [first, second]) => format!("{first}, {second}"),
-      (_, [first, rest @ ..]) => format!("{first} and {} more", rest.len()),
-   };
-   let many = matches!(picked, Picked::Many(_));
-   let options = options
-      .iter()
-      .map(|option| {
-         let (plugin, key, value) = (plugin.to_owned(), key.to_owned(), option.value.clone());
-         let pick: OnPress = Arc::new(move || {
-            if !many {
-               let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-               if open
-                  .select
-                  .as_ref()
-                  .is_some_and(|(owner, open_key)| *owner == plugin && *open_key == key)
-               {
-                  open.select = None;
-               }
-               drop(open);
-            }
-            if let Some(next) = phoenix_runtime::plugins()
-               .into_iter()
-               .find(|info| info.name == plugin)
-               .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
-               .and_then(|setting| {
-                  let (Control::Select { options, .. } | Control::Multi { options, .. }) =
-                     &setting.control
-                  else {
-                     return None;
-                  };
-                  let at = options.iter().position(|choice| choice.value == value)?;
-                  setting.control.pick(at)
-               })
-            {
-               phoenix_runtime::set_setting(&plugin, &key, next);
-            }
-            refresh(&plugin);
-         });
-         (option.label.clone(), picked.has(&option.value), pick)
-      })
-      .collect();
-   ModalSection::Select {
-      id: format!("velacord-set-{plugin}-{key}"),
-      label: setting.title.clone(),
-      description: setting.description.clone(),
-      chosen: shown,
-      open,
-      checks: many,
-      toggle: Arc::new(move || {
-         let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
-         if open.opened != opened {
-            return;
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const FIRST: &str = "167646770556305408";
+   const SECOND: &str = "267646770556305408";
+
+   fn options() -> [Choice; 3] {
+      ["a", "b", "c"].map(|value| {
+         Choice {
+            label: value.to_uppercase(),
+            value: value.to_owned(),
          }
-         open.select = if open.select.as_ref() == Some(&this) {
-            None
-         } else {
-            Some(this.clone())
+      })
+   }
+
+   #[test]
+   fn a_menu_says_what_is_picked() {
+      let options = options();
+      let many = |picked: &[&str]| {
+         let picked: Vec<String> = picked.iter().map(|&value| value.to_owned()).collect();
+         Picked::Many(&picked).summary(&options)
+      };
+      assert_eq!(Picked::One("b").summary(&options), "B");
+      assert_eq!(Picked::One("gone").summary(&options), "gone");
+      assert_eq!(many(&[]), "None");
+      assert_eq!(many(&["c"]), "C");
+      assert_eq!(many(&["c", "a"]), "A, C");
+      assert_eq!(many(&["c", "a", "b"]), "A and 2 more");
+   }
+
+   #[test]
+   fn only_new_ids_are_added() {
+      assert_eq!(typed_ids(""), None);
+      assert_eq!(typed_ids("12"), None);
+      assert_eq!(typed_ids(&format!("{FIRST} name")), None);
+      let typed = typed_ids(&format!("{FIRST}, {SECOND}")).unwrap();
+      assert_eq!(typed, [FIRST, SECOND]);
+      let both = format!("{FIRST},{SECOND}");
+      assert_eq!(with_new_ids(FIRST, typed.clone()), Some(both.clone()));
+      assert_eq!(with_new_ids(&both, typed), None);
+   }
+
+   #[test]
+   fn memory_is_told_in_megabytes() {
+      assert_eq!(megabytes(1024 * 1024 * 3 / 2), "1.5 MB");
+      assert_eq!(megabytes(1024 * 1024 * 48), "48 MB");
+      assert_eq!(megabytes(0), "0.0 MB");
+   }
+
+   #[test]
+   fn a_problem_ends_like_a_sentence() {
+      for problem in ["It broke", "It broke."] {
+         let ModalSection::Notice { text, danger, .. } = trouble(problem, None) else {
+            panic!("not a notice");
          };
-         drop(open);
-         refresh(&this.0);
-      }),
-      options,
+         assert!(danger);
+         assert_eq!(text, "It broke.");
+      }
+   }
+
+   #[test]
+   fn a_number_has_to_be_finite() {
+      assert_eq!(finite(" 1.5 "), Some(1.5));
+      assert_eq!(finite("inf"), None);
+      assert_eq!(finite("one"), None);
    }
 }

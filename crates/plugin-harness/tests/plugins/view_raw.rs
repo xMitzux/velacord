@@ -1,32 +1,41 @@
+use phoenix_runtime::MenuTarget;
 use plugin_harness::{
+   App,
    Message,
-   scenario,
+   Page,
+   with_plugin,
 };
 
-scenario!(opens_a_page_with_the_raw_text, |app| {
-   app.action().press(&Message::new(900).saying("**hi**"));
+fn raw<'app>(app: &'app App, text: &str) -> Page<'app> {
+   app.row(MenuTarget::Message)
+      .press(&Message::new(900).text(text));
+   app.page()
+}
 
-   let page = app.page();
-   assert_eq!(page.title(), "View Raw · someone");
-   assert!(page.texts().contains(&"**hi**"));
-   assert_eq!(page.buttons(), [
-      "Copy raw message",
-      "Copy raw JSON",
-      "Copy message ID"
-   ]);
-});
+#[test]
+fn opens_a_page_with_the_raw_text() {
+   with_plugin(|app| {
+      let page = raw(app, "**hi**");
+      assert_eq!(page.title(), "View Raw · someone");
+      assert!(page.texts().contains(&"**hi**"));
+      assert_eq!(page.buttons(), [
+         "Copy raw message",
+         "Copy raw JSON",
+         "Copy message ID"
+      ]);
+   });
+}
 
-scenario!(copies_the_message_id, |app| {
-   app.action().press(&Message::new(900).saying("**hi**"));
+#[test]
+fn copies_the_message_id() {
+   with_plugin(|app| {
+      raw(app, "**hi**").press("Copy message ID");
+      assert_eq!(app.copied(), ["900"]);
+      assert_eq!(app.toasts(), ["Copied message ID"]);
+   });
+}
 
-   app.page().press(2);
-
-   assert_eq!(app.copied(), ["900"]);
-   assert_eq!(app.toasts(), ["Copied message ID"]);
-});
-
-scenario!(offers_no_raw_text_for_a_message_without_any, |app| {
-   app.action().press(&Message::new(900));
-
-   assert_eq!(app.page().buttons(), ["Copy raw JSON", "Copy message ID"]);
-});
+#[test]
+fn offers_no_raw_text_for_a_message_without_any() {
+   with_plugin(|app| assert_eq!(raw(app, "").buttons(), ["Copy raw JSON", "Copy message ID"]));
+}

@@ -1,38 +1,63 @@
-use phoenix_runtime::Tweak;
-use plugin_harness::{
-   Draft,
-   scenario,
+use phoenix_runtime::Tweak::{
+   self,
+   ReplyPingExcept,
+   ReplyPingFor,
+   ReplyPingOff,
+   ReplyPingRole,
+   ReplyPingShift,
 };
+use plugin_harness::{
+   App,
+   with_plugin,
+};
+use serde_json::json;
 
-scenario!(starts_replies_quiet_or_strips_the_ping, |app| {
-   let quiet = app.tweaks().contains(&Tweak::ReplyPingOff);
-   let sent = app
-      .post(Draft::new("on it").replying_to(900))
-      .expect("the reply is sent");
+fn in_the_reply_bar(app: &App) -> bool {
+   app.tweaks().contains(&Tweak::ReplyPingOff)
+}
 
-   assert_eq!(sent.pings_reply(), quiet);
-   assert_eq!(sent.content(), "on it");
-});
+#[test]
+fn starts_replies_quiet_or_strips_the_ping() {
+   with_plugin(|app| {
+      let reply = app.post(json!({
+         "content": "on it",
+         "flags": 0,
+         "attachments": [],
+         "message_reference": { "message_id": "900" },
+         "allowed_mentions": { "replied_user": true },
+      }));
+      let reply = reply.expect("the reply is sent");
+      let pings = reply
+         .maybe("/allowed_mentions/replied_user")
+         .is_some_and(|pings| pings == true);
+      assert_eq!(pings, in_the_reply_bar(app));
+      assert_eq!(reply.at("/content"), "on it");
+   });
+}
 
-scenario!(hands_the_choices_to_the_reply_bar, |app| {
-   if !app.tweaks().contains(&Tweak::ReplyPingOff) {
-      return;
-   }
-   assert_eq!(app.tweaks(), [Tweak::ReplyPingOff, Tweak::ReplyPingShift]);
+#[test]
+fn hands_the_choices_to_the_reply_bar() {
+   with_plugin(|app| {
+      if !in_the_reply_bar(app) {
+         return;
+      }
+      assert_eq!(app.tweaks(), [ReplyPingOff, ReplyPingShift]);
 
-   app.setting("people").text("11, 22");
-   app.setting("roles").text("33");
-   assert_eq!(app.tweaks(), [
-      Tweak::ReplyPingFor(11),
-      Tweak::ReplyPingFor(22),
-      Tweak::ReplyPingOff,
-      Tweak::ReplyPingRole(33),
-      Tweak::ReplyPingShift,
-   ]);
+      app.set("people", "11, 22");
+      app.set("roles", "33");
+      let chosen = [
+         ReplyPingFor(11),
+         ReplyPingFor(22),
+         ReplyPingOff,
+         ReplyPingRole(33),
+         ReplyPingShift,
+      ];
+      assert_eq!(app.tweaks(), chosen);
 
-   app.setting("who").text("others");
-   app.setting("shift_pings").switch(false);
-   app.setting("people").text("");
-   app.setting("roles").text("");
-   assert_eq!(app.tweaks(), [Tweak::ReplyPingExcept, Tweak::ReplyPingOff]);
-});
+      app.set("who", "others");
+      app.set("shift_pings", false);
+      app.set("people", "");
+      app.set("roles", "");
+      assert_eq!(app.tweaks(), [ReplyPingExcept, ReplyPingOff]);
+   });
+}

@@ -1,5 +1,3 @@
-use phoenix_hook::pattern::Pattern;
-
 use crate::{
    Found,
    index::{
@@ -7,328 +5,319 @@ use crate::{
       Index,
       Isa,
       Op,
+      Place,
       Reg,
+      Step,
    },
    locate::CodePatch,
+   pick::Pick,
 };
 
-const NO_THUMB: &str = "Desktop Phoenix has no Thumb-2 build";
+const NO_THUMB: &str = "Phoenix has no Thumb-2 build for desktops";
 
 pub fn auto_pause(ix: &Index<'_>) -> Found<CodePatch> {
-   const ARM64_RET: [u8; 4] = 0xD65F_03C0_u32.to_le_bytes();
-   const REACH: usize = 3;
-
    let func = ix
       .literal(b"spotify: playback auto paused")
       .one("spotify auto pause")?;
-   let this = ix.isa.arg(0).ok_or("no first argument register")?;
    let sites = ix.call_sites(func.start);
    if sites.is_empty() {
-      return Err(format!("spotify auto pause at {func:?} has no callers"));
+      return Err(format!("nothing calls the spotify auto pause at {func:?}"));
    }
-   for site in sites {
-      let caller = ix
-         .function(site)
-         .ok_or_else(|| format!("spotify auto pause call {site:#x} is outside a function"))?;
-      let steps = caller.steps();
-      let at = steps
-         .iter()
-         .position(|step| step.at == site)
-         .ok_or_else(|| format!("spotify auto pause call {site:#x} does not decode"))?;
-      let (reg, base, offset) = match at.checked_sub(1).map(|lend| steps[lend].op) {
-         Some(Op::Offset { reg, base, offset }) => (reg, base, offset),
-         Some(Op::Move { dst, src }) if src == ix.isa.sp() => (dst, src, 0),
-         _ => {
-            return Err(format!(
-               "spotify auto pause call {site:#x} passes no local's address"
-            ));
-         },
-      };
-      let kept = steps[at + 1..].iter().take(REACH).any(|step| {
-         takes_slot(step.op, base, offset)
-            || offset == 0 && matches!(step.op, Op::Move { src, .. } if src == base)
-            || outlined_takes(ix, step.op, base, offset)
-      });
-      if reg != this || !kept {
-         return Err(format!("spotify auto pause call {site:#x} gives its argument away"));
-      }
+   if let Some(site) = sites.into_iter().find(|&site| !keeps_argument(ix, site)) {
+      return Err(format!(
+         "the spotify auto pause call at {site:#x} doesn't lend its argument"
+      ));
    }
-   match ix.isa {
+   let returns: &[u8] = match ix.isa {
       #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => CodePatch::at(ix, func.start, &[0xC3]),
-      Isa::Aarch64 => CodePatch::at(ix, func.start, &ARM64_RET),
-      Isa::Thumb2 => Err(NO_THUMB.into()),
-   }
+      Isa::X86_64 { .. } => &[0xC3],
+      Isa::Aarch64 => &[0xC0, 0x03, 0x5F, 0xD6],
+      Isa::Thumb2 => return Err(NO_THUMB.to_owned()),
+   };
+   CodePatch::at(ix, func.start, returns)
 }
 
-const fn takes_slot(op: Op, base: Reg, offset: isize) -> bool {
-   matches!(
-      op,
-      Op::Offset { base: b, offset: o, .. } | Op::Load { base: b, offset: o, .. }
-         if b == base && o == offset
-   )
-}
-
-fn outlined_takes(ix: &Index<'_>, op: Op, base: Reg, offset: isize) -> bool {
-   const MOST: usize = 6;
-   let Op::Call(target) = op else {
+fn keeps_argument(ix: &Index<'_>, site: usize) -> bool {
+   const REACH: usize = 3;
+   let caller = ix.function(site);
+   let steps = caller.map_or_else(Vec::new, |caller| caller.steps());
+   let Some(at) = steps.iter().position(|step| step.at == site) else {
       return false;
    };
-   if ix
-      .outlined(target, MOST)
-      .is_some_and(|stub| stub.iter().any(|step| takes_slot(step.op, base, offset)))
-   {
-      return true;
-   }
-   ix.isa == Isa::Aarch64
-      && ix.func(target).is_ok_and(|stub| {
-         stub
-            .steps()
-            .iter()
-            .take(MOST)
-            .take_while(|step| !matches!(step.op, Op::Jump(_) | Op::Ret | Op::Call(_)))
-            .any(|step| takes_slot(step.op, base, offset))
+   let lent = at.checked_sub(1).and_then(|lend| {
+      match steps[lend].op {
+         Op::Offset { reg, base, offset } => Some((reg, base, offset)),
+         Op::Move { dst, src } if src == ix.isa.sp() => Some((dst, src, 0)),
+         _ => None,
+      }
+   });
+   let Some((reg, base, offset)) = lent else {
+      return false;
+   };
+   let uses = |step: &Step| {
+      match step.op {
+         Op::Offset {
+            base: from,
+            offset: at,
+            ..
+         }
+         | Op::Load {
+            base: from,
+            offset: at,
+            ..
+         } => (from, at) == (base, offset),
+         _ => false,
+      }
+   };
+   let mut next = steps[at + 1..].iter().take(REACH);
+   Some(reg) == ix.isa.arg(0)
+      && next.any(|step| {
+         let moved = matches!(step.op, Op::Move { src, .. } if src == base && offset == 0);
+         moved
+            || uses(step)
+            || step
+               .op
+               .callee()
+               .is_some_and(|stub| shared_steps(ix, stub).iter().any(uses))
       })
+}
+
+fn shared_steps(ix: &Index<'_>, stub: usize) -> Vec<Step> {
+   const MOST: usize = 6;
+   let mut shared = ix.outlined(stub, MOST).unwrap_or_default();
+   if ix.isa == Isa::Aarch64
+      && let Ok(stub) = ix.func(stub)
+   {
+      let steps = stub.steps().into_iter().take(MOST);
+      shared.extend(steps.take_while(|step| step.op != Op::Ret && step.op.goes_to().is_none()));
+   }
+   shared
 }
 
 pub fn idle_activity(ix: &Index<'_>) -> Found<CodePatch> {
-   let state = arg_after_return_slot(ix.isa, 0).ok_or("no state argument register")?;
-   let shown = arg_after_return_slot(ix.isa, 4);
-   let candidates = match ix.isa {
+   let state = ix.isa.takes_after_slot(0)?;
+   let shown = ix.isa.slot_arg(4);
+   let flags = match ix.isa {
       #[cfg(desktop_locators)]
-      Isa::X86_64 { win64 } => {
-         ix.image
-            .scan(Pattern::new("?? 85 ?? 0F 94 ??"))
-            .into_iter()
-            .filter(|&site| x86::tests_since_and_shown(ix, site, win64, shown))
-            .map(|site| (site, site + 1))
-            .collect::<Vec<_>>()
-      },
-      Isa::Aarch64 => {
-         let shown = shown.ok_or("no fifth argument register")?;
-         let mut sites = ix
-            .image
-            .scan(Pattern::new("?? ?? 00 F1 ?? 13 ?? 1A ?? ?? ?? 39"))
-            .into_iter()
-            .filter(|&site| arm64::tests_since_and_shown(ix, site, shown))
-            .map(|site| (site, site + 4))
-            .collect::<Vec<_>>();
-         if !ix.image.has_function_starts() {
-            sites.extend(arm64::scheduled_since_and_shown(ix, shown));
-            sites.sort_unstable();
-            sites.dedup();
-         }
-         sites
-      },
-      Isa::Thumb2 => return Err(NO_THUMB.into()),
+      Isa::X86_64 { .. } => x86::idle_flags(ix, shown),
+      Isa::Aarch64 => arm64::idle_flags(ix, shown.ok_or("no fifth argument register")?),
+      Isa::Thumb2 => return Err(NO_THUMB.to_owned()),
    };
-   let sites = candidates
-      .into_iter()
-      .filter(|&(site, _)| {
-         ix.function(site)
-            .is_some_and(|func| reads_idle_state(&func, site, state))
-      })
-      .collect::<Vec<_>>();
-   let (_, patch_at) = crate::one("spotify idle flag", &sites)?;
-   match ix.isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => CodePatch::at(ix, patch_at, &[0x39]),
-      Isa::Thumb2 => Err(NO_THUMB.into()),
-      Isa::Aarch64 => {
-         let csel = ix
-            .image
-            .read_u32(patch_at)
-            .ok_or_else(|| format!("{patch_at:#x} is unmapped"))?;
-         CodePatch::at(ix, patch_at, &arm64::mov_from_shown(csel).to_le_bytes())
-      },
-   }
+   let flags = flags.into_iter().filter(|flag| {
+      let func = ix.function(flag.test);
+      func.is_some_and(|func| reads_idle_state(&func, flag.test, state))
+   });
+   let flag = flags.single("spotify idle flag")?;
+   CodePatch::at(ix, flag.site, &flag.code)
 }
 
-const fn arg_after_return_slot(isa: Isa, index: usize) -> Option<Reg> {
-   match isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => isa.arg(index + 1),
-      Isa::Aarch64 | Isa::Thumb2 => isa.arg(index),
-   }
+struct IdleFlag {
+   test: usize,
+   site: usize,
+   code: Vec<u8>,
 }
 
-fn reads_idle_state(func: &Func<'_>, site: usize, state: Reg) -> bool {
-   const IDLE: isize = 0;
+fn reads_idle_state(func: &Func<'_>, test: usize, state: Reg) -> bool {
    const SINCE: isize = 8;
    let steps = func.steps();
-   let before = steps.iter().take_while(|step| step.at < site);
-   let reads_idle = before.clone().any(|step| {
-      matches!(
-         step.op,
-         Op::CmpMem { base, offset: IDLE, size: 1 | 4, value: 0 }
-            | Op::Load { base, offset: IDLE, size: 1 | 4, .. } if base == state
-      )
+   let before = steps.iter().take_while(|step| step.at < test);
+   let reads = before.filter_map(|step| {
+      let compared = step.op.compares().filter(|&(_, value)| value == 0);
+      let loaded = step.op.load().map(|(_, place)| place);
+      compared.map(|(place, _)| place).or(loaded)
    });
-   let loads_since = before.clone().any(|step| {
-      matches!(step.op, Op::Load { base, offset: SINCE, size: 8, .. } if base == state)
-   });
-   reads_idle && loads_since
+   let reads = reads
+      .filter(|place| place.base == state)
+      .collect::<Vec<_>>();
+   let idle = reads
+      .iter()
+      .any(|place| place.offset == 0 && matches!(place.size, 1 | 4));
+   let since = steps
+      .iter()
+      .take_while(|step| step.at < test)
+      .filter_map(|step| step.op.load())
+      .any(|(_, place)| place == Place::word(state, SINCE));
+   idle && since
 }
 
 mod arm64 {
+   use phoenix_hook::pattern::Pattern;
+
+   use super::IdleFlag;
    use crate::index::{
       Index,
       Op,
       Reg,
-      Value,
       op,
    };
 
-   const CSEL_W: u32 = 0x1A80_0000;
-   const NE: u32 = 1;
-   const ZR: u32 = 31;
+   const REG: u32 = 0x1F;
+   const ZERO: u32 = 31;
 
    const fn field(word: u32, at: u32) -> u32 {
-      (word >> at) & 0x1F
+      word >> at & REG
    }
 
-   pub(super) fn tests_since_and_shown(ix: &Index<'_>, site: usize, shown: Reg) -> bool {
-      if !site.is_multiple_of(4) {
-         return false;
+   const fn shown_if_ne(shown: Reg) -> u32 {
+      const CSEL_NE: u32 = 0x1A80_0000 | 1 << 12;
+      CSEL_NE | (shown as u32) << 16 | ZERO << 5
+   }
+
+   const fn tests_since(word: u32) -> bool {
+      word & !(REG << 5) == 0xF100_001F && field(word, 5) != ZERO
+   }
+
+   fn flag(test: usize, site: usize, csel: u32) -> IdleFlag {
+      const ORR_FROM_ZERO: u32 = 0x2A00_03E0;
+      let mov = ORR_FROM_ZERO | csel & (REG << 16 | REG);
+      IdleFlag {
+         test,
+         site,
+         code: mov.to_le_bytes().to_vec(),
       }
-      let [Some(cmp), Some(csel), Some(strb)] = [0, 4, 8].map(|off| ix.image.read_u32(site + off))
-      else {
-         return false;
-      };
-      let flag = field(csel, 0);
-      let csel_shown = CSEL_W | u32::from(shown) << 16 | NE << 12 | ZR << 5;
-      cmp & 0xFFFF_FC1F == 0xF100_001F
-         && field(cmp, 5) != ZR
-         && csel & !0x1F == csel_shown
-         && strb & 0xFFC0_03E0 == 0x3900_03E0
-         && field(strb, 0) == flag
    }
 
-   pub(super) fn scheduled_since_and_shown(ix: &Index<'_>, shown: Reg) -> Vec<(usize, usize)> {
-      let csel_shown = CSEL_W | u32::from(shown) << 16 | NE << 12 | ZR << 5;
-      let csel = csel_shown.to_le_bytes();
-      let is_cmp = |word: u32| word & 0xFFFF_FC1F == 0xF100_001F && field(word, 5) != ZR;
-      let keeps_flags = |word: u32| (word >> 25) & 0b0101 == 0b0100;
-      ix.image
-         .find_bytes(&csel[1..])
+   pub(super) fn idle_flags(ix: &Index<'_>, shown: Reg) -> Vec<IdleFlag> {
+      let tests = ix
+         .image
+         .scan(Pattern::new("?? ?? 00 F1 ?? 13 ?? 1A ?? ?? ?? 39"));
+      let mut flags = tests
          .into_iter()
-         .filter_map(|high| high.checked_sub(1))
-         .filter(|at| at.is_multiple_of(4) && ix.image.is_code(*at))
-         .filter_map(|at| {
-            let word = ix.image.read_u32(at)?;
-            if word & !0x1F != csel_shown {
-               return None;
-            }
-            let flag = Reg::try_from(field(word, 0)).ok()?;
-            let cmp = (1..=2).find_map(|back| {
-               let before = at.checked_sub(back * 4)?;
-               let between =
-                  (1..back).all(|gap| ix.image.read_u32(at - gap * 4).is_some_and(keeps_flags));
-               (between && ix.image.read_u32(before).is_some_and(is_cmp)).then_some(before)
-            })?;
-            let sp = ix.isa.sp();
-            let after = op::decode(ix.image, ix.isa, at + 4, at + 4 + 8 * 4);
-            let stores = after.iter().find_map(|step| {
-               match step.op {
-                  Op::Store {
-                     value: Value::Reg(value),
-                     base,
-                     size: 1,
-                     ..
-                  } if value == flag && base == sp => Some(true),
-                  Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret => Some(false),
-                  _ if step.writes & (1 << flag) != 0 => Some(false),
-                  _ => None,
-               }
-            });
-            (stores == Some(true)).then_some((cmp, at))
-         })
-         .collect()
+         .filter_map(|test| adjacent(ix, test, shown))
+         .collect::<Vec<_>>();
+      if !ix.image.has_function_starts() {
+         flags.extend(scheduled(ix, shown));
+         flags.sort_unstable_by_key(|flag| (flag.test, flag.site));
+         flags.dedup_by_key(|flag| (flag.test, flag.site));
+      }
+      flags
    }
 
-   pub(super) const fn mov_from_shown(csel: u32) -> u32 {
-      const ORR_W_ZR: u32 = 0x2A00_03E0;
-      ORR_W_ZR | (csel & (0x1F << 16)) | (csel & 0x1F)
+   fn adjacent(ix: &Index<'_>, test: usize, shown: Reg) -> Option<IdleFlag> {
+      const STRB_TO_SP: u32 = 0x3900_03E0;
+      let [cmp, csel, strb] = [0, 4, 8].map(|by| ix.image.read_u32(test + by));
+      let (cmp, csel, strb) = (cmp?, csel?, strb?);
+      let fits = test.is_multiple_of(4)
+         && tests_since(cmp)
+         && csel & !REG == shown_if_ne(shown)
+         && strb & 0xFFC0_03E0 == STRB_TO_SP
+         && field(strb, 0) == field(csel, 0);
+      fits.then(|| flag(test, test + 4, csel))
+   }
+
+   fn scheduled(ix: &Index<'_>, shown: Reg) -> Vec<IdleFlag> {
+      let wanted = shown_if_ne(shown).to_le_bytes();
+      let sites = ix.image.find_bytes(&wanted[1..]).into_iter();
+      let sites = sites.filter_map(|high| high.checked_sub(1));
+      let sites = sites.filter(|&site| site.is_multiple_of(4) && ix.image.is_code(site));
+      let flags = sites.filter_map(|site| {
+         let csel = ix.image.read_u32(site)?;
+         let test = test_before(ix, site)?;
+         let stored = Reg::try_from(field(csel, 0)).is_ok_and(|reg| stores_flag(ix, site + 4, reg));
+         (csel & !REG == shown_if_ne(shown) && stored).then(|| flag(test, site, csel))
+      });
+      flags.collect()
+   }
+
+   fn test_before(ix: &Index<'_>, site: usize) -> Option<usize> {
+      let word = |back: usize| ix.image.read_u32(site.checked_sub(back * 4)?);
+      if word(1).is_some_and(tests_since) {
+         return Some(site - 4);
+      }
+      let is_memory = |word: u32| word >> 25 & 0b0101 == 0b0100;
+      let behind = word(1).is_some_and(is_memory) && word(2).is_some_and(tests_since);
+      behind.then(|| site - 8)
+   }
+
+   fn stores_flag(ix: &Index<'_>, from: usize, flag: Reg) -> bool {
+      const REACH: usize = 8 * 4;
+      let steps = op::decode(ix.image, ix.isa, from, from + REACH);
+      let to_frame = steps.iter().position(|step| {
+         let store = step.op.store().filter(|(_, place)| place.size == 1);
+         store.is_some_and(|(value, place)| {
+            value == op::Value::Reg(flag) && place.base == ix.isa.sp()
+         })
+      });
+      let ends = |step: &op::Step| {
+         step.sets(flag) || step.op == Op::Ret || step.op.is_branch() || step.op.goes_to().is_some()
+      };
+      to_frame.is_some_and(|at| !steps[..at].iter().any(ends))
    }
 }
 
 #[cfg(desktop_locators)]
 mod x86 {
    use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      Instruction,
       Mnemonic,
       OpKind,
       Register,
    };
+   use phoenix_hook::pattern::Pattern;
 
+   use super::IdleFlag;
    use crate::index::{
       Index,
       Reg,
+      op,
    };
 
-   const WIN64_SIXTH: u64 = 0x30;
+   const AND_TO_CMP: u8 = 0x39;
 
-   fn decode<const N: usize>(ix: &Index<'_>, at: usize) -> Option<[Instruction; N]> {
-      const LONGEST: usize = 15;
-      let code = ix.image.read(at, N * LONGEST)?;
-      let mut decoder = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE);
-      let insns = std::array::from_fn(|_| decoder.decode());
-      insns.iter().all(|insn| !insn.is_invalid()).then_some(insns)
+   pub(super) fn idle_flags(ix: &Index<'_>, shown: Option<Reg>) -> Vec<IdleFlag> {
+      let tests = ix.image.scan(Pattern::new("?? 85 ?? 0F 94 ??")).into_iter();
+      let tests = tests.filter(|&test| tests_since_and_shown(ix, test, shown));
+      let flags = tests.map(|test| {
+         IdleFlag {
+            test,
+            site: test + 1,
+            code: vec![AND_TO_CMP],
+         }
+      });
+      flags.collect()
    }
 
-   pub(super) fn tests_since_and_shown(
-      ix: &Index<'_>,
-      site: usize,
-      win64: bool,
-      shown: Option<Reg>,
-   ) -> bool {
-      let Some([test, set, and]) = decode::<3>(ix, site) else {
+   fn instructions(ix: &Index<'_>, at: usize, count: usize) -> Vec<iced_x86::Instruction> {
+      const LONGEST: usize = 15;
+      let steps = op::decode_head(ix.image, ix.isa, at, at + count * LONGEST, count);
+      steps.iter().filter_map(|step| ix.x86(step)).collect()
+   }
+
+   fn tests_since_and_shown(ix: &Index<'_>, site: usize, shown: Option<Reg>) -> bool {
+      const SIXTH: u64 = 0x30;
+      let [test, set, and] = instructions(ix, site, 3)[..] else {
          return false;
       };
-      let since = test.op0_register();
-      let flag = set.op0_register();
-      let shape = test.mnemonic() == Mnemonic::Test
+      let (since, flag) = (test.op0_register(), set.op0_register());
+      let mnemonics = [test, set, and].map(|insn| insn.mnemonic());
+      let fits = mnemonics == [Mnemonic::Test, Mnemonic::Sete, Mnemonic::And]
          && since.is_gpr64()
-         && test.op1_kind() == OpKind::Register
-         && test.op1_register() == since
-         && set.mnemonic() == Mnemonic::Sete
          && flag.is_gpr8()
-         && and.mnemonic() == Mnemonic::And
-         && and.op0_kind() == OpKind::Register
+         && test.op1_register() == since
          && and.op0_register() == flag;
-      if !shape {
-         return false;
-      }
-      if win64 {
-         and.op1_kind() == OpKind::Memory
-            && and.memory_base() == Register::RSP
-            && and.memory_index() == Register::None
-            && ix.function(site).is_some_and(|func| {
-               frame_below_return(ix, func.start)
-                  .is_some_and(|frame| and.memory_displacement64() == frame + WIN64_SIXTH)
-            })
-      } else {
-         and.op1_kind() == OpKind::Register
-            && and.op1_register().is_gpr8()
-            && u8::try_from(and.op1_register().full_register().number()).ok() == shown
+      let other = and.op1_register();
+      match shown {
+         _ if !fits => false,
+         Some(shown) => other.is_gpr8() && other.full_register().number() == usize::from(shown),
+         None => {
+            let frame = ix.function(site).and_then(|func| frame(ix, func.start));
+            and.op1_kind() == OpKind::Memory
+               && and.memory_base() == Register::RSP
+               && and.memory_index() == Register::None
+               && frame.is_some_and(|frame| and.memory_displacement64() == frame + SIXTH)
+         },
       }
    }
 
-   fn frame_below_return(ix: &Index<'_>, start: usize) -> Option<u64> {
-      let mut pushed = 0;
-      for insn in decode::<12>(ix, start)? {
-         match (insn.mnemonic(), insn.op0_kind(), insn.op1_kind()) {
-            (Mnemonic::Push, OpKind::Register, _) => pushed += 8,
-            (Mnemonic::Sub, OpKind::Register, OpKind::Immediate8to64 | OpKind::Immediate32to64)
-               if insn.op0_register() == Register::RSP =>
-            {
-               return Some(pushed + insn.immediate(1));
-            },
-            _ => return None,
-         }
-      }
-      None
+   fn frame(ix: &Index<'_>, start: usize) -> Option<u64> {
+      const PROLOGUE: usize = 12;
+      let steps = instructions(ix, start, PROLOGUE);
+      let is_push = |insn: &&iced_x86::Instruction| {
+         insn.mnemonic() == Mnemonic::Push && insn.op0_kind() == OpKind::Register
+      };
+      let pushes = steps.iter().take_while(is_push).count();
+      let sub = steps.get(pushes)?;
+      let lowers = sub.mnemonic() == Mnemonic::Sub && sub.op0_register() == Register::RSP;
+      let by = sub.try_immediate(1).ok().filter(|_| lowers)?;
+      Some(8 * pushes as u64 + by)
    }
 }

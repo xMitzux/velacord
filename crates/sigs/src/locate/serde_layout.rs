@@ -1,6 +1,7 @@
 use crate::{
    Found,
    index::{
+      Body,
       Func,
       Index,
       Isa,
@@ -8,385 +9,274 @@ use crate::{
       Reg,
       Step,
       Value,
-      flow::{
-         Regs,
-         Val,
-      },
+      flow,
    },
-   locate,
+   pick::Pick,
 };
 
 #[derive(Clone, Copy)]
-struct Abi {
-   isa:     Isa,
-   root:    Reg,
+struct Takes {
+   object:  Reg,
    key:     Reg,
    key_len: Reg,
    value:   Reg,
 }
 
-impl Abi {
-   const fn of(isa: Isa) -> Option<Self> {
-      let (Some(root), Some(key), Some(key_len), Some(value)) =
-         (isa.slot_arg(0), isa.arg(1), isa.arg(2), isa.arg(3))
-      else {
-         return None;
-      };
-      Some(Self {
-         isa,
-         root,
-         key,
-         key_len,
-         value,
+impl Takes {
+   fn of(isa: Isa) -> Found<Self> {
+      Ok(Self {
+         object:  isa.takes_after_slot(0)?,
+         key:     isa.takes(1)?,
+         key_len: isa.takes(2)?,
+         value:   isa.takes(3)?,
       })
    }
-}
 
-fn abi(ix: &Index<'_>) -> Found<Abi> {
-   Abi::of(ix.isa).ok_or_else(|| format!("no serde ABI for {:?}", ix.isa))
-}
-
-pub fn serializers<'a>(ix: &'a Index<'a>, name: &[u8], fields: &[&[u8]]) -> Found<Vec<Func<'a>>> {
-   let abi = abi(ix)?;
-   let mut funcs = ix
-      .text(name)
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-      .filter(|func| {
-         let steps = func.steps();
-         names(&steps, abi, |at, len| ix.image.read(at, len) == Some(name))
-            && fields.iter().all(|field| offset(ix, &steps, field).is_ok())
-      })
-      .collect::<Vec<_>>();
-   funcs.sort_unstable_by_key(|f| f.start);
-   funcs.dedup_by_key(|f| f.start);
-   Ok(funcs)
-}
-
-pub fn struct_serializer<'a>(ix: &'a Index<'a>, name: &[u8], fields: &[&[u8]]) -> Found<Func<'a>> {
-   let mut funcs = ix
-      .text(name)
-      .into_iter()
-      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
-      .filter(|func| {
-         let steps = func.flat_steps();
-         fields.iter().all(|field| offset(ix, &steps, field).is_ok())
-      })
-      .collect::<Vec<_>>();
-   funcs.sort_unstable_by_key(|f| f.start);
-   funcs.dedup_by_key(|f| f.start);
-   match funcs[..] {
-      [one] => Ok(one),
-      ref many => {
-         Err(format!(
-            "{} {} serializers",
-            many.len(),
-            String::from_utf8_lossy(name)
-         ))
-      },
-   }
-}
-
-pub fn serializer<'a>(ix: &'a Index<'a>, name: &[u8], fields: &[&[u8]]) -> Found<Func<'a>> {
-   match serializers(ix, name, fields)?[..] {
-      [one] => Ok(one),
-      ref many => {
-         Err(format!(
-            "{} {} serializers",
-            many.len(),
-            String::from_utf8_lossy(name)
-         ))
-      },
-   }
-}
-
-pub fn offset(ix: &Index<'_>, steps: &[Step], name: &[u8]) -> Found<usize> {
-   let abi = abi(ix)?;
-   offset_in(ix, steps, abi, |at, len| {
-      ix.image.read(at, len) == Some(name)
-   })
-   .ok_or_else(|| format!("field {} was not serialized", String::from_utf8_lossy(name)))
-}
-
-pub fn field_serializer(ix: &Index<'_>, steps: &[Step], name: &[u8]) -> Found<usize> {
-   let abi = abi(ix)?;
-   keyed_calls(steps, abi, |at, len| ix.image.read(at, len) == Some(name))
-      .next()
-      .map(|(call, _)| call)
-      .ok_or_else(|| format!("no serializer call for {}", String::from_utf8_lossy(name)))
-}
-
-pub fn variant(ix: &Index<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
-   let abi = abi(ix)?;
-   if ix.isa == (Isa::X86_64 { win64: false }) {
-      return sysv_variant(ix, func, name);
-   }
-   variant_in(&func.steps(), abi, |at, len| {
-      ix.image.read(at, len) == Some(name)
-   })
-   .ok_or_else(|| {
-      format!(
-         "no discriminant for variant {}",
-         String::from_utf8_lossy(name)
-      )
-   })
-}
-
-fn sysv_variant(ix: &Index<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
-   use iced_x86::{
-      Decoder,
-      DecoderOptions,
-      FlowControl,
-      Mnemonic,
-      OpKind,
-      Register,
-   };
-
-   let bytes = ix
-      .image
-      .read(func.start, func.size())
-      .ok_or("unit-variant serializer is unreadable")?;
-   let code = Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
-      .into_iter()
-      .collect::<Vec<_>>();
-   let follow = |mut at: usize| -> Option<u64> {
-      let mut regs = std::collections::HashMap::new();
-      let mut stack = Vec::new();
-      for _ in 0..64 {
-         let insn = code.get(at)?;
-         match insn.flow_control() {
-            FlowControl::Call | FlowControl::IndirectCall => {
-               let len = u64::try_from(name.len()).ok()?;
-               return (regs.get(&Register::R9) == Some(&len))
-                  .then(|| regs.get(&Register::RCX).copied())
-                  .flatten();
+   fn key_at(self, before_call: &[Step]) -> Option<(usize, usize)> {
+      let latest = || before_call.iter().rev().map(|step| step.op);
+      let mut addresses = latest().filter_map(Op::address);
+      let (_, text) = addresses.find(|&(reg, _)| reg == self.key)?;
+      let mut len = self.key_len;
+      for op in latest() {
+         match op {
+            Op::Imm { reg, value } if reg == len => {
+               return Some((text, usize::try_from(value).ok()?));
             },
-            FlowControl::UnconditionalBranch => {
-               let target = insn.near_branch_target();
-               at = code.iter().position(|i| i.ip() == target)?;
-               continue;
-            },
-            FlowControl::Next => {},
-            _ => return None,
-         }
-         let reg = insn.op0_register().full_register();
-         let imm = !matches!(insn.op1_kind(), OpKind::Register | OpKind::Memory);
-         match insn.mnemonic() {
-            Mnemonic::Push => {
-               stack.push(
-                  (insn.op0_kind() != OpKind::Register && insn.op0_kind() != OpKind::Memory)
-                     .then(|| insn.immediate(0)),
-               );
-            },
-            Mnemonic::Pop => {
-               match stack.pop().flatten() {
-                  Some(value) => regs.insert(reg, value),
-                  None => regs.remove(&reg),
-               };
-            },
-            Mnemonic::Mov if insn.op0_kind() == OpKind::Register && imm => {
-               regs.insert(reg, insn.immediate(1));
-            },
-            Mnemonic::Xor
-               if insn.op0_kind() == OpKind::Register
-                  && insn.op1_kind() == OpKind::Register
-                  && insn.op0_register() == insn.op1_register() =>
-            {
-               regs.insert(reg, 0);
-            },
-            _ if insn.op0_kind() == OpKind::Register => {
-               regs.remove(&reg);
-            },
+            Op::Move { dst, src } if dst == len => len = src,
             _ => {},
          }
-         at += 1;
       }
       None
-   };
-   let mut found = code
-      .iter()
-      .enumerate()
-      .filter(|(_, insn)| {
-         insn.mnemonic() == Mnemonic::Lea
-            && insn.op0_register() == Register::R8
-            && insn.is_ip_rel_memory_operand()
-            && usize::try_from(insn.ip_rel_memory_address())
-               .is_ok_and(|at| ix.image.read(at, name.len()) == Some(name))
+   }
+}
+
+struct Entry<'ix> {
+   key:    &'ix [u8],
+   at:     usize,
+   writer: usize,
+}
+
+pub struct Written<'ix> {
+   pub func: Func<'ix>,
+   takes:    Takes,
+   body:     Body,
+   entries:  Vec<Entry<'ix>>,
+}
+
+impl<'ix> Written<'ix> {
+   fn new(ix: &'ix Index<'ix>, func: Func<'ix>, steps: Vec<Step>) -> Found<Self> {
+      let takes = Takes::of(ix.isa)?;
+      let calls = steps.iter().enumerate();
+      let calls = calls.filter_map(|(at, step)| Some((at, step.op.callee()?)));
+      let mut from = 0;
+      let entries = calls.filter_map(|(at, writer)| {
+         let before = &steps[std::mem::replace(&mut from, at + 1)..at];
+         let (text, len) = takes.key_at(before)?;
+         let key = ix.image.read(text, len)?;
+         Some(Entry { key, at, writer })
+      });
+      Ok(Self {
+         func,
+         takes,
+         entries: entries.collect(),
+         body: Body::given(ix, steps, &[(takes.object, 0)]),
       })
-      .filter_map(|(at, _)| follow(at))
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   crate::one(
-      &format!(
-         "discriminants for variant {}",
-         String::from_utf8_lossy(name)
-      ),
-      &found,
-   )
+   }
+
+   fn entry(&self, key: &[u8]) -> Found<&Entry<'ix>> {
+      let mut entries = self.entries.iter();
+      entries
+         .find(|entry| entry.key == key)
+         .ok_or_else(|| format!("no serializer call for {}", String::from_utf8_lossy(key)))
+   }
+
+   pub fn writer(&self, key: &[u8]) -> Found<usize> {
+      Ok(self.entry(key)?.writer)
+   }
+
+   pub fn offset(&self, key: &[u8]) -> Found<usize> {
+      let at = self.entry(key)?.at;
+      let value = self.body.regs[at][usize::from(self.takes.value)];
+      let value = self.body.resolved(at, value).given();
+      let offset = value.and_then(|offset| usize::try_from(offset).ok());
+      offset.ok_or_else(|| format!("field {} was not serialized", String::from_utf8_lossy(key)))
+   }
+
+   fn has(&self, keys: &[&[u8]]) -> bool {
+      keys.iter().all(|key| self.offset(key).is_ok())
+   }
+}
+
+fn single<'ix>(found: Vec<Written<'ix>>, name: &[u8]) -> Found<Written<'ix>> {
+   let name = String::from_utf8_lossy(name);
+   found.into_iter().single(&format!("{name} serializer"))
+}
+
+pub fn written_with<'ix>(ix: &'ix Index<'ix>, key: &[u8]) -> Found<Written<'ix>> {
+   let what = format!("function that writes {}", String::from_utf8_lossy(key));
+   let func = ix.text_users(key).one(&what)?;
+   Written::new(ix, func, func.steps())
+}
+
+pub fn serializers<'ix>(
+   ix: &'ix Index<'ix>,
+   name: &[u8],
+   keys: &[&[u8]],
+) -> Found<Vec<Written<'ix>>> {
+   let users = ix.text_users(name).into_iter();
+   let mut found = users
+      .map(|func| Written::new(ix, func, func.steps()))
+      .collect::<Found<Vec<_>>>()?;
+   found.retain(|written| written.entry(name).is_ok() && written.has(keys));
+   Ok(found)
+}
+
+pub fn serializer<'ix>(ix: &'ix Index<'ix>, name: &[u8], keys: &[&[u8]]) -> Found<Written<'ix>> {
+   single(serializers(ix, name, keys)?, name)
+}
+
+pub fn struct_serializer<'ix>(
+   ix: &'ix Index<'ix>,
+   name: &[u8],
+   keys: &[&[u8]],
+) -> Found<Written<'ix>> {
+   let texts = ix.text(name).into_iter();
+   let users = texts.flat_map(|text| ix.flat_loaders(text..text + 1));
+   let users = ix.funcs(users.map(|func| func.start)).into_iter();
+   let mut found = users
+      .map(|func| Written::new(ix, func, func.flat_steps()))
+      .collect::<Found<Vec<_>>>()?;
+   found.retain(|written| written.has(keys));
+   single(found, name)
 }
 
 pub fn serializes_string(ix: &Index<'_>, func: usize) -> Found<bool> {
-   let abi = abi(ix)?;
+   const PTR: isize = 8;
+   const LEN: isize = 16;
+   let takes = Takes::of(ix.isa)?;
    let steps = ix
       .function(func)
       .ok_or("String serializer is not a function")?
       .steps();
+   let loads = |step: &Step, wanted: Reg, offset: isize| {
+      let (reg, place) = step.op.load()?;
+      (reg == wanted && place.offset == offset && place.size == 8).then_some(place.base)
+   };
    Ok(steps.windows(2).any(|pair| {
-      matches!((pair[0].op, pair[1].op),
-         (Op::Load { reg: ptr, base, offset: 8, size: 8 },
-          Op::Load { reg: len, base: other, offset: 16, size: 8 })
-         if base == other && ptr == abi.key && len == abi.key_len)
+      let ptr = loads(&pair[0], takes.key, PTR);
+      ptr.is_some() && ptr == loads(&pair[1], takes.key_len, LEN)
    }))
 }
 
-fn keyed_calls<'s>(
-   steps: &'s [Step],
-   abi: Abi,
-   is_name: impl Fn(usize, usize) -> bool + 's,
-) -> impl Iterator<Item = (usize, &'s [Step])> + 's {
-   let mut from = 0;
-   steps.iter().enumerate().filter_map(move |(at, step)| {
-      let Op::Call(callee) = step.op else {
-         return None;
-      };
-      let window = &steps[from..at];
-      from = at + 1;
-      named(window, abi, &is_name).then_some((callee, &steps[..at]))
-   })
-}
-
-fn named(window: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) -> bool {
-   let target = window.iter().rev().find_map(|s| {
-      match s.op {
-         Op::Addr { reg, target } if reg == abi.key => Some(target),
-         _ => None,
-      }
-   });
-   let mut len_reg = abi.key_len;
-   let len = window.iter().rev().find_map(|s| {
-      match s.op {
-         Op::Imm { reg, value } if reg == len_reg => Some(usize::try_from(value).ok()),
-         Op::Move { dst, src } if dst == len_reg => {
-            len_reg = src;
-            None
-         },
-         _ => None,
-      }
-   });
-   let len = len.flatten();
-   matches!((target, len), (Some(target), Some(len)) if is_name(target, len))
-}
-
-fn names(steps: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) -> bool {
-   keyed_calls(steps, abi, is_name).next().is_some()
-}
-
-fn offset_in(
-   ix: &Index<'_>,
-   steps: &[Step],
-   abi: Abi,
-   is_name: impl Fn(usize, usize) -> bool,
-) -> Option<usize> {
-   let (_, before) = keyed_calls(steps, abi, is_name).next()?;
-   let seeded = locate::seeded_steps(ix, steps[..=before.len()].to_vec(), &[(abi.root, 0)]);
-   let regs = locate::regs_of(ix, &seeded);
-   let value = match regs.last()?[usize::from(abi.value)] {
-      Val::Spilled { slot, bias } => {
-         match spilled(&seeded, &regs, slot)? {
-            Val::Stack(at) => Val::Stack(at + bias),
-            _ => return None,
-         }
-      },
-      value => value,
+pub fn variant(ix: &Index<'_>, func: Func<'_>, name: &[u8]) -> Found<u64> {
+   let variant = Variant {
+      ix,
+      name,
+      index: Takes::of(ix.isa)?.value,
+      steps: func.steps(),
    };
-   usize::try_from(locate::arg_offset(value)?).ok()
-}
-
-fn spilled(steps: &[Step], regs: &[Regs], slot: isize) -> Option<Val> {
-   let mut found = None;
-   for (step, before) in steps.iter().zip(regs) {
-      let stored = |base: Reg, offset: isize, values: &[Reg]| {
-         let Val::Stack(at) = before[usize::from(base)] else {
-            return None;
-         };
-         values
-            .iter()
-            .zip((0..).map(|word: isize| at + offset + word * 8))
-            .find(|&(_, to)| to == slot)
-            .map(|(&reg, _)| before[usize::from(reg)])
-      };
-      let value = match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size: 8,
-         } => stored(base, offset, &[reg]),
-         Op::StorePair {
-            values,
-            base,
-            offset,
-            size: 8,
-         } => stored(base, offset, &values),
-         _ => None,
-      };
-      if value.is_some() {
-         found = value;
-      }
+   let what = format!("discriminant of variant {}", String::from_utf8_lossy(name));
+   match (ix.isa, ix.isa.arg(4), ix.isa.arg(5)) {
+      (Isa::X86_64 { .. }, Some(text), Some(len)) => variant.followed(text, len).agreed(&what),
+      (_, text, len) => {
+         variant
+            .before_call(text, len)
+            .ok_or_else(|| format!("no {what}"))
+      },
    }
-   found
 }
 
-fn variant_in(steps: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) -> Option<u64> {
-   let (ptr, len) = (abi.isa.arg(4), abi.isa.arg(5));
-   let sp = abi.isa.sp();
-   let (mut from, mut call_from) = (0, 0);
-   for (at, step) in steps.iter().enumerate() {
-      let jump = matches!(step.op, Op::Jump(_));
-      if !jump && !matches!(step.op, Op::Call(_)) {
-         continue;
-      }
-      let window = &steps[from..at];
-      let targets = window.iter().filter_map(|s| {
-         match s.op {
-            Op::Addr { reg, target } if Some(reg) == ptr || ptr.is_none() => Some(target),
-            _ => None,
+struct Variant<'v> {
+   ix:    &'v Index<'v>,
+   name:  &'v [u8],
+   index: Reg,
+   steps: Vec<Step>,
+}
+
+impl Variant<'_> {
+   fn is_named(&self, at: usize) -> bool {
+      self.ix.image.read(at, self.name.len()) == Some(self.name)
+   }
+
+   fn followed(&self, text: Reg, len: Reg) -> impl Iterator<Item = u64> {
+      let steps = self.steps.iter().enumerate();
+      steps.filter_map(move |(at, step)| {
+         let (reg, target) = step.op.address()?;
+         let known = (reg == text && self.is_named(target)).then(|| self.known_at_call(at))??;
+         let len = known[usize::from(len)].and_then(|len| usize::try_from(len).ok());
+         known[usize::from(self.index)].filter(|_| len == Some(self.name.len()))
+      })
+   }
+
+   fn known_at_call(&self, mut at: usize) -> Option<[Option<u64>; 32]> {
+      const REACH: usize = 64;
+      let mut known = [None; 32];
+      for _ in 0..REACH {
+         let step = self.steps.get(at)?;
+         match step.op {
+            _ if flow::calls(step) => return Some(known),
+            Op::Jump(target) => {
+               at = self.steps.iter().position(|step| step.at == target)?;
+               continue;
+            },
+            Op::Branch(_) | Op::Ret => return None,
+            _ => {},
          }
-      });
-      let lens = window
-         .iter()
-         .filter_map(|s| {
-            match s.op {
-               Op::Imm { reg, value } if Some(reg) == len => Some(value),
+         for (reg, value) in (0..).zip(&mut known) {
+            *value = value.filter(|_| !step.sets(reg));
+         }
+         if let Some((reg, value)) = step.op.constant() {
+            known[usize::from(reg)] = Some(value);
+         }
+         at += 1;
+      }
+      None
+   }
+
+   fn before_call(&self, text: Option<Reg>, len: Option<Reg>) -> Option<u64> {
+      let (mut block, mut since_call) = (0, 0);
+      for (at, step) in self.steps.iter().enumerate() {
+         let called = step.op.callee().is_some();
+         if step.op.goes_to().is_none() {
+            continue;
+         }
+         let index = |from: usize| {
+            let constants = self.steps[from..at]
+               .iter()
+               .filter_map(|step| step.op.constant());
+            let mut constants = constants.rev().filter(|&(reg, _)| reg == self.index);
+            constants.next().map(|(_, value)| value)
+         };
+         if !self.names(&self.steps[block..at], text, len) {
+            block = at + 1;
+            since_call = if called { at + 1 } else { since_call };
+         } else if let Some(index) = index(block) {
+            return Some(index);
+         } else if called {
+            return index(since_call);
+         }
+      }
+      None
+   }
+
+   fn names(&self, block: &[Step], text: Option<Reg>, len: Option<Reg>) -> bool {
+      let sp = self.ix.isa.sp();
+      let mut lens = block.iter().filter_map(|step| {
+         match (len, step.op) {
+            (Some(len), Op::Imm { reg, value }) if reg == len => Some(value),
+            (
+               None,
                Op::Store {
                   value: Value::Imm(value),
                   base,
                   ..
-               } if base == sp && len.is_none() => Some(value),
-               _ => None,
-            }
-         })
-         .collect::<Vec<_>>();
-      let exact = targets.into_iter().any(|target| {
-         lens
-            .iter()
-            .any(|&n| usize::try_from(n).is_ok_and(|n| is_name(target, n)))
+               },
+            ) if base == sp => Some(value),
+            _ => None,
+         }
       });
-      let value = |window: &[Step]| {
-         window.iter().rev().find_map(|s| {
-            match s.op {
-               Op::Imm { reg, value } if reg == abi.value => Some(value),
-               _ => None,
-            }
-         })
-      };
-      match (exact, jump) {
-         (true, true) if value(window).is_none() => {},
-         (true, _) => return value(window).or_else(|| value(&steps[call_from..at])),
-         (false, true) => from = at + 1,
-         (false, false) => (from, call_from) = (at + 1, at + 1),
-      }
+      let mut texts = block.iter().filter_map(|step| step.op.address());
+      lens.any(|len| usize::try_from(len) == Ok(self.name.len()))
+         && texts.any(|(reg, at)| text.is_none_or(|text| text == reg) && self.is_named(at))
    }
-   None
 }

@@ -1,6 +1,6 @@
 use std::{
    ffi::c_void,
-   mem::MaybeUninit,
+   iter,
    ptr,
 };
 
@@ -15,441 +15,395 @@ use phoenix_runtime::markup::{
 };
 
 use super::{
-   Builder,
-   CURSOR_POINTING_HAND,
-   RawAnyElement,
-   RawDiv,
-   RcFnVtbl,
-   SharedString,
-   Style,
-   argb_to_hsla,
-   gpui_px,
+   chrome::{
+      Hsla,
+      Ui,
+      faded,
+   },
+   pictures::image_sized,
+   raw::{
+      RawDiv,
+      RcFnVtbl,
+      SharedString,
+      argb_to_hsla,
+      gpui_px,
+   },
+   style::{
+      ALIGN_CENTER,
+      DISPLAY_FLEX,
+      ITALIC,
+      NO_WRAP_TEXT,
+      Style,
+      WRAP,
+   },
 };
-use crate::markup::{
-   Palette,
-   Prepared,
+use crate::{
+   accessories,
+   detour::guarded,
+   markup::{
+      self,
+      Palette,
+      Prepared,
+   },
+   modal,
 };
 
-const MONO_FONT: &str = "gg sans mono";
-const FLEX_WRAP: u8 = 1;
-const ALIGN_CENTER: u8 = 4;
-const WHITE_SPACE_NOWRAP: u8 = 1;
-const ITALIC: u8 = 1;
+const MONOSPACE: &str = "gg sans mono";
 const BOLD: f32 = 700.0;
 const MEDIUM: f32 = 500.0;
-
-const TEXT_PX: f32 = 16.0;
-const LINE_PX: f32 = 22.0;
-const EMOJI_PX: f32 = 22.0;
-const JUMBO_PX: f32 = 48.0;
-const UNDER: f32 = 0.875;
+const CLEAR: Hsla = [0.0; 4];
+const SMALLER: f32 = 0.875;
 
 #[derive(Clone, Copy)]
 struct Look {
-   px:        f32,
-   line:      f32,
-   color:     [f32; 4],
-   weight:    Option<f32>,
-   marks:     Marks,
+   font:   f32,
+   tall:   f32,
+   color:  Hsla,
+   weight: Option<f32>,
+   marks:  Marks,
 }
 
 impl Look {
-   const fn base(color: [f32; 4]) -> Self {
+   const fn new(font: f32, tall: f32, color: Hsla) -> Self {
       Self {
-         px: TEXT_PX,
-         line: LINE_PX,
+         font,
+         tall,
          color,
          weight: None,
          marks: Marks::NONE,
       }
    }
 
-   fn marked(mut self, marks: Marks, palette: &Palette) -> Self {
-      if marks.has(Marks::BOLD) {
-         self.weight = Some(BOLD);
-      }
-      self.marks = self.marks.with(marks);
-      if marks.has(Marks::LINK) {
-         self.color = palette.link;
-      }
-      if marks.has(Marks::CODE) {
-         self.px *= 0.875;
-      }
-      self
-   }
-
-   fn apply(&self, s: &Style, size: impl Fn(f32) -> u64) {
-      s.length(s.at.font_size, size(self.px));
-      s.length(s.at.line_height, size(self.line));
-      s.hsla(s.at.text_color, self.color);
-      if let (Some(field), Some(weight)) = (s.at.font_weight, self.weight) {
-         s.float(field, weight);
-      }
-      if self.marks.has(Marks::ITALIC)
-         && let Some(field) = s.at.font_style
-      {
-         s.set(field, ITALIC);
-      }
-      if self.marks.has(Marks::UNDERLINE)
-         && let Some(line) = s.at.underline
-      {
-         s.text_line(line, 1.0);
-      }
-      if self.marks.has(Marks::STRIKE)
-         && let Some(line) = s.at.strikethrough
-      {
-         s.text_line(line, 1.0);
-      }
-      if self.marks.has(Marks::CODE) {
-         s.shared_string(s.at.font_family, SharedString::from_static(MONO_FONT));
-      }
-   }
-}
-
-struct Painter<'a> {
-   b:       &'a Builder,
-   palette: Palette,
-   message: u64,
-   base:    [f32; 4],
-}
-
-pub(super) fn draw(
-   b: &Builder,
-   prepared: &Prepared,
-   message: u64,
-   color: Option<u32>,
-) -> RawDiv {
-   let palette = crate::markup::palette();
-   let painter = Painter {
-      b,
-      palette,
-      message,
-      base: color.map_or(palette.muted, argb_to_hsla),
-   };
-   let mut column = b.v_stack(2.0);
-   let mut quote: Option<RawDiv> = None;
-   let jumbo = prepared.markup.jumbo;
-   for (at, block) in prepared.markup.blocks.iter().enumerate() {
-      let (drawn, quoted) = match block {
-         Block::Line(line) => (painter.line(prepared, line, at, jumbo), line.quote),
-         Block::Code { text, quote } => (painter.code_block(text), *quote),
-      };
-      let Some(drawn) = drawn else {
-         continue;
-      };
-      if quoted {
-         let bar = quote.take().unwrap_or_else(|| painter.quote_bar());
-         quote = Some(b.push_div(bar, drawn));
-         continue;
-      }
-      if let Some(bar) = quote.take() {
-         column = b.push_div(column, bar);
-      }
-      column = b.push_div(column, drawn);
-   }
-   if let Some(bar) = quote {
-      column = b.push_div(column, bar);
-   }
-   column
-}
-
-impl Painter<'_> {
-   fn size(&self, px: f32) -> u64 {
-      (self.b.size)(px * UNDER)
-   }
-
-   fn quote_bar(&self) -> RawDiv {
-      let mut bar = self.b.v_stack(2.0);
-      let quote = self.palette.quote;
-      self.b.style_div(&mut bar, |s| {
-         s.length(s.at.border_widths[3], gpui_px(4.0));
-         s.hsla(s.at.border_color, quote);
-         s.length(s.at.padding[3], gpui_px(12.0));
-      });
-      bar
-   }
-
-   fn code_block(&self, text: &str) -> Option<RawDiv> {
-      let b = self.b;
-      let mut block = b.v_stack(0.0);
-      let palette = self.palette;
-      b.style_div(&mut block, |s| {
-         s.solid_background(palette.code_bg);
-         s.lengths(&s.at.border_widths, gpui_px(1.0));
-         s.hsla(s.at.border_color, palette.border);
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-         s.lengths(&s.at.padding, gpui_px(8.0));
-      });
-      let look = Look {
-         px: 14.0,
-         line: 18.0,
-         marks: Marks::CODE,
-         ..Look::base(palette.text)
-      };
-      for line in text.lines() {
-         let shown = if line.is_empty() { " " } else { line };
-         block = b.push_div(block, self.text(shown, &look, false)?);
-      }
-      Some(block)
-   }
-
-   fn line(&self, prepared: &Prepared, line: &Line, at: usize, jumbo: bool) -> Option<RawDiv> {
-      let b = self.b;
-      let mut look = Look::base(self.base);
-      match line.kind {
+   fn of_line(kind: LineKind, color: Hsla, quiet: Hsla) -> Self {
+      match kind {
+         LineKind::Text => Self::new(16.0, 22.0, color),
+         LineKind::Subtext => Self::new(13.0, 18.0, quiet),
          LineKind::Heading(level) => {
-            look.px = match level {
+            let font = match level {
                1 => 24.0,
                2 => 20.0,
                _ => 16.0,
             };
-            look.line = look.px * 1.375;
-            look.weight = Some(BOLD);
+            Self {
+               weight: Some(BOLD),
+               ..Self::new(font, font * 1.375, color)
+            }
          },
-         LineKind::Subtext => {
-            look.px = 13.0;
-            look.line = 18.0;
-            look.color = self.palette.muted;
+      }
+   }
+
+   fn marked(self, marks: Marks, palette: &Palette) -> Self {
+      let either = |mark, new, otherwise| if marks.has(mark) { new } else { otherwise };
+      Self {
+         font: self.font * either(Marks::CODE, SMALLER, 1.0),
+         color: if marks.has(Marks::LINK) {
+            palette.link
+         } else {
+            self.color
          },
-         LineKind::Text => {},
+         weight: if marks.has(Marks::BOLD) {
+            Some(BOLD)
+         } else {
+            self.weight
+         },
+         marks: self.marks.with(marks),
+         ..self
       }
-      if line.spans.is_empty() {
-         return self.text(" ", &look, false);
+   }
+
+   const fn colored(self, color: Hsla) -> Self {
+      Self { color, ..self }
+   }
+
+   fn wear(&self, s: &Style, scaled: impl Fn(f32) -> u64) {
+      s.length(s.at.text.size, scaled(self.font));
+      s.length(s.at.text.line_height, scaled(self.tall));
+      s.hsla(s.at.text.color, self.color);
+      s.weight(self.weight);
+      let marked = |mark| self.marks.has(mark);
+      if let Some(field) = s.at.text.slant.filter(|_| marked(Marks::ITALIC)) {
+         s.set(field, ITALIC);
       }
-      if line.bullet == 0
-         && let [
+      let lines = [
+         (Marks::UNDERLINE, s.at.text.underline),
+         (Marks::STRIKE, s.at.text.strike),
+      ];
+      for (mark, line) in lines {
+         if let Some(line) = line.filter(|_| marked(mark)) {
+            s.text_line(line, 1.0);
+         }
+      }
+      if marked(Marks::CODE) {
+         s.shared_string(s.at.text.family, SharedString::from_static(MONOSPACE));
+      }
+   }
+}
+
+#[derive(Clone, Copy)]
+struct Spoiler {
+   key:  u64,
+   open: bool,
+}
+
+struct Painter<'a> {
+   ui:       &'a Ui,
+   prepared: &'a Prepared,
+   palette:  Palette,
+   message:  u64,
+   color:    Hsla,
+}
+
+pub(super) fn draw(ui: &Ui, prepared: &Prepared, message: u64, color: Option<u32>) -> RawDiv {
+   let palette = markup::palette();
+   let painter = Painter {
+      ui,
+      prepared,
+      palette,
+      message,
+      color: color.map_or(palette.muted, argb_to_hsla),
+   };
+   let mut column = ui.stack(2.0);
+   let mut quote = None;
+   for (number, block) in prepared.markup.blocks.iter().enumerate() {
+      let (drawn, is_quote) = match block {
+         Block::Line(line) => (painter.line(line, number), line.quote),
+         Block::Code { text, quote } => (painter.code(text), *quote),
+      };
+      let Some(drawn) = drawn else {
+         continue;
+      };
+      if is_quote {
+         let before = quote.take().unwrap_or_else(|| painter.quote());
+         quote = Some(before.with(drawn));
+      } else {
+         column = column.with_all(quote.take()).with(drawn);
+      }
+   }
+   column.with_all(quote)
+}
+
+impl Painter<'_> {
+   fn scaled(&self, pixels: f32) -> u64 {
+      self.ui.scaled(pixels * SMALLER)
+   }
+
+   fn text(&self, text: &str, look: &Look, wraps: bool) -> Option<RawDiv> {
+      let element = self.ui.kit.text(text)?;
+      let div = self.ui.kit.div().styled(|s| {
+         look.wear(s, |pixels| self.scaled(pixels));
+         if !wraps {
+            s.shrink(0.0);
+            s.set(s.at.text.wrap, NO_WRAP_TEXT);
+         }
+      });
+      div.holding(element)
+   }
+
+   fn quote(&self) -> RawDiv {
+      self.ui.stack(2.0).styled(|s| {
+         s.length(s.at.border.widths[3], gpui_px(4.0));
+         s.hsla(s.at.border.color, self.palette.quote);
+         s.length(s.at.padding[3], gpui_px(12.0));
+      })
+   }
+
+   fn code(&self, text: &str) -> Option<RawDiv> {
+      let look = Look {
+         marks: Marks::CODE,
+         ..Look::new(14.0, 18.0, self.palette.text)
+      };
+      let mut block = self.ui.stack(0.0).styled(|s| {
+         s.solid_background(self.palette.code_bg);
+         s.outline(self.palette.border);
+         s.round(4.0);
+         s.pad(8.0);
+      });
+      for line in text.lines() {
+         let line = if line.is_empty() { " " } else { line };
+         block = block.with(self.text(line, &look, false)?);
+      }
+      Some(block)
+   }
+
+   fn line(&self, line: &Line, number: usize) -> Option<RawDiv> {
+      const INDENT: f32 = 20.0;
+      let look = Look::of_line(line.kind, self.color, self.palette.muted);
+      match line.spans.as_slice() {
+         [] => return self.text(" ", &look, false),
+         [
             Span {
                item: Item::Text(text),
                style,
             },
-         ] = &line.spans[..]
-         && style.is_plain()
-      {
-         return self.text(text, &look, true);
+         ] if line.bullet == 0 && style.is_plain() => return self.text(text, &look, true),
+         _ => {},
       }
-      let mut row = b.raw_div();
-      b.style_div(&mut row, |s| {
-         s.set(s.at.display, 1);
-         s.set(s.at.flex_wrap, FLEX_WRAP);
-         s.set(s.at.align_items, ALIGN_CENTER);
+      let row = self.ui.kit.div().styled(|s| {
+         s.set(s.at.display, DISPLAY_FLEX);
+         s.set(s.at.flex.wrap, WRAP);
+         s.set(s.at.flex.align, ALIGN_CENTER);
       });
-      if line.bullet > 0 {
-         let indent = f32::from(line.bullet - 1) * 20.0;
-         if let Some(mut marker) = self.text("\u{2022}\u{a0}\u{a0}", &look, false) {
-            b.style_div(&mut marker, |s| s.length(s.at.padding[3], gpui_px(indent + 4.0)));
-            row = b.push_div(row, marker);
-         }
-      }
-      for (n, span) in line.spans.iter().enumerate() {
-         row = self.span(prepared, span, &look, jumbo, (at, n), row);
-      }
-      Some(row)
+      let bullet = line.bullet.checked_sub(1).and_then(|level| {
+         let indent = f32::from(level).mul_add(INDENT, 4.0);
+         let bullet = self.text("\u{2022}\u{a0}\u{a0}", &look, false)?;
+         Some(bullet.styled(|s| s.length(s.at.padding[3], gpui_px(indent))))
+      });
+      let spans = line.spans.iter().enumerate();
+      let pieces = spans.flat_map(|(at, span)| self.span(span, &look, (number, at)));
+      Some(row.with_all(bullet).with_all(pieces))
    }
 
-   fn span(
-      &self,
-      prepared: &Prepared,
-      span: &Span,
-      line_look: &Look,
-      jumbo: bool,
-      (line, n): (usize, usize),
-      mut row: RawDiv,
-   ) -> RawDiv {
-      let b = self.b;
-      let marks = span.style;
-      let look = line_look.marked(marks, &self.palette);
-      let spoiler = marks.has(Marks::SPOILER).then(|| {
-         let key = crate::markup::spoiler_key(self.message, line, n);
-         (key, crate::markup::revealed(key))
+   fn span(&self, span: &Span, look: &Look, (line, at): (usize, usize)) -> Vec<RawDiv> {
+      let spoiler = span.style.has(Marks::SPOILER).then(|| {
+         let key = markup::spoiler_key(self.message, line, at);
+         let open = markup::revealed(key);
+         Spoiler { key, open }
       });
-      let look = match spoiler {
-         Some((_, false)) => {
-            Look {
-               color: [0.0; 4],
-               ..look
-            }
-         },
-         _ => look,
-      };
-      let mut pieces = Vec::new();
-      match &span.item {
-         Item::Text(text) if marks.has(Marks::CODE) => {
-            if let Some(mut code) = self.text(text, &look, false) {
-               let bg = self.palette.code_bg;
-               b.style_div(&mut code, |s| {
-                  s.solid_background(bg);
-                  s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      let hidden = spoiler.is_some_and(|spoiler| !spoiler.open);
+      let look = look.marked(span.style, &self.palette);
+      let look = if hidden { look.colored(CLEAR) } else { look };
+      let pieces: Vec<RawDiv> = match &span.item {
+         Item::Text(text) if span.style.has(Marks::CODE) => {
+            let code = self.text(text, &look, false).map(|code| {
+               code.styled(|s| {
+                  s.solid_background(self.palette.code_bg);
+                  s.round(4.0);
                   s.pad_xy(3.0, 0.0);
-               });
-               pieces.push(code);
-            }
+               })
+            });
+            code.into_iter().collect()
          },
-         Item::Text(text) if spoiler.is_some() => pieces.extend(self.text(text, &look, false)),
-         Item::Text(text) => {
-            pieces.extend(words(text).filter_map(|word| self.text(word, &look, false)));
+         Item::Text(text) if spoiler.is_none() => {
+            words(text)
+               .filter_map(|word| self.text(word, &look, false))
+               .collect()
          },
-         Item::Mention(mention) => {
-            let label = prepared.names.label(*mention);
-            let (fg, bg) = prepared.names.color(*mention).map_or(
-               (self.palette.mention_fg, self.palette.mention_bg),
-               |rgb| {
-                  let hsla = argb_to_hsla(0xFF00_0000 | rgb);
-                  (hsla, [hsla[0], hsla[1], hsla[2], 0.1])
-               },
-            );
-            pieces.extend(self.pill(&label, &look, fg, bg, spoiler));
+         Item::Text(text) => self.text(text, &look, false).into_iter().collect(),
+         Item::Emoji(emoji) => self.emoji(emoji, &look, hidden).into_iter().collect(),
+         item => self.pill(item, &look, hidden).into_iter().collect(),
+      };
+      match spoiler {
+         Some(spoiler) => {
+            pieces
+               .into_iter()
+               .map(|piece| self.spoiler(piece, spoiler))
+               .collect()
+         },
+         None => pieces,
+      }
+   }
+
+   fn emoji(&self, emoji: &Emoji, look: &Look, hidden: bool) -> Option<RawDiv> {
+      let (pixels, source) = if self.prepared.markup.jumbo {
+         (48.0, 96)
+      } else {
+         (22.0, 48)
+      };
+      let name = match emoji {
+         Emoji::Custom { name, .. } => name,
+         Emoji::Unicode(text) => {
+            let look = Look {
+               font: pixels,
+               tall: look.tall.max(pixels),
+               ..*look
+            };
+            return self.text(text, &look, false);
+         },
+      };
+      let side = [self.scaled(pixels); 2];
+      let url = emoji.url(source).filter(|_| !hidden);
+      let Some(image) = url.and_then(|url| image_sized(&url, side, 0)) else {
+         return self.text(&format!(":{name}:"), look, false);
+      };
+      let holder = self.ui.kit.div().styled(|s| {
+         s.shrink(0.0);
+         s.pad_xy(1.0, 0.0);
+      });
+      holder.holding(image)
+   }
+
+   fn pill(&self, item: &Item, look: &Look, hidden: bool) -> Option<RawDiv> {
+      let mention = (self.palette.mention_fg, self.palette.mention_bg);
+      let (label, (color, background)) = match item {
+         Item::Mention(who) => {
+            let names = &self.prepared.names;
+            let own = names.color(*who).map(|rgb| {
+               let color = argb_to_hsla(0xFF00_0000 | rgb);
+               (color, faded(color, 0.1))
+            });
+            (names.label(*who), own.unwrap_or(mention))
          },
          Item::Time { secs, style } => {
-            let shown = crate::markup::clock().format(*secs, *style, crate::markup::now());
-            let bg = self.palette.code_bg;
-            pieces.extend(self.pill(&shown, &look, look.color, bg, spoiler));
+            let text = markup::clock().format(*secs, *style, markup::now());
+            (text, (look.color, self.palette.code_bg))
          },
-         Item::Command(name) => {
-            let (fg, bg) = (self.palette.mention_fg, self.palette.mention_bg);
-            pieces.extend(self.pill(&format!("/{name}"), &look, fg, bg, spoiler));
-         },
-         Item::Page(name) => {
-            let (fg, bg) = (self.palette.mention_fg, self.palette.mention_bg);
-            pieces.extend(self.pill(name, &look, fg, bg, spoiler));
-         },
-         Item::Emoji(emoji) => {
-            let px = if jumbo { JUMBO_PX } else { EMOJI_PX };
-            match emoji {
-               Emoji::Custom { name, .. } => {
-                  let shown = emoji
-                     .url(if jumbo { 96 } else { 48 })
-                     .filter(|_| !matches!(spoiler, Some((_, false))))
-                     .and_then(|url| {
-                        super::image_sized(&url, self.size(px), self.size(px), super::gpui_px(0.0))
-                     });
-                  match shown {
-                     Some(mut image) => {
-                        let mut holder = b.raw_div();
-                        b.style_div(&mut holder, |s| {
-                           s.float(s.at.flex_shrink, 0.0);
-                           s.pad_xy(1.0, 0.0);
-                        });
-                        if b.push_any(&mut holder, &mut image) {
-                           pieces.push(holder);
-                        }
-                     },
-                     None => pieces.extend(self.text(&format!(":{name}:"), &look, false)),
-                  }
-               },
-               Emoji::Unicode(text) => {
-                  let big = Look {
-                     px,
-                     line: px.max(look.line),
-                     ..look
-                  };
-                  pieces.extend(self.text(text, &big, false));
-               },
-            }
-         },
-      }
-      for mut piece in pieces {
-         if let Some((key, open)) = spoiler {
-            self.spoiler_box(&mut piece, key, open);
-         }
-         row = b.push_div(row, piece);
-      }
-      row
-   }
-
-   fn spoiler_box(&self, piece: &mut RawDiv, key: u64, open: bool) {
-      static PRESS: RcFnVtbl = RcFnVtbl::zst(spoiler_press as *const c_void);
-      let bg = if open {
-         self.palette.spoiler_revealed
-      } else {
-         self.palette.spoiler_hidden
+         Item::Command(name) => (format!("/{name}"), mention),
+         Item::Page(name) => ((*name).to_owned(), mention),
+         Item::Text(_) | Item::Emoji(_) => return None,
       };
-      self.b.style_div(piece, |s| {
-         s.solid_background(bg);
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-         if !open {
-            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-         }
-      });
-      if !open {
-         let data = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(key).unwrap_or(1));
-         crate::modal::listen_mouse_down(piece, data, &PRESS);
-      }
-   }
-
-   fn pill(
-      &self,
-      label: &str,
-      look: &Look,
-      fg: [f32; 4],
-      bg: [f32; 4],
-      spoiler: Option<(u64, bool)>,
-   ) -> Option<RawDiv> {
-      let hidden = matches!(spoiler, Some((_, false)));
       let look = Look {
-         color: if hidden { [0.0; 4] } else { fg },
-         weight: Some(look.weight.unwrap_or(MEDIUM).max(MEDIUM)),
+         color: if hidden { CLEAR } else { color },
+         weight: Some(look.weight.map_or(MEDIUM, |weight| weight.max(MEDIUM))),
          ..*look
       };
-      let mut pill = self.text(label, &look, false)?;
-      if !hidden {
-         self.b.style_div(&mut pill, |s| {
-            s.solid_background(bg);
-            s.lengths(&s.at.corner_radii, gpui_px(3.0));
-            s.pad_xy(2.0, 0.0);
-         });
+      let pill = self.text(&label, &look, false)?;
+      if hidden {
+         return Some(pill);
       }
-      Some(pill)
+      Some(pill.styled(|s| {
+         s.solid_background(background);
+         s.round(3.0);
+         s.pad_xy(2.0, 0.0);
+      }))
    }
 
-   fn text(&self, text: &str, look: &Look, wrap: bool) -> Option<RawDiv> {
-      let b = self.b;
-      let str_into_any = b.sym.str_into_any?;
-      let mut div = b.raw_div();
-      b.style_div(&mut div, |s| {
-         look.apply(s, |px| self.size(px));
-         if !wrap {
-            s.float(s.at.flex_shrink, 0.0);
-            s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-         }
+   fn spoiler(&self, piece: RawDiv, Spoiler { key, open }: Spoiler) -> RawDiv {
+      static PRESS: RcFnVtbl = RcFnVtbl::zst(reveal as *const c_void);
+      let mut piece = piece.styled(|s| {
+         s.solid_background(if open {
+            self.palette.spoiler_revealed
+         } else {
+            self.palette.spoiler_hidden
+         });
+         s.round(4.0);
       });
-      let mut ss = SharedString::from_str(text);
-      let mut any = unsafe {
-         let mut out = MaybeUninit::<RawAnyElement>::uninit();
-         str_into_any(out.as_mut_ptr(), &raw mut ss);
-         out.assume_init()
-      };
-      b.push_any(&mut div, &mut any).then_some(div)
+      if !open {
+         super::pointing(&mut piece);
+         let key = ptr::without_provenance_mut(usize::try_from(key).unwrap_or(1));
+         modal::listen_mouse_down(&mut piece, key, &PRESS);
+      }
+      piece
    }
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
    let mut rest = text;
-   std::iter::from_fn(move || {
-      if rest.is_empty() {
-         return None;
-      }
-      let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-      let end = rest[word_end..]
-         .find(|c: char| !c.is_whitespace())
-         .map_or(rest.len(), |gap| word_end + gap);
-      let (word, after) = rest.split_at(end);
+   iter::from_fn(move || {
+      let mut before = None;
+      let next_word = rest.char_indices().find(|&(_, letter)| {
+         let is_space = letter.is_whitespace();
+         let starts = before == Some(true) && !is_space;
+         before = Some(is_space);
+         starts
+      });
+      let (word, after) = rest.split_at(next_word.map_or(rest.len(), |(at, _)| at));
       rest = after;
-      Some(word)
+      (!word.is_empty()).then_some(word)
    })
 }
 
-unsafe fn spoiler_press(
-   data: *const u8,
+unsafe fn reveal(
+   key: *const u8,
    _event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         crate::markup::reveal(data.addr() as u64);
-         crate::accessories::redraw();
+   guarded(|| {
+      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
+         markup::reveal(key.addr() as u64);
+         accessories::redraw();
       }
    });
 }
@@ -459,9 +413,24 @@ mod tests {
    use super::*;
 
    #[test]
-   fn words_keep_their_spaces() {
-      assert_eq!(words("a bc  d ").collect::<Vec<_>>(), ["a ", "bc  ", "d "]);
-      assert_eq!(words("  lead").collect::<Vec<_>>(), ["  ", "lead"]);
-      assert_eq!(words("").count(), 0);
+   fn a_word_takes_the_space_after_it_along() {
+      let split = |text| words(text).collect::<Vec<_>>();
+      assert_eq!(split("a bc  d "), ["a ", "bc  ", "d "]);
+      assert_eq!(split("  lead"), ["  ", "lead"]);
+      assert_eq!(split("one"), ["one"]);
+      assert_eq!(split("\u{e4} \u{f6}"), ["\u{e4} ", "\u{f6}"]);
+      assert!(split("").is_empty());
+   }
+
+   #[test]
+   fn deep_headings_look_like_the_third() {
+      let font = |level| Look::of_line(LineKind::Heading(level), CLEAR, CLEAR).font;
+      let fonts = [1, 2, 3, 6].map(font);
+      assert!(
+         fonts
+            .iter()
+            .zip([24.0, 20.0, 16.0, 16.0])
+            .all(|(one, two)| (one - two).abs() < 0.1)
+      );
    }
 }

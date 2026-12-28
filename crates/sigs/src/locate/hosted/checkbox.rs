@@ -1,197 +1,106 @@
 use crate::{
    Found,
    index::{
-      Func,
       Index,
-      Op,
-      Reg,
-      Step,
-      Value,
-      flow::{
-         Regs,
-         Val,
-      },
+      flow::Val,
    },
    locate::{
-      gpui::anchored,
       gpui_layout::handler_store,
       hosted::{
          Call,
-         inlined,
-         into_any,
-         is_addr,
+         Page,
+         fits,
       },
-      regs_of,
+      parts::Element,
    },
+   pick::Pick,
 };
-
-const ANCHORS: [&[u8]; 3] = [
-   b"leave-group-dm-silently",
-   b"suppressed-dont-show-again",
-   b"ptt-permission-dont-show-again",
-];
-const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Checkbox {
-   pub new:       usize,
-   pub into_any:  usize,
-   pub on_change: usize,
-   pub flag:      usize,
-   pub size:      usize,
+   pub element: Element,
+   pub shown:   usize,
+   pub changed: usize,
 }
 
 pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
-   let mut misses = Vec::new();
-   let mut inlines = false;
+   const ANCHORS: [&str; 3] = [
+      "leave-group-dm-silently",
+      "suppressed-dont-show-again",
+      "ptt-permission-dont-show-again",
+   ];
+   let (mut misses, mut inlined) = (Vec::new(), false);
    for anchor in ANCHORS {
-      match read(ix, anchor) {
-         Ok(Some(found)) => return Ok(Some(found)),
-         Ok(None) => inlines = true,
-         Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
+      match made_on(ix, anchor.as_bytes()) {
+         Ok(None) => inlined = true,
+         Ok(found) => return Ok(found),
+         Err(err) => misses.push(format!("{anchor}: {err}")),
       }
    }
-   if inlines {
-      return Ok(None);
+   if inlined {
+      Ok(None)
+   } else {
+      Err(misses.join("; "))
    }
-   Err(misses.join("; "))
 }
 
-fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
-   let (page, _, hit) = anchored(ix, anchor)?;
-   if inlined(ix, &page, hit) {
+fn made_on(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
+   let Some(page) = Page::anchored(ix, anchor)? else {
       return Ok(None);
-   }
-   let steps = page.flat_steps();
-   let regs = regs_of(ix, &steps);
-   let from = steps
-      .iter()
-      .position(|step| matches!(step.op, Op::Addr { target, .. } if target == hit))
-      .ok_or_else(|| format!("{page:?} doesn't load {hit:#x}"))?;
-   let calls = slotted(ix, &steps, &regs, from);
-
-   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
-   let made = calls
-      .iter()
-      .position(|at| is_addr(at.call.args[0], hit) && at.call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make a Checkbox"))?;
-   let new = &calls[made];
+   };
+   let (new, setters) = page.calls[page.builder("a Checkbox")?..]
+      .split_first()
+      .ok_or("a page without calls makes no Checkbox")?;
    let Val::Stack(built) = new.slot else {
       return Err("Checkbox::new doesn't return into the frame".to_owned());
    };
-   let (set, (on_change, size)) = calls
-      .iter()
-      .enumerate()
-      .skip(made + 1)
-      .find_map(|(at, call)| handler_store(ix, call.call.callee).map(|found| (at, found)))
+   let mut handlers = setters.iter();
+   let (set, (changed, bytes)) = handlers
+      .find_map(|call| Some((call, handler_store(ix, call.callee)?)))
       .ok_or("Checkbox::on_change not found")?;
-   let set = &calls[set];
+   fits("Checkbox", bytes, &[changed + 16])?;
 
-   let flag = steps
-      .iter()
-      .zip(&regs)
-      .filter(|(step, _)| (new.at..set.at).contains(&step.at))
-      .filter_map(|(step, regs)| {
-         let Op::Store {
-            value,
-            base,
-            offset,
-            size: 1,
-         } = step.op
-         else {
-            return None;
-         };
-         let one = match value {
-            Value::Imm(imm) => imm == 1,
-            Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(1),
-         };
-         let Val::Stack(at) = regs[usize::from(base)] else {
-            return None;
-         };
-         let field = usize::try_from(at + offset - built).ok()?;
-         (one && field < size).then_some(field)
-      })
-      .collect::<Vec<_>>();
-   let [flag] = flag[..] else {
-      return Err(format!("{} flag bytes between new and on_change", flag.len()));
+   let between = page.body.lines().take(set.at).skip(new.at);
+   let flags = between.filter_map(|line| {
+      let (value, place) = line.op().store().filter(|(_, place)| place.size == 1)?;
+      let field = usize::try_from(line.on_stack(place)? - built).ok()?;
+      (line.number(value) == Some(1) && field < bytes).then_some(field)
+   });
+   let shown = flags.single("flag set between Checkbox::new and on_change")?;
+
+   let mut wrappers = handlers.filter(|call| set.slot != Val::Unknown && call.args[1] == set.slot);
+   let into_any = wrappers.find_map(|call| {
+      let inner = Call::all_in(&ix.func(call.callee).ok()?.flat_body(), 0);
+      let into_any = inner[Call::first_located(ix, &inner).ok()?].callee;
+      names_checkbox(ix, into_any).then_some(into_any)
+   });
+   let element = Element {
+      make: new.callee,
+      finish: into_any.ok_or("no div.child wrapper hands the Checkbox to its into_any_element")?,
+      bytes,
    };
-
-   let into_any = calls
-      .iter()
-      .skip_while(|call| call.at <= set.at)
-      .filter(|call| call.call.args[1] == set.slot && set.slot != Val::Unknown)
-      .find_map(|call| {
-         let wrapper = ix.func(call.call.callee).ok()?;
-         let inner = wrapper.flat_steps();
-         let inner_regs = regs_of(ix, &inner);
-         let inner = slotted(ix, &inner, &inner_regs, 0)
-            .into_iter()
-            .map(|at| at.call)
-            .collect::<Vec<_>>();
-         let (_, into_any) = into_any(ix, &inner).ok()?;
-         names_checkbox(ix, &ix.func(into_any).ok()?).then_some(into_any)
-      })
-      .ok_or("no div.child wrapper hands the Checkbox to its into_any_element")?;
-   if on_change + 16 > size {
-      return Err(format!("on_change at {on_change:#x} past a {size:#x}-byte Checkbox"));
-   }
    Ok(Some(Checkbox {
-      new: new.call.callee,
-      into_any,
-      on_change,
-      flag,
-      size,
+      element,
+      shown,
+      changed,
    }))
 }
 
-fn slotted(ix: &Index<'_>, steps: &[Step], regs: &[Regs], from: usize) -> Vec<Site> {
-   let slot = ix.isa.slot();
-   steps
-      .iter()
-      .zip(regs)
-      .skip(from)
-      .filter_map(|(step, regs)| {
-         let Op::Call(callee) = step.op else {
-            return None;
-         };
-         let arg = |reg: Option<Reg>| reg.map_or(Val::Unknown, |reg| regs[usize::from(reg)]);
-         Some(Site {
-            at:   step.at,
-            slot: arg(slot),
-            call: Call {
-               callee,
-               args: std::array::from_fn(|at| arg(ix.isa.slot_arg(at))),
-            },
-         })
-      })
-      .collect()
-}
-
-fn names_checkbox(ix: &Index<'_>, func: &Func<'_>) -> bool {
-   let steps = func.flat_steps();
-   let regs = regs_of(ix, &steps);
+fn names_checkbox(ix: &Index<'_>, func: usize) -> bool {
+   const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
+   let Ok(func) = ix.func(func) else {
+      return false;
+   };
+   let body = func.flat_body();
+   let addresses = body.steps.iter().filter_map(|step| step.op.address());
+   let numbers = body.lines().flat_map(|line| {
+      let words = line.op().stores();
+      words.filter_map(move |(value, _)| line.number(value))
+   });
    NAMES.iter().any(|name| {
-      let loads = steps.iter().any(|step| {
-         matches!(step.op, Op::Addr { target, .. }
-            if ix.image.read(target, name.len()) == Some(*name))
-      });
-      let len = u64::try_from(name.len()).unwrap_or(u64::MAX);
-      let stores_len = steps.iter().zip(&regs).any(|(step, regs)| {
-         match step.op {
-            Op::Store { value: Value::Imm(imm), .. } => imm == len,
-            Op::Store { value: Value::Reg(reg), .. } => regs[usize::from(reg)] == Val::Imm(len),
-            Op::StorePair { values, .. } => {
-               values.iter().any(|&reg| regs[usize::from(reg)] == Val::Imm(len))
-            },
-            _ => false,
-         }
-      });
-      loads && stores_len
+      let mut texts = addresses
+         .clone()
+         .filter_map(|(_, at)| ix.image.read(at, name.len()));
+      texts.any(|text| text == *name) && numbers.clone().any(|number| number == name.len() as u64)
    })
-}
-
-struct Site {
-   at:   usize,
-   slot: Val,
-   call: Call,
 }

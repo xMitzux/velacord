@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{
+   BTreeMap,
+   HashMap,
+};
 
 use iced_x86::{
-   Decoder,
-   DecoderOptions,
    Mnemonic,
    OpKind,
 };
@@ -13,22 +14,13 @@ use crate::{
       Func,
       Index,
       Native,
-      Op,
       Reg,
       Step,
       Value,
-      flow::{
-         self,
-         Val,
-      },
+      flow::Val,
    },
+   pick::Pick,
 };
-
-const ENTITY: &str = "gpui::app::entity_map::Entity<";
-
-const OUTGOING: isize = 0x100;
-
-const WRAPPER: usize = 0x200;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ViewEntry {
@@ -39,252 +31,249 @@ pub struct ViewEntry {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Views {
-   pub cached:      usize,
+   pub helper:  ViewHelper,
+   pub named:   Vec<ViewEntry>,
+   pub checked: usize,
+   pub unnamed: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ViewHelper {
+   pub func:        usize,
    pub calls:       usize,
    pub placeholder: usize,
    pub update:      usize,
-   pub entries:     Vec<ViewEntry>,
-   pub checked:     usize,
-   pub unnamed:     Vec<usize>,
 }
 
-fn named_calls<'a>(
-   ix: &'a Index<'_>,
-   func: &Func<'_>,
-   ptr: Option<Reg>,
-   len: Option<Reg>,
-) -> Vec<(usize, &'a str)> {
-   let (Some(ptr), Some(len)) = (ptr, len) else {
-      return Vec::new();
-   };
-   let mut found = Vec::new();
-   flow::walk(ix.isa, &func.steps(), |_, step, regs| {
-      let Op::Call(callee) = step.op else {
-         return;
+struct Closure<'ix> {
+   maker:  Func<'ix>,
+   slot:   isize,
+   render: usize,
+}
+
+#[derive(Default)]
+struct Names<'ix>(Vec<(usize, &'ix str)>);
+
+impl<'ix> Names<'ix> {
+   fn passed_in(ix: &'ix Index<'_>, funcs: &[Func<'_>], text: [Option<Reg>; 2]) -> Self {
+      let [Some(ptr), Some(len)] = text else {
+         return Self::default();
       };
-      let (Val::Addr(ptr), Val::Imm(len)) = (regs[usize::from(ptr)], regs[usize::from(len)]) else {
-         return;
-      };
-      let text = usize::try_from(len)
-         .ok()
-         .filter(|len| (1..0x400).contains(len))
-         .and_then(|len| ix.image.read(ptr, len))
-         .and_then(|bytes| std::str::from_utf8(bytes).ok());
-      found.extend(text.map(|text| (callee, text)));
-   });
-   found
-}
-
-fn type_path(text: &str) -> bool {
-   let plain = text.split('<').next().unwrap_or_default();
-   plain.contains("::")
-      && !plain.contains(' ')
-      && plain
-         .rsplit("::")
-         .next()
-         .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()))
-}
-
-fn commonest<'a>(calls: impl IntoIterator<Item = &'a (usize, &'a str)>) -> Option<usize> {
-   let mut tally = HashMap::<usize, usize>::new();
-   for &(callee, text) in calls {
-      if type_path(text) {
-         *tally.entry(callee).or_default() += 1;
+      let mut names = Vec::new();
+      for func in funcs {
+         names.extend(func.body().lines().filter_map(|line| {
+            let callee = line.op().callee()?;
+            let (Val::Addr(ptr), Val::Imm(len)) = (line.reg(ptr), line.reg(len)) else {
+               return None;
+            };
+            let len = usize::try_from(len)
+               .ok()
+               .filter(|len| (1..0x400).contains(len))?;
+            let name = std::str::from_utf8(ix.image.read(ptr, len)?).ok()?;
+            Some((callee, name))
+         }));
       }
+      Self(names)
    }
-   tally
-      .into_iter()
-      .max_by_key(|&(callee, count)| (count, callee))
-      .map(|(callee, _)| callee)
+
+   fn to(&self, callee: usize) -> Vec<&'ix str> {
+      let passed = self.0.iter().filter(|&&(to, _)| to == callee);
+      passed.map(|&(_, name)| name).settled()
+   }
 }
 
-fn passed<'a>(calls: Option<&Vec<(usize, &'a str)>>, callee: usize) -> Vec<&'a str> {
-   let mut names = calls
-      .into_iter()
-      .flatten()
-      .filter(|&&(to, _)| to == callee)
-      .map(|&(_, text)| text)
-      .collect::<Vec<&str>>();
-   names.sort_unstable();
-   names.dedup();
-   names
+fn is_type(name: &str) -> bool {
+   let (path, _) = name.split_once('<').unwrap_or((name, ""));
+   let last = path.rsplit_once("::").map(|(_, last)| last);
+   !path.contains(' ')
+      && last.is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
-struct Site<'ix> {
-   func: Func<'ix>,
-   slot: isize,
-   call: usize,
+fn takes_most_types<'a, 'ix: 'a>(names: impl Iterator<Item = &'a Names<'ix>>) -> Option<usize> {
+   let mut counts = HashMap::<usize, usize>::new();
+   for (callee, _) in names
+      .flat_map(|names| &names.0)
+      .filter(|(_, name)| is_type(name))
+   {
+      *counts.entry(*callee).or_default() += 1;
+   }
+   let most = counts
+      .into_iter()
+      .max_by_key(|&(callee, count)| (count, callee))?;
+   Some(most.0)
 }
 
-fn sites<'ix>(ix: &'ix Index<'ix>, cached: usize) -> Vec<Site<'ix>> {
-   let width = ix.image.pointer_width;
-   let word = |at: usize, slot: usize| ix.image.read_usize(at + slot * width);
-   let vtable = |at: usize| {
-      let (Some(size), Some(align), Some(once), Some(call)) =
-         (word(at, 1), word(at, 2), word(at, 3), word(at, 4))
-      else {
-         return None;
-      };
-      (size < 0x1000 && align.is_power_of_two() && ix.image.is_code(once) && ix.image.is_code(call))
-         .then_some(call)
-   };
-   let sp = usize::from(ix.isa.sp());
-   let mut calls = ix
-      .call_sites(cached)
-      .into_iter()
-      .filter_map(|site| ix.function(site).map(|func| (func, site)))
-      .collect::<Vec<_>>();
-   calls.sort_unstable_by_key(|&(func, site)| (func.start, site));
-   calls
-      .into_iter()
-      .filter_map(|(func, site)| {
-         let mut stores = HashMap::<isize, Val>::new();
-         let mut found = None;
-         flow::walk(ix.isa, &func.steps(), |_, step, regs| {
-            if step.at == site
-               && let Val::Stack(top) = regs[sp]
-            {
-               found = stores
-                  .iter()
-                  .filter(|&(&at, _)| (top..top + OUTGOING).contains(&at))
-                  .filter_map(|(&at, &val)| {
-                     match val {
-                        Val::Addr(table) => vtable(table).map(|call| (at - top, call)),
-                        _ => None,
-                     }
-                  })
-                  .max_by_key(|&(slot, _)| slot);
-            }
-            if let Op::Store {
-               value: Value::Reg(value),
-               base,
-               offset,
-               size: 8,
-            } = step.op
-               && let Val::Stack(at) = regs[usize::from(base)]
-            {
-               stores.insert(at + offset, regs[usize::from(value)]);
-            }
-            if matches!(step.native, Native::X86(Mnemonic::Push))
-               && let Val::Stack(top) = regs[sp]
-            {
-               let value = pushed(ix, step).map_or(Val::Unknown, |reg| regs[usize::from(reg)]);
-               stores.insert(top - 8, value);
-            }
-         });
-         found.map(|(slot, call)| Site { func, slot, call })
-      })
-      .collect()
+fn closure_call(ix: &Index<'_>, table: usize) -> Option<usize> {
+   let [once, call] = [0x18, 0x20].map(|slot| ix.code_at(table + slot));
+   ix.vtable(table)
+      .filter(|closure| closure.size < 0x1000)
+      .and(once)
+      .and(call)
 }
 
 fn pushed(ix: &Index<'_>, step: &Step) -> Option<Reg> {
-   let code = ix.image.read(step.at, usize::from(step.len))?;
-   let insn = Decoder::new(64, code, DecoderOptions::NONE).decode();
+   let insn = ix.x86(step)?;
    let reg = insn.op0_register();
-   (insn.op0_kind() == OpKind::Register && reg.is_gpr64())
-      .then(|| Reg::try_from(reg.number()).ok())?
+   if insn.op0_kind() != OpKind::Register || !reg.is_gpr64() {
+      return None;
+   }
+   Reg::try_from(reg.number()).ok()
+}
+
+fn closure_at<'ix>(ix: &'ix Index<'ix>, maker: Func<'ix>, site: usize) -> Option<Closure<'ix>> {
+   const OUTGOING: isize = 0x100;
+   let body = maker.body();
+   let call = body.line(body.find(site)?)?;
+   let Val::Stack(top) = call.reg(ix.isa.sp()) else {
+      return None;
+   };
+   let mut held = BTreeMap::<isize, Val>::new();
+   for line in body.lines().take(call.at) {
+      if let Some((Value::Reg(value), place)) = line.op().store()
+         && place.size == 8
+      {
+         held.extend(line.on_stack(place).map(|slot| (slot, line.reg(value))));
+      }
+      if matches!(line.step.native, Native::X86(Mnemonic::Push))
+         && let Val::Stack(above) = line.reg(ix.isa.sp())
+      {
+         let value = pushed(ix, line.step).map_or(Val::Unknown, |reg| line.reg(reg));
+         held.insert(above - 8, value);
+      }
+   }
+   held
+      .range(top..top + OUTGOING)
+      .rev()
+      .find_map(|(&slot, &value)| {
+         let Val::Addr(table) = value else {
+            return None;
+         };
+         let render = closure_call(ix, table)?;
+         Some(Closure {
+            maker,
+            slot: slot - top,
+            render,
+         })
+      })
+}
+
+fn closures_for<'ix>(ix: &'ix Index<'ix>, cached: &Func<'_>) -> Found<Vec<Closure<'ix>>> {
+   let mut sites = ix.call_sites(cached.start);
+   sites.sort_unstable();
+   let mut closures = sites
+      .into_iter()
+      .filter_map(|site| closure_at(ix, ix.function(site)?, site))
+      .collect::<Vec<_>>();
+   let mut slots = BTreeMap::<isize, usize>::new();
+   for closure in &closures {
+      *slots.entry(closure.slot).or_default() += 1;
+   }
+   let (_, slot) = slots
+      .into_iter()
+      .map(|(slot, count)| (count, slot))
+      .max()
+      .ok_or_else(|| format!("{cached:?} is never passed a render closure"))?;
+   closures.retain(|closure| closure.slot == slot);
+   Ok(closures)
+}
+
+fn updated_in<'ix>(ix: &'ix Index<'ix>, render: usize) -> Names<'ix> {
+   const WRAPPER: usize = 0x200;
+   let text = [ix.isa.arg(2), ix.isa.arg(3)];
+   let Ok(func) = ix.func(render) else {
+      return Names::default();
+   };
+   let direct = Names::passed_in(ix, &[func], text);
+   if !direct.0.is_empty() {
+      return direct;
+   }
+   let wrappers = func
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .filter(|callee| callee.size() < WRAPPER)
+      .collect::<Vec<_>>();
+   Names::passed_in(ix, &wrappers, text)
 }
 
 pub fn views(ix: &Index<'_>) -> Found<Views> {
    let cached = ix
       .literal(b"a cached view is entity-backed")
       .one("cached view helper")?;
-   let mut sites = sites(ix, cached.start);
-   let mut slots = HashMap::<isize, usize>::new();
-   for site in &sites {
-      *slots.entry(site.slot).or_default() += 1;
-   }
-   let (&slot, _) = slots
-      .iter()
-      .max_by_key(|&(&slot, &count)| (count, slot))
-      .ok_or_else(|| format!("no render closure passed to {cached:?}"))?;
-   sites.retain(|site| site.slot == slot);
+   let closures = closures_for(ix, &cached)?;
 
-   let named = |func: &Func<'_>| named_calls(ix, func, ix.isa.slot_arg(0), ix.isa.slot_arg(1));
-   let mut own = HashMap::<usize, Vec<(usize, &str)>>::new();
-   let mut outer = HashMap::<usize, Vec<(usize, &str)>>::new();
-   for site in &sites {
-      own.entry(site.func.start)
-         .or_insert_with(|| named(&site.func));
-      outer
-         .entry(site.func.start)
-         .or_insert_with(|| site.func.callers().iter().flat_map(named).collect());
-   }
-   let placeholder = commonest(own.values().chain(outer.values()).flatten())
-      .ok_or("no type name passed near the closures")?;
-
-   let mut updates = HashMap::<usize, Vec<(usize, &str)>>::new();
-   let named_update = |func: &Func<'_>| named_calls(ix, func, ix.isa.arg(2), ix.isa.arg(3));
-   for site in &sites {
-      updates.entry(site.call).or_insert_with(|| {
-         let Ok(func) = ix.func(site.call) else {
-            return Vec::new();
-         };
-         let own = named_update(&func);
-         if !own.is_empty() {
-            return own;
-         }
-         func
-            .calls()
-            .into_iter()
-            .filter_map(|callee| ix.func(callee).ok())
-            .filter(|callee| callee.size() < WRAPPER)
-            .flat_map(|callee| named_update(&callee))
-            .collect()
+   let text = [ix.isa.slot_arg(0), ix.isa.slot_arg(1)];
+   let mut built = HashMap::<usize, [Names<'_>; 2]>::new();
+   let mut updated = HashMap::<usize, Names<'_>>::new();
+   for Closure { maker, render, .. } in &closures {
+      built.entry(maker.start).or_insert_with(|| {
+         let outer = maker.callers().into_iter().collect::<Vec<_>>();
+         [&[*maker][..], &outer].map(|funcs| Names::passed_in(ix, funcs, text))
       });
+      updated
+         .entry(*render)
+         .or_insert_with(|| updated_in(ix, *render));
    }
-   let update =
-      commonest(updates.values().flatten()).ok_or("no type name updated in the closures")?;
+   let placeholder =
+      takes_most_types(built.values().flatten()).ok_or("no type name passed near the closures")?;
+   let update = takes_most_types(updated.values()).ok_or("no type name updated in the closures")?;
 
-   let (mut entries, mut unnamed, mut checked) = (Vec::new(), Vec::new(), 0);
-   for site in &sites {
-      let mut built = passed(own.get(&site.func.start), placeholder);
-      if built.is_empty() {
-         built = passed(outer.get(&site.func.start), placeholder);
-      }
-      let [built] = built[..] else {
-         unnamed.push(site.call);
+   let (mut known, mut unnamed, mut checked) = (BTreeMap::new(), Vec::new(), 0);
+   for Closure { maker, render, .. } in &closures {
+      let names = built[&maker.start]
+         .iter()
+         .map(|passed| passed.to(placeholder))
+         .find(|passed| !passed.is_empty())
+         .unwrap_or_default();
+      let [built] = names[..] else {
+         unnamed.push(*render);
          continue;
       };
-      let view = built
-         .strip_prefix(ENTITY)
-         .and_then(|inner| inner.strip_suffix('>'));
-      if let Some(view) = view
-         && let updated = passed(updates.get(&site.call), update)
-         && !updated.is_empty()
-      {
-         if !updated.contains(&view) {
+      let view = entity_of(built);
+      let touched = updated[render].to(update);
+      if let Some(view) = view.filter(|_| !touched.is_empty()) {
+         if !touched.contains(&view) {
             return Err(format!(
-               "render closure {:#x} is built for {view} but updates {updated:?}",
-               site.call
+               "render closure {render:#x} of {view} updates {touched:?}"
             ));
          }
          checked += 1;
       }
-      entries.push(ViewEntry {
-         name:   view.unwrap_or(built).to_owned(),
-         entity: view.is_some(),
-         render: site.call,
-      });
+      known
+         .entry(*render)
+         .or_insert_with(BTreeMap::new)
+         .insert(view.unwrap_or(built), view.is_some());
    }
-   entries.sort_unstable_by(|a, b| a.render.cmp(&b.render).then(a.name.cmp(&b.name)));
-   entries.dedup_by(|a, b| a.render == b.render && a.name == b.name);
-   let mut folded = entries
-      .windows(2)
-      .filter(|pair| pair[0].render == pair[1].render)
-      .map(|pair| pair[0].render)
-      .collect::<Vec<usize>>();
-   folded.dedup();
-   entries.retain(|entry| !folded.contains(&entry.render));
-   unnamed.extend(folded);
-   entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.render.cmp(&b.render)));
+
+   let mut entries = Vec::new();
+   for (render, names) in known {
+      match names.into_iter().lone() {
+         Some((name, entity)) => {
+            entries.push(ViewEntry {
+               name: name.to_owned(),
+               entity,
+               render,
+            });
+         },
+         None => unnamed.push(render),
+      }
+   }
+   entries.sort_by(|one, other| one.name.cmp(&other.name));
    Ok(Views {
-      cached: cached.start,
-      calls: ix.call_sites(cached.start).len(),
-      placeholder,
-      update,
-      entries,
+      helper: ViewHelper {
+         func: cached.start,
+         calls: ix.call_sites(cached.start).len(),
+         placeholder,
+         update,
+      },
+      named: entries,
       checked,
       unnamed,
    })
+}
+
+fn entity_of(name: &str) -> Option<&str> {
+   name
+      .strip_prefix("gpui::app::entity_map::Entity<")?
+      .strip_suffix('>')
 }

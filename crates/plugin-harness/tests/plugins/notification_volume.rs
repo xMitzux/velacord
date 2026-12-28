@@ -1,12 +1,13 @@
 use phoenix_runtime::Tweak;
-use plugin_harness::scenario;
+use plugin_harness::with_plugin;
 
-scenario!(plays_at_half_until_set_and_never_below_silent, |app| {
-   assert_eq!(app.tweaks(), [Tweak::SoundVolume(50)]);
-
-   app.setting("volume").number(12.4);
-   assert_eq!(app.tweaks(), [Tweak::SoundVolume(12)]);
-
-   app.setting("volume").number(-3.0);
-   assert_eq!(app.tweaks(), [Tweak::SoundVolume(0)]);
-});
+#[test]
+fn plays_at_half_until_set_and_never_below_silent() {
+   with_plugin(|app| {
+      assert_eq!(app.tweaks(), [Tweak::SoundVolume(50)]);
+      for (chosen, played) in [(12.4, 12), (-3.0, 0)] {
+         app.set("volume", chosen);
+         assert_eq!(app.tweaks(), [Tweak::SoundVolume(played)]);
+      }
+   });
+}

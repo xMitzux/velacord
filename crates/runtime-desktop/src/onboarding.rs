@@ -2,7 +2,6 @@ use std::{
    sync::{
       Arc,
       atomic::{
-         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -21,133 +20,191 @@ use crate::{
       self,
       LauncherConfig,
    },
+   health,
    modal::{
       self,
       ModalButton,
       ModalSection,
       PageModalSpec,
    },
+   recovery,
+   switches::Flag,
 };
 
-const WINDOW_WAIT: Duration = Duration::from_secs(12);
-const FRAMES_DRAWN: u64 = 600;
-const RENDER_WAIT: Duration = Duration::from_secs(5);
-const STEP: Duration = Duration::from_millis(250);
-const GIVE_UP: Duration = Duration::from_secs(600);
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+const FOR_A_WINDOW: Duration = Duration::from_secs(12);
+const ENOUGH_FRAMES: u64 = 600;
+const ENOUGH_TIME: Duration = Duration::from_secs(5);
+const TOO_LONG: Duration = Duration::from_mins(10);
 
-static PAGE: AtomicU64 = AtomicU64::new(0);
-static ANSWERED: AtomicBool = AtomicBool::new(false);
+static WELCOME: AtomicU64 = AtomicU64::new(0);
+static ANSWERED: Flag = Flag::off();
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+   Shown,
+   Missing,
+   Unknown,
+}
+
+fn outcome(shown: bool, frames: u64, waited: Duration) -> Option<Outcome> {
+   if shown {
+      Some(Outcome::Shown)
+   } else if frames >= ENOUGH_FRAMES && waited >= ENOUGH_TIME {
+      Some(Outcome::Missing)
+   } else {
+      (waited > TOO_LONG).then_some(Outcome::Unknown)
+   }
+}
 
 pub fn start() {
-   let _ = thread::Builder::new()
-      .name("velacord-onboarding".to_owned())
-      .spawn(run);
+   let thread = thread::Builder::new().name("velacord-onboarding".to_owned());
+   if let Err(err) = thread.spawn(welcome) {
+      log::warn!("onboarding: {err}");
+   }
 }
 
-fn run() {
+fn wait_for_a_window() {
+   while !discord::signed_in() {
+      thread::sleep(LOOK_EVERY);
+   }
+   let signed_in = Instant::now();
+   while signed_in.elapsed() < FOR_A_WINDOW && !modal::window_seen() {
+      thread::sleep(LOOK_EVERY);
+   }
+}
+
+fn welcome() {
    if modal::hooked() {
-      while !discord::signed_in() {
-         thread::sleep(Duration::from_millis(250));
-      }
-      let deadline = Instant::now() + WINDOW_WAIT;
-      while !modal::window_seen() && Instant::now() < deadline {
-         thread::sleep(Duration::from_millis(100));
-      }
+      wait_for_a_window();
    }
-   open();
-   let first = modal::frames();
-   let since = Instant::now();
-   while !shown() && (modal::frames().saturating_sub(first) < FRAMES_DRAWN || since.elapsed() < RENDER_WAIT) {
-      if since.elapsed() > GIVE_UP {
-         log::info!("onboarding: Discord drew too few frames to check the welcome page, it stays open");
-         return;
+   show();
+   let (since, before) = (Instant::now(), modal::frames());
+   let (outcome, frames) = loop {
+      thread::sleep(LOOK_EVERY);
+      let frames = modal::frames().saturating_sub(before);
+      if let Some(outcome) = outcome(
+         modal::rendered() || ANSWERED.is_on(),
+         frames,
+         since.elapsed(),
+      ) {
+         break (outcome, frames);
       }
-      thread::sleep(STEP);
+   };
+   match outcome {
+      Outcome::Shown => log::info!("onboarding: welcome page shown after {frames} frames"),
+      Outcome::Unknown => {
+         log::info!(
+            "onboarding: only {frames} frames drawn, too few to check the welcome page, it stays \
+             open"
+         );
+      },
+      Outcome::Missing => {
+         log::warn!("onboarding: {frames} frames drawn without the welcome page");
+         close();
+         health::critical("modal", Err("hook installed but did not render".to_owned()));
+         recovery::start();
+      },
    }
-   thread::sleep(STEP);
-   if shown() {
-      log::info!("onboarding: welcome page shown after {} frames", modal::frames().saturating_sub(first));
-      return;
-   }
-   log::warn!(
-      "onboarding: Discord drew {} frames without the welcome page",
-      modal::frames().saturating_sub(first)
+}
+
+fn show() {
+   WELCOME.store(
+      modal::open_page_closing(page(), Some(Arc::new(answered))),
+      Ordering::Release,
    );
-   modal::close_page(PAGE.load(Ordering::Acquire));
-   crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
-   crate::recovery::start();
 }
 
-fn shown() -> bool {
-   modal::rendered() || ANSWERED.load(Ordering::Acquire)
+fn close() {
+   modal::close_page(WELCOME.load(Ordering::Acquire));
 }
 
-fn open() {
-   let id = modal::open_page_closing(spec(), Some(Arc::new(finish)));
-   PAGE.store(id, Ordering::Release);
-}
-
-fn spec() -> PageModalSpec {
-   let config = config::load();
-   let switch =
-      |id: &str, label: &str, description: &str, checked, set: fn(&mut LauncherConfig, bool)| {
-         ModalSection::Switch {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            description: Some(description.to_owned()),
-            checked,
-            on_toggle: Arc::new(move |on| toggle(|config| set(config, on))),
-         }
-      };
-   PageModalSpec {
-      title:    "Welcome to Velacord".to_owned(),
-      sections: vec![
-         ModalSection::Text {
-            title: None,
-            text:  "Velacord is running inside Discord. Choose how it starts; you can change this \
-                    any time in Discord's settings under Velacord."
-               .to_owned(),
-         },
-         switch(
-            "velacord-onboard-auto-start",
-            "Start Velacord on login",
-            "Open Discord with Velacord when you sign in to your computer.",
-            config.auto_start,
-            |config, on| config.auto_start = on,
-         ),
-         switch(
-            "velacord-onboard-auto-update",
-            "Auto-update Velacord on launch",
-            "Download the newest Velacord loader each time the launcher starts Discord.",
-            config.auto_update,
-            |config, on| config.auto_update = on,
-         ),
-         ModalSection::Buttons {
-            title:   None,
-            buttons: vec![ModalButton {
-               label:    "Save & Continue".to_owned(),
-               danger:   false,
-               primary:  true,
-               on_press: Arc::new(|| {
-                  modal::close_page(PAGE.load(Ordering::Acquire));
-                  finish();
-               }),
-            }],
-         },
-      ],
-   }
-}
-
-fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
-   config::update(change);
-   if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
-      modal::close_page(PAGE.load(Ordering::Acquire));
-      open();
-   }
-}
-
-fn finish() {
-   ANSWERED.store(true, Ordering::Release);
+fn answered() {
+   ANSWERED.turn(true);
    config::update(|config| config.onboarded = true);
    config::save_or_report();
+}
+
+fn switch(
+   name: &str,
+   [label, description]: [&str; 2],
+   checked: bool,
+   set: fn(&mut LauncherConfig, bool),
+) -> ModalSection {
+   let on_toggle = move |on| {
+      config::update(|config| set(config, on));
+      if !modal::replace_page(WELCOME.load(Ordering::Acquire), page()) {
+         close();
+         show();
+      }
+   };
+   ModalSection::Switch {
+      id: format!("velacord-onboard-{name}"),
+      label: label.to_owned(),
+      description: Some(description.to_owned()),
+      checked,
+      on_toggle: Arc::new(on_toggle),
+   }
+}
+
+fn page() -> PageModalSpec {
+   let now = config::load();
+   let intro = "Velacord is running inside Discord. Choose how it starts; you can change this any \
+                time in Discord's settings under Velacord.";
+   let done = ModalButton {
+      label:    "Save & Continue".to_owned(),
+      danger:   false,
+      primary:  true,
+      on_press: Arc::new(|| {
+         close();
+         answered();
+      }),
+   };
+   let sections = vec![
+      ModalSection::Text {
+         title: None,
+         text:  intro.to_owned(),
+      },
+      switch(
+         "auto-start",
+         [
+            "Start Velacord on login",
+            "Open Discord with Velacord when you sign in to your computer.",
+         ],
+         now.auto_start,
+         |config, on| config.auto_start = on,
+      ),
+      switch(
+         "auto-update",
+         [
+            "Auto-update Velacord on launch",
+            "Download the newest Velacord loader each time the launcher starts Discord.",
+         ],
+         now.auto_update,
+         |config, on| config.auto_update = on,
+      ),
+      ModalSection::Buttons {
+         title:   None,
+         buttons: vec![done],
+      },
+   ];
+   PageModalSpec {
+      title: "Welcome to Velacord".to_owned(),
+      sections,
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_missing_page_needs_both_frames_and_time() {
+      let second = Duration::from_secs(1);
+      assert_eq!(outcome(true, 0, Duration::ZERO), Some(Outcome::Shown));
+      assert_eq!(outcome(false, 600, second), None);
+      assert_eq!(outcome(false, 599, second * 60), None);
+      assert_eq!(outcome(false, 600, second * 5), Some(Outcome::Missing));
+      assert_eq!(outcome(false, 10, second * 601), Some(Outcome::Unknown));
+   }
 }

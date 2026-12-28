@@ -1,23 +1,16 @@
 use std::{
    ffi::c_void,
-   panic::{
-      self,
-      AssertUnwindSafe,
-   },
    ptr,
-   sync::{
-      Mutex,
-      OnceLock,
-      PoisonError,
-   },
+   sync::Mutex,
+   thread,
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::MenuEntry;
-use phoenix_sigs::locate::gif_picker::{
-   self,
-   GifPicker,
+use phoenix_runtime::{
+   MenuEntry,
+   wasm::ui::menu_toggled,
 };
+use phoenix_sigs::locate::gif_picker;
 
 use crate::{
    accessories,
@@ -25,258 +18,348 @@ use crate::{
       self,
       Button,
    },
+   detour::{
+      Original,
+      X86_CODE,
+      guarded,
+   },
    gpui::{
       self,
       RawDiv,
       RcFnVtbl,
+      SharedString,
       gpui_px,
       gpui_rems,
-      h_row,
-      push_any,
-      push_div,
-      raw_div,
-      style_div,
    },
+   located::{
+      self,
+      LazyIndex,
+   },
+   shape::{
+      ABSOLUTE,
+      ALIGN_CENTER,
+      BOTTOM,
+      LEFT,
+      RIGHT,
+      TOP,
+      WIDE,
+      around,
+      holding,
+      styled,
+   },
+   switches::locked,
 };
 
-struct Entry {
-   button: Button,
-   menu:   Vec<MenuEntry>,
+type JoinFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut RawDiv) -> *mut RawDiv;
+type SearchFn = unsafe extern "C" fn(*mut RawDiv, usize, usize, usize, usize, usize) -> *mut RawDiv;
+
+const GAP: f32 = 0.75;
+const CHOICE: f32 = 10.0;
+
+static JOIN: Original<JoinFn> = Original::new();
+static SEARCH: Original<SearchFn> = Original::new();
+static ADDED: Mutex<Vec<Added>> = Mutex::new(Vec::new());
+static CHOSEN: RcFnVtbl = RcFnVtbl::for_u64(chosen as *const c_void);
+
+#[derive(PartialEq, Eq)]
+struct Added {
+   button:  Button,
+   choices: Vec<MenuEntry>,
 }
 
-static BUTTONS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+impl Added {
+   const fn is_choice(&self) -> bool {
+      !self.choices.is_empty()
+   }
 
-type SearchBarFn =
-   unsafe extern "C" fn(*mut RawDiv, usize, usize, usize, usize, usize) -> *mut RawDiv;
+   const fn width(&self) -> f32 {
+      GAP + if self.is_choice() {
+         CHOICE
+      } else {
+         buttons::ICON_REMS
+      }
+   }
 
-static SEARCH_BAR: OnceLock<SearchBarFn> = OnceLock::new();
+   fn draw(&self) -> Option<RawDiv> {
+      let element = if self.is_choice() {
+         let labels = Vec::from_iter(self.choices.iter().map(|choice| choice.label.as_str()));
+         gpui::native_select(
+            &format!("velacord-gif-{}", self.button.id),
+            &labels,
+            self.choices.iter().position(|choice| choice.on),
+            &raw const CHOSEN,
+            self.button.id,
+         )
+      } else {
+         buttons::element(&self.button)
+      };
+      let cell = styled(gpui::raw_div()?, |style| {
+         style.float(style.at.flex.shrink, 0.0);
+         style.length(style.at.padding[LEFT], gpui_rems(GAP));
+         if self.is_choice() {
+            style.length(style.at.size[WIDE], gpui_rems(self.width()));
+         }
+      });
+      around(cell, element?)
+   }
+}
 
-const GAP_REMS: f32 = 0.75;
-const ALIGN_CENTER: u8 = 4;
-const POSITION_ABSOLUTE: u8 = 1;
-const SELECT_REMS: f32 = 10.0;
-
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("gif_picker::gif_picker", || gif_picker::gif_picker(ix)) {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match located::get("gif_picker::gif_picker", || gif_picker::gif_picker(ix)) {
       Ok(found) => found,
       Err(err) => {
-         log::warn!("gif picker: {err}, plugin GIF picker additions stay off");
-         return;
+         return log::warn!("gif picker: {err}, plugin GIF picker additions stay off");
       },
    };
-   if let Some(site) = found.header_row.filter(|_| crate::X86_CODE) {
-      if let Some(orig) = unsafe {
-         crate::hook_call::<ChildFn>(image, site, row as *const () as usize, "gif picker row")
-      } {
-         let _ = ROW_CHILD.set(orig);
-         log::info!("gif picker: hooked the header row @ {site:#x}");
-      }
-      return;
+   match found.header_row {
+      Some(call) if X86_CODE => {
+         if unsafe { JOIN.at_call(image, call, joined, "gif picker row") } {
+            log::info!("gif picker: hooked the header row @ {call:#x}");
+         }
+      },
+      _ => {
+         let bar = found.search_bar;
+         let what = "gif picker: search bar hook failed";
+         if unsafe { SEARCH.at_builder(image, bar, searched, what) } {
+            log::info!("gif picker: hooked the search bar @ {bar:#x}");
+         }
+      },
    }
-   hook_bar(image, &found);
-}
-
-type ChildFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut RawDiv) -> *mut RawDiv;
-
-static ROW_CHILD: OnceLock<ChildFn> = OnceLock::new();
-
-unsafe extern "C" fn row(out: *mut RawDiv, header: *mut RawDiv, child: *mut RawDiv) -> *mut RawDiv {
-   let orig = *ROW_CHILD
-      .get()
-      .expect("the detour only runs once ROW_CHILD is set");
-   if !child.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-         with_div(child, |div| {
-            cells()
-               .into_iter()
-               .fold(div, |div, (cell, _)| push_div(div, cell))
-         });
-      }));
-   }
-   unsafe { orig(out, header, child) }
-}
-
-fn hook_bar(image: &Image<'static>, found: &GifPicker) {
-   if let Some(orig) = unsafe {
-      crate::hook_sret::<SearchBarFn>(
-         image,
-         found.search_bar,
-         bar as *const () as usize,
-         "gif picker: search bar hook failed",
-      )
-   } {
-      let _ = SEARCH_BAR.set(orig);
-      log::info!(
-         "gif picker: hooked the search bar @ {:#x}",
-         found.search_bar
-      );
-   }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-   mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn buttons_ready() -> bool {
-   SEARCH_BAR.get().is_some() || ROW_CHILD.get().is_some()
+   JOIN.is_hooked() || SEARCH.is_hooked()
 }
 
-pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
-   let mut buttons = lock(&BUTTONS);
-   match buttons
-      .iter_mut()
-      .find(|known| known.button.id == button.id)
-   {
-      Some(known) if known.button == button && known.menu == menu => return,
-      Some(known) => {
-         known.button = button;
-         known.menu = menu;
-      },
-      None => buttons.push(Entry { button, menu }),
+pub fn set_button(button: Button, choices: Vec<MenuEntry>) {
+   if put(&mut locked(&ADDED), Added { button, choices }) {
+      accessories::invalidate_discord_windows();
    }
-   drop(buttons);
-   accessories::invalidate_discord_windows();
+}
+
+fn put(added: &mut Vec<Added>, new: Added) -> bool {
+   match added
+      .iter_mut()
+      .find(|known| known.button.id == new.button.id)
+   {
+      Some(known) if *known == new => return false,
+      Some(known) => *known = new,
+      None => added.push(new),
+   }
+   true
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub fn holds(id: u64) -> bool {
-   lock(&BUTTONS)
-      .iter()
-      .any(|entry| entry.button.id == id && entry.menu.is_empty())
+   let is_button = |added: &Added| added.button.id == id && !added.is_choice();
+   locked(&ADDED).iter().any(is_button)
 }
 
 pub fn remove(id: u64) {
-   let mut buttons = lock(&BUTTONS);
-   let before = buttons.len();
-   buttons.retain(|entry| entry.button.id != id);
-   let gone = buttons.len() != before;
-   drop(buttons);
-   if gone {
+   let is_gone = locked(&ADDED)
+      .extract_if(.., |added| added.button.id == id)
+      .count()
+      > 0;
+   if is_gone {
       accessories::invalidate_discord_windows();
    }
 }
 
-unsafe extern "C" fn bar(
-   out: *mut RawDiv,
-   a1: usize,
-   a2: usize,
-   a3: usize,
-   a4: usize,
-   a5: usize,
-) -> *mut RawDiv {
-   let orig = *SEARCH_BAR
-      .get()
-      .expect("the detour only runs once SEARCH_BAR is set");
-   let out = unsafe { orig(out, a1, a2, a3, a4, a5) };
-   if !out.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
-   }
-   out
+fn drawn() -> (Vec<RawDiv>, f32) {
+   let (cells, widths): (Vec<_>, Vec<_>) = locked(&ADDED)
+      .iter()
+      .filter_map(|added| Some((added.draw()?, added.width())))
+      .unzip();
+   (cells, widths.into_iter().sum())
 }
 
-fn join(slot: *mut RawDiv) {
-   let cells = cells();
-   if cells.is_empty() {
-      return;
-   }
-   let width = cells.iter().map(|&(_, rems)| rems).sum::<f32>() + GAP_REMS;
-   let Some(mut over) = h_row(0.0, false) else {
-      return;
-   };
-   style_div(&mut over, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.lengths(&[s.at.inset[0], s.at.inset[1], s.at.inset[2]], gpui_px(0.0));
-      s.length(s.at.padding[1], gpui_rems(GAP_REMS));
-      s.set(s.at.align_items, ALIGN_CENTER);
-   });
-   let over = cells
-      .into_iter()
-      .fold(over, |row, (cell, _)| push_div(row, cell));
-   with_div(slot, |mut bar| {
-      style_div(&mut bar, |s| s.length(s.at.padding[1], gpui_rems(width)));
-      push_div(bar, over)
-   });
-}
-
-fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
-   let Some(size) = gpui::layout().map(|layout| layout.div.size) else {
+unsafe fn change(place: *mut RawDiv, change: impl FnOnce(RawDiv) -> RawDiv) {
+   let Some(size) = gpui::layout().map(|layout| layout.div.bytes) else {
       return;
    };
    let mut div = RawDiv::zeroed();
-   unsafe { ptr::copy_nonoverlapping(slot.cast::<u8>(), div.as_mut_ptr(), size) };
-   let div = edit(div);
-   unsafe { ptr::copy_nonoverlapping(div.as_ptr(), slot.cast::<u8>(), size) };
+   unsafe { ptr::copy_nonoverlapping(place.cast(), div.as_mut_ptr(), size) };
+   let div = change(div);
+   unsafe { ptr::copy_nonoverlapping(div.as_ptr(), place.cast(), size) };
 }
 
-fn cells() -> Vec<(RawDiv, f32)> {
-   let buttons = lock(&BUTTONS);
-   buttons
-      .iter()
-      .filter_map(|entry| {
-         let mut element = if entry.menu.is_empty() {
-            buttons::element(&entry.button)
-         } else {
-            let labels: Vec<&str> = entry.menu.iter().map(|row| row.label.as_str()).collect();
-            let chosen = entry.menu.iter().position(|row| row.on);
-            let id = format!("velacord-gif-{}", entry.button.id);
-            gpui::native_select(
-               &id,
-               &labels,
-               chosen,
-               &raw const SELECT_VTBL,
-               entry.button.id,
-            )
-         }?;
-         let mut cell = raw_div()?;
-         let select = !entry.menu.is_empty();
-         style_div(&mut cell, |s| {
-            s.length(s.at.padding[3], gpui_rems(GAP_REMS));
-            s.float(s.at.flex_shrink, 0.0);
-            if select {
-               s.length(s.at.size[0], gpui_rems(SELECT_REMS + GAP_REMS));
-            }
-         });
-         let rems = GAP_REMS
-            + if select {
-               SELECT_REMS
-            } else {
-               buttons::ICON_REMS
-            };
-         push_any(&mut cell, &mut element).then_some((cell, rems))
+unsafe extern "C" fn joined(
+   row: *mut RawDiv,
+   header: *mut RawDiv,
+   child: *mut RawDiv,
+) -> *mut RawDiv {
+   if !child.is_null() {
+      guarded(|| {
+         let (cells, _) = drawn();
+         unsafe { change(child, |child| holding(child, cells)) };
+      });
+   }
+   unsafe { JOIN.function()(row, header, child) }
+}
+
+unsafe extern "C" fn searched(
+   out: *mut RawDiv,
+   a: usize,
+   b: usize,
+   c: usize,
+   d: usize,
+   e: usize,
+) -> *mut RawDiv {
+   let bar = unsafe { SEARCH.function()(out, a, b, c, d, e) };
+   if !bar.is_null() {
+      guarded(|| unsafe { cover_end(bar) });
+   }
+   bar
+}
+
+unsafe fn cover_end(bar: *mut RawDiv) {
+   let (cells, width) = drawn();
+   if cells.is_empty() {
+      return;
+   }
+   let Some(row) = gpui::h_row(0.0, false) else {
+      return;
+   };
+   let row = styled(row, |style| {
+      let inset = style.at.inset;
+      style.set(style.at.position, ABSOLUTE);
+      style.lengths(&[inset[TOP], inset[RIGHT], inset[BOTTOM]], gpui_px(0.0));
+      style.length(style.at.padding[RIGHT], gpui_rems(GAP));
+      style.set(style.at.flex.align, ALIGN_CENTER);
+   });
+   let row = holding(row, cells);
+   let make_room = |bar| {
+      styled(bar, |style| {
+         style.length(style.at.padding[RIGHT], gpui_rems(width + GAP));
       })
-      .collect()
+   };
+   unsafe { change(bar, |bar| gpui::push_div(make_room(bar), row)) };
 }
 
-static SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(select_changed as *const c_void);
+fn choose(added: &mut [Added], id: u64, row: usize) -> Option<u32> {
+   let added = added.iter_mut().find(|added| added.button.id == id)?;
+   let tag = added.choices.get(row)?.tag;
+   for (place, choice) in added.choices.iter_mut().enumerate() {
+      choice.on = place == row;
+   }
+   Some(tag)
+}
 
-unsafe fn select_changed(
-   self_ptr: *const u64,
-   value: *const gpui::SharedString,
+unsafe fn chosen(
+   id: *const u64,
+   value: *const SharedString,
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
-   if self_ptr.is_null() || value.is_null() {
+   if id.is_null() || value.is_null() {
       return;
    }
-   let _ = panic::catch_unwind(|| {
-      let (id, value) = unsafe { (*self_ptr, gpui::shared_str(value)) };
-      let Some(row) = value.and_then(|at| at.parse::<usize>().ok()) else {
+   guarded(|| {
+      let (id, value) = unsafe { (id.read(), gpui::shared_str(value)) };
+      let Some(row) = value.and_then(|row| row.parse().ok()) else {
          return;
       };
-      let mut buttons = lock(&BUTTONS);
-      let Some(entry) = buttons.iter_mut().find(|entry| entry.button.id == id) else {
+      let Some(tag) = choose(&mut locked(&ADDED), id, row) else {
          return;
       };
-      let Some(tag) = entry.menu.get(row).map(|picked| picked.tag) else {
-         return;
-      };
-      for (at, option) in entry.menu.iter_mut().enumerate() {
-         option.on = at == row;
+      let teller = thread::Builder::new().name("velacord-gif-menu".to_owned());
+      if let Err(err) = teller.spawn(move || menu_toggled(id, tag, true)) {
+         log::warn!("gif picker: telling the plugin: {err}");
       }
-      drop(buttons);
-      let _ = std::thread::Builder::new()
-         .name("velacord-gif-menu".into())
-         .spawn(move || phoenix_runtime::wasm::ui::menu_toggled(id, tag, true));
       accessories::invalidate_discord_windows();
    });
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn button(id: u64, label: &str) -> Button {
+      Button {
+         id,
+         label: label.to_owned(),
+         tint: None,
+         background: None,
+         icon: None,
+      }
+   }
+
+   fn choices(on: usize) -> Vec<MenuEntry> {
+      let entry = |place: u32| {
+         MenuEntry {
+            tag:   place + 10,
+            label: place.to_string(),
+            on:    place as usize == on,
+         }
+      };
+      (0..3).map(entry).collect()
+   }
+
+   #[test]
+   fn the_same_button_again_changes_nothing() {
+      let mut added = Vec::new();
+      let new = |label, choices| {
+         Added {
+            button: button(1, label),
+            choices,
+         }
+      };
+
+      assert!(put(&mut added, new("one", Vec::new())));
+      assert!(!put(&mut added, new("one", Vec::new())));
+      assert!(put(&mut added, new("two", Vec::new())));
+      assert!(put(&mut added, new("two", choices(0))));
+      assert!(!put(&mut added, new("two", choices(0))));
+      assert!(put(&mut added, new("two", choices(1))));
+      assert_eq!(added.len(), 1);
+   }
+
+   #[test]
+   fn a_choice_is_the_only_one_that_is_on() {
+      let mut added = vec![
+         Added {
+            button:  button(1, "one"),
+            choices: Vec::new(),
+         },
+         Added {
+            button:  button(2, "two"),
+            choices: choices(0),
+         },
+      ];
+
+      assert_eq!(choose(&mut added, 2, 1), Some(11));
+      assert_eq!(added[1].choices, choices(1));
+      assert_eq!(choose(&mut added, 2, 3), None);
+      assert_eq!(choose(&mut added, 1, 0), None);
+      assert_eq!(choose(&mut added, 3, 0), None);
+      assert_eq!(added[1].choices, choices(1));
+   }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   #[test]
+   fn a_choice_does_not_count_as_a_button() {
+      let added = |id, choices| {
+         Added {
+            button: button(id, "one"),
+            choices,
+         }
+      };
+      locked(&ADDED).extend([added(1, Vec::new()), added(2, choices(0))]);
+      assert_eq!([1, 2, 3].map(holds), [true, false, false]);
+      locked(&ADDED).clear();
+   }
+
+   #[test]
+   #[expect(clippy::float_cmp, reason = "the widths are fixed numbers")]
+   fn a_choice_is_wider_than_a_button() {
+      let width = |choices| {
+         Added {
+            button: button(1, "one"),
+            choices,
+         }
+         .width()
+      };
+      assert_eq!(width(Vec::new()), 2.0);
+      assert_eq!(width(choices(0)), 10.75);
+   }
 }

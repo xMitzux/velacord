@@ -1,12 +1,7 @@
 use std::{
+   slice,
    str::FromStr,
-   sync::{
-      OnceLock,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
-   },
+   sync::OnceLock,
 };
 
 use phoenix_hook::image::Image;
@@ -16,35 +11,37 @@ use phoenix_sigs::{
       self,
       Badges,
       FRIENDS_BADGE,
-      FriendRequests,
       MESSAGE_REQUESTS_BADGE,
       TALLIES,
    },
 };
 
-type BadgeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
+use crate::{
+   accessories::invalidate_discord_windows,
+   detour::{
+      Original,
+      function_at,
+   },
+   located::{
+      self,
+      LazyIndex,
+      PENDING_COUNTS,
+   },
+   switches::Flag,
+};
+
+type NamedBadgeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
 type RowBadgeFn = unsafe extern "C" fn(*mut u8, u32, usize) -> *mut u8;
 type CountFn = unsafe extern "C" fn(*const u8) -> u32;
-type TallyFn = unsafe extern "C" fn(*mut u64, *const u8) -> *mut u64;
+type HomeBadgeFn = unsafe fn(*const u8, usize) -> (u32, u32);
+type TallyFn = unsafe extern "C" fn(*mut Tally, *const u8) -> *mut Tally;
 
-const TALLY_INCOMING: usize = 1;
-const TALLY_SUMMED: usize = 2;
-
-const STATE_COUNT: u32 = 2;
-const STATE_NONE: u32 = 0;
-
-static HIDE_FRIEND_REQUESTS: AtomicBool = AtomicBool::new(false);
-static HIDE_MESSAGE_REQUESTS: AtomicBool = AtomicBool::new(false);
-const BADGES: usize = 2;
-static BADGE: [OnceLock<BadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
-const BADGE_DETOURS: [BadgeFn; BADGES] = [badge::<0>, badge::<1>];
-static ROW_BADGE: [OnceLock<RowBadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
-static FRIEND_REQUESTS: OnceLock<CountFn> = OnceLock::new();
-static MESSAGE_REQUESTS: OnceLock<CountFn> = OnceLock::new();
-static HOME_COUNT: OnceLock<CountFn> = OnceLock::new();
-static HOME_INLINES_FRIENDS: AtomicBool = AtomicBool::new(false);
-static TALLY: [OnceLock<TallyFn>; TALLIES] = [const { OnceLock::new() }; TALLIES];
-const TALLY_DETOURS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
+#[repr(C)]
+struct Tally {
+   first:    u64,
+   incoming: u64,
+   summed:   u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Count {
@@ -52,335 +49,240 @@ pub enum Count {
    MessageRequests,
 }
 
+const FRIENDS: usize = Count::FriendRequests as usize;
+const REQUESTS: usize = Count::MessageRequests as usize;
+const NO_BADGE: u32 = 0;
+const NUMBER: u32 = 2;
+
+const NAMED_BADGES: [NamedBadgeFn; 2] = [named_badge::<0>, named_badge::<1>];
+const TALLY_FNS: [TallyFn; TALLIES] = [tally::<0>, tally::<1>];
+
+static HIDDEN: [Flag; 2] = [const { Flag::off() }; 2];
+static NAMED_BADGE: [Original<NamedBadgeFn>; 2] = [const { Original::new() }; 2];
+static ROW_BADGE: [Original<RowBadgeFn>; 2] = [const { Original::new() }; 2];
+static FRIEND_COUNT: Original<CountFn> = Original::new();
+static REQUEST_COUNT: OnceLock<CountFn> = OnceLock::new();
+static HOME_COUNT: Original<CountFn> = Original::new();
+static HOME_ADDS_FRIENDS: Flag = Flag::off();
+static HOME_BADGE: Original<HomeBadgeFn> = Original::new();
+static TALLY: [Original<TallyFn>; TALLIES] = [const { Original::new() }; TALLIES];
+
 impl FromStr for Count {
    type Err = ();
 
    fn from_str(name: &str) -> Result<Self, ()> {
-      match name {
-         "friendRequests" => Ok(Self::FriendRequests),
-         "messageRequests" => Ok(Self::MessageRequests),
-         _ => Err(()),
+      if name == "friendRequests" {
+         Ok(Self::FriendRequests)
+      } else if name == "messageRequests" {
+         Ok(Self::MessageRequests)
+      } else {
+         Err(())
       }
    }
 }
 
-#[derive(Clone, Copy)]
-enum Returns {
-   Registers,
-   Slot,
+fn is_hidden(count: usize) -> bool {
+   HIDDEN[count].is_on()
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::PENDING_COUNTS.get(ix) {
+fn shown(count: usize, number: u32) -> u32 {
+   if is_hidden(count) { 0 } else { number }
+}
+
+const WHAT: &str = "pending counts";
+
+fn place(found: Found<usize>, hook: impl FnOnce(usize) -> bool) {
+   match found {
+      Ok(place) if hook(place) => log::info!("{WHAT}: hooked @ {place:#x}"),
+      Ok(_) => {},
+      Err(err) => log::warn!("{WHAT}: {err}"),
+   }
+}
+
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = match PENDING_COUNTS.get(ix) {
       Ok(found) => found,
-      Err(err) => {
-         log::warn!("pending counts: {err}, the counts stay");
-         return;
-      },
+      Err(err) => return log::warn!("{WHAT}: {err}, the counts stay"),
    };
-   let home = crate::located::get("counts::home_count", || {
-      counts::home_count(ix, &found)
-   });
-   let home_state = crate::located::get("counts::home_badge", || {
-      counts::home_badge(ix, &found)
-   });
-   let tallies = crate::located::get("counts::relationship_counts", || {
+   let home_count_at = located::get("counts::home_count", || counts::home_count(ix, &found));
+   let home_badge_at = located::get("counts::home_badge", || counts::home_badge(ix, &found));
+   let tallies = located::get("counts::relationship_counts", || {
       counts::relationship_counts(ix)
    });
-
-   attach_badges(image, &found.badges);
-   if let Some(original) = unsafe {
-      attach::<CountFn>(
-         image,
-         Ok(found.friend_requests),
-         friend_requests as *const () as usize,
-         Returns::Registers,
-      )
-   } {
-      let _ = FRIEND_REQUESTS.set(original);
-   }
-   let _ = MESSAGE_REQUESTS
-      .set(unsafe { std::mem::transmute::<usize, CountFn>(found.message_requests) });
-   if let Ok(home) = &home {
-      let subtracts = match home.friend_requests {
-         FriendRequests::Inlined | FriendRequests::Tallied => true,
-         FriendRequests::Called => false,
-      };
-      HOME_INLINES_FRIENDS.store(subtracts, Ordering::Release);
-   }
-   if let Some(original) = unsafe {
-      attach::<CountFn>(
-         image,
-         home.map(|home| home.func),
-         home_count as *const () as usize,
-         Returns::Registers,
-      )
-   } {
-      let _ = HOME_COUNT.set(original);
-   }
-   let calls_friends = home_state
-      .as_ref()
-      .is_ok_and(|home| home.friend_requests == FriendRequests::Called);
-   if !calls_friends
-      && let Some(original) = unsafe {
-         attach::<home_badge::Original>(
-            image,
-            home_state.map(|home| home.func),
-            home_badge::detour_addr(),
-            Returns::Registers,
-         )
+   unsafe {
+      match &found.badges {
+         Badges::ById(places) => {
+            for ((original, own), &at) in NAMED_BADGE.iter().zip(NAMED_BADGES).zip(places) {
+               place(Ok(at), |at| original.at_builder(image, at, own, WHAT));
+            }
+         },
+         Badges::PerRow(rows) => {
+            place(Ok(rows.friends), |at| {
+               ROW_BADGE[FRIENDS].at_builder(image, at, row_badge::<FRIENDS>, WHAT)
+            });
+            place(Ok(rows.requests), |at| {
+               ROW_BADGE[REQUESTS].at_builder(image, at, row_badge::<REQUESTS>, WHAT)
+            });
+         },
       }
-   {
-      home_badge::set(original);
-   }
-   let tallies = match tallies {
-      Ok(tallies) => tallies,
-      Err(err) => {
-         log::warn!("pending counts: {err}");
-         return;
-      },
-   };
-   for (index, &func) in tallies.iter().enumerate() {
-      if let Some(original) = unsafe {
-         attach::<TallyFn>(
-            image,
-            Ok(func),
-            TALLY_DETOURS[index] as usize,
-            Returns::Slot,
-         )
-      } {
-         let _ = TALLY[index].set(original);
+      place(Ok(found.counters.friends), |at| {
+         FRIEND_COUNT.at_entry(image, at, friend_count, WHAT)
+      });
+      REQUEST_COUNT.get_or_init(|| function_at(found.counters.requests));
+      place(
+         home_count_at.map(|home| {
+            HOME_ADDS_FRIENDS.turn(!home.calls_counter);
+            home.func
+         }),
+         |at| HOME_COUNT.at_entry(image, at, home_count, WHAT),
+      );
+      if !home_badge_at.as_ref().is_ok_and(|home| home.calls_counter) {
+         place(home_badge_at.map(|home| home.func), |at| {
+            HOME_BADGE.at_entry(image, at, home_badge, WHAT)
+         });
+      }
+      match tallies {
+         Ok(places) => {
+            for ((original, own), at) in TALLY.iter().zip(TALLY_FNS).zip(places) {
+               place(Ok(at), |at| original.at_builder(image, at, own, WHAT));
+            }
+         },
+         Err(err) => log::warn!("{WHAT}: {err}"),
       }
    }
-}
-
-fn attach_badges(image: &Image<'static>, badges: &Badges) {
-   match badges {
-      Badges::ById(funcs) => {
-         for (index, &func) in funcs.iter().take(BADGES).enumerate() {
-            if let Some(original) = unsafe {
-               attach::<BadgeFn>(
-                  image,
-                  Ok(func),
-                  BADGE_DETOURS[index] as usize,
-                  Returns::Slot,
-               )
-            } {
-               let _ = BADGE[index].set(original);
-            }
-         }
-      },
-      &Badges::PerRow {
-         friends,
-         message_requests,
-      } => {
-         let rows: [(usize, RowBadgeFn); BADGES] = [
-            (friends, row_badge::<FRIENDS_ROW>),
-            (message_requests, row_badge::<MESSAGE_REQUESTS_ROW>),
-         ];
-         for (index, (func, detour)) in rows.into_iter().enumerate() {
-            if let Some(original) =
-               unsafe { attach::<RowBadgeFn>(image, Ok(func), detour as usize, Returns::Slot) }
-            {
-               let _ = ROW_BADGE[index].set(original);
-            }
-         }
-      },
-   }
-}
-
-unsafe fn attach<F: Copy>(
-   image: &Image<'static>,
-   func: Found<usize>,
-   detour: usize,
-   returns: Returns,
-) -> Option<F> {
-   let func = func
-      .map_err(|err| log::warn!("pending counts: {err}"))
-      .ok()?;
-   let original = match returns {
-      Returns::Registers => unsafe { crate::hook::<F>(image, func, detour, "pending counts") },
-      Returns::Slot => unsafe { crate::hook_sret::<F>(image, func, detour, "pending counts") },
-   }?;
-   log::info!("pending counts: hooked @ {func:#x}");
-   Some(original)
 }
 
 pub fn hide(hidden: impl IntoIterator<Item = Count>) {
-   let (mut friends, mut requests) = (false, false);
+   let mut wanted = [false; 2];
    for count in hidden {
-      match count {
-         Count::FriendRequests => friends = true,
-         Count::MessageRequests => requests = true,
-      }
+      wanted[count as usize] = true;
    }
-   let friends_changed = HIDE_FRIEND_REQUESTS.swap(friends, Ordering::AcqRel) != friends;
-   let requests_changed = HIDE_MESSAGE_REQUESTS.swap(requests, Ordering::AcqRel) != requests;
-   if friends_changed || requests_changed {
-      crate::accessories::invalidate_discord_windows();
+   let changed = HIDDEN
+      .iter()
+      .zip(wanted)
+      .filter(|(flag, on)| flag.turn(*on))
+      .count();
+   if changed > 0 {
+      invalidate_discord_windows();
    }
 }
 
-extern "C" fn badge<const N: usize>(
+unsafe extern "C" fn named_badge<const N: usize>(
    out: *mut u8,
-   id: *const u8,
-   id_len: usize,
-   count: u32,
+   name: *const u8,
+   name_len: usize,
+   number: u32,
    cx: usize,
    window: usize,
 ) -> *mut u8 {
-   let original = *BADGE[N].wait();
-   let id_bytes = unsafe { std::slice::from_raw_parts(id, id_len) };
-   let hidden = id_bytes == FRIENDS_BADGE && HIDE_FRIEND_REQUESTS.load(Ordering::Acquire)
-      || id_bytes == MESSAGE_REQUESTS_BADGE && HIDE_MESSAGE_REQUESTS.load(Ordering::Acquire);
-   let count = if hidden { 0 } else { count };
-   unsafe { original(out, id, id_len, count, cx, window) }
+   let build = NAMED_BADGE[N].function();
+   let which = match unsafe { slice::from_raw_parts(name, name_len) } {
+      FRIENDS_BADGE => Some(FRIENDS),
+      MESSAGE_REQUESTS_BADGE => Some(REQUESTS),
+      _ => None,
+   };
+   let number = which.map_or(number, |which| shown(which, number));
+   unsafe { build(out, name, name_len, number, cx, window) }
 }
 
-const FRIENDS_ROW: usize = 0;
-const MESSAGE_REQUESTS_ROW: usize = 1;
-
-extern "C" fn row_badge<const ROW: usize>(out: *mut u8, count: u32, flag: usize) -> *mut u8 {
-   let original = *ROW_BADGE[ROW].wait();
-   let hide = if ROW == FRIENDS_ROW { &HIDE_FRIEND_REQUESTS } else { &HIDE_MESSAGE_REQUESTS };
-   let count = if hide.load(Ordering::Acquire) { 0 } else { count };
-   unsafe { original(out, count, flag) }
+unsafe extern "C" fn row_badge<const COUNT: usize>(
+   out: *mut u8,
+   number: u32,
+   flag: usize,
+) -> *mut u8 {
+   let build = ROW_BADGE[COUNT].function();
+   unsafe { build(out, shown(COUNT, number), flag) }
 }
 
-extern "C" fn friend_requests(store: *const u8) -> u32 {
-   if HIDE_FRIEND_REQUESTS.load(Ordering::Acquire) {
+unsafe extern "C" fn friend_count(store: *const u8) -> u32 {
+   if is_hidden(FRIENDS) {
       return 0;
    }
-   let original = *FRIEND_REQUESTS.wait();
-   unsafe { original(store) }
+   let count = FRIEND_COUNT.function();
+   unsafe { count(store) }
 }
 
-extern "C" fn home_count(store: *const u8) -> u32 {
-   let count = unsafe { (*HOME_COUNT.wait())(store) };
-   let count = if HOME_INLINES_FRIENDS.load(Ordering::Acquire) {
-      without_friend_requests(store, count)
+fn without(which: usize, count: Option<CountFn>, store: *const u8, total: u32) -> u32 {
+   match count {
+      Some(count) if is_hidden(which) => total.saturating_sub(unsafe { count(store) }),
+      _ => total,
+   }
+}
+
+fn without_friends(store: *const u8, total: u32) -> u32 {
+   without(FRIENDS, FRIEND_COUNT.known(), store, total)
+}
+
+unsafe extern "C" fn home_count(store: *const u8) -> u32 {
+   let count = HOME_COUNT.function();
+   let all = unsafe { count(store) };
+   let total = if HOME_ADDS_FRIENDS.is_on() {
+      without_friends(store, all)
    } else {
-      count
+      all
    };
-   without_message_requests(store, count)
+   without(REQUESTS, REQUEST_COUNT.get().copied(), store, total)
 }
 
-extern "C" fn tally<const N: usize>(out: *mut u64, store: *const u8) -> *mut u64 {
-   let returned = unsafe { (*TALLY[N].wait())(out, store) };
-   if HIDE_FRIEND_REQUESTS.load(Ordering::Acquire) {
-      unsafe {
-         *out.add(TALLY_SUMMED) += *out.add(TALLY_INCOMING);
-         *out.add(TALLY_INCOMING) = 0;
-      }
-   }
-   returned
-}
-
-fn without_friend_requests(store: *const u8, count: u32) -> u32 {
-   match FRIEND_REQUESTS.get() {
-      Some(requests) if HIDE_FRIEND_REQUESTS.load(Ordering::Acquire) => {
-         count.saturating_sub(unsafe { requests(store) })
+unsafe fn home_badge(store: *const u8, rest: usize) -> (u32, u32) {
+   let badge = HOME_BADGE.function();
+   match unsafe { badge(store, rest) } {
+      (NUMBER, number) => {
+         let left = without_friends(store, number);
+         (if left > 0 { NUMBER } else { NO_BADGE }, left)
       },
-      _ => count,
+      other => other,
    }
 }
 
-fn without_message_requests(store: *const u8, count: u32) -> u32 {
-   match MESSAGE_REQUESTS.get() {
-      Some(requests) if HIDE_MESSAGE_REQUESTS.load(Ordering::Acquire) => {
-         count.saturating_sub(unsafe { requests(store) })
-      },
-      _ => count,
+unsafe extern "C" fn tally<const N: usize>(out: *mut Tally, store: *const u8) -> *mut Tally {
+   let count = TALLY[N].function();
+   let written = unsafe { count(out, store) };
+   if is_hidden(FRIENDS) {
+      let tally = unsafe { &mut *out };
+      tally.summed += std::mem::take(&mut tally.incoming);
    }
+   written
 }
 
-fn badge_without_friend_requests(store: *const u8, state: u32, count: u32) -> (u32, u32) {
-   if state != STATE_COUNT {
-      return (state, count);
-   }
-   let count = without_friend_requests(store, count);
-   (if count == 0 { STATE_NONE } else { STATE_COUNT }, count)
-}
+#[cfg(test)]
+mod tests {
+   use super::*;
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-mod home_badge {
-   use std::sync::OnceLock;
-
-   #[repr(C)]
-   pub struct Pair {
-      state: u64,
-      count: u64,
+   #[test]
+   fn names_from_plugins_are_known() {
+      assert!("friendRequests".parse() == Ok(Count::FriendRequests));
+      assert!("messageRequests".parse() == Ok(Count::MessageRequests));
+      assert!("friends".parse::<Count>().is_err());
    }
 
-   pub type Original = unsafe extern "C" fn(*const u8, usize) -> Pair;
-
-   static ORIGINAL: OnceLock<Original> = OnceLock::new();
-
-   pub fn detour_addr() -> usize {
-      detour as *const () as usize
-   }
-
-   pub fn set(original: Original) {
-      let _ = ORIGINAL.set(original);
-   }
-
-   #[expect(
-      clippy::cast_possible_truncation,
-      reason = "the badge returns each u32 in a 64-bit register"
-   )]
-   extern "C" fn detour(store: *const u8, arg: usize) -> Pair {
-      let pair = unsafe { (*ORIGINAL.wait())(store, arg) };
-      let (state, count) =
-         super::badge_without_friend_requests(store, pair.state as u32, pair.count as u32);
-      Pair {
-         state: u64::from(state),
-         count: u64::from(count),
+   #[cfg(target_arch = "x86_64")]
+   #[test]
+   fn a_home_badge_travels_in_two_registers() {
+      #[unsafe(naked)]
+      extern "C" fn discords() {
+         core::arch::naked_asm!("mov eax, 2", "mov edx, 7", "ret");
       }
-   }
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod home_badge {
-   use std::sync::atomic::{
-      AtomicUsize,
-      Ordering,
-   };
-
-   pub type Original = usize;
-
-   static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-
-   pub fn detour_addr() -> usize {
-      shim as *const () as usize
-   }
-
-   pub fn set(original: Original) {
-      ORIGINAL.store(original, Ordering::Release);
-   }
-
-   extern "C" fn adjust(store: *const u8, state: u32, count: u32) -> u64 {
-      let (state, count) = super::badge_without_friend_requests(store, state, count);
-      u64::from(state) | u64::from(count) << 32
-   }
-
-   #[unsafe(naked)]
-   extern "C" fn shim() {
-      core::arch::naked_asm!(
-         "push rbx",
-         "sub rsp, 32",
-         "mov rbx, rcx",
-         "call qword ptr [rip + {original}]",
-         "mov rcx, rbx",
-         "mov r8d, edx",
-         "mov edx, eax",
-         "call {adjust}",
-         "mov rdx, rax",
-         "shr rdx, 32",
-         "add rsp, 32",
-         "pop rbx",
-         "ret",
-         original = sym ORIGINAL,
-         adjust = sym adjust,
-      );
+      #[unsafe(naked)]
+      extern "C" fn sum_of_ours() -> u64 {
+         core::arch::naked_asm!(
+            "sub rsp, 40",
+            "call {ours}",
+            "shl rdx, 32",
+            "mov eax, eax",
+            "or rax, rdx",
+            "add rsp, 40",
+            "ret",
+            ours = sym ours,
+         );
+      }
+      unsafe fn ours(_: *const u8, _: usize) -> (u32, u32) {
+         (2, 9)
+      }
+      let badge: HomeBadgeFn = function_at(discords as *const () as usize);
+      assert_eq!(unsafe { badge(std::ptr::null(), 0) }, (2, 7));
+      let same: HomeBadgeFn = ours;
+      assert_eq!(unsafe { same(std::ptr::null(), 0) }, (2, 9));
+      assert_eq!(sum_of_ours(), 2 | 9 << 32);
    }
 }

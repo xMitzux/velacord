@@ -2,13 +2,15 @@ use crate::{
    Found,
    index::{
       Index,
-      Op,
+      Reg,
+      Step,
       flow,
    },
-   one,
+   locate::entry_hookable,
+   pick::Pick,
 };
 
-const JOIN_PENDING: &[u8] = b"GUILD_JOIN_REQUEST_STATUS_TOOLTIP_PENDING";
+const PENDING_KEY: &str = "GUILD_JOIN_REQUEST_STATUS_TOOLTIP_PENDING";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Tooltip {
@@ -17,61 +19,43 @@ pub struct Tooltip {
 }
 
 pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
-   let render = ix.func(loader(ix, JOIN_PENDING)?)?;
-   render.callers().one("the tooltip render's caller")?;
-   let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
+   let site = ix.text_uses(PENDING_KEY.as_bytes()).single(PENDING_KEY)?;
+   let render = ix
+      .function(site)
+      .ok_or_else(|| format!("{PENDING_KEY} at {site:#x} belongs to no function"))?;
+   render.callers().one("the tooltip's caller")?;
+
    let steps = render.flat_steps();
-   let (mut seen, mut loads) = (0, Vec::new());
-   flow::follow(ix.isa, &steps, this, |step, holds| {
-      seen += 1;
-      if let Op::Load {
-         reg,
-         base,
-         offset: offset @ 1..,
-         size: 8,
-      } = step.op
-         && holds(base)
-      {
-         loads.push((seen, reg, offset));
-      }
-   });
-   let mut passed = loads
-      .into_iter()
-      .filter(|&(after, id, _)| {
-         let mut reaches = false;
-         flow::follow(ix.isa, &steps[after..], id, |step, holds| {
-            reaches |=
-               flow::calls(step) && (1..4).any(|index| ix.isa.arg(index).is_some_and(holds));
-         });
-         reaches
-      })
-      .map(|(.., offset)| offset)
-      .collect::<Vec<_>>();
-   passed.sort_unstable();
-   passed.dedup();
-   let [guild] = passed[..] else {
-      return Err(format!(
-         "{:#x} passes fields {passed:#x?} of self to calls",
-         render.start
-      ));
-   };
-   crate::locate::entry_hookable(ix, render.start)?;
+   let (mut at, mut fields) = (0, Vec::new());
+   flow::follow(
+      ix.isa,
+      &steps,
+      ix.isa.takes_after_slot(0)?,
+      |step, holds_self| {
+         at += 1;
+         if let Some((reg, field)) = step.op.load()
+            && field.size == 8
+            && field.offset > 0
+            && holds_self(field.base)
+            && is_passed_on(ix, &steps[at..], reg)
+         {
+            fields.push(field.offset);
+         }
+      },
+   );
+   let guild = fields.into_iter().agreed("field the tooltip passes on")?;
+   entry_hookable(ix, render.start)?;
    Ok(Tooltip {
       render: render.start,
       guild,
    })
 }
 
-fn loader(ix: &Index<'_>, key: &[u8]) -> Found<usize> {
-   let name = String::from_utf8_lossy(key);
-   let loads = ix
-      .text(key)
-      .into_iter()
-      .flat_map(|at| ix.loads_of(at..at + 1))
-      .map(|(site, _)| site)
-      .collect::<Vec<_>>();
-   let load = one(&format!("{name} load"), &loads)?;
-   ix.function(load)
-      .map(|func| func.start)
-      .ok_or_else(|| format!("the {name} load at {load:#x} is in no function"))
+fn is_passed_on(ix: &Index<'_>, steps: &[Step], value: Reg) -> bool {
+   let mut passed = false;
+   flow::follow(ix.isa, steps, value, |step, holds| {
+      let as_argument = || (1..4).filter_map(|index| ix.isa.arg(index)).any(holds);
+      passed |= flow::calls(step) && as_argument();
+   });
+   passed
 }

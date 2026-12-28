@@ -1,29 +1,35 @@
 use phoenix_runtime::Gesture;
 use plugin_harness::{
+   App,
    Message,
-   scenario,
+   with_plugin,
 };
 
-scenario!(replies_to_others_and_edits_my_own, |app| {
-   assert_eq!(app.double_tap(&Message::new(900)), Some(Gesture::Reply));
-   assert_eq!(
-      app.double_tap(&Message::new(901).by(app.me())),
-      Some(Gesture::Edit)
-   );
-});
+fn tap(app: &App, author: u64) -> Option<Gesture> {
+   app.double_tap(&Message::new(900).author(author))
+}
 
-scenario!(replies_to_my_own_when_editing_is_off, |app| {
-   app.setting("editOwn").switch(false);
+#[test]
+fn replies_to_others_and_edits_my_own() {
+   with_plugin(|app| {
+      assert_eq!(tap(app, app.me() + 1), Some(Gesture::Reply));
+      assert_eq!(tap(app, app.me()), Some(Gesture::Edit));
+   });
+}
 
-   assert_eq!(
-      app.double_tap(&Message::new(900).by(app.me())),
-      Some(Gesture::Reply)
-   );
-});
+#[test]
+fn replies_to_my_own_when_editing_is_off() {
+   with_plugin(|app| {
+      app.set("editOwn", false);
+      assert_eq!(tap(app, app.me()), Some(Gesture::Reply));
+   });
+}
 
-scenario!(leaves_the_tap_to_discord_with_both_off, |app| {
-   app.setting("reply").switch(false);
-   app.setting("editOwn").switch(false);
-
-   assert_eq!(app.double_tap(&Message::new(900)), None);
-});
+#[test]
+fn leaves_the_tap_to_discord_with_both_off() {
+   with_plugin(|app| {
+      app.set("reply", false);
+      app.set("editOwn", false);
+      assert_eq!(tap(app, app.me() + 1), None);
+   });
+}

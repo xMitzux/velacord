@@ -1,196 +1,150 @@
-use std::collections::HashMap;
-
 use crate::{
    Found,
    index::{
-      Func,
+      BlockCopy,
+      Body,
       Index,
-      Op,
+      Place,
       Step,
    },
    locate::{
-      Copied,
-      copies,
-      gpui::anchored,
+      gpui::Landmark,
       gpui_layout::handler_store,
-      regs_of,
+      parts::{
+         Choice,
+         Element,
+      },
       settings::Push,
    },
+   pick::Pick,
 };
 
-const ANCHOR: &[u8] = b"devtools-krisp-model-override";
 const OPTIONS: usize = 3;
-const BLOB: usize = 0x400;
-const LEN: isize = 0x10;
 const OPTION_LEAST: usize = 0x40;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Select {
-   pub new:         usize,
-   pub options:     usize,
-   pub value:       usize,
-   pub into_any:    usize,
-   pub option_new:  usize,
-   pub option_push: Push,
-   pub size:        usize,
-   pub option_size: usize,
-   pub on_change:   usize,
+   pub element: Element,
+   pub option:  Choice,
+   pub push:    Push,
+   pub fill:    usize,
+   pub choose:  usize,
+   pub changed: usize,
 }
 
 pub fn select(ix: &Index<'_>) -> Found<Select> {
-   let (page, anchor, hit) = anchored(ix, ANCHOR)?;
+   const BLOB: usize = 0x400;
+   let id = Landmark::of(ix, b"devtools-krisp-model-override")?;
+   let (page, text) = (&id.func, id.text);
    let steps = page.steps();
    let calls = page.calls_at();
-   let loads_between = |from: usize, to: usize| {
-      steps
-         .iter()
-         .filter(move |step| (from..to).contains(&step.at))
-         .filter_map(|step| {
-            match step.op {
-               Op::Addr { target, .. } => Some(target),
-               _ => None,
-            }
-         })
-   };
-   let split = calls.partition_point(|&(site, _)| site < anchor);
-   let (before, after) = calls.split_at(split);
+   let (before, after) = calls.split_at(calls.partition_point(|&(site, _)| site < id.site));
+   let (new, setters) = after
+      .split_first()
+      .ok_or("the Krisp model picker makes no calls")?;
 
-   let &[(new_site, new), ref rest @ ..] = after else {
-      return Err("the Krisp model picker makes no calls".to_owned());
-   };
-   let mut previous = new_site;
-   let mut built = Vec::new();
-   let mut into_any = None;
-   for &(site, callee) in rest {
-      let loads = loads_between(previous, site).collect::<Vec<_>>();
-      previous = site;
-      if loads.iter().any(|&target| ix.location_at(target).is_some()) {
+   let (mut previous, mut built, mut into_any) = (new.0, Vec::new(), None);
+   for &(site, callee) in setters {
+      let between = steps
+         .iter()
+         .filter(|step| (previous..site).contains(&step.at));
+      let mut loads = between.filter_map(|step| Some(step.op.address()?.1));
+      if loads.clone().any(|at| ix.location_at(at).is_some()) {
          into_any = Some(callee);
          break;
       }
-      if !loads
-         .iter()
-         .any(|target| (hit..hit + BLOB).contains(target))
-      {
+      if !loads.any(|at| (text..text + BLOB).contains(&at)) {
          built.push(callee);
       }
+      previous = site;
    }
    let into_any = into_any.ok_or("Select::into_any_element not found")?;
-   let (_, size) = built
-      .iter()
-      .find_map(|&callee| handler_store(ix, callee))
-      .ok_or("Select::on_change not found")?;
-   let moves = moves(ix, &page, size);
+   let mut handlers = built.iter().filter_map(|&callee| handler_store(ix, callee));
+   let (_, bytes) = handlers.next().ok_or("Select::on_change not found")?;
+
+   let page = page.flat_body();
+   let copies = page.copies(ix).collect::<Vec<_>>();
+   let moves = copies.iter().filter(|copy| copy.len == bytes);
+   let moves = moves.filter_map(|copy| page.steps[copy.at].op.goes_to());
+   let moves = moves.collect::<Vec<_>>();
    built.retain(|callee| !moves.contains(callee));
-   let (change_at, (on_change, _)) = built
+   let (change, changed) = built
       .iter()
       .enumerate()
-      .find_map(|(at, &callee)| Some((at, handler_store(ix, callee)?)))
+      .find_map(|(at, &callee)| Some((at, handler_store(ix, callee)?.0)))
       .ok_or("Select::on_change not found")?;
-   let [label, options, ..] = built[..] else {
+   let &[label, fill, ..] = &built[..] else {
       return Err("Select's label and options setters not found".to_owned());
    };
-   let moves_select = |setter: usize| -> Found<bool> {
-      let steps = ix.func(setter)?.flat_steps();
-      let regs = regs_of(ix, &steps);
-      Ok(copies(ix, &steps, &regs)
-         .iter()
-         .any(|copy| copy.len == size))
+   let moves_select = |setter: &usize| {
+      let body = ix.func(*setter).map(|func| func.flat_body());
+      body.is_ok_and(|body| body.copies(ix).any(|copy| copy.len == bytes))
    };
-   let value = *built[..change_at]
-      .iter()
-      .rev()
-      .find(|&&callee| moves_select(callee).is_ok_and(|moved| moved))
-      .ok_or("Select::value not found")?;
-   for (what, setter) in [("label", label), ("options", options)] {
-      if !moves_select(setter)? {
-         return Err(format!(
-            "Select::{what} doesn't move a {size:#x}-byte Select"
-         ));
-      }
+   if ![label, fill].iter().all(moves_select) {
+      return Err(format!(
+         "a Select setter doesn't move a {bytes:#x}-byte Select"
+      ));
    }
+   let mut values = built[..change].iter().rev();
+   let choose = values.find(|setter| moves_select(setter));
 
-   let mut pairs = HashMap::<(usize, usize), usize>::new();
-   for pair in before.windows(2) {
-      *pairs.entry((pair[0].1, pair[1].1)).or_default() += 1;
-   }
-   let flat = page.flat_steps();
-   let page_regs = regs_of(ix, &flat);
-   let page_copies = copies(ix, &flat, &page_regs);
-   let found = pairs
-      .into_iter()
-      .filter(|&(_, count)| count >= OPTIONS)
-      .filter_map(|((option_new, option_push), _)| {
-         let steps = ix.func(option_push).ok()?.flat_steps();
-         let counts = steps
-            .iter()
-            .any(|step| matches!(step.op, Op::Store { offset: LEN, size: 8, .. }));
-         if !counts {
-            let size = pushed_inline(&flat, &page_copies, option_push)?;
-            return Some((option_new, Push::Inline { grow: option_push }, size));
-         }
-         let regs = regs_of(ix, &steps);
-         let [copy] = copies(ix, &steps, &regs)[..] else {
-            return None;
-         };
-         (copy.len >= OPTION_LEAST).then_some((option_new, Push::Call(option_push), copy.len))
-      })
-      .collect::<Vec<_>>();
-   let &[(option_new, option_push, option_size)] = &found[..] else {
-      return Err(format!("{} SelectOption builders", found.len()));
-   };
-
+   let pairs = before.windows(2).map(|pair| (pair[0].1, pair[1].1)).tally();
+   let repeated = pairs.into_iter().filter(|&(count, _)| count >= OPTIONS);
+   let options_built = repeated.filter_map(|(_, (make, push))| {
+      let (push, bytes) = pushed(ix, &page, &copies, push)?;
+      Some((Choice { make, bytes }, push))
+   });
+   let (option, push) = options_built.single("SelectOption builder")?;
    Ok(Select {
-      new,
-      options,
-      value,
-      into_any,
-      option_new,
-      option_push,
-      size,
-      option_size,
-      on_change,
+      element: Element {
+         make: new.1,
+         finish: into_any,
+         bytes,
+      },
+      option,
+      push,
+      fill,
+      choose: *choose.ok_or("Select::value not found")?,
+      changed,
    })
 }
 
-fn pushed_inline(steps: &[Step], copies: &[Copied], grow: usize) -> Option<usize> {
-   const REACH: usize = 12;
-   let sizes = steps
-      .iter()
-      .enumerate()
-      .filter(|(_, step)| step.op == Op::Call(grow))
-      .map(|(at, _)| {
-         let copy = copies
-            .iter()
-            .find(|copy| (at + 1..=at + REACH).contains(&copy.step))?;
-         if steps[at + 1..copy.step]
-            .iter()
-            .any(|step| matches!(step.op, Op::Call(_)))
-         {
-            return None;
-         }
-         let counted = steps[copy.step + 1..]
-            .iter()
-            .take(REACH)
-            .any(|step| matches!(step.op, Op::Store { size: 8, .. }));
-         (counted && copy.len >= OPTION_LEAST).then_some(copy.len)
-      })
-      .collect::<Option<Vec<_>>>()?;
-   let &size = sizes.first()?;
-   (sizes.len() >= OPTIONS && sizes.iter().all(|&other| other == size)).then_some(size)
+fn pushed(ix: &Index<'_>, page: &Body, copies: &[BlockCopy], push: usize) -> Option<(Push, usize)> {
+   const LEN: isize = 0x10;
+   let body = ix.func(push).ok()?.flat_body();
+   let counts = |step: &Step| {
+      let store = step.op.store();
+      store.is_some_and(|(_, place)| place == Place::word(place.base, LEN))
+   };
+   if !body.steps.iter().any(counts) {
+      return Some((
+         Push::Inline { grow: push },
+         pushed_inline(page, copies, push)?,
+      ));
+   }
+   let copy = body.copies(ix).lone()?;
+   (copy.len >= OPTION_LEAST).then_some((Push::Call(push), copy.len))
 }
 
-fn moves(ix: &Index<'_>, page: &Func<'_>, size: usize) -> Vec<usize> {
-   let flat = page.flat_steps();
-   let regs = regs_of(ix, &flat);
-   copies(ix, &flat, &regs)
-      .iter()
-      .filter(|copy| copy.len == size)
-      .filter_map(|copy| {
-         match flat[copy.step].op {
-            Op::Call(target) | Op::Jump(target) => Some(target),
-            _ => None,
-         }
-      })
-      .collect()
+fn pushed_inline(page: &Body, copies: &[BlockCopy], grow: usize) -> Option<usize> {
+   const REACH: usize = 12;
+   let steps = &page.steps;
+   let grows = (0..steps.len()).filter(|&at| steps[at].op.callee() == Some(grow));
+   let sizes = grows.map(|at| {
+      let copy = copies
+         .iter()
+         .find(|copy| (at + 1..=at + REACH).contains(&copy.at))?;
+      let straight = steps[at + 1..copy.at]
+         .iter()
+         .all(|step| step.op.callee().is_none());
+      let mut next = steps[copy.at + 1..].iter().take(REACH);
+      let counted = next.any(|step| step.op.store().is_some_and(|(_, place)| place.size == 8));
+      (straight && counted && copy.len >= OPTION_LEAST).then_some(copy.len)
+   });
+   let sizes = sizes.collect::<Option<Vec<_>>>()?;
+   Some(sizes)
+      .filter(|sizes| sizes.len() >= OPTIONS)?
+      .into_iter()
+      .alike("SelectOption size")
+      .ok()
 }

@@ -3,28 +3,19 @@ use std::ops::Range;
 use crate::{
    Found,
    index::{
+      Body,
       Index,
-      Op,
-      Reg,
-      Step,
-      Value,
-      flow::{
-         self,
-         Regs,
-         Val,
-         imm_of,
-      },
+      flow::Val,
    },
    locate::{
-      arg_offset,
-      copies,
-      favorite_media,
-      regs_of,
-      seeded_steps,
+      favorite_media::{
+         self,
+         tile::GifFields,
+      },
+      parts::Boxed,
       serde_layout,
    },
-   one,
-   only,
+   pick::Pick,
 };
 
 pub const ITEM_CAP: usize = 0x200;
@@ -33,405 +24,336 @@ pub const ENTRY_CAP: usize = 0x100;
 pub const ICON_CAP: usize = 0x20;
 
 const COPY_LINK: &[u8] = b"gif-picker-copy-link";
-const FAVORITE: &[u8] = b"gif-picker-favorite";
-const RESULT_MENU: &[u8] = b"gif-result-menu";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GifMenu {
-   pub build:      usize,
-   pub item_new:   usize,
-   pub with_icon:  usize,
-   pub icon_tag:   u64,
-   pub icon:       usize,
-   pub on_click:   usize,
-   pub entry:      usize,
-   pub entry_size: usize,
-   pub push:       usize,
-   pub item_size:  usize,
-   pub menu_size:  usize,
+   pub build:    usize,
+   pub new_item: usize,
+   pub icon:     ItemIcon,
+   pub click:    ItemClick,
+   pub push:     usize,
+   pub bytes:    usize,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ItemIcon {
+   pub add: usize,
+   pub tag: u64,
+   pub id:  usize,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ItemClick {
+   pub listen: usize,
+   pub entry:  Boxed,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GifItem {
-   pub clone:   usize,
-   pub url:     usize,
-   pub src:     usize,
-   pub gif_src: usize,
-   pub width:   usize,
-   pub height:  usize,
+   pub copy: usize,
+   pub gif:  GifFields,
 }
 
-fn args(ix: &Index<'_>) -> Found<[Reg; 4]> {
-   match [0, 1, 2, 3].map(|n| ix.isa.arg(n)) {
-      [Some(first), Some(second), Some(third), Some(fourth)] => Ok([first, second, third, fourth]),
-      _ => Err(format!("no argument registers for {:?}", ix.isa)),
+fn unlike(what: &str) -> String {
+   format!("GIF picker menu: {what}")
+}
+
+const fn stacked(value: Val) -> Option<isize> {
+   if let Val::Stack(at) = value {
+      Some(at)
+   } else {
+      None
    }
 }
 
-fn val(regs: &Regs, reg: Reg) -> Val {
-   regs[usize::from(reg)]
+fn local(value: Val) -> Option<isize> {
+   stacked(value).filter(|_| value.given().is_none())
 }
 
-const fn slot(value: Val) -> Option<isize> {
-   match value {
-      Val::Stack(at) => Some(at),
-      _ => None,
-   }
-}
-
-fn loaded_once(ix: &Index<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
-   only(
-      ix.text(text)
-         .into_iter()
-         .flat_map(|hit| {
-            ix.loads_of(hit..hit + 1)
-               .into_iter()
-               .filter_map(move |(site, _)| Some((hit, ix.function(site)?.start)))
-         })
-         .collect(),
-      what,
-   )
-}
-
-fn calls(steps: &[Step]) -> Vec<(usize, usize)> {
-   steps
-      .iter()
-      .enumerate()
-      .filter_map(|(at, step)| {
-         match step.op {
-            Op::Call(target) => Some((at, target)),
-            _ => None,
-         }
-      })
-      .collect()
+fn body_given(ix: &Index<'_>, func: usize, position: usize) -> Found<Body> {
+   let steps = ix.func(func)?.flat_steps();
+   Ok(Body::given(ix, steps, &[(ix.isa.takes(position)?, 0)]))
 }
 
 struct Stored {
    field: isize,
    size:  u8,
    held:  Val,
-   imm:   Option<u64>,
 }
 
-fn stores_into(steps: &[Step], regs: &[Regs], range: Range<usize>, base: isize) -> Vec<Stored> {
-   range
-      .filter_map(|at| {
-         let Op::Store {
-            value,
-            base: reg,
-            offset,
-            size,
-         } = steps.get(at)?.op
-         else {
-            return None;
-         };
-         let held = match value {
-            Value::Reg(reg) => val(&regs[at], reg),
-            Value::Imm(imm) => Val::Imm(imm),
-         };
+fn stored_in(body: &Body, lines: Range<usize>, base: isize) -> impl Iterator<Item = Stored> {
+   body
+      .lines()
+      .skip(lines.start)
+      .take(lines.len())
+      .filter_map(move |line| {
+         let (value, place) = line.op().store()?;
          Some(Stored {
-            field: slot(val(&regs[at], reg))? + offset - base,
-            size,
-            held,
-            imm: imm_of(value, &regs[at]),
+            field: stacked(line.reg(place.base))? + place.offset - base,
+            size:  place.size,
+            held:  line.value(value),
          })
       })
-      .collect()
+}
+
+fn loaded_once(ix: &Index<'_>, text: &[u8], what: &str) -> Found<(usize, usize)> {
+   let texts = ix.text(text).into_iter();
+   let users = texts.flat_map(|at| {
+      let funcs = ix.uses(at).filter_map(|site| ix.function(site));
+      funcs.map(move |func| (at, func.start))
+   });
+   users.agreed(what)
+}
+
+fn copy_link_in(ix: &Index<'_>, func: usize) -> Found<usize> {
+   let mut texts = ix.text(COPY_LINK).into_iter();
+   texts
+      .find(|&text| ix.funcs(ix.uses(text)).starts_with(func))
+      .ok_or_else(|| unlike("the builder loads no Copy Link id"))
+}
+
+struct Builder {
+   build: usize,
+   items: usize,
+   id:    usize,
+}
+
+fn builder(ix: &Index<'_>) -> Found<Builder> {
+   const WHAT: &str = "GIF picker menu builder";
+   if let Ok((id, build)) = loaded_once(ix, COPY_LINK, WHAT) {
+      return Ok(Builder {
+         build,
+         items: build,
+         id,
+      });
+   }
+   let favorites = ix.literal(b"gif-picker-favorite");
+   let links = ix.literal(COPY_LINK);
+   let outlined = links.iter().filter_map(|items| {
+      let build = items.callers().into_iter().lone()?.start;
+      favorites.starts_with(build).then_some((build, items.start))
+   });
+   let outlined = outlined.agreed("GIF picker menu builder with outlined items");
+   let whole = ix.literal(COPY_LINK).and(&favorites).one(WHAT);
+   let whole = whole.and_then(|build| {
+      let id = copy_link_in(ix, build.start)?;
+      Ok(Builder {
+         build: build.start,
+         items: build.start,
+         id,
+      })
+   });
+   whole.or_else(|whole| {
+      let (build, items) = outlined.map_err(|outlined| format!("{whole}; {outlined}"))?;
+      Ok(Builder {
+         build,
+         items,
+         id: copy_link_in(ix, items)?,
+      })
+   })
 }
 
 pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
-   let [out, first, second, _] = args(ix)?;
-   let (id, build, items) = loaded_once(ix, COPY_LINK, "GIF picker menu builder")
-      .map(|(id, build)| (id, build, build))
-      .or_else(|_| {
-         let full = ix.literal(COPY_LINK).and(&ix.literal(FAVORITE));
-         let build = full.one("GIF picker menu builder")?.start;
-         copy_link_id(ix, build).map(|id| (id, build, build))
-      })
-      .or_else(|full: String| {
-         outlined_items(ix).map_err(|outlined| format!("{full}; {outlined}"))
-      })?;
-   let steps = seeded_steps(ix, ix.func(items)?.flat_steps(), &[(out, 0)]);
-   let regs = regs_of(ix, &steps);
-   let calls = calls(&steps);
-   let id_len = u64::try_from(COPY_LINK.len()).map_err(|err| err.to_string())?;
+   let Builder { build, items, id } = builder(ix)?;
+   let body = body_given(ix, items, 0)?;
+   let id_len = Val::Imm(COPY_LINK.len() as u64);
+   let calls = body.calls().collect::<Vec<_>>();
    let named = calls
       .iter()
-      .position(|&(at, _)| {
-         val(&regs[at], first) == Val::Addr(id) && val(&regs[at], second) == Val::Imm(id_len)
-      })
-      .ok_or("GIF picker menu: no item named Copy Link's id")?;
-   let (new_at, item_new) = calls[named];
-   let item = slot(val(&regs[new_at], out)).ok_or("GIF picker menu: the item is not a local")?;
-   let &[(icon_at, with_icon), (click_at, wrapper), (push_at, push), ..] = &calls[named + 1..]
+      .position(|(line, _)| line.arg(1) == Val::Addr(id) && line.arg(2) == id_len)
+      .ok_or_else(|| unlike("no item named Copy Link's id"))?;
+   let [
+      (new, item_new),
+      (icon, with_icon),
+      (click, boxes),
+      (push, pushes),
+      ..,
+   ] = calls[named..]
    else {
-      return Err("GIF picker menu: fewer than 3 calls after the item".to_owned());
+      return Err(unlike("fewer than 3 calls after the item"));
    };
-   if slot(val(&regs[icon_at], first)) != Some(item)
-      || val(&regs[click_at], first) != val(&regs[icon_at], out)
-      || val(&regs[push_at], second) != val(&regs[click_at], out)
+   let item = stacked(new.arg(0)).ok_or_else(|| unlike("the item is not a local"))?;
+   if icon.arg(1) != Val::Stack(item) || click.arg(1) != icon.arg(0) || push.arg(2) != click.arg(0)
    {
-      return Err("GIF picker menu: the item does not go icon, click, push".to_owned());
+      return Err(unlike("the item does not go icon, click, push"));
    }
 
-   let spec =
-      slot(val(&regs[icon_at], second)).ok_or("GIF picker menu: the icon is not a local")?;
-   let words = stores_into(&steps, &regs, new_at + 1..icon_at, spec);
-   let icon_tag = words
+   let spec = stacked(icon.arg(2)).ok_or_else(|| unlike("the icon is not a local"))?;
+   let numbers = stored_in(&body, new.at + 1..icon.at, spec).map(|word| {
+      let number = if let Val::Imm(number) = word.held {
+         Some(number)
+      } else {
+         None
+      };
+      (word.field, word.size, number)
+   });
+   let numbers = numbers.collect::<Vec<_>>();
+   let tag = numbers
       .iter()
-      .find(|word| word.field == 0 && word.size == 8)
-      .and_then(|word| word.imm)
-      .ok_or("GIF picker menu: no icon tag")?;
-   let icon = words
+      .find(|&&(field, size, _)| (field, size) == (0, 8));
+   let tag = tag
+      .and_then(|tag| tag.2)
+      .ok_or_else(|| unlike("no icon tag"))?;
+   let mut halves = numbers
       .iter()
-      .find(|word| word.field > 0 && word.size == 2 && word.imm.is_some())
-      .and_then(|word| usize::try_from(word.field).ok())
-      .filter(|&icon| (8..=ICON_CAP - 2).contains(&icon))
-      .ok_or("GIF picker menu: no icon id")?;
+      .filter(|&&(field, size, number)| field > 0 && size == 2 && number.is_some());
+   let id = halves
+      .next()
+      .and_then(|half| usize::try_from(half.0).ok())
+      .filter(|icon| (8..=ICON_CAP - 2).contains(icon))
+      .ok_or_else(|| unlike("no icon id"))?;
 
-   let (on_click, entry, entry_size) = setter(ix, wrapper)?;
-   let (item_size, menu_size) = push_sizes(ix, push)?;
-   if item_size > ITEM_CAP
-      || menu_size > MENU_CAP
-      || entry_size > ENTRY_CAP
-      || entry
-         .checked_add(entry_size)
-         .is_none_or(|end| end > item_size)
-   {
-      return Err(format!(
-         "GIF picker menu: item {item_size:#x}, menu {menu_size:#x}, entry \
-          {entry:#x}+{entry_size:#x}"
-      ));
+   let click = ItemClick::boxed_by(ix, boxes)?;
+   let (item_bytes, bytes) = pushed_sizes(ix, pushes)?;
+   let entry = &click.entry;
+   let fits = item_bytes <= ITEM_CAP
+      && bytes <= MENU_CAP
+      && entry.bytes <= ENTRY_CAP
+      && entry
+         .at
+         .checked_add(entry.bytes)
+         .is_some_and(|end| end <= item_bytes);
+   if !fits {
+      return Err(unlike(&format!(
+         "item {item_bytes:#x}, menu {bytes:#x}, entry {:#x}+{:#x}",
+         entry.at, entry.bytes
+      )));
    }
    Ok(GifMenu {
       build,
-      item_new,
-      with_icon,
-      icon_tag,
-      icon,
-      on_click,
-      entry,
-      entry_size,
-      push,
-      item_size,
-      menu_size,
+      new_item: item_new,
+      icon: ItemIcon {
+         add: with_icon,
+         tag,
+         id,
+      },
+      click,
+      push: pushes,
+      bytes,
    })
 }
 
-fn copy_link_id(ix: &Index<'_>, func: usize) -> Found<usize> {
-   ix.text(COPY_LINK)
-      .into_iter()
-      .find(|&hit| {
-         ix.loads_of(hit..hit + 1)
-            .into_iter()
-            .any(|(site, _)| ix.function(site).is_some_and(|loader| loader.start == func))
-      })
-      .ok_or_else(|| "GIF picker menu builder loads no Copy Link id".to_owned())
-}
+impl ItemClick {
+   fn boxed_by(ix: &Index<'_>, boxes: usize) -> Found<Self> {
+      let body = body_given(ix, boxes, 1)?;
+      let (entry, sets) = body
+         .calls()
+         .find_map(|(line, callee)| {
+            let copy = local(line.arg(1))?;
+            Some((Self::copied(ix, &body, line.at, copy)?, callee))
+         })
+         .ok_or_else(|| unlike("on_click copies no entry"))?;
+      let body = ix.func(sets)?.flat_body();
+      let setters = body
+         .calls()
+         .filter(|(line, _)| matches!(line.arg(3), Val::Addr(_)) && stacked(line.arg(1)).is_some());
+      let (_, listen) = setters.single("GIF picker menu handler setter")?;
+      Ok(Self { listen, entry })
+   }
 
-fn outlined_items(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
-   let builders = ix
-      .literal(FAVORITE)
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<usize>>();
-   let mut found = Vec::new();
-   for helper in ix.literal(COPY_LINK).iter() {
-      let callers = helper.callers();
-      if let Ok(caller) = callers.one("") {
-         if builders.contains(&caller.start) {
-            found.push((caller.start, helper.start));
-         }
+   fn copied(ix: &Index<'_>, body: &Body, before: usize, copy: isize) -> Option<Boxed> {
+      let words = stored_in(body, 0..before, copy).filter(|word| word.size == 8);
+      let last = words
+         .filter(|word| word.field >= 0)
+         .filter_map(|word| {
+            let (from, bias) = word.held.read_from_given()?;
+            (bias == 0).then_some((word.field, from))
+         })
+         .max();
+      if let Some((field, from)) = last {
+         return Some(Boxed {
+            at:    usize::try_from(from - field).ok()?,
+            bytes: usize::try_from(field).ok()? + 8,
+         });
       }
+      let mut blocks = body.copies(ix).take_while(|block| block.at < before);
+      blocks.find_map(|block| {
+         let at = usize::try_from(block.from.given()?).ok()?;
+         (block.to == Val::Stack(copy)).then_some(Boxed {
+            at,
+            bytes: block.len,
+         })
+      })
    }
-   found.sort_unstable();
-   found.dedup();
-   let (build, items) = one("GIF picker menu builder with outlined items", &found)?;
-   Ok((copy_link_id(ix, items)?, build, items))
 }
 
-fn setter(ix: &Index<'_>, wrapper: usize) -> Found<(usize, usize, usize)> {
-   let [_, first, _, fourth] = args(ix)?;
-   let steps = seeded_steps(ix, ix.func(wrapper)?.flat_steps(), &[(first, 0)]);
-   let regs = regs_of(ix, &steps);
-   let copied = copies(ix, &steps, &regs);
-   let (entry, size, boxer) = calls(&steps)
-      .into_iter()
-      .find_map(|(at, callee)| {
-         let local = val(&regs[at], first);
-         let local = slot(local).filter(|_| arg_offset(local).is_none())?;
-         let last = stores_into(&steps, &regs, 0..at, local)
-            .into_iter()
-            .filter_map(|word| {
-               let Val::Spilled { slot, bias: 0 } = word.held else {
-                  return None;
-               };
-               let from = arg_offset(Val::Stack(slot))?;
-               (word.size == 8 && word.field >= 0).then_some((word.field, from))
-            })
-            .max();
-         if let Some((field, from)) = last {
-            let entry = usize::try_from(from - field).ok()?;
-            return Some((entry, usize::try_from(field).ok()? + 8, callee));
-         }
-         copied
-            .iter()
-            .filter(|copy| copy.step < at && slot(copy.dest) == Some(local))
-            .find_map(|copy| {
-               let entry = usize::try_from(arg_offset(copy.src)?).ok()?;
-               Some((entry, copy.len, callee))
-            })
-      })
-      .ok_or("GIF picker menu: on_click copies no entry")?;
-   let steps = ix.func(boxer)?.flat_steps();
-   let regs = regs_of(ix, &steps);
-   let setters = calls(&steps)
-      .into_iter()
-      .filter(|&(at, _)| {
-         matches!(val(&regs[at], fourth), Val::Addr(_)) && slot(val(&regs[at], first)).is_some()
-      })
-      .map(|(_, callee)| callee)
-      .collect::<Vec<_>>();
-   let setter = one("GIF picker menu handler setter", &setters)?;
-   Ok((setter, entry, size))
-}
-
-fn push_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
-   let [out, ..] = args(ix)?;
-   let steps = seeded_steps(ix, ix.func(push)?.flat_steps(), &[(out, 0)]);
-   let regs = regs_of(ix, &steps);
-   let copied = copies(ix, &steps, &regs);
-   let lens = |into_out: bool| {
-      copied
-         .iter()
-         .filter(|copy| (arg_offset(copy.dest) == Some(0)) == into_out)
-         .map(|copy| copy.len)
-         .collect()
+fn pushed_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
+   let body = body_given(ix, push, 0)?;
+   let len = |into_menu: bool, what: &str| {
+      let blocks = body.copies(ix);
+      let blocks = blocks.filter(|block| (block.to.given() == Some(0)) == into_menu);
+      blocks.map(|block| block.len).agreed(what)
    };
-   let menu = only(lens(true), "GIF picker menu push's menu copy")?;
-   let item = only(lens(false), "GIF picker menu push's item copy")?;
-   Ok((item, menu))
-}
-
-fn serde_fields(ix: &Index<'_>) -> Found<(usize, usize, usize, usize, usize)> {
-   let names: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
-   let fields = serde_layout::serializer(ix, b"GifItem", &names)?.steps();
-   let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
-   let found = (
-      field(b"url")?,
-      field(b"src")?,
-      field(b"gif_src")?,
-      field(b"width")?,
-      field(b"height")?,
-   );
-   let string = serde_layout::field_serializer(ix, &fields, b"url")?;
-   if serde_layout::field_serializer(ix, &fields, b"src")? != string
-      || serde_layout::field_serializer(ix, &fields, b"gif_src")? != string
-      || !serde_layout::serializes_string(ix, string)?
-   {
-      return Err("GifItem's url, src and gif_src are not one String layout".to_owned());
-   }
-   Ok(found)
-}
-
-fn debug_fields(ix: &Index<'_>) -> Found<(usize, usize, usize, usize, usize)> {
-   let gif = favorite_media::gif_debug_layout(ix)?;
    Ok((
-      gif.offset(b"url")?,
-      gif.offset(b"src")?,
-      gif.offset(b"gif_src")?,
-      gif.offset(b"width")?,
-      gif.offset(b"height")?,
+      len(false, "GIF picker menu push's item copy")?,
+      len(true, "GIF picker menu push's menu copy")?,
    ))
 }
 
-fn tile_fields(ix: &Index<'_>, render: usize) -> Found<(usize, usize, usize, usize, usize)> {
-   let tile = favorite_media::tile::tile_fields(ix, render)?;
-   Ok((tile.url, tile.src, tile.gif_src, tile.width, tile.height))
-}
+const FIELDS: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
 
-pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
-   let [out, first, _, fourth] = args(ix)?;
-   let (menu_name, render) = loaded_once(ix, RESULT_MENU, "GIF tile render")?;
-   let (url, src, gif_src, width, height) = serde_fields(ix)
-      .or_else(|serde| tile_fields(ix, render).map_err(|tile| format!("{serde}; {tile}")))
-      .or_else(|err| debug_fields(ix).map_err(|debug| format!("{err}; {debug}")))?;
-
-   let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
-   let regs = regs_of(ix, &steps);
-   let lea = steps
-      .iter()
-      .position(|step| matches!(step.op, Op::Addr { target, .. } if target == menu_name))
-      .ok_or("GIF tile render: the menu's name load not decoded")?;
-   let url_clone = steps[..lea]
-      .iter()
-      .rposition(flow::calls)
-      .ok_or("GIF tile render: no url clone before the menu")?;
-   let url_val = unspilled(&steps, &regs, url_clone, val(&regs[url_clone], first));
-   let url_offset = isize::try_from(url).map_err(|err| err.to_string())?;
-   let local = slot(url_val).filter(|&at| arg_offset(Val::Stack(at)).is_none());
-   let clone = if let Some(url_at) = local {
-      let gif = url_at - url_offset;
-      calls(&steps[..url_clone])
-         .into_iter()
-         .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
-         .map(|(_, callee)| callee)
-         .ok_or("GIF tile render: no GifItem clone")?
-   } else {
-      borrowed_clone(ix, render, |clone| {
-         Ok(copies_size(ix, clone, width, height)?
-            && favorite_media::tile::clones_strings(ix, clone, [url, src, gif_src])?)
-      })?
-   };
-
-   if !copies_size(ix, clone, width, height)? {
-      return Err(format!(
-         "GifItem clone {clone:#x} does not copy width and height"
-      ));
-   }
-   Ok(GifItem {
-      clone,
-      url,
-      src,
-      gif_src,
-      width,
-      height,
+fn each_field(offset: impl Fn(&[u8]) -> Found<usize>) -> Found<GifFields> {
+   Ok(GifFields {
+      url:     offset(b"url")?,
+      src:     offset(b"src")?,
+      gif_src: offset(b"gif_src")?,
+      size:    [offset(b"width")?, offset(b"height")?],
    })
 }
 
-fn unspilled(steps: &[Step], regs: &[Regs], mut at: usize, mut value: Val) -> Val {
-   for _ in 0..4 {
-      let Val::Spilled { slot: spill, bias } = value else {
-         return value;
-      };
-      let Some((store, held)) = steps[..at].iter().enumerate().rev().find_map(|(j, step)| {
-         let Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset,
-            size: 8,
-         } = step.op
-         else {
-            return None;
-         };
-         (slot(val(&regs[j], base)).map(|b| b + offset) == Some(spill))
-            .then(|| (j, val(&regs[j], reg)))
-      }) else {
-         return Val::Unknown;
-      };
-      value = match held {
-         Val::Stack(held) => Val::Stack(held + bias),
-         Val::Spilled { slot, bias: inner } => {
-            Val::Spilled {
-               slot,
-               bias: inner + bias,
-            }
-         },
-         _ => return Val::Unknown,
-      };
-      at = store;
+fn serialized_fields(ix: &Index<'_>) -> Found<GifFields> {
+   let item = serde_layout::serializer(ix, b"GifItem", &FIELDS)?;
+   let offsets = each_field(|name| item.offset(name))?;
+   let string = item.writer(b"url")?;
+   let same = item.writer(b"src")? == string && item.writer(b"gif_src")? == string;
+   if !same || !serde_layout::serializes_string(ix, string)? {
+      return Err("GifItem's url, src and gif_src are not one String layout".to_owned());
    }
-   Val::Unknown
+   Ok(offsets)
+}
+
+fn printed_fields(ix: &Index<'_>) -> Found<GifFields> {
+   let gif = favorite_media::gif_debug_layout(ix)?;
+   each_field(|name| gif.offset(name))
+}
+
+pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
+   let (menu, render) = loaded_once(ix, b"gif-result-menu", "GIF tile render")?;
+   let gif = serialized_fields(ix)
+      .or_else(|first| {
+         favorite_media::tile::tile_fields(ix, render).map_err(|err| format!("{first}; {err}"))
+      })
+      .or_else(|first| printed_fields(ix).map_err(|err| format!("{first}; {err}")))?;
+   let copy = item_clone(ix, menu, render, &gif)?;
+   if !copies_size(ix, copy, gif.size)? {
+      return Err(format!(
+         "GifItem clone {copy:#x} does not copy width and height"
+      ));
+   }
+   Ok(GifItem { copy, gif })
+}
+
+fn item_clone(ix: &Index<'_>, menu: usize, render: usize, gif: &GifFields) -> Found<usize> {
+   let body = body_given(ix, render, 3)?;
+   let named = body
+      .loading(menu)
+      .ok_or("GIF tile render: the menu's name load not decoded")?;
+   let (url_clone, _) = body
+      .calls()
+      .take_while(|(line, _)| line.at < named)
+      .last()
+      .ok_or("GIF tile render: no url clone before the menu")?;
+   let Some(url_at) = local(body.resolved(url_clone.at, url_clone.arg(1))) else {
+      return borrowed_clone(ix, render, |clone| {
+         Ok(copies_size(ix, clone, gif.size)?
+            && favorite_media::tile::clones_strings(ix, clone, gif.texts())?)
+      });
+   };
+   let item = url_at - isize::try_from(gif.url).map_err(|err| err.to_string())?;
+   let mut before = body.calls().take_while(|(line, _)| line.at < url_clone.at);
+   let clone = before.find(|(line, _)| line.arg(0) == Val::Stack(item));
+   let (_, clone) = clone.ok_or("GIF tile render: no GifItem clone")?;
+   Ok(clone)
 }
 
 fn borrowed_clone(
@@ -439,85 +361,79 @@ fn borrowed_clone(
    render: usize,
    is_clone: impl Fn(usize) -> Found<bool>,
 ) -> Found<usize> {
-   let [out, _, _, fourth] = args(ix)?;
    let mut found = Vec::new();
    for site in ix.call_sites(render) {
-      let Some(caller) = ix.function(site) else {
+      let Some(body) = ix.function(site).map(|caller| caller.flat_body()) else {
          continue;
       };
-      let steps = caller.flat_steps();
-      let regs = regs_of(ix, &steps);
-      let Some(call) = steps.iter().position(|step| step.at == site) else {
+      let Some(call) = body.find(site).and_then(|at| body.line(at)) else {
          continue;
       };
-      let Some(lent) = slot(unspilled(&steps, &regs, call, val(&regs[call], fourth))) else {
+      let Some(lent) = stacked(body.resolved(call.at, call.arg(3))) else {
          continue;
       };
-      let copied = copies(ix, &steps[..call], &regs[..call]);
-      let mut cloned = vec![lent];
-      for _ in 0..3 {
-         for copy in &copied {
-            let (Some(dest), Some(src)) = (slot(copy.dest), slot(copy.src)) else {
-               continue;
-            };
-            let from = cloned
-               .iter()
-               .find(|&&held| [0, 8].contains(&(dest - held)))
-               .map(|held| src - (dest - held));
-            cloned.extend(from.filter(|from| !cloned.contains(from)));
-         }
-      }
-      for (at, callee) in calls(&steps[..call]).into_iter().rev() {
-         if !slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) {
-            continue;
-         }
-         let Some(clone) = [Some(callee), forwarded(ix, callee)]
+      let places = moved_through(ix, &body, call.at, lent);
+      let calls = body.calls().take_while(|(line, _)| line.at < call.at);
+      let calls =
+         calls.filter(|(line, _)| stacked(line.arg(0)).is_some_and(|at| places.contains(&at)));
+      let mut callees = calls.map(|(_, callee)| callee).collect::<Vec<_>>();
+      callees.reverse();
+      for callee in callees {
+         let mut clone = None;
+         for func in [Some(callee), forwards_to(ix, callee)]
             .into_iter()
             .flatten()
-            .find_map(|func| is_clone(func).map(|is| is.then_some(func)).transpose())
-            .transpose()?
-         else {
-            continue;
-         };
-         found.push(clone);
-         break;
+         {
+            if clone.is_none() && is_clone(func)? {
+               clone = Some(func);
+            }
+         }
+         if clone.is_some() {
+            found.extend(clone);
+            break;
+         }
       }
    }
-   found.sort_unstable();
-   found.dedup();
-   only(found, "GIF tile render callers' GifItem clone")
+   found
+      .into_iter()
+      .agreed("GIF tile render callers' GifItem clone")
 }
 
-fn forwarded(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
-   const MOST: usize = 64;
-   let [out, ..] = args(ix).ok()?;
-   let func = ix.func(wrapper).ok().filter(|func| func.size() <= MOST)?;
-   let steps = seeded_steps(ix, func.flat_steps(), &[(out, 0)]);
-   let regs = regs_of(ix, &steps);
-   let [(at, callee)] = calls(&steps)[..] else {
-      return None;
-   };
-   (arg_offset(val(&regs[at], out)) == Some(0)).then_some(callee)
+fn moved_through(ix: &Index<'_>, body: &Body, before: usize, lent: isize) -> Vec<isize> {
+   const MOVES: usize = 3;
+   const HEADERS: [isize; 2] = [0, 8];
+   let blocks = body.copies(ix).take_while(|block| block.at < before);
+   let moves = blocks.filter_map(|block| Some((stacked(block.to)?, stacked(block.from)?)));
+   let moves = moves.collect::<Vec<_>>();
+   let mut places = vec![lent];
+   for _ in 0..MOVES {
+      for &(to, from) in &moves {
+         let mut headers = places.iter().map(|place| to - place);
+         let source = headers.find(|header| HEADERS.contains(header));
+         let source = source.map(|header| from - header);
+         places.extend(source.filter(|source| !places.contains(source)));
+      }
+   }
+   places
 }
 
-fn copies_size(ix: &Index<'_>, clone: usize, width: usize, height: usize) -> Found<bool> {
-   let [out, ..] = args(ix)?;
-   let steps = seeded_steps(ix, ix.func(clone)?.flat_steps(), &[(out, 0)]);
-   let regs = regs_of(ix, &steps);
-   let stored = steps
-      .iter()
-      .zip(&regs)
-      .filter_map(|(step, regs)| {
-         let Op::Store {
-            base, offset, size, ..
-         } = step.op
-         else {
-            return None;
-         };
-         Some((arg_offset(val(regs, base))? + offset, size))
-      })
-      .collect::<Vec<_>>();
-   let copies_u32 =
-      |field: usize| isize::try_from(field).is_ok_and(|field| stored.contains(&(field, 4)));
-   Ok(copies_u32(width) && copies_u32(height))
+fn forwards_to(ix: &Index<'_>, wrapper: usize) -> Option<usize> {
+   const LARGEST: usize = 64;
+   ix.func(wrapper)
+      .ok()
+      .filter(|func| func.size() <= LARGEST)?;
+   let body = body_given(ix, wrapper, 0).ok()?;
+   let (line, callee) = body.calls().lone()?;
+   (line.arg(0).given() == Some(0)).then_some(callee)
+}
+
+fn copies_size(ix: &Index<'_>, clone: usize, size: [usize; 2]) -> Found<bool> {
+   let body = body_given(ix, clone, 0)?;
+   let stores = body.lines().filter_map(|line| {
+      let (_, place) = line.op().store()?;
+      let field = line.in_given(place).filter(|_| place.size == 4)?;
+      usize::try_from(field).ok()
+   });
+   let fields = stores.collect::<Vec<_>>();
+   Ok(size.iter().all(|field| fields.contains(field)))
 }

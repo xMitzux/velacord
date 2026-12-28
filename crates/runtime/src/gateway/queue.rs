@@ -16,9 +16,11 @@ use std::{
 use phoenix_sigs::registry::EventId;
 
 use super::{
+   GATEWAY,
    accounts,
    calls::Call,
    gateway,
+   leaving,
 };
 use crate::shared::held;
 
@@ -59,6 +61,9 @@ pub fn enqueue(event: EventId, data: String) {
 }
 
 pub fn enqueue_for(event: EventId, data: String, only: Option<u64>) {
+   if let Some(gateway) = GATEWAY.get() {
+      leaving::queued(gateway.name(event), &data);
+   }
    let mut queue = held(&QUEUE);
    queue.push(Queued {
       event,
@@ -91,8 +96,12 @@ pub(super) fn flush(call: Call) {
       return;
    }
    for (event, data) in due(call.store.addr(), || accounts::of(call.store)) {
+      let name = gateway().name(event);
       if !call.deliver(event, &data) {
-         log::warn!("Phoenix rejected a queued {}", gateway().name(event));
+         log::warn!("Phoenix rejected a queued {name}");
+      }
+      if accounts::on_screen(call.store, name) {
+         leaving::given(name, &data);
       }
    }
 }

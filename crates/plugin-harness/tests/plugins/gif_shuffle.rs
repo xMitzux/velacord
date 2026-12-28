@@ -1,56 +1,59 @@
 use phoenix_runtime::MountSlot;
 use plugin_harness::{
-   Api,
-   scenario,
+   App,
+   with_plugin,
 };
 
 const GIF: &str = "https://tenor.com/view/cat-1";
+const SEND: &str = "POST /channels/*/messages";
 
-scenario!(sends_the_only_favorite, |app| {
-   app.favorite_gif(GIF);
-   let channel = app.dm().open();
-   let send = Api::SendMessage {
-      channel: channel.id(),
-      content: GIF.to_owned(),
-   };
-   app.reply(send.clone(), 200);
-
+fn shuffle(app: &App) -> (Vec<String>, Vec<String>) {
    app.button(MountSlot::GifPicker).press();
+   (app.requests(), app.toasts())
+}
 
-   assert_eq!(app.requests(), [send]);
-   assert_eq!(app.toasts(), [""; 0]);
-});
+fn shuffle_one_into_a_dm(app: &App, status: u16) -> Vec<String> {
+   app.world().add_favorite_gif(GIF);
+   let dm = app.world().open_dm();
+   app.returns(SEND, status);
+   let (requests, toasts) = shuffle(app);
+   assert_eq!(requests, [format!(
+      r#"POST /channels/{dm}/messages {{"content":"{GIF}"}}"#
+   )]);
+   toasts
+}
 
-scenario!(says_when_there_are_no_favorites, |app| {
-   let _channel = app.dm().open();
+#[test]
+fn sends_the_only_favorite() {
+   with_plugin(|app| assert!(shuffle_one_into_a_dm(app, 200).is_empty()));
+}
 
-   app.button(MountSlot::GifPicker).press();
+#[test]
+fn says_when_there_are_no_favorites() {
+   with_plugin(|app| {
+      app.world().open_dm();
+      assert_eq!(
+         shuffle(app),
+         (vec![], vec!["No favorite GIFs yet".to_owned()])
+      );
+   });
+}
 
-   assert_eq!(app.requests(), []);
-   assert_eq!(app.toasts(), ["No favorite GIFs yet"]);
-});
+#[test]
+fn asks_for_a_channel_first() {
+   with_plugin(|app| {
+      app.world().add_favorite_gif(GIF);
+      assert_eq!(
+         shuffle(app),
+         (vec![], vec!["Open a channel first".to_owned()])
+      );
+   });
+}
 
-scenario!(asks_for_a_channel_first, |app| {
-   app.favorite_gif(GIF);
-
-   app.button(MountSlot::GifPicker).press();
-
-   assert_eq!(app.requests(), []);
-   assert_eq!(app.toasts(), ["Open a channel first"]);
-});
-
-scenario!(says_when_discord_refuses, |app| {
-   app.favorite_gif(GIF);
-   let channel = app.dm().open();
-   app.reply(
-      Api::SendMessage {
-         channel: channel.id(),
-         content: GIF.to_owned(),
-      },
-      403,
-   );
-
-   app.button(MountSlot::GifPicker).press();
-
-   assert_eq!(app.toasts(), ["Discord didn't send the GIF. You may not be allowed to post here"]);
-});
+#[test]
+fn says_when_discord_refuses() {
+   with_plugin(|app| {
+      let refused = "Discord didn't send the GIF. You may not be allowed to post here";
+      assert_eq!(shuffle_one_into_a_dm(app, 403), [refused]);
+   });
+}
