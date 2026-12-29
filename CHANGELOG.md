@@ -7,10 +7,10 @@ All notable changes to Velacord. Versions are named after their build date.
 The last part of the big rewrite. Velacord should look and feel like before, and your plugins, settings and saved data stay as they are. If something behaves differently than you're used to, post it in #bug-reports.
 
 ### The rewrite
-- **The interface between Velacord and its plugins** is new and written from scratch. Every plugin in the catalog has been moved to it.
+- **The interface between Velacord and its plugins** is new. Every plugin in the catalog has been moved to it.
 - **Hooking into Discord:** this used an outside library with more than 20,000 lines of C code. Velacord has its own for that now, and it is much smaller.
-- **That was the last part.** The core, the plugin interface, the installers and all plugins are Velacord's own code now. The README says so, and the NOTICE file says how the project started.
-- The downloads on GitHub come with the license and the NOTICE file.
+- **That was the last big part.** The core, the plugin interface, the installers and the plugins have been rewritten over the last three updates. Some places are still built like before, and the next updates change those too.
+- The downloads on GitHub come with the license, the NOTICE file and a list of the open source libraries in Velacord.
 
 ### Your plugins get their new version by themselves
 - Plugins need a new version for the new interface. Velacord gets it for the plugins you have when Discord starts. What's on stays on, and your settings and saved data stay too.
