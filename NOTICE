@@ -5,7 +5,6 @@ Velacord is licensed under the European Union Public Licence v. 1.2 (EUPL-1.2).
 See LICENSE for the full text.
 
 The core, the plugin interface, the plugin kit and the plugins are Velacord's
-own code. The project started as a fork of Sunbird
-(https://github.com/sunbird-tools/sunbird), copyright (c) the Sunbird
-contributors, licensed under the EUPL-1.2. It has been changed since then and
-was rewritten in December 2026.
+own code. Versions before 1.23.0 contain code from Sunbird
+(https://github.com/sunbird-tools/sunbird), licensed under the EUPL-1.2.
+That code was replaced in December 2026.
